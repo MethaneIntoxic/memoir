@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import './App.css'
 import {
   MAX_CLIENT_ASSETS,
@@ -15,23 +15,25 @@ import {
   upsertMemoirInArchive,
 } from './memoir/document.ts'
 import {
-  exportCinemaReelVideo,
-  exportContactSheetPoster,
   exportInstagramSlides,
   exportMemoirDiagnostics,
   exportMemoirHtml,
   exportPortableMemoir,
   importPortableMemoirFile,
   openMemoirPrintPreview,
+  prepareCinemaReelFile,
+  prepareContactSheetPosterFile,
+  prepareInstagramSlideFiles,
 } from './memoir/export.ts'
 import {
   describeGenerationFailure,
   startComposeGeneration,
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
+import { buildChromaCssVars, deriveChromaThemeTokens, extractDayPalette } from './memoir/palette.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
-import type { Asset, Memoir, Theme, Tone } from './memoir/types.ts'
+import type { Asset, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
@@ -44,7 +46,7 @@ const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then(
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
-const THEME_CYCLE: Theme[] = ['soft-archive', 'noir-journal', 'film-notes']
+const THEME_CYCLE: Theme[] = ['soft-archive', 'noir-journal', 'film-notes', 'photo-chroma']
 const DARKROOM_PREF_KEY = 'memoir.pref.default-darkroom'
 const EXPORT_STAMP_PREF_KEY = 'memoir.pref.export-stamp'
 
@@ -84,7 +86,7 @@ function describeLocalAiHealth(payload: RuntimeHealth): string {
 
   if (available && modelInstalled) {
     if (runtime === 'cloudflare-workers-ai') {
-      return `Cloudflare Workers AI ready on ${model} (ephemeral, never stored)`
+      return 'Story studio ready (photos are never stored)'
     }
     return `Local AI ready on ${model}`
   }
@@ -132,11 +134,14 @@ function App() {
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
   const [theme, setTheme] = useState<Theme>('soft-archive')
+  const [composeAccentColor, setComposeAccentColor] = useState<string | undefined>(undefined)
   const [notes, setNotes] = useState('')
   const [musicCue, setMusicCue] = useState('')
+  const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   const [draft, setDraft] = useState<Memoir | null>(null)
   const [apiBase, setApiBase] = useState(() => readApiBase())
-  const [health, setHealth] = useState('Checking local AI...')
+  const [health, setHealth] = useState('Checking studio...')
+  const [runtimeKind, setRuntimeKind] = useState('')
   const [isGenerating, setIsGenerating] = useState(false)
   const [stage, setStage] = useState('Idle')
   const [generationProgress, setGenerationProgress] = useState<ComposeGenerationProgress>(() => createIdleGenerationProgress())
@@ -148,6 +153,7 @@ function App() {
   const [defaultDarkroom, setDefaultDarkroom] = useState(() => readDefaultDarkroomPref())
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
   const [ambientColors, setAmbientColors] = useState<{ a?: string; b?: string }>({})
+  const [activeDaySwatches, setActiveDaySwatches] = useState<string[]>([])
   const [toast, setToast] = useState('')
   const toastTimerRef = useRef<number | null>(null)
   const generationRunId = useRef(0)
@@ -164,7 +170,33 @@ function App() {
   )
   const hasUnsavedDraft = draft !== null && (!savedDraft || draft.updatedAt !== savedDraft.updatedAt)
   const hasUnsavedCompose = draft === null
-    && (assets.length > 0 || notes.trim().length > 0 || musicCue.trim().length > 0)
+    && (assets.length > 0 || notes.trim().length > 0 || musicCue.trim().length > 0 || musicTrack !== null)
+
+  // Extract live day swatches from whichever photo roll is active so Roll Chroma updates immediately
+  const paletteSourceAssets = useMemo(() => {
+    if (view === 'compose') return assets
+    if (draft?.assets?.length) return draft.assets
+    if (assets.length) return assets
+    return memoirs[0]?.assets ?? []
+  }, [assets, draft, memoirs, view])
+
+  useEffect(() => {
+    let cancelled = false
+    void extractDayPalette(paletteSourceAssets).then(({ day }) => {
+      if (!cancelled) {
+        setActiveDaySwatches(day.swatches)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [paletteSourceAssets])
+
+  const activeAccentColor = draft ? draft.accentColor : composeAccentColor
+  const chromaTokens = useMemo(
+    () => deriveChromaThemeTokens(activeDaySwatches, activeAccentColor),
+    [activeAccentColor, activeDaySwatches],
+  )
 
   const showToast = useCallback((message: string) => {
     setToast(message)
@@ -236,6 +268,7 @@ function App() {
     readRuntimeHealth(resolvedApiBase)
       .then((payload) => {
         if (!cancelled) {
+          setRuntimeKind(payload.runtime || '')
           setHealth(describeLocalAiHealth(payload))
         }
       })
@@ -392,7 +425,16 @@ function App() {
 
       setStage('Opening memoir reader')
 
-      const memoir = createMemoirDraft({ assets, tone, theme, notes, musicCue, payload })
+      const memoir = createMemoirDraft({
+        assets,
+        tone,
+        theme,
+        notes,
+        musicCue,
+        accentColor: composeAccentColor,
+        musicTrack,
+        payload,
+      })
 
       setDraft(memoir)
       setView('reader')
@@ -489,7 +531,7 @@ function App() {
     setGenerationProgress(createIdleGenerationProgress())
     setView('reader')
     setStage('Sample film roll loaded')
-    showToast('Try flipping prints, Darkroom mode, or Cinema reel')
+    showToast('Try Roll Chroma, flipping prints, Darkroom, or Cinema reel')
   }
 
   async function deleteMemoir(memoirId: string) {
@@ -532,6 +574,8 @@ function App() {
     setAssets([])
     setNotes('')
     setMusicCue('')
+    setMusicTrack(null)
+    setComposeAccentColor(undefined)
     setTone('romantic')
     setDraft(null)
     setAmbientColors({})
@@ -634,11 +678,21 @@ function App() {
     }
   }
 
+  function updateDraftAccentColor(hex: string) {
+    if (draft) {
+      setTheme('photo-chroma')
+      setDraft(updateMemoir(draft, { theme: 'photo-chroma', accentColor: hex }))
+    } else {
+      setTheme('photo-chroma')
+      setComposeAccentColor(hex)
+    }
+  }
+
   function cycleTheme() {
     const active = draft?.theme || theme
     const next = THEME_CYCLE[(THEME_CYCLE.indexOf(active) + 1) % THEME_CYCLE.length] ?? 'soft-archive'
     updateDraftTheme(next)
-    showToast(`Film stock: ${next.replace('-', ' ')}`)
+    showToast(`Film stock: ${next === 'photo-chroma' ? 'Roll chroma' : next.replace('-', ' ')}`)
   }
 
   function toggleDefaultDarkroom() {
@@ -679,7 +733,7 @@ function App() {
     }
   }
 
-  async function exportInstagram() {
+  async function exportInstagramZip() {
     if (!draft) {
       return
     }
@@ -693,22 +747,31 @@ function App() {
     }
   }
 
-  async function exportPoster() {
+  async function prepareSlidesForTray() {
     if (!draft) {
-      return
+      throw new Error('no-active-memoir')
     }
-
-    await exportContactSheetPoster(draft, { includeStamp: includeExportStamp })
-    setStage('Contact sheet poster exported')
+    const files = await prepareInstagramSlideFiles(draft, { includeStamp: includeExportStamp })
+    setStage('Instagram slides prepared')
+    return files
   }
 
-  async function exportReel(onProgress?: (pct: number) => void) {
+  async function preparePosterForTray() {
     if (!draft) {
-      return
+      throw new Error('no-active-memoir')
     }
+    const file = await prepareContactSheetPosterFile(draft, { includeStamp: includeExportStamp })
+    setStage('Contact sheet poster prepared')
+    return file
+  }
 
-    await exportCinemaReelVideo(draft, onProgress, { includeStamp: includeExportStamp })
-    setStage('Cinema video reel exported')
+  async function prepareReelForTray(onProgress?: (pct: number) => void) {
+    if (!draft) {
+      throw new Error('no-active-memoir')
+    }
+    const file = await prepareCinemaReelFile(draft, onProgress, { includeStamp: includeExportStamp })
+    setStage('Cinema video reel prepared')
+    return file
   }
 
   async function printPdf() {
@@ -744,7 +807,17 @@ function App() {
 
   const activeTheme = draft?.theme || theme
   const themeClass = `theme-${activeTheme}`
-  const isEdgeAi = health.toLowerCase().includes('cloudflare')
+  const isLikelyHostedWeb =
+    typeof window !== 'undefined' &&
+    !window.memoirDesktop?.packaged &&
+    window.location.hostname !== 'localhost' &&
+    window.location.hostname !== '127.0.0.1' &&
+    window.location.hostname !== ''
+  const isEdgeAi = runtimeKind === 'cloudflare-workers-ai' || (!runtimeKind && isLikelyHostedWeb)
+  const chromaStyle = useMemo(
+    () => (activeTheme === 'photo-chroma' ? (buildChromaCssVars(chromaTokens) as CSSProperties) : undefined),
+    [activeTheme, chromaTokens],
+  )
 
   return (
     <>
@@ -752,10 +825,12 @@ function App() {
         view={view}
         theme={activeTheme}
         themeClass={themeClass}
+        chromaTokens={chromaTokens}
         ambientA={ambientColors.a}
         ambientB={ambientColors.b}
         health={health}
         stage={stage}
+        isHostedWeb={isEdgeAi}
         isModalOpen={shareOpen || clearConfirmationOpen}
         onCycleTheme={cycleTheme}
         onArchive={() => setView('archive')}
@@ -781,10 +856,14 @@ function App() {
         {view === 'compose' ? (
           <ComposeScreen
             assets={assets}
+            daySwatches={activeDaySwatches}
+            chromaTokens={chromaTokens}
+            accentColor={composeAccentColor}
             tone={tone}
             theme={theme}
             notes={notes}
             musicCue={musicCue}
+            musicTrack={musicTrack}
             apiBase={apiBase}
             showAdvancedRuntimeSettings={showDebugUi}
             isGenerating={isGenerating}
@@ -796,8 +875,10 @@ function App() {
             onReorderAsset={reorderAsset}
             onToneChange={setTone}
             onThemeChange={setTheme}
+            onAccentColorChange={updateDraftAccentColor}
             onNotesChange={setNotes}
             onMusicCueChange={setMusicCue}
+            onMusicTrackChange={setMusicTrack}
             onApiBaseChange={setApiBase}
             onGenerate={handleGenerate}
             onCancel={cancelGeneration}
@@ -809,6 +890,7 @@ function App() {
           <Suspense fallback={null}>
             <EditorScreen
               draft={draft}
+              chromaTokens={chromaTokens}
               currentAssetMap={currentAssetMap}
               busySection={busySection}
               hasUnsavedChanges={hasUnsavedDraft}
@@ -818,6 +900,11 @@ function App() {
               onTitleChange={(title) => setDraft(updateMemoir(draft, { title }))}
               onSummaryChange={(summary) => setDraft(updateMemoir(draft, { summary }))}
               onQuoteChange={(quote) => setDraft(updateMemoir(draft, { quote }))}
+              onNotesChange={(nextNotes) => setDraft(updateMemoir(draft, { notes: nextNotes }))}
+              onMusicCueChange={(nextCue) => setDraft(updateMemoir(draft, { musicCue: nextCue }))}
+              onMusicTrackChange={(nextTrack) =>
+                setDraft(updateMemoir(draft, { musicTrack: nextTrack ?? undefined }))
+              }
               onThemeChange={updateDraftTheme}
               onSectionChange={(sectionId, field, value) => setDraft(updateMemoirSection(draft, sectionId, field, value))}
               onRewriteSection={rewriteSection}
@@ -832,6 +919,7 @@ function App() {
         {view === 'reader' && draft ? (
           <ReaderScreen
             draft={draft}
+            chromaTokens={chromaTokens}
             autoOpenCinema={autoOpenCinema}
             defaultDarkroom={defaultDarkroom}
             onClearAutoCinema={() => setAutoOpenCinema(false)}
@@ -839,6 +927,11 @@ function App() {
             onEdit={() => setView('editor')}
             onSave={persistMemoir}
             onShare={openShareDialog}
+            onSelectChromaAccent={updateDraftAccentColor}
+            onSwitchToChroma={() => {
+              updateDraftTheme('photo-chroma')
+              showToast('Matched memoir to roll colors — tap any swatch to re-tint')
+            }}
             onAmbientChange={handleAmbientChange}
             onToast={showToast}
           />
@@ -849,6 +942,7 @@ function App() {
             <SettingsScreen
               health={health}
               isEdgeAi={isEdgeAi}
+              chromaTokens={chromaTokens}
               memoirCount={memoirs.length}
               theme={activeTheme}
               hasDraft={draft !== null}
@@ -868,15 +962,18 @@ function App() {
         <Suspense fallback={null}>
           <ShareExportDialog
             memoirTitle={draft.title}
+            themeClass={themeClass}
+            chromaStyle={chromaStyle}
             includeExportStamp={includeExportStamp}
             onToggleExportStamp={toggleExportStamp}
             onClose={() => setShareOpen(false)}
             onPrintPdf={printPdf}
             onExportHtml={exportHtml}
             onExportPortable={exportPortable}
-            onExportSlides={exportInstagram}
-            onExportPoster={exportPoster}
-            onExportReel={exportReel}
+            onExportSlidesZip={exportInstagramZip}
+            onPrepareSlides={prepareSlidesForTray}
+            onPreparePoster={preparePosterForTray}
+            onPrepareReel={prepareReelForTray}
           />
         </Suspense>
       ) : null}

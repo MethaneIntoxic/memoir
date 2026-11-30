@@ -1,9 +1,15 @@
 import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
-import { extractDayPalette } from './palette.ts'
+import { deriveChromaThemeTokens, extractDayPalette } from './palette.ts'
 import type { Memoir, Theme } from './types.ts'
 
 export type CinemaReelOptions = {
   includeStamp?: boolean
+}
+
+export type CinemaReelOutput = {
+  bytes: Uint8Array
+  mimeType: string
+  extension: 'mp4' | 'webm'
 }
 
 const REEL_STAMP_TEXT = 'MEMOIR 400 · memoir.memoir-press.workers.dev'
@@ -17,7 +23,7 @@ type ThemeVisual = {
   scrimBottom: string
 }
 
-const REEL_THEMES: Record<Theme, ThemeVisual> = {
+const REEL_THEMES: Record<Exclude<Theme, 'photo-chroma'>, ThemeVisual> = {
   'soft-archive': {
     bg: '#151311',
     ink: '#faf7f0',
@@ -52,18 +58,24 @@ export function isCinemaReelSupported(): boolean {
   return typeof MediaRecorder === 'function' && typeof canvas.captureStream === 'function'
 }
 
-function pickSupportedMimeType(): string {
-  const candidates = [
-    'video/webm;codecs=vp9',
-    'video/webm;codecs=vp8',
-    'video/webm',
+function pickSupportedMimeType(): { mimeType: string; extension: 'mp4' | 'webm' } {
+  // Prefer MP4/H.264 first so iOS Photos, Instagram Reels, TikTok, and WhatsApp accept exports natively
+  const candidates: Array<{ mime: string; ext: 'mp4' | 'webm' }> = [
+    { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
+    { mime: 'video/mp4;codecs=avc1', ext: 'mp4' },
+    { mime: 'video/mp4', ext: 'mp4' },
+    { mime: 'video/webm;codecs=vp9,opus', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp8,opus', ext: 'webm' },
+    { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+    { mime: 'video/webm', ext: 'webm' },
   ]
-  for (const mime of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(mime)) {
-      return mime
+  for (const candidate of candidates) {
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate.mime)) {
+      return { mimeType: candidate.mime, extension: candidate.ext }
     }
   }
-  return ''
+  return { mimeType: '', extension: 'webm' }
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -73,6 +85,63 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
     img.onerror = () => reject(new Error('cinema-reel-image-load-failed'))
     img.src = dataUrl
   })
+}
+
+async function attachAudioTrackForRecording(
+  dataUrl: string,
+  durationSec: number,
+): Promise<{ track: MediaStreamTrack; cleanup: () => void } | null> {
+  try {
+    const AudioCtor =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AudioCtor) return null
+
+    const response = await fetch(dataUrl)
+    const buffer = await response.arrayBuffer()
+    const ctx = new AudioCtor()
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => null)
+    }
+    const decoded = await ctx.decodeAudioData(buffer)
+    const destination = ctx.createMediaStreamDestination()
+    const source = ctx.createBufferSource()
+    source.buffer = decoded
+    source.loop = true
+
+    const gain = ctx.createGain()
+    const now = ctx.currentTime
+    gain.gain.setValueAtTime(0.001, now)
+    gain.gain.linearRampToValueAtTime(0.85, now + Math.min(0.8, durationSec * 0.12))
+    if (durationSec > 1.5) {
+      gain.gain.setValueAtTime(0.85, now + durationSec - 1.0)
+      gain.gain.linearRampToValueAtTime(0.001, now + durationSec)
+    }
+
+    source.connect(gain)
+    gain.connect(destination)
+    source.start(now)
+
+    const audioTrack = destination.stream.getAudioTracks()[0]
+    if (!audioTrack) {
+      void ctx.close().catch(() => {})
+      return null
+    }
+
+    return {
+      track: audioTrack,
+      cleanup: () => {
+        try {
+          source.stop()
+        } catch {
+          // Ignore stop errors
+        }
+        audioTrack.stop()
+        void ctx.close().catch(() => {})
+      },
+    }
+  } catch {
+    return null
+  }
 }
 
 function drawCoverZoom(
@@ -125,19 +194,33 @@ function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: nu
   return lines
 }
 
-export async function renderCinemaReelWebm(
+export async function renderCinemaReelMedia(
   memoir: Memoir,
   onProgress?: (pct: number) => void,
   options: CinemaReelOptions = {},
-): Promise<Uint8Array> {
+): Promise<CinemaReelOutput> {
   if (!isCinemaReelSupported()) {
     throw new Error('cinema-reel-unsupported')
   }
 
   const includeStamp = options.includeStamp !== false
   const slides = buildMemoirSlides(memoir)
-  const visual = REEL_THEMES[memoir.theme] ?? REEL_THEMES['soft-archive']
   const { day } = await extractDayPalette(memoir.assets)
+  const visual: ThemeVisual =
+    memoir.theme === 'photo-chroma'
+      ? (() => {
+          const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
+          return {
+            bg: chroma.ink,
+            ink: chroma.surface,
+            muted: 'rgba(250, 247, 240, 0.8)',
+            accent: chroma.leadHex,
+            scrimTop: 'rgba(14, 12, 12, 0.44)',
+            scrimBottom: 'rgba(14, 12, 12, 0.88)',
+          }
+        })()
+      : REEL_THEMES[memoir.theme] ?? REEL_THEMES['soft-archive']
+
   const images = await Promise.all(slides.map((slide) => loadImage(slide.asset.dataUrl)))
 
   const width = 720
@@ -147,6 +230,7 @@ export async function renderCinemaReelWebm(
   const framesPerSlide = Math.round(fps * 2.5)
   const outroFrames = Math.round(fps * 2.0)
   const totalFrames = slides.length * framesPerSlide + outroFrames
+  const totalDurationSec = totalFrames / fps
 
   const canvas = document.createElement('canvas')
   canvas.width = width
@@ -156,9 +240,17 @@ export async function renderCinemaReelWebm(
     throw new Error('cinema-reel-canvas-unavailable')
   }
 
-  const stream = canvas.captureStream(fps)
-  const mimeType = pickSupportedMimeType()
-  const recorder = new MediaRecorder(stream, {
+  const videoStream = canvas.captureStream(fps)
+  const audioAttach =
+    memoir.musicTrack?.kind === 'audio'
+      ? await attachAudioTrackForRecording(memoir.musicTrack.dataUrl, totalDurationSec)
+      : null
+
+  const combinedTracks = [...videoStream.getVideoTracks(), ...(audioAttach ? [audioAttach.track] : [])]
+  const recordingStream = new MediaStream(combinedTracks)
+
+  const { mimeType, extension } = pickSupportedMimeType()
+  const recorder = new MediaRecorder(recordingStream, {
     ...(mimeType ? { mimeType } : {}),
     videoBitsPerSecond: 3_600_000,
   })
@@ -170,11 +262,16 @@ export async function renderCinemaReelWebm(
     }
   }
 
-  const stopped = new Promise<Uint8Array>((resolve, reject) => {
+  const resolvedMime = mimeType || (extension === 'mp4' ? 'video/mp4' : 'video/webm')
+  const stopped = new Promise<CinemaReelOutput>((resolve, reject) => {
     recorder.onstop = async () => {
       try {
-        const blob = new Blob(chunks, { type: mimeType || 'video/webm' })
-        resolve(new Uint8Array(await blob.arrayBuffer()))
+        const blob = new Blob(chunks, { type: resolvedMime })
+        resolve({
+          bytes: new Uint8Array(await blob.arrayBuffer()),
+          mimeType: resolvedMime.split(';')[0] || 'video/webm',
+          extension,
+        })
       } catch (error) {
         reject(error)
       }
@@ -264,13 +361,13 @@ export async function renderCinemaReelWebm(
         ctx.fillStyle = visual.accent
         ctx.font = '700 18px ui-monospace, Menlo, monospace'
         ctx.textAlign = 'center'
-        ctx.fillText('MEMOIR · 35MM FILM ROLL', width / 2, height * 0.32)
+        ctx.fillText('MEMOIR · 35MM FILM ROLL', width / 2, height * 0.31)
 
         ctx.fillStyle = visual.ink
         ctx.font = 'italic 500 52px Georgia, serif'
         const titleLines = wrapTextLines(ctx, memoir.title, width - 110, 2)
         titleLines.forEach((line, idx) => {
-          ctx.fillText(line, width / 2, height * 0.42 + idx * 60)
+          ctx.fillText(line, width / 2, height * 0.41 + idx * 60)
         })
 
         if (memoir.quote) {
@@ -278,7 +375,7 @@ export async function renderCinemaReelWebm(
           ctx.font = 'italic 400 24px Georgia, serif'
           const quoteLines = wrapTextLines(ctx, `“${memoir.quote}”`, width - 130, 3)
           quoteLines.forEach((line, idx) => {
-            ctx.fillText(line, width / 2, height * 0.58 + idx * 34)
+            ctx.fillText(line, width / 2, height * 0.57 + idx * 34)
           })
         }
 
@@ -287,13 +384,19 @@ export async function renderCinemaReelWebm(
         const startX = width / 2 - ((day.swatches.length - 1) * dotGap) / 2
         day.swatches.forEach((hex, idx) => {
           ctx.fillStyle = hex
-          ctx.fillRect(startX + idx * dotGap - 14, height * 0.75, 28, 22)
+          ctx.fillRect(startX + idx * dotGap - 14, height * 0.74, 28, 22)
         })
+
+        if (memoir.musicCue) {
+          ctx.fillStyle = visual.accent
+          ctx.font = '700 15px ui-monospace, Menlo, monospace'
+          ctx.fillText(`♪ ${memoir.musicCue.slice(0, 38).toUpperCase()}`, width / 2, height * 0.82)
+        }
 
         if (includeStamp) {
           ctx.fillStyle = visual.muted
           ctx.font = '700 14px ui-monospace, Menlo, monospace'
-          ctx.fillText(REEL_STAMP_TEXT, width / 2, height * 0.87)
+          ctx.fillText(REEL_STAMP_TEXT, width / 2, height * 0.89)
         }
 
         ctx.textAlign = 'left'
@@ -308,10 +411,20 @@ export async function renderCinemaReelWebm(
     }
 
     recorder.stop()
-    const bytes = await stopped
+    const output = await stopped
     onProgress?.(100)
-    return bytes
+    return output
   } finally {
-    stream.getTracks().forEach((track) => track.stop())
+    audioAttach?.cleanup()
+    videoStream.getTracks().forEach((track) => track.stop())
   }
+}
+
+export async function renderCinemaReelWebm(
+  memoir: Memoir,
+  onProgress?: (pct: number) => void,
+  options: CinemaReelOptions = {},
+): Promise<Uint8Array> {
+  const output = await renderCinemaReelMedia(memoir, onProgress, options)
+  return output.bytes
 }

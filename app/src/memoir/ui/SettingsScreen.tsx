@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import type { ChromaThemeTokens } from '../palette.ts'
 import type { Theme } from '../types.ts'
 import {
   ArrowRightIcon,
@@ -14,6 +15,7 @@ import {
 type SettingsScreenProps = {
   health: string
   isEdgeAi?: boolean
+  chromaTokens: ChromaThemeTokens
   memoirCount: number
   theme: Theme
   hasDraft: boolean
@@ -26,18 +28,13 @@ type SettingsScreenProps = {
   onRequestClearArchive: () => void
 }
 
-const themeOrder: Theme[] = ['soft-archive', 'noir-journal', 'film-notes']
-
-const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-  { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-  { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-  { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
-]
+const themeOrder: Theme[] = ['soft-archive', 'noir-journal', 'film-notes', 'photo-chroma']
 
 const themeLabels: Record<Theme, string> = {
   'noir-journal': 'Carbon lab',
   'soft-archive': 'Riso paper',
   'film-notes': 'Cyanotype',
+  'photo-chroma': 'Roll chroma',
 }
 
 function SettingRow({
@@ -82,6 +79,7 @@ function SettingRow({
 export function SettingsScreen({
   health,
   isEdgeAi = false,
+  chromaTokens,
   memoirCount,
   theme,
   hasDraft,
@@ -94,6 +92,12 @@ export function SettingsScreen({
   onRequestClearArchive,
 }: SettingsScreenProps) {
   const nextTheme = themeOrder[(themeOrder.indexOf(theme) + 1) % themeOrder.length] ?? 'soft-archive'
+  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
+    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
+    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
+    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
+    { value: 'photo-chroma', label: 'Roll chroma', hint: 'matched to roll', dots: chromaTokens.previewDots },
+  ]
 
   return (
     <section className="screen settings-screen">
@@ -104,17 +108,17 @@ export function SettingsScreen({
         <h2 id="settings-title">Your private memoir</h2>
         <p>
           {isEdgeAi
-            ? 'Your archive stays in this browser. Photos pass ephemerally through edge AI and are never stored.'
+            ? 'Your saved memoirs live in this browser. Photos are never stored on our servers.'
             : 'Curating the everyday, entirely on this device.'}
         </p>
       </section>
 
       <div className="settings-groups">
         <section className="settings-group" aria-labelledby="device-settings-title">
-          <h3 id="device-settings-title">{isEdgeAi ? 'AI & Privacy' : 'On-device'}</h3>
+          <h3 id="device-settings-title">{isEdgeAi ? 'Studio & Privacy' : 'On-device'}</h3>
           <SettingRow
             icon={<CpuIcon aria-hidden="true" />}
-            label={isEdgeAi ? 'Edge AI status' : 'Local AI status'}
+            label={isEdgeAi ? 'Story studio status' : 'Local AI status'}
             value="Refresh"
             onClick={onRefreshHealth}
           />
@@ -122,7 +126,7 @@ export function SettingsScreen({
           <SettingRow
             icon={<ShieldCheckIcon aria-hidden="true" />}
             label="Privacy"
-            value={isEdgeAi ? 'Zero storage' : 'Local only'}
+            value={isEdgeAi ? 'Never stored' : 'Local only'}
           />
         </section>
 
@@ -134,7 +138,7 @@ export function SettingsScreen({
             value={themeLabels[theme]}
             onClick={() => onThemeChange(nextTheme)}
           />
-          <div className="theme-row theme-row-3" role="group" aria-label="Choose visual film stock">
+          <div className="theme-row theme-row-4" role="group" aria-label="Choose visual film stock">
             {themeOptions.map((option) => (
               <button
                 key={option.value}
@@ -143,8 +147,8 @@ export function SettingsScreen({
                 onClick={() => onThemeChange(option.value)}
               >
                 <span className="theme-swatch-dots" aria-hidden="true">
-                  {option.dots.map((dot) => (
-                    <i key={dot} style={{ backgroundColor: dot }} />
+                  {option.dots.map((dot, idx) => (
+                    <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
                   ))}
                 </span>
                 <strong>{option.label}</strong>

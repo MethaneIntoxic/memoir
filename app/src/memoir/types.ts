@@ -1,8 +1,11 @@
 export type {
   Asset,
   GenerateMemoirPayload,
+  HtmlThemeOverride,
   Memoir,
   MemoirDiagnostics,
+  MemoirMusicTrack,
+  MusicProvider,
   Section,
   Theme,
   Tone,

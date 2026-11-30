@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react'
+import { buildChromaCssVars, type ChromaThemeTokens } from '../palette.ts'
 import type { Theme } from '../types.ts'
 import {
   ArchiveIcon,
@@ -6,6 +7,7 @@ import {
   FilmStripIcon,
   MenuIcon,
   MoonIcon,
+  PaletteIcon,
   PlusIcon,
   SparkleIcon,
   SunIcon,
@@ -17,10 +19,12 @@ type MemoirShellProps = {
   view: 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
   theme: Theme
   themeClass: string
+  chromaTokens?: ChromaThemeTokens | null
   ambientA?: string
   ambientB?: string
   health: string
   stage: string
+  isHostedWeb?: boolean
   isModalOpen: boolean
   onCycleTheme: () => void
   onArchive: () => void
@@ -33,6 +37,7 @@ type MemoirShellProps = {
 function ThemeModeIcon({ theme }: { theme: Theme }) {
   if (theme === 'noir-journal') return <MoonIcon />
   if (theme === 'film-notes') return <FilmStripIcon />
+  if (theme === 'photo-chroma') return <PaletteIcon />
   return <SunIcon />
 }
 
@@ -40,16 +45,19 @@ const THEME_BADGE: Record<Theme, string> = {
   'soft-archive': 'RISO PAPER',
   'noir-journal': 'CARBON LAB',
   'film-notes': 'CYANOTYPE',
+  'photo-chroma': 'ROLL CHROMA',
 }
 
 export function MemoirShell({
   view,
   theme,
   themeClass,
+  chromaTokens,
   ambientA,
   ambientB,
   health,
   stage,
+  isHostedWeb = false,
   isModalOpen,
   onCycleTheme,
   onArchive,
@@ -59,6 +67,7 @@ export function MemoirShell({
   children,
 }: MemoirShellProps) {
   const stageStyle = {
+    ...(theme === 'photo-chroma' ? buildChromaCssVars(chromaTokens) : {}),
     ...(ambientA ? { '--ambient-a': ambientA } : {}),
     ...(ambientB ? { '--ambient-b': ambientB } : {}),
   } as CSSProperties
@@ -87,7 +96,7 @@ export function MemoirShell({
               className="top-icon-button"
               onClick={onCycleTheme}
               aria-label={`Switch visual film stock (current: ${theme})`}
-              title="Switch paper / darkroom stock"
+              title="Switch paper / darkroom / roll chroma stock"
             >
               <ThemeModeIcon theme={theme} />
             </button>
@@ -97,7 +106,7 @@ export function MemoirShell({
           </div>
         </header>
 
-        <StatusLine health={health} stage={stage} />
+        <StatusLine health={health} stage={stage} isHostedWeb={isHostedWeb} />
 
         {children}
 

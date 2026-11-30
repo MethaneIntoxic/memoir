@@ -1,5 +1,30 @@
 export type Tone = 'romantic' | 'playful' | 'diary' | 'editorial'
-export type Theme = 'noir-journal' | 'soft-archive' | 'film-notes'
+export type Theme = 'noir-journal' | 'soft-archive' | 'film-notes' | 'photo-chroma'
+
+export type MusicProvider = 'spotify' | 'apple' | 'youtube' | 'soundcloud' | 'web'
+
+export type MemoirMusicTrack =
+  | {
+      kind: 'audio'
+      name: string
+      dataUrl: string
+    }
+  | {
+      kind: 'link'
+      name: string
+      url: string
+      provider?: MusicProvider
+    }
+
+export type HtmlThemeOverride = {
+  bg: string
+  paper: string
+  card: string
+  ink: string
+  muted: string
+  accent: string
+  border: string
+}
 
 export type Asset = {
   id: string
@@ -41,6 +66,8 @@ export type Memoir = {
   theme: Theme
   notes: string
   musicCue: string
+  accentColor?: string
+  musicTrack?: MemoirMusicTrack
   assets: Asset[]
   sections: Section[]
   diagnostics: MemoirDiagnostics
@@ -162,4 +189,7 @@ export function parseMemoirList(value: unknown): Memoir[]
 export function parsePortableMemoirArchive(bytes: ArrayBuffer | Uint8Array): PortableMemoirResult
 export function parseRewriteText(value: unknown): string | null
 export function renderMemoirDiagnosticsJson(memoir: Memoir): string
-export function renderMemoirHtml(memoir: Memoir, options?: { includeStamp?: boolean }): string
+export function renderMemoirHtml(
+  memoir: Memoir,
+  options?: { includeStamp?: boolean; themePalette?: HtmlThemeOverride },
+): string

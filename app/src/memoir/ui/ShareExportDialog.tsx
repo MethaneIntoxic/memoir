@@ -1,5 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
+  binaryShareFileToBlob,
+  canWebShareFiles,
+  downloadBinaryFileDirect,
+  isNativeMobile,
+  shareBinaryFilesViaWebShare,
+  type BinaryShareFile,
+} from '../../platform/export-adapter.ts'
+import {
+  ArrowLeftIcon,
   BookOpenIcon,
   DownloadSimpleIcon,
   FilePdfIcon,
@@ -10,28 +19,37 @@ import {
   XIcon,
 } from './icons.tsx'
 
-type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'poster' | 'reel'
+type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'slides-zip' | 'poster' | 'reel'
+
+type ProofTray =
+  | { kind: 'slides'; files: BinaryShareFile[] }
+  | { kind: 'poster'; file: BinaryShareFile }
+  | { kind: 'reel'; file: BinaryShareFile }
 
 type ShareExportDialogProps = {
   memoirTitle: string
+  themeClass: string
+  chromaStyle?: CSSProperties
   includeExportStamp: boolean
   onToggleExportStamp: () => void
   onClose: () => void
   onPrintPdf: () => void | Promise<void>
   onExportHtml: () => void | Promise<void>
   onExportPortable: () => void | Promise<void>
-  onExportSlides: () => void | Promise<void>
-  onExportPoster: () => void | Promise<void>
-  onExportReel: (onProgress?: (pct: number) => void) => void | Promise<void>
+  onExportSlidesZip: () => void | Promise<void>
+  onPrepareSlides: () => Promise<BinaryShareFile[]>
+  onPreparePoster: () => Promise<BinaryShareFile>
+  onPrepareReel: (onProgress?: (pct: number) => void) => Promise<BinaryShareFile>
 }
 
 const actionLabels: Record<ShareAction, string> = {
   pdf: 'Print or share opened',
   web: 'Interactive web zine exported',
   portable: 'Portable memoir exported',
-  slides: 'Social carousel prepared',
-  poster: 'Contact sheet poster saved',
-  reel: 'Cinema story reel (.webm) exported',
+  slides: 'Slides ready to share or save',
+  'slides-zip': 'Desktop slide archive (.zip) downloaded',
+  poster: 'Contact sheet ready to share or save',
+  reel: 'Cinema story reel ready to share or save',
 }
 
 function friendlyExportError(error: unknown): string {
@@ -53,21 +71,47 @@ function friendlyExportError(error: unknown): string {
 
 export function ShareExportDialog({
   memoirTitle,
+  themeClass,
+  chromaStyle,
   includeExportStamp,
   onToggleExportStamp,
   onClose,
   onPrintPdf,
   onExportHtml,
   onExportPortable,
-  onExportSlides,
-  onExportPoster,
-  onExportReel,
+  onExportSlidesZip,
+  onPrepareSlides,
+  onPreparePoster,
+  onPrepareReel,
 }: ShareExportDialogProps) {
   const closeButton = useRef<HTMLButtonElement>(null)
   const [busyAction, setBusyAction] = useState<ShareAction | null>(null)
   const [reelPct, setReelPct] = useState(0)
   const [message, setMessage] = useState('')
   const [isError, setIsError] = useState(false)
+  const [proofTray, setProofTray] = useState<ProofTray | null>(null)
+
+  // Object URLs for inline preview / long-press save on iOS & Android
+  const previewUrls = useMemo(() => {
+    if (!proofTray) return [] as string[]
+    if (proofTray.kind === 'slides') {
+      return proofTray.files.map((file) => URL.createObjectURL(binaryShareFileToBlob(file)))
+    }
+    return [URL.createObjectURL(binaryShareFileToBlob(proofTray.file))]
+  }, [proofTray])
+
+  useEffect(() => {
+    return () => {
+      previewUrls.forEach((url) => URL.revokeObjectURL(url))
+    }
+  }, [previewUrls])
+
+  const trayFiles = useMemo(() => {
+    if (!proofTray) return [] as BinaryShareFile[]
+    return proofTray.kind === 'slides' ? proofTray.files : [proofTray.file]
+  }, [proofTray])
+
+  const supportsNativeShareSheet = useMemo(() => canWebShareFiles(trayFiles), [trayFiles])
 
   useEffect(() => {
     closeButton.current?.focus()
@@ -78,7 +122,7 @@ export function ShareExportDialog({
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [busyAction, onClose])
 
-  async function runAction(action: ShareAction, callback: () => void | Promise<void>) {
+  async function runDirectAction(action: ShareAction, callback: () => void | Promise<void>) {
     setBusyAction(action)
     setReelPct(0)
     setMessage('')
@@ -94,8 +138,93 @@ export function ShareExportDialog({
     }
   }
 
+  async function handlePrepareSlides() {
+    if (isNativeMobile()) {
+      await runDirectAction('slides', onExportSlidesZip)
+      return
+    }
+    setBusyAction('slides')
+    setMessage('')
+    setIsError(false)
+    try {
+      const files = await onPrepareSlides()
+      setProofTray({ kind: 'slides', files })
+      setMessage(`${files.length} crisp PNG slides ready — tap Share to save directly to Photos, Instagram, or WhatsApp.`)
+    } catch (error) {
+      setIsError(true)
+      setMessage(friendlyExportError(error))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handlePreparePoster() {
+    setBusyAction('poster')
+    setMessage('')
+    setIsError(false)
+    try {
+      const file = await onPreparePoster()
+      if (isNativeMobile()) {
+        await runDirectAction('poster', async () => {
+          const { deliverBinaryFile } = await import('../../platform/export-adapter.ts')
+          await deliverBinaryFile(file.name, file.content, file.mimeType)
+        })
+        return
+      }
+      setProofTray({ kind: 'poster', file })
+      setMessage('Contact sheet poster ready — share straight to Photos, WhatsApp, or AirDrop.')
+    } catch (error) {
+      setIsError(true)
+      setMessage(friendlyExportError(error))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  async function handlePrepareReel() {
+    setBusyAction('reel')
+    setReelPct(0)
+    setMessage('')
+    setIsError(false)
+    try {
+      const file = await onPrepareReel(setReelPct)
+      if (isNativeMobile()) {
+        const { deliverBinaryFile } = await import('../../platform/export-adapter.ts')
+        await deliverBinaryFile(file.name, file.content, file.mimeType)
+        setMessage(actionLabels.reel)
+        return
+      }
+      setProofTray({ kind: 'reel', file })
+      setMessage(`Video reel (${file.name.endsWith('.mp4') ? 'MP4' : 'WebM'}) ready to share or save.`)
+    } catch (error) {
+      setIsError(true)
+      setMessage(friendlyExportError(error))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  // Runs synchronously inside a fresh user tap so iOS Safari & Android Chrome never reject user activation!
+  async function handleShareTrayFiles(files: BinaryShareFile[]) {
+    setIsError(false)
+    try {
+      const result = await shareBinaryFilesViaWebShare(files, memoirTitle)
+      if (result === 'shared') {
+        setMessage(files.length > 1 ? `Shared ${files.length} images via your device share sheet.` : 'Shared via your device share sheet.')
+      } else if (result === 'cancelled') {
+        setMessage('Share cancelled — your renders are still ready below.')
+      } else {
+        files.forEach((file) => downloadBinaryFileDirect(file))
+        setMessage(files.length > 1 ? `Saved ${files.length} images.` : `Saved ${files[0]?.name || 'file'}.`)
+      }
+    } catch {
+      files.forEach((file) => downloadBinaryFileDirect(file))
+      setMessage('Downloaded directly to your device.')
+    }
+  }
+
   return (
-    <div className="dialog-backdrop">
+    <div className={`dialog-backdrop ${themeClass}`} style={chromaStyle}>
       <section
         className="share-dialog"
         role="dialog"
@@ -113,105 +242,240 @@ export function ShareExportDialog({
         >
           <XIcon aria-hidden="true" />
         </button>
-        <div className="share-dialog-heading">
-          <p className="eyebrow">PRINT LAB · ORDER SLIP · {memoirTitle}</p>
-          <h2 id="share-dialog-title">Ready to press</h2>
-          <p id="share-dialog-description">
-            Select an archival print format—4:5 social slides, contact sheet poster, cinema reel, or offline interactive HTML zine.
-          </p>
-        </div>
 
-        <label className="share-stamp-toggle">
-          <input
-            type="checkbox"
-            checked={includeExportStamp}
-            onChange={onToggleExportStamp}
-            disabled={busyAction !== null}
-          />
-          <span className="share-stamp-copy">
-            <strong>Film-edge rebate stamp</strong>
-            <small>MEMOIR 400 · memoir.memoir-press.workers.dev</small>
-          </span>
-        </label>
+        {proofTray ? (
+          <div className="proof-tray">
+            <div className="proof-tray-head">
+              <button
+                type="button"
+                className="soft-button compact-button"
+                onClick={() => {
+                  setProofTray(null)
+                  setMessage('')
+                  setIsError(false)
+                }}
+              >
+                <ArrowLeftIcon />
+                <span>All formats</span>
+              </button>
+              <span className="eyebrow">
+                {proofTray.kind === 'slides'
+                  ? `${proofTray.files.length} PNG SLIDES READY`
+                  : proofTray.kind === 'poster'
+                    ? 'CONTACT SHEET READY'
+                    : proofTray.file.name.endsWith('.mp4')
+                      ? 'MP4 REEL READY'
+                      : 'VIDEO REEL READY'}
+              </span>
+            </div>
 
-        <div className="share-options">
-          <button
-            className="is-primary"
-            type="button"
-            onClick={() => void runAction('slides', onExportSlides)}
-            disabled={busyAction !== null}
-          >
-            <span className="share-option-index">01</span>
-            <ImagesSquareIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>{busyAction === 'slides' ? 'Preparing social carousel...' : 'Instagram / TikTok carousel'}</strong>
-              <small>1080×1350 PNG SET · FILM REBATE + COLOR DNA</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
+            {proofTray.kind === 'slides' ? (
+              <>
+                <div className="proof-slides-strip" aria-label="Rendered carousel slides">
+                  {proofTray.files.map((file, idx) => (
+                    <figure key={file.name} className="proof-slide-thumb">
+                      <img src={previewUrls[idx]} alt={`Slide ${idx + 1}`} />
+                      <figcaption>
+                        <span>{String(idx + 1).padStart(2, '0')}</span>
+                        <button
+                          type="button"
+                          className="pill-button"
+                          onClick={() => void handleShareTrayFiles([file])}
+                        >
+                          {supportsNativeShareSheet ? 'Share' : 'Save'}
+                        </button>
+                      </figcaption>
+                    </figure>
+                  ))}
+                </div>
+                <p className="proof-mobile-hint">
+                  On iPhone or Android, tap below to open the native Share Sheet (&ldquo;Save {proofTray.files.length} Images&rdquo;, Instagram, WhatsApp), or press &amp; hold any slide above.
+                </p>
+                <div className="proof-tray-actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void handleShareTrayFiles(proofTray.files)}
+                  >
+                    <DownloadSimpleIcon aria-hidden="true" />
+                    <span>
+                      {supportsNativeShareSheet
+                        ? `Share / Save all ${proofTray.files.length} images`
+                        : `Save all ${proofTray.files.length} PNG slides`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="soft-button compact-button"
+                    onClick={() => void runDirectAction('slides-zip', onExportSlidesZip)}
+                    disabled={busyAction !== null}
+                  >
+                    <span>{busyAction === 'slides-zip' ? 'Packing .zip…' : 'Download .zip (Desktop)'}</span>
+                  </button>
+                </div>
+              </>
+            ) : proofTray.kind === 'poster' ? (
+              <>
+                <div className="proof-single-preview">
+                  <img src={previewUrls[0]} alt={`Contact sheet poster for ${memoirTitle}`} />
+                </div>
+                <p className="proof-mobile-hint">
+                  Tap below to save straight to Camera Roll or send via WhatsApp / AirDrop — or press &amp; hold the image.
+                </p>
+                <div className="proof-tray-actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void handleShareTrayFiles([proofTray.file])}
+                  >
+                    <DownloadSimpleIcon aria-hidden="true" />
+                    <span>{supportsNativeShareSheet ? 'Share / Save to Photos' : 'Save Contact Sheet PNG'}</span>
+                  </button>
+                  {supportsNativeShareSheet ? (
+                    <button
+                      type="button"
+                      className="soft-button compact-button"
+                      onClick={() => downloadBinaryFileDirect(proofTray.file)}
+                    >
+                      <span>Download file</span>
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="proof-single-preview">
+                  <video src={previewUrls[0]} controls playsInline loop />
+                </div>
+                <div className="proof-tray-actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => void handleShareTrayFiles([proofTray.file])}
+                  >
+                    <DownloadSimpleIcon aria-hidden="true" />
+                    <span>
+                      {supportsNativeShareSheet
+                        ? 'Share / Save video'
+                        : `Save ${proofTray.file.name.endsWith('.mp4') ? 'MP4' : 'WebM'} video`}
+                    </span>
+                  </button>
+                  {supportsNativeShareSheet ? (
+                    <button
+                      type="button"
+                      className="soft-button compact-button"
+                      onClick={() => downloadBinaryFileDirect(proofTray.file)}
+                    >
+                      <span>Download file</span>
+                    </button>
+                  ) : null}
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="share-dialog-heading">
+              <p className="eyebrow">PRINT LAB · ORDER SLIP · {memoirTitle}</p>
+              <h2 id="share-dialog-title">Ready to press</h2>
+              <p id="share-dialog-description">
+                Share directly to Photos, Instagram, TikTok, or WhatsApp — no .zip required on iPhone or Android.
+              </p>
+            </div>
 
-          <button
-            className="is-viral"
-            type="button"
-            onClick={() => void runAction('poster', onExportPoster)}
-            disabled={busyAction !== null}
-          >
-            <span className="share-option-index">02</span>
-            <GridIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>{busyAction === 'poster' ? 'Rendering contact sheet…' : 'Contact sheet poster (.png)'}</strong>
-              <small>SINGLE 4:5 PRINT · ALL FRAMES + PIGMENT BAR</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
+            <label className="share-stamp-toggle">
+              <input
+                type="checkbox"
+                checked={includeExportStamp}
+                onChange={onToggleExportStamp}
+                disabled={busyAction !== null}
+              />
+              <span className="share-stamp-copy">
+                <strong>Film-edge rebate stamp</strong>
+                <small>MEMOIR 400 · memoir.memoir-press.workers.dev</small>
+              </span>
+            </label>
 
-          <button
-            className="is-viral"
-            type="button"
-            onClick={() => void runAction('reel', () => onExportReel(setReelPct))}
-            disabled={busyAction !== null}
-          >
-            <span className="share-option-index">03</span>
-            <VideoIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>
-                {busyAction === 'reel' ? `Rendering cinema reel (${reelPct}%)…` : 'Cinema story reel (.webm)'}
-              </strong>
-              <small>LOCAL KEN BURNS VIDEO · READY FOR REELS / TIKTOK</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
+            <div className="share-options">
+              <button
+                className="is-primary"
+                type="button"
+                onClick={() => void handlePreparePoster()}
+                disabled={busyAction !== null}
+              >
+                <span className="share-option-index">01</span>
+                <GridIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>{busyAction === 'poster' ? 'Rendering contact sheet…' : 'Contact sheet poster (.png)'}</strong>
+                  <small>SINGLE 4:5 IMAGE · 1-TAP SHARE TO PHOTOS / IG / WHATSAPP</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
 
-          <button type="button" onClick={() => void runAction('web', onExportHtml)} disabled={busyAction !== null}>
-            <span className="share-option-index">04</span>
-            <FileTextIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>{busyAction === 'web' ? 'Preparing web memoir…' : 'Interactive HTML zine'}</strong>
-              <small>STANDALONE FILE · 3D FLIP + DARKROOM REVEAL</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
+              <button
+                className="is-viral"
+                type="button"
+                onClick={() => void handlePrepareSlides()}
+                disabled={busyAction !== null}
+              >
+                <span className="share-option-index">02</span>
+                <ImagesSquareIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>{busyAction === 'slides' ? 'Preparing social carousel...' : 'Instagram / TikTok carousel'}</strong>
+                  <small>INDIVIDUAL 4:5 PNG SLIDES · NATIVE SHARE SHEET (NO ZIP)</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
 
-          <button type="button" onClick={() => void runAction('portable', onExportPortable)} disabled={busyAction !== null}>
-            <span className="share-option-index">05</span>
-            <BookOpenIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>{busyAction === 'portable' ? 'Packing memoir…' : 'Export portable .memoir'}</strong>
-              <small>RE-IMPORTABLE ZIP ARCHIVE</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
+              <button
+                className="is-viral"
+                type="button"
+                onClick={() => void handlePrepareReel()}
+                disabled={busyAction !== null}
+              >
+                <span className="share-option-index">03</span>
+                <VideoIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>
+                    {busyAction === 'reel' ? `Rendering cinema reel (${reelPct}%)…` : 'Cinema story reel (MP4 / video)'}
+                  </strong>
+                  <small>KEN BURNS VIDEO + ATTACHED SONG · SHARE TO REELS / TIKTOK</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
 
-          <button type="button" onClick={() => void runAction('pdf', onPrintPdf)} disabled={busyAction !== null}>
-            <span className="share-option-index">06</span>
-            <FilePdfIcon aria-hidden="true" />
-            <span className="share-option-copy">
-              <strong>{busyAction === 'pdf' ? 'Opening print or share…' : 'Print / Save as PDF'}</strong>
-              <small>PRESS-READY BROADSHEET LAYOUT</small>
-            </span>
-            <DownloadSimpleIcon aria-hidden="true" />
-          </button>
-        </div>
+              <button type="button" onClick={() => void runDirectAction('web', onExportHtml)} disabled={busyAction !== null}>
+                <span className="share-option-index">04</span>
+                <FileTextIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>{busyAction === 'web' ? 'Preparing web memoir…' : 'Interactive HTML zine'}</strong>
+                  <small>STANDALONE FILE · 3D FLIP + DARKROOM + AUDIO PLAYER</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
+
+              <button type="button" onClick={() => void runDirectAction('portable', onExportPortable)} disabled={busyAction !== null}>
+                <span className="share-option-index">05</span>
+                <BookOpenIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>{busyAction === 'portable' ? 'Packing memoir…' : 'Export portable .memoir'}</strong>
+                  <small>RE-IMPORTABLE ARCHIVE BACKUP</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
+
+              <button type="button" onClick={() => void runDirectAction('pdf', onPrintPdf)} disabled={busyAction !== null}>
+                <span className="share-option-index">06</span>
+                <FilePdfIcon aria-hidden="true" />
+                <span className="share-option-copy">
+                  <strong>{busyAction === 'pdf' ? 'Opening print or share…' : 'Print / Save as PDF'}</strong>
+                  <small>PRESS-READY BROADSHEET LAYOUT</small>
+                </span>
+                <DownloadSimpleIcon aria-hidden="true" />
+              </button>
+            </div>
+          </>
+        )}
 
         {message ? (
           <p className={isError ? 'dialog-message is-error' : 'dialog-message'} role="status">

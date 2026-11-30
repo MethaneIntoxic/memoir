@@ -1,5 +1,7 @@
-import { memo } from 'react'
-import type { Asset, Memoir, Theme } from '../types.ts'
+import { memo, useState, type ChangeEvent } from 'react'
+import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
+import type { ChromaThemeTokens } from '../palette.ts'
+import type { Asset, Memoir, MemoirMusicTrack, Theme } from '../types.ts'
 import {
   ArrowLeftIcon,
   DownloadIcon,
@@ -7,13 +9,17 @@ import {
   EyeIcon,
   ImageIcon,
   MoreIcon,
+  MusicIcon,
   SaveIcon,
+  UploadIcon,
+  XIcon,
 } from './icons.tsx'
 
 type SectionField = 'caption' | 'body'
 
 type EditorScreenProps = {
   draft: Memoir
+  chromaTokens: ChromaThemeTokens
   currentAssetMap: Map<string, Asset>
   busySection: string
   hasUnsavedChanges: boolean
@@ -23,6 +29,9 @@ type EditorScreenProps = {
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
+  onNotesChange: (notes: string) => void
+  onMusicCueChange: (musicCue: string) => void
+  onMusicTrackChange: (track: MemoirMusicTrack | null) => void
   onThemeChange: (theme: Theme) => void
   onSectionChange: (sectionId: string, field: SectionField, value: string) => void
   onRewriteSection: (sectionId: string, field: SectionField) => void
@@ -31,12 +40,6 @@ type EditorScreenProps = {
   onShare: () => void
   onDiagnostics: () => void
 }
-
-const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-  { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-  { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-  { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
-]
 
 const StoryCard = memo(function StoryCard({
   sectionCount,
@@ -88,7 +91,7 @@ const StoryCard = memo(function StoryCard({
           disabled={isBusy}
           onClick={() => onRewriteSection(section.id, 'caption')}
           aria-label={`Polish chapter ${index + 1} caption`}
-          title="Polish caption with local AI"
+          title="Polish caption with AI"
         >
           <EditIcon />
         </button>
@@ -118,7 +121,7 @@ const StoryCard = memo(function StoryCard({
           disabled={isBusy}
           onClick={() => onRewriteSection(section.id, 'body')}
           aria-label={`Polish chapter ${index + 1} body`}
-          title="Polish reflection with local AI"
+          title="Polish reflection with AI"
         >
           <MoreIcon />
         </button>
@@ -129,6 +132,7 @@ const StoryCard = memo(function StoryCard({
 
 export function EditorScreen({
   draft,
+  chromaTokens,
   currentAssetMap,
   busySection,
   hasUnsavedChanges,
@@ -138,6 +142,9 @@ export function EditorScreen({
   onTitleChange,
   onSummaryChange,
   onQuoteChange,
+  onNotesChange,
+  onMusicCueChange,
+  onMusicTrackChange,
   onThemeChange,
   onSectionChange,
   onRewriteSection,
@@ -146,6 +153,42 @@ export function EditorScreen({
   onShare,
   onDiagnostics,
 }: EditorScreenProps) {
+  const [audioError, setAudioError] = useState('')
+
+  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
+    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
+    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
+    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
+    { value: 'photo-chroma', label: 'Roll chroma', hint: 'matched to roll', dots: chromaTokens.previewDots },
+  ]
+
+  function handleMusicInput(value: string) {
+    setAudioError('')
+    onMusicCueChange(value)
+    const detected = detectMusicLink(value)
+    if (detected && draft.musicTrack?.kind !== 'audio') {
+      onMusicTrackChange(buildMusicTrackFromInput(value))
+    } else if (!detected && draft.musicTrack?.kind === 'link') {
+      onMusicTrackChange(null)
+    }
+  }
+
+  async function handleAudioFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setAudioError('')
+    try {
+      const track = await readAudioFileAsTrack(file)
+      onMusicTrackChange(track)
+      if (!draft.musicCue.trim()) {
+        onMusicCueChange(track.name)
+      }
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : 'Could not attach that audio file.')
+    }
+  }
+
   return (
     <section className="screen editor-screen">
       <div className="editor-main">
@@ -201,7 +244,61 @@ export function EditorScreen({
           />
         </section>
 
-        <div className="theme-row theme-row-3" role="group" aria-label="Memoir visual theme">
+        <section className="compose-panel editor-meta-panel">
+          <label className="field-label">
+            <span>Field note (shown on memoir &amp; exports)</span>
+            <textarea
+              aria-label="Personal field note"
+              value={draft.notes}
+              rows={2}
+              placeholder="Add or edit your personal margin note for this day..."
+              onChange={(event) => onNotesChange(event.target.value)}
+            />
+          </label>
+
+          <div className="field-label soundtrack-field">
+            <span>
+              <MusicIcon />
+              Soundtrack
+            </span>
+            <div className="soundtrack-input-row">
+              <input
+                aria-label="Soundtrack title or link"
+                value={draft.musicCue}
+                onChange={(event) => handleMusicInput(event.target.value)}
+                placeholder="Song title, or paste a Spotify / YouTube / Apple Music link"
+              />
+              <label className="soft-button compact-button file-action">
+                <UploadIcon />
+                <span>{draft.musicTrack?.kind === 'audio' ? 'Swap MP3' : 'Attach audio'}</span>
+                <input
+                  type="file"
+                  accept="audio/*,.mp3,.m4a,.wav,.ogg"
+                  onChange={(event) => void handleAudioFileChange(event)}
+                />
+              </label>
+            </div>
+            {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
+            {draft.musicTrack?.kind === 'audio' ? (
+              <div className="soundtrack-attached-card">
+                <div className="soundtrack-attached-head">
+                  <span className="eyebrow">ATTACHED AUDIO · {draft.musicTrack.name}</span>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    onClick={() => onMusicTrackChange(null)}
+                    aria-label="Remove attached audio"
+                  >
+                    <XIcon />
+                  </button>
+                </div>
+                <audio controls preload="metadata" src={draft.musicTrack.dataUrl} />
+              </div>
+            ) : null}
+          </div>
+        </section>
+
+        <div className="theme-row theme-row-4" role="group" aria-label="Memoir visual theme">
           {themeOptions.map((option) => (
             <button
               key={option.value}
@@ -210,8 +307,8 @@ export function EditorScreen({
               onClick={() => onThemeChange(option.value)}
             >
               <span className="theme-swatch-dots" aria-hidden="true">
-                {option.dots.map((dot) => (
-                  <i key={dot} style={{ backgroundColor: dot }} />
+                {option.dots.map((dot, idx) => (
+                  <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
                 ))}
               </span>
               <strong>{option.label}</strong>
@@ -249,7 +346,7 @@ export function EditorScreen({
       <aside className="editor-sidebar">
         <h3>Keep this memoir</h3>
         <p className="editor-sidebar-copy">
-          Save it locally or export as a carousel, contact sheet poster, cinema video reel, or interactive HTML zine.
+          Save it locally or share directly to Photos, Instagram, WhatsApp, or export as an interactive HTML zine.
         </p>
         <div className="editor-actions">
           <button type="button" className="primary-button" onClick={onSave}>

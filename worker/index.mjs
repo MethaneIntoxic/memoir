@@ -441,9 +441,10 @@ function buildStoryMessages(payload, visualNotes) {
     'HARD RULES:',
     '1. CONCRETE & SPECIFIC: Every caption and body MUST reference concrete things actually visible in that specific photo (the exact food, drinks, street, view, table, lighting, outfit, room, or activity seen in the photo notes).',
     '2. COHERENT STORYLINE ACROSS PHOTOS: Connect Photo 1 -> Photo 2 -> ... -> Photo N into one natural timeline of the day (starting out, moving to the next spot, reacting to what happened, winding down). Earlier and later captions should naturally connect to each other.',
-    '3. SOUND LIKE A REAL HUMAN, NOT ABSTRACT AI POETRY: Use simple, everyday spoken English. NEVER use abstract/melodramatic AI clichés like "whispers", "tapestry", "symphony", "echoes", "serendipitous", "timeless", "fleeting", "ethereal", "sanctuary", "haven", "hearts beat as one", "canvas of memories", or "in the quietest moments".',
-    '4. NO ROBOTIC DESCRIPTIONS EITHER: Do not start with "This photo shows..." or "An image of...". Write in first-person ("we" or "I") as a lived moment.',
-    '5. STAY FACTUAL: Do not invent names, cities, or events that are not in the photo notes or user note.',
+    '3. HONOR THE AUTHOR NOTE (CRITICAL): If the user wrote a personal note about the day, treat it as the backbone of the story. Weave their actual details—places, names, inside jokes, moods, or events they mentioned—directly into the title, summary, quote, and relevant photo captions/bodies. Never ignore what the user wrote.',
+    '4. SOUND LIKE A REAL HUMAN, NOT ABSTRACT AI POETRY: Use simple, everyday spoken English. NEVER use abstract/melodramatic AI clichés like "whispers", "tapestry", "symphony", "echoes", "serendipitous", "timeless", "fleeting", "ethereal", "sanctuary", "haven", "hearts beat as one", "canvas of memories", or "in the quietest moments".',
+    '5. NO ROBOTIC DESCRIPTIONS EITHER: Do not start with "This photo shows..." or "An image of...". Write in first-person ("we" or "I") as a lived moment.',
+    '6. STAY FACTUAL: Do not invent names, cities, or events that are not in the photo notes or user note.',
     '',
     'GOOD EXAMPLE STYLE (for reference on voice—do not copy these topics):',
     '- Photo 1 (two iced coffees on a cafe table): caption "Started the afternoon with way too much caffeine", body "Met up at the cafe first before we even had a plan—those iced coffees basically carried the whole walk."',
@@ -463,8 +464,10 @@ function buildStoryMessages(payload, visualNotes) {
 
   const userPrompt = [
     `Tone: ${payload.tone} — ${toneGuide}`,
-    payload.notes ? `User note about the day: ${payload.notes}` : 'User note about the day: (none—build the storyline directly from what happens across the photos)',
-    payload.musicCue ? `Song/soundtrack noted by user: ${payload.musicCue}` : '',
+    payload.notes
+      ? `AUTHOR'S PERSONAL NOTE (MUST BE WOVEN INTO THE TITLE, SUMMARY, AND CAPTIONS): "${payload.notes}"`
+      : 'Author personal note: (none—build the storyline directly from what happens across the photos)',
+    payload.musicCue ? `Song/soundtrack picked by user: ${payload.musicCue}` : '',
     `Number of photos (MUST return exactly ${payload.assets.length} sections in this exact order with matching assetId): ${payload.assets.length}`,
     '',
     'What is actually in each photo in order:',

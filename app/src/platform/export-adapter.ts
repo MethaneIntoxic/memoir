@@ -23,6 +23,20 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary)
 }
 
+function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  const arrayBuffer = new ArrayBuffer(bytes.byteLength)
+  new Uint8Array(arrayBuffer).set(bytes)
+  return arrayBuffer
+}
+
+export function binaryShareFileToBlob(file: BinaryShareFile): Blob {
+  return new Blob([toArrayBuffer(file.content)], { type: file.mimeType })
+}
+
+export function binaryShareFileToFile(file: BinaryShareFile): File {
+  return new File([toArrayBuffer(file.content)], file.name, { type: file.mimeType })
+}
+
 function downloadBlob(name: string, blob: Blob) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement('a')
@@ -31,7 +45,51 @@ function downloadBlob(name: string, blob: Blob) {
   document.body.appendChild(link)
   link.click()
   link.remove()
-  URL.revokeObjectURL(url)
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+}
+
+export function canWebShareFiles(items: BinaryShareFile[]): boolean {
+  if (typeof navigator === 'undefined' || typeof File === 'undefined') {
+    return false
+  }
+  if (typeof navigator.share !== 'function' || typeof navigator.canShare !== 'function') {
+    return false
+  }
+  if (!items.length) {
+    return false
+  }
+  try {
+    const files = items.map(binaryShareFileToFile)
+    return navigator.canShare({ files })
+  } catch {
+    return false
+  }
+}
+
+export async function shareBinaryFilesViaWebShare(
+  items: BinaryShareFile[],
+  title?: string,
+): Promise<'shared' | 'cancelled' | 'unsupported'> {
+  if (!canWebShareFiles(items)) {
+    return 'unsupported'
+  }
+  const files = items.map(binaryShareFileToFile)
+  try {
+    await navigator.share({
+      files,
+      ...(title ? { title } : {}),
+    })
+    return 'shared'
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      return 'cancelled'
+    }
+    throw error
+  }
+}
+
+export function downloadBinaryFileDirect(item: BinaryShareFile): void {
+  downloadBlob(item.name, binaryShareFileToBlob(item))
 }
 
 export async function deliverTextFile(name: string, content: string, mimeType: string): Promise<void> {
@@ -47,9 +105,7 @@ export async function deliverBinaryFile(name: string, content: Uint8Array, mimeT
     return
   }
 
-  const arrayBuffer = new ArrayBuffer(content.byteLength)
-  new Uint8Array(arrayBuffer).set(content)
-  downloadBlob(name, new Blob([arrayBuffer], { type: mimeType }))
+  downloadBlob(name, new Blob([toArrayBuffer(content)], { type: mimeType }))
 }
 
 export async function deliverBinaryFiles(files: BinaryShareFile[]): Promise<void> {
@@ -72,9 +128,7 @@ export async function deliverBinaryFiles(files: BinaryShareFile[]): Promise<void
   }
 
   for (const file of files) {
-    const arrayBuffer = new ArrayBuffer(file.content.byteLength)
-    new Uint8Array(arrayBuffer).set(file.content)
-    downloadBlob(file.name, new Blob([arrayBuffer], { type: file.mimeType }))
+    downloadBlob(file.name, binaryShareFileToBlob(file))
   }
 }
 

@@ -208,10 +208,18 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={onToggleSound}
-          aria-label={soundOn ? 'Mute ambient soundscape' : 'Play ambient soundscape'}
+          aria-label={soundOn ? 'Mute soundtrack' : 'Play soundtrack'}
         >
           {soundOn ? <VolumeHighIcon /> : <VolumeMuteIcon />}
-          <span>{soundOn ? 'Sound on' : 'Ambient sound'}</span>
+          <span>
+            {soundOn
+              ? memoir.musicTrack?.kind === 'audio'
+                ? `♪ ${memoir.musicTrack.name.slice(0, 18)}`
+                : 'Sound on'
+              : memoir.musicTrack?.kind === 'audio'
+                ? 'Play song'
+                : 'Ambient sound'}
+          </span>
         </button>
       </footer>
     </div>

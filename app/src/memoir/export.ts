@@ -10,13 +10,20 @@ import {
   renderInstagramFeedSlideFiles,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
+  type HtmlThemeOverride,
   type Memoir,
   type MemoirDiagnosticsExportPayload,
   type MemoirSlide,
   type Theme,
 } from '../../../packages/memoir-core/index.mjs'
-import { deliverBinaryFile, deliverBinaryFiles, deliverTextFile, isNativeMobile } from '../platform/export-adapter.ts'
-import { extractAssetPalette, extractDayPalette } from './palette.ts'
+import {
+  deliverBinaryFile,
+  deliverBinaryFiles,
+  deliverTextFile,
+  isNativeMobile,
+  type BinaryShareFile,
+} from '../platform/export-adapter.ts'
+import { deriveChromaThemeTokens, extractAssetPalette, extractDayPalette } from './palette.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
@@ -35,7 +42,7 @@ type SlidePaletteStyle = {
   sprocket: boolean
 }
 
-const SLIDE_THEME_STYLES: Record<Theme, SlidePaletteStyle> = {
+const SLIDE_THEME_STYLES: Record<Exclude<Theme, 'photo-chroma'>, SlidePaletteStyle> = {
   'soft-archive': {
     outerBg: '#e8e3d9',
     frameBg: '#f4f0e8',
@@ -68,10 +75,52 @@ const SLIDE_THEME_STYLES: Record<Theme, SlidePaletteStyle> = {
   },
 }
 
+async function resolveSlideStyleForMemoir(memoir: Memoir): Promise<{ style: SlidePaletteStyle; daySwatches: string[] }> {
+  const { day } = await extractDayPalette(memoir.assets)
+  if (memoir.theme === 'photo-chroma') {
+    const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
+    return {
+      daySwatches: day.swatches,
+      style: {
+        outerBg: chroma.canvas,
+        frameBg: chroma.paper,
+        cardBg: chroma.surface,
+        ink: chroma.ink,
+        muted: chroma.muted,
+        accent: chroma.accent,
+        border: chroma.borderStrong,
+        sprocket: false,
+      },
+    }
+  }
+  return {
+    daySwatches: day.swatches,
+    style: SLIDE_THEME_STYLES[memoir.theme] ?? SLIDE_THEME_STYLES['soft-archive'],
+  }
+}
+
+async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverride | undefined> {
+  if (memoir.theme !== 'photo-chroma') {
+    return undefined
+  }
+  const { day } = await extractDayPalette(memoir.assets)
+  const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
+  return {
+    bg: chroma.canvas,
+    paper: chroma.paper,
+    card: chroma.surface,
+    ink: chroma.ink,
+    muted: chroma.muted,
+    accent: chroma.accent,
+    border: chroma.borderStrong,
+  }
+}
+
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
+  const themePalette = await resolveHtmlThemePalette(memoir)
   await deliverTextFile(
     buildMemoirFileName(memoir.title, 'html'),
-    renderMemoirHtml(memoir, { includeStamp: options.includeStamp }),
+    renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette }),
     'text/html',
   )
 }
@@ -182,7 +231,11 @@ function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
   })
 }
 
-async function renderInstagramSlidePng(slide: MemoirSlide, includeStamp = true): Promise<Uint8Array> {
+async function renderInstagramSlidePng(
+  slide: MemoirSlide,
+  style: SlidePaletteStyle,
+  includeStamp = true,
+): Promise<Uint8Array> {
   const canvas = document.createElement('canvas')
   canvas.width = slide.width
   canvas.height = slide.height
@@ -191,7 +244,6 @@ async function renderInstagramSlidePng(slide: MemoirSlide, includeStamp = true):
     throw new Error('instagram-slide-canvas-unavailable')
   }
 
-  const style = SLIDE_THEME_STYLES[slide.theme] ?? SLIDE_THEME_STYLES['soft-archive']
   const palette = await extractAssetPalette(slide.asset)
 
   // Archival paper / darkroom background
@@ -236,12 +288,10 @@ async function renderInstagramSlidePng(slide: MemoirSlide, includeStamp = true):
   palette.swatches.forEach((hex, idx) => {
     const sx = 278 + idx * 42
     context.fillStyle = hex
-    context.beginPath()
-    context.arc(sx, 957, 13, 0, Math.PI * 2)
-    context.fill()
+    context.fillRect(sx - 13, 945, 26, 22)
     context.strokeStyle = style.border
     context.lineWidth = 1.5
-    context.stroke()
+    context.strokeRect(sx - 13, 945, 26, 22)
   })
 
   // Headline caption in editorial serif
@@ -261,9 +311,20 @@ async function renderInstagramSlidePng(slide: MemoirSlide, includeStamp = true):
   return canvasToPngBytes(canvas)
 }
 
+export async function prepareInstagramSlideFiles(
+  memoir: Memoir,
+  options: ExportVisualOptions = {},
+): Promise<BinaryShareFile[]> {
+  const includeStamp = options.includeStamp !== false
+  const { style } = await resolveSlideStyleForMemoir(memoir)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
+  return renderInstagramFeedSlideFiles(memoir, { renderSlide })
+}
+
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
   const includeStamp = options.includeStamp !== false
-  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, includeStamp)
+  const { style } = await resolveSlideStyleForMemoir(memoir)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
 
   if (isNativeMobile()) {
     const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide })
@@ -275,7 +336,10 @@ export async function exportInstagramSlides(memoir: Memoir, options: ExportVisua
   await deliverBinaryFile(buildMemoirFileName(memoir.title, 'instagram-slides.zip'), bytes, 'application/zip')
 }
 
-export async function exportContactSheetPoster(memoir: Memoir, options: ExportVisualOptions = {}) {
+export async function prepareContactSheetPosterFile(
+  memoir: Memoir,
+  options: ExportVisualOptions = {},
+): Promise<BinaryShareFile> {
   const includeStamp = options.includeStamp !== false
   const width = 1080
   const height = 1350
@@ -287,12 +351,11 @@ export async function exportContactSheetPoster(memoir: Memoir, options: ExportVi
     throw new Error('contact-sheet-canvas-unavailable')
   }
 
-  const style = SLIDE_THEME_STYLES[memoir.theme] ?? SLIDE_THEME_STYLES['soft-archive']
-  const { day } = await extractDayPalette(memoir.assets)
+  const { style, daySwatches } = await resolveSlideStyleForMemoir(memoir)
   const frames = memoir.assets.slice(0, 9)
   const images = await Promise.all(frames.map((asset) => loadImage(asset.dataUrl)))
 
-  // Background + subtle frame
+  // Background + frame
   ctx.fillStyle = style.outerBg
   ctx.fillRect(0, 0, width, height)
   ctx.fillStyle = style.cardBg
@@ -324,10 +387,11 @@ export async function exportContactSheetPoster(memoir: Memoir, options: ExportVi
   const count = images.length
   const cols = count <= 4 ? 2 : 3
   const rows = Math.ceil(count / cols)
-  const gridTop = 290
+  const hasNote = Boolean(memoir.notes.trim())
+  const gridTop = 286
   const gridLeft = 82
   const gridW = width - 164
-  const gridH = 740
+  const gridH = hasNote ? 700 : 740
   const gap = 18
   const cellW = (gridW - gap * (cols - 1)) / cols
   const cellH = (gridH - gap * (rows - 1)) / rows
@@ -351,10 +415,18 @@ export async function exportContactSheetPoster(memoir: Memoir, options: ExportVi
     ctx.fillText(`${String(idx + 1).padStart(2, '0')}A`, x + 22, y + 30)
   })
 
-  // Pull quote & music cue
+  // Pull quote & optional personal field note
+  const quoteY = hasNote ? 1044 : 1094
   ctx.fillStyle = style.ink
-  ctx.font = 'italic 400 32px Georgia, serif'
-  drawWrappedText(ctx, memoir.quote ? `“${memoir.quote}”` : memoir.summary, 82, 1094, width - 164, 42, 2)
+  ctx.font = 'italic 400 30px Georgia, serif'
+  drawWrappedText(ctx, memoir.quote ? `“${memoir.quote}”` : memoir.summary, 82, quoteY, width - 164, 38, 2)
+
+  if (hasNote) {
+    ctx.fillStyle = style.muted
+    ctx.font = '600 18px ui-monospace, Menlo, monospace'
+    const compactNote = `NOTE: ${memoir.notes.trim().replace(/\s+/g, ' ').slice(0, 86)}`
+    ctx.fillText(compactNote, 82, 1152)
+  }
 
   // Bottom Day Color DNA strip
   const dnaY = 1202
@@ -362,7 +434,7 @@ export async function exportContactSheetPoster(memoir: Memoir, options: ExportVi
   ctx.font = '700 18px ui-monospace, Menlo, monospace'
   ctx.fillText('DAY COLOR DNA', 82, dnaY)
 
-  day.swatches.forEach((hex, idx) => {
+  daySwatches.forEach((hex, idx) => {
     const sx = 82 + idx * 144
     ctx.fillStyle = hex
     ctx.fillRect(sx, dnaY + 14, 128, 30)
@@ -387,7 +459,30 @@ export async function exportContactSheetPoster(memoir: Memoir, options: ExportVi
   }
 
   const bytes = await canvasToPngBytes(canvas)
-  await deliverBinaryFile(buildMemoirFileName(memoir.title, 'contact-sheet.png'), bytes, 'image/png')
+  return {
+    name: buildMemoirFileName(memoir.title, 'contact-sheet.png'),
+    mimeType: 'image/png',
+    content: bytes,
+  }
+}
+
+export async function exportContactSheetPoster(memoir: Memoir, options: ExportVisualOptions = {}) {
+  const file = await prepareContactSheetPosterFile(memoir, options)
+  await deliverBinaryFile(file.name, file.content, file.mimeType)
+}
+
+export async function prepareCinemaReelFile(
+  memoir: Memoir,
+  onProgress?: (pct: number) => void,
+  options: ExportVisualOptions = {},
+): Promise<BinaryShareFile> {
+  const { renderCinemaReelMedia } = await import('./reel-export.ts')
+  const output = await renderCinemaReelMedia(memoir, onProgress, options)
+  return {
+    name: buildMemoirFileName(memoir.title, `cinema-reel.${output.extension}`),
+    mimeType: output.mimeType,
+    content: output.bytes,
+  }
 }
 
 export async function exportCinemaReelVideo(
@@ -395,9 +490,8 @@ export async function exportCinemaReelVideo(
   onProgress?: (pct: number) => void,
   options: ExportVisualOptions = {},
 ) {
-  const { renderCinemaReelWebm } = await import('./reel-export.ts')
-  const bytes = await renderCinemaReelWebm(memoir, onProgress, options)
-  await deliverBinaryFile(buildMemoirFileName(memoir.title, 'cinema-reel.webm'), bytes, 'video/webm')
+  const file = await prepareCinemaReelFile(memoir, onProgress, options)
+  await deliverBinaryFile(file.name, file.content, file.mimeType)
 }
 
 export async function exportMemoirDiagnostics(memoir: Memoir) {
@@ -414,7 +508,8 @@ export async function importPortableMemoirFile(file: File): Promise<Memoir> {
 }
 
 export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
-  const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp })
+  const themePalette = await resolveHtmlThemePalette(memoir)
+  const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
   if (isNativeMobile()) {
     await deliverTextFile(buildMemoirFileName(memoir.title, 'html'), html, 'text/html')
     return true
@@ -435,5 +530,6 @@ export {
   buildMemoirDiagnosticsExport,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
+  type BinaryShareFile,
   type MemoirDiagnosticsExportPayload,
 }

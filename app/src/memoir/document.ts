@@ -1,4 +1,4 @@
-import type { Asset, GenerateMemoirPayload, Memoir, Theme, Tone } from './types.ts'
+import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 
 type CreateMemoirDraftInput = {
   assets: Asset[]
@@ -6,6 +6,8 @@ type CreateMemoirDraftInput = {
   theme: Theme
   notes: string
   musicCue: string
+  accentColor?: string
+  musicTrack?: MemoirMusicTrack | null
   payload: GenerateMemoirPayload
 }
 
@@ -15,7 +17,16 @@ function nowIso() {
   return new Date().toISOString()
 }
 
-export function createMemoirDraft({ assets, tone, theme, notes, musicCue, payload }: CreateMemoirDraftInput): Memoir {
+export function createMemoirDraft({
+  assets,
+  tone,
+  theme,
+  notes,
+  musicCue,
+  accentColor,
+  musicTrack,
+  payload,
+}: CreateMemoirDraftInput): Memoir {
   const timestamp = nowIso()
 
   return {
@@ -29,6 +40,8 @@ export function createMemoirDraft({ assets, tone, theme, notes, musicCue, payloa
     theme,
     notes,
     musicCue,
+    ...(accentColor ? { accentColor } : {}),
+    ...(musicTrack ? { musicTrack } : {}),
     assets,
     sections: payload.sections,
     diagnostics: payload.diagnostics,

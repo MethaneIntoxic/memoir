@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildMemoirSlides, type MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
-import { extractDayPalette, hexToRgba, type PhotoPalette } from '../palette.ts'
+import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
+import { extractDayPalette, hexToRgba, type ChromaThemeTokens, type PhotoPalette } from '../palette.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Memoir } from '../types.ts'
 import { DarkroomReveal } from './DarkroomReveal.tsx'
@@ -11,6 +12,9 @@ import {
   DownloadIcon,
   EditIcon,
   FlipIcon,
+  MusicIcon,
+  PaletteIcon,
+  PauseIcon,
   PlayIcon,
   SaveIcon,
   SparkleIcon,
@@ -24,6 +28,7 @@ type ReaderMode = 'spread' | 'darkroom'
 
 type ReaderScreenProps = {
   draft: Memoir
+  chromaTokens: ChromaThemeTokens
   autoOpenCinema?: boolean
   defaultDarkroom?: boolean
   onClearAutoCinema?: () => void
@@ -31,6 +36,8 @@ type ReaderScreenProps = {
   onEdit: () => void
   onSave: () => void
   onShare: () => void
+  onSelectChromaAccent?: (hex: string) => void
+  onSwitchToChroma?: () => void
   onAmbientChange?: (ambientA: string, ambientB: string) => void
   onToast?: (message: string) => void
 }
@@ -142,6 +149,7 @@ const FlipSlideCard = memo(function FlipSlideCard({
 
 export function ReaderScreen({
   draft,
+  chromaTokens,
   autoOpenCinema = false,
   defaultDarkroom = false,
   onClearAutoCinema,
@@ -149,12 +157,15 @@ export function ReaderScreen({
   onEdit,
   onSave,
   onShare,
+  onSelectChromaAccent,
+  onSwitchToChroma,
   onAmbientChange,
   onToast,
 }: ReaderScreenProps) {
   const slides = useMemo(() => buildMemoirSlides(draft), [draft])
   const trackRef = useRef<HTMLDivElement>(null)
   const soundscapeRef = useRef<MemoirSoundscape | null>(null)
+  const audioRef = useRef<HTMLAudioElement | null>(null)
   const [mode, setMode] = useState<ReaderMode>(defaultDarkroom ? 'darkroom' : 'spread')
   const [cinemaOpen, setCinemaOpen] = useState(false)
   const isCinemaVisible = cinemaOpen || autoOpenCinema
@@ -165,8 +176,17 @@ export function ReaderScreen({
   const [activeIndex, setActiveIndex] = useState(0)
   const [flippedIds, setFlippedIds] = useState<Set<string>>(() => new Set())
   const [soundOn, setSoundOn] = useState(false)
+  const [showEmbedPlayer, setShowEmbedPlayer] = useState(false)
   const [perAssetPalette, setPerAssetPalette] = useState<Map<string, PhotoPalette>>(() => new Map())
   const [daySwatches, setDaySwatches] = useState<string[]>([])
+
+  const attachedAudio = draft.musicTrack?.kind === 'audio' ? draft.musicTrack : null
+  const parsedLink = useMemo(() => {
+    if (draft.musicTrack?.kind === 'link') {
+      return detectMusicLink(draft.musicTrack.url)
+    }
+    return detectMusicLink(draft.musicCue)
+  }, [draft.musicCue, draft.musicTrack])
 
   const dateLabel = useMemo(
     () => new Date(draft.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }),
@@ -229,14 +249,37 @@ export function ReaderScreen({
     return () => observer.disconnect()
   }, [mode, slides.length])
 
-  // Cleanup Web Audio on unmount
+  // Cleanup audio & Web Audio on unmount or track change
   useEffect(() => {
+    const audioEl = audioRef.current
     return () => {
       soundscapeRef.current?.stop()
+      if (audioEl) {
+        audioEl.pause()
+      }
     }
-  }, [])
+  }, [attachedAudio?.dataUrl])
 
   const toggleSound = useCallback(() => {
+    if (attachedAudio && audioRef.current) {
+      soundscapeRef.current?.stop()
+      if (soundOn) {
+        audioRef.current.pause()
+        setSoundOn(false)
+      } else {
+        void audioRef.current
+          .play()
+          .then(() => {
+            setSoundOn(true)
+            onToast?.(`Playing ${attachedAudio.name}`)
+          })
+          .catch(() => {
+            onToast?.('Tap play on the soundtrack bar to start audio')
+          })
+      }
+      return
+    }
+
     if (!soundscapeRef.current) {
       soundscapeRef.current = new MemoirSoundscape()
     }
@@ -250,7 +293,7 @@ export function ReaderScreen({
         onToast?.(`Playing ${draft.tone} ambient soundscape`)
       }
     }
-  }, [draft.tone, onToast, soundOn])
+  }, [attachedAudio, draft.tone, onToast, soundOn])
 
   const toggleFlip = useCallback((slideId: string) => {
     setFlippedIds((current) => {
@@ -305,6 +348,18 @@ export function ReaderScreen({
     [onToast],
   )
 
+  const handleDaySwatchClick = useCallback(
+    (hex: string) => {
+      if (draft.theme === 'photo-chroma' && onSelectChromaAccent) {
+        onSelectChromaAccent(hex)
+        onToast?.(`Memoir tinted to ${hex.toUpperCase()}`)
+        return
+      }
+      copyHex(hex)
+    },
+    [copyHex, draft.theme, onSelectChromaAccent, onToast],
+  )
+
   return (
     <section className="screen reader-screen">
       <div className="reader-toolbar">
@@ -345,11 +400,11 @@ export function ReaderScreen({
             type="button"
             className={soundOn ? 'pill-button is-active' : 'pill-button'}
             onClick={toggleSound}
-            aria-label={soundOn ? 'Mute ambient sound' : 'Play ambient sound'}
-            title="Procedural ambient soundscape"
+            aria-label={soundOn ? 'Pause soundtrack' : 'Play soundtrack'}
+            title={attachedAudio ? `Play ${attachedAudio.name}` : 'Procedural ambient soundscape'}
           >
             {soundOn ? <VolumeHighIcon /> : <VolumeMuteIcon />}
-            <span>{soundOn ? 'Sound' : 'Audio'}</span>
+            <span>{soundOn ? 'Playing' : attachedAudio ? 'Song' : 'Audio'}</span>
           </button>
           <button type="button" className="soft-button compact-button" onClick={onEdit}>
             <EditIcon />
@@ -363,7 +418,7 @@ export function ReaderScreen({
           <p className="eyebrow">
             {dateLabel} · {draft.tone} · {slides.length} frames
           </p>
-          {draft.musicCue ? (
+          {draft.musicCue && !attachedAudio && !parsedLink ? (
             <span className="music-vinyl-pill">
               <span className={soundOn ? 'vinyl-disc is-spinning' : 'vinyl-disc'} aria-hidden="true" />
               <span>{draft.musicCue}</span>
@@ -373,27 +428,147 @@ export function ReaderScreen({
         <h2>{draft.title}</h2>
         <p>{draft.summary}</p>
         {draft.quote ? <blockquote className="reader-quote-ribbon">“{draft.quote}”</blockquote> : null}
+
+        {draft.notes.trim() ? (
+          <aside className="reader-field-note" aria-label="Author's field note">
+            <span className="eyebrow">FIELD NOTE · YOUR MARGIN</span>
+            <p>{draft.notes.trim()}</p>
+          </aside>
+        ) : null}
+
+        {attachedAudio ? (
+          <div className="reader-soundtrack-bar" aria-label="Attached soundtrack">
+            <div className="reader-soundtrack-head">
+              <button
+                type="button"
+                className={soundOn ? 'pill-button is-active' : 'pill-button'}
+                onClick={toggleSound}
+              >
+                {soundOn ? <PauseIcon /> : <PlayIcon />}
+                <span>{soundOn ? 'Pause' : 'Play song'}</span>
+              </button>
+              <div className="reader-soundtrack-meta">
+                <strong>{attachedAudio.name}</strong>
+                <small>Attached audio · synced with Cinema &amp; Reel export</small>
+              </div>
+            </div>
+            <audio
+              ref={audioRef}
+              controls
+              loop
+              preload="metadata"
+              src={attachedAudio.dataUrl}
+              onPlay={() => setSoundOn(true)}
+              onPause={() => setSoundOn(false)}
+            />
+          </div>
+        ) : parsedLink ? (
+          <div className="reader-soundtrack-bar" aria-label="Linked soundtrack">
+            <div className="reader-soundtrack-head">
+              <MusicIcon aria-hidden="true" />
+              <div className="reader-soundtrack-meta">
+                <strong>{draft.musicCue !== parsedLink.url ? draft.musicCue : parsedLink.label}</strong>
+                <small>{parsedLink.label} soundtrack</small>
+              </div>
+              <div className="reader-soundtrack-actions">
+                {parsedLink.embedUrl ? (
+                  <button
+                    type="button"
+                    className={showEmbedPlayer ? 'pill-button is-active' : 'pill-button'}
+                    onClick={() => setShowEmbedPlayer((open) => !open)}
+                  >
+                    <PlayIcon />
+                    <span>{showEmbedPlayer ? 'Hide player' : 'Play inline'}</span>
+                  </button>
+                ) : null}
+                <a
+                  className="pill-button"
+                  href={parsedLink.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span>Open ↗</span>
+                </a>
+              </div>
+            </div>
+            {showEmbedPlayer && parsedLink.embedUrl ? (
+              <iframe
+                className="soundtrack-embed"
+                title={`Soundtrack player for ${draft.title}`}
+                src={parsedLink.embedUrl}
+                loading="lazy"
+                allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
+              />
+            ) : null}
+          </div>
+        ) : draft.musicCue.trim() ? (
+          <div className="reader-soundtrack-bar is-compact" aria-label="Soundtrack cue">
+            <div className="reader-soundtrack-head">
+              <span className={soundOn ? 'vinyl-disc is-spinning' : 'vinyl-disc'} aria-hidden="true" />
+              <div className="reader-soundtrack-meta">
+                <strong>{draft.musicCue}</strong>
+                <small>Find &amp; play track, or attach an MP3 in Edit</small>
+              </div>
+              <div className="reader-soundtrack-actions">
+                <a
+                  className="pill-button"
+                  href={buildMusicSearchUrl('spotify', draft.musicCue)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span>Spotify ↗</span>
+                </a>
+                <a
+                  className="pill-button"
+                  href={buildMusicSearchUrl('youtube', draft.musicCue)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  <span>YouTube ↗</span>
+                </a>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </section>
 
       {daySwatches.length > 0 ? (
         <div className="color-dna-bar" aria-label="Memoir color palette">
           <div className="color-dna-head">
-            <span className="color-dna-label">Pigment Strip · Color DNA</span>
-            <span className="color-dna-label">Click swatch to copy</span>
+            <span className="color-dna-label">
+              Pigment Strip · {draft.theme === 'photo-chroma' ? 'Tap swatch to re-tint memoir' : 'Color DNA'}
+            </span>
+            {onSwitchToChroma ? (
+              <button
+                type="button"
+                className={draft.theme === 'photo-chroma' ? 'pill-button is-active chroma-quick-btn' : 'pill-button chroma-quick-btn'}
+                onClick={onSwitchToChroma}
+              >
+                <PaletteIcon />
+                <span>{draft.theme === 'photo-chroma' ? 'Roll chroma active' : 'Match memoir to colors'}</span>
+              </button>
+            ) : null}
           </div>
           <div className="color-dna-swatches">
-            {daySwatches.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className="swatch-chip"
-                onClick={() => copyHex(hex)}
-                title={`Copy ${hex}`}
-              >
-                <span className="swatch-dot" style={{ backgroundColor: hex }} />
-                <span>{hex.toUpperCase()}</span>
-              </button>
-            ))}
+            {daySwatches.map((hex) => {
+              const isSelected =
+                draft.theme === 'photo-chroma' &&
+                (draft.accentColor
+                  ? draft.accentColor.toLowerCase() === hex.toLowerCase()
+                  : chromaTokens.leadHex.toLowerCase() === hex.toLowerCase())
+              return (
+                <button
+                  key={hex}
+                  type="button"
+                  className={isSelected ? 'swatch-chip is-selected' : 'swatch-chip'}
+                  onClick={() => handleDaySwatchClick(hex)}
+                  title={draft.theme === 'photo-chroma' ? `Tint memoir with ${hex}` : `Copy ${hex}`}
+                >
+                  <span className="swatch-dot" style={{ backgroundColor: hex }} />
+                  <span>{hex.toUpperCase()}</span>
+                </button>
+              )
+            })}
           </div>
         </div>
       ) : null}

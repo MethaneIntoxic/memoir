@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseMemoir } from './validation.ts'
-import { extractDayPalette, hexToRgba, quantizePixelsToPalette } from './palette.ts'
+import { detectMusicLink } from './music.ts'
+import { deriveChromaThemeTokens, extractDayPalette, hexToRgba, quantizePixelsToPalette } from './palette.ts'
 import { createSampleFilmRollMemoir } from './sample-roll.ts'
+import { parseMemoir } from './validation.ts'
 
 test('quantizePixelsToPalette extracts distinct dominant and accent colors from raw RGBA pixels', () => {
   // Build a tiny synthetic image with warm terracotta, deep navy, and sage pixels
@@ -45,4 +46,47 @@ test('createSampleFilmRollMemoir returns a complete schema-valid 5-chapter memoi
   assert.equal(parsed?.assets.length, 5)
   assert.equal(parsed?.sections.length, 5)
   assert.equal(parsed?.title, 'Midnight Ferry & Rainy Ramen')
+})
+
+test('deriveChromaThemeTokens builds readable adaptive print tokens from roll swatches', () => {
+  const tokens = deriveChromaThemeTokens(['#1f4d5e', '#d67249', '#e8c48e'], '#d67249')
+
+  assert.match(tokens.paper, /^#[0-9a-f]{6}$/)
+  assert.match(tokens.ink, /^#[0-9a-f]{6}$/)
+  assert.match(tokens.accent, /^#[0-9a-f]{6}$/)
+  assert.equal(tokens.leadHex, '#d67249')
+  assert.equal(tokens.previewDots.length, 3)
+  assert.notEqual(tokens.paper, tokens.ink)
+})
+
+test('parseMemoir preserves photo-chroma theme, accentColor, and valid musicTrack', () => {
+  const sample = createSampleFilmRollMemoir()
+  const parsed = parseMemoir({
+    ...sample,
+    theme: 'photo-chroma',
+    accentColor: '#D67249',
+    musicTrack: {
+      kind: 'link',
+      name: 'Spotify track',
+      url: 'https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT',
+      provider: 'spotify',
+    },
+  })
+
+  assert.equal(parsed?.theme, 'photo-chroma')
+  assert.equal(parsed?.accentColor, '#d67249')
+  assert.equal(parsed?.musicTrack?.kind, 'link')
+})
+
+test('detectMusicLink parses Spotify, YouTube, and Apple Music URLs safely', () => {
+  const spotify = detectMusicLink('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT')
+  assert.equal(spotify?.provider, 'spotify')
+  assert.match(spotify?.embedUrl || '', /open\.spotify\.com\/embed\/track\/4cOdK2wGLETKBW3PvgPWqT/)
+
+  const yt = detectMusicLink('https://youtu.be/dQw4w9WgXcQ')
+  assert.equal(yt?.provider, 'youtube')
+  assert.match(yt?.embedUrl || '', /youtube-nocookie\.com\/embed\/dQw4w9WgXcQ/)
+
+  assert.equal(detectMusicLink('javascript:alert(1)'), null)
+  assert.equal(detectMusicLink('Frank Ocean - Pink + White'), null)
 })

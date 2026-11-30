@@ -55,20 +55,60 @@ const HTML_THEMES = {
     accent: '#b8661e',
     border: '#0f2342',
   },
+  'photo-chroma': {
+    bg: '#e6dfd7',
+    paper: '#f3ede6',
+    card: '#faf7f3',
+    ink: '#1d1816',
+    muted: '#6a5d58',
+    accent: '#a3475a',
+    border: '#1d1816',
+  },
 }
 
 const DEFAULT_STAMP_URL = 'https://memoir.memoir-press.workers.dev/'
 const DEFAULT_STAMP_LABEL = 'memoir.memoir-press.workers.dev'
 
+function safeHttpHref(url) {
+  try {
+    const parsed = new URL(String(url || ''))
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.toString() : ''
+  } catch {
+    return ''
+  }
+}
+
 function renderMemoirHtml(memoir, options = {}) {
   const includeStamp = options?.includeStamp !== false
-  const palette = HTML_THEMES[memoir.theme] || HTML_THEMES['soft-archive']
+  const palette = options?.themePalette || HTML_THEMES[memoir.theme] || HTML_THEMES['soft-archive']
   const assetMap = new Map(memoir.assets.map((asset) => [asset.id, asset]))
   const dateText = escapeHtml(
     new Date(memoir.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' }),
   )
-  const musicMarkup = memoir.musicCue
-    ? `<span class="pill">♪ ${escapeHtml(memoir.musicCue)}</span>`
+
+  const track = memoir.musicTrack
+  const safeTrackUrl = track?.kind === 'link' ? safeHttpHref(track.url) : ''
+  const musicPillMarkup = safeTrackUrl
+    ? `<a class="pill link-pill" href="${escapeHtml(safeTrackUrl)}" target="_blank" rel="noopener noreferrer">♪ ${escapeHtml(memoir.musicCue || track.name)} ↗</a>`
+    : memoir.musicCue
+      ? `<span class="pill">♪ ${escapeHtml(memoir.musicCue)}</span>`
+      : ''
+
+  const embeddedAudioMarkup =
+    track?.kind === 'audio' && typeof track.dataUrl === 'string' && track.dataUrl.startsWith('data:audio/')
+      ? `
+        <section class="audio-strip" aria-label="Soundtrack player">
+          <span class="eyebrow">SOUNDTRACK · ${escapeHtml(track.name || memoir.musicCue || 'ATTACHED AUDIO')}</span>
+          <audio controls preload="metadata" src="${escapeHtml(track.dataUrl)}"></audio>
+        </section>`
+      : ''
+
+  const fieldNoteMarkup = memoir.notes && memoir.notes.trim()
+    ? `
+        <aside class="field-note">
+          <p class="eyebrow">FIELD NOTE · AUTHOR'S MARGIN</p>
+          <p>${escapeHtml(memoir.notes.trim())}</p>
+        </aside>`
     : ''
 
   const sections = memoir.sections
@@ -125,7 +165,8 @@ function renderMemoirHtml(memoir, options = {}) {
         .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; padding-bottom: 18px; border-bottom: 2px solid var(--border); margin-bottom: 26px; }
         .brand { font-family: Georgia, 'Times New Roman', serif; font-style: italic; font-size: 24px; letter-spacing: 0.06em; text-transform: uppercase; margin: 0; }
         .controls { display: flex; flex-wrap: wrap; gap: 8px; }
-        .pill, .ctrl-btn, .mini-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border: 1px solid var(--border); border-radius: 0; background: var(--card); color: var(--ink); font: 600 11px/1.2 ui-monospace, Menlo, monospace; letter-spacing: 0.1em; text-transform: uppercase; }
+        .pill, .ctrl-btn, .mini-btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 13px; border: 1px solid var(--border); border-radius: 0; background: var(--card); color: var(--ink); font: 600 11px/1.2 ui-monospace, Menlo, monospace; letter-spacing: 0.1em; text-transform: uppercase; text-decoration: none; }
+        .link-pill { border-color: var(--accent); color: var(--accent); }
         .ctrl-btn, .mini-btn { cursor: pointer; }
         .ctrl-btn[aria-pressed="true"] { background: var(--accent); color: #ffffff; border-color: var(--accent); }
         .eyebrow { font: 700 11px/1.2 ui-monospace, Menlo, monospace; text-transform: uppercase; letter-spacing: 0.16em; color: var(--accent); margin: 0 0 8px; }
@@ -134,8 +175,12 @@ function renderMemoirHtml(memoir, options = {}) {
         h2 { font-size: 28px; line-height: 1.1; margin-bottom: 10px; }
         h3 { font-size: 26px; font-style: italic; line-height: 1.15; margin-bottom: 14px; }
         .summary { color: var(--muted); font-size: 17px; margin: 0 0 18px; }
+        .audio-strip { padding: 14px 16px; border: 1px solid var(--border); background: var(--card); margin: 0 0 22px; display: grid; gap: 8px; }
+        .audio-strip audio { width: 100%; height: 36px; }
         .hero { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; border: 1px solid var(--border); display: block; margin: 22px 0; }
-        .quote { font-family: Georgia, serif; font-style: italic; font-size: 24px; line-height: 1.3; padding: 14px 18px; border-left: 3px solid var(--accent); background: var(--card); margin: 24px 0 36px; }
+        .quote { font-family: Georgia, serif; font-style: italic; font-size: 24px; line-height: 1.3; padding: 14px 18px; border-left: 3px solid var(--accent); background: var(--card); margin: 24px 0 20px; }
+        .field-note { padding: 14px 18px; border: 1px dashed var(--border); background: var(--card); margin: 0 0 32px; }
+        .field-note p:last-child { margin: 0; color: var(--ink); font-size: 15.5px; }
         .deck { display: grid; gap: 28px; }
         .section-card { perspective: 1400px; }
         .card-inner { display: grid; transform-style: preserve-3d; transition: transform 600ms cubic-bezier(0.22, 1, 0.36, 1); }
@@ -153,7 +198,7 @@ function renderMemoirHtml(memoir, options = {}) {
         body.is-darkroom .media-wrap:not(.is-developed) .section-image { filter: blur(10px) sepia(0.6); }
         .colophon { margin-top: 44px; padding-top: 16px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font: 700 11px/1.2 ui-monospace, Menlo, monospace; letter-spacing: 0.14em; text-transform: uppercase; color: var(--muted); }
         .colophon a { color: var(--accent); text-decoration: none; border-bottom: 1px solid currentColor; padding-bottom: 1px; }
-        @media print { .controls, .mini-btn, .darkroom-veil { display: none !important; } main { box-shadow: none; padding: 0; } .section-card { break-inside: avoid; } }
+        @media print { .controls, .mini-btn, .darkroom-veil, .audio-strip { display: none !important; } main { box-shadow: none; padding: 0; } .section-card { break-inside: avoid; } }
       </style>
     </head>
     <body>
@@ -161,15 +206,17 @@ function renderMemoirHtml(memoir, options = {}) {
         <header class="topbar">
           <p class="brand">Memoir</p>
           <div class="controls">
-            ${musicMarkup}
+            ${musicPillMarkup}
             <button class="ctrl-btn" type="button" id="toggle-darkroom" aria-pressed="false">Darkroom reveal</button>
           </div>
         </header>
         <p class="eyebrow">memoir export · ${dateText}</p>
         <h1>${escapeHtml(memoir.title)}</h1>
         <p class="summary">${escapeHtml(memoir.summary)}</p>
+        ${embeddedAudioMarkup}
         <img class="hero" src="${escapeHtml(memoir.assets[0]?.dataUrl || '')}" alt="${escapeHtml(memoir.title)}" />
         <p class="quote">${escapeHtml(memoir.quote)}</p>
+        ${fieldNoteMarkup}
         <section class="deck">${sections}</section>${colophonMarkup}
       </main>
       <script>
@@ -222,7 +269,7 @@ function buildMemoirDiagnosticsExport(memoir) {
     prototype: {
       storage: 'browser-indexeddb',
       encryptedAtRest: false,
-      exportFormats: ['memoir', 'html', 'print-pdf', 'instagram-slides', 'contact-sheet-png', 'cinema-reel-webm'],
+      exportFormats: ['memoir', 'html', 'print-pdf', 'instagram-slides', 'contact-sheet-png', 'cinema-reel-video'],
     },
   }
 }

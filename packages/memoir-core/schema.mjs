@@ -1,5 +1,7 @@
 const tones = ['romantic', 'playful', 'diary', 'editorial']
-const themes = ['noir-journal', 'soft-archive', 'film-notes']
+const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
+const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
+const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -27,6 +29,56 @@ function parseTone(value) {
 
 function parseTheme(value) {
   return typeof value === 'string' && themes.includes(value) ? value : null
+}
+
+function parseHexColor(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toLowerCase() : null
+}
+
+function parseSafeHttpUrl(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > 600) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString()
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function parseMusicTrack(value) {
+  if (!isRecord(value)) return null
+  const kind = readString(value.kind)
+  const name = readString(value.name)?.trim().slice(0, 140) || ''
+  if (kind === 'audio') {
+    const dataUrl = readString(value.dataUrl)?.trim() || ''
+    if (!dataUrl || dataUrl.length > MAX_AUDIO_DATA_URL_LENGTH) return null
+    if (!/^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(dataUrl)) return null
+    return {
+      kind: 'audio',
+      name: name || 'Attached audio',
+      dataUrl,
+    }
+  }
+  if (kind === 'link') {
+    const url = parseSafeHttpUrl(value.url)
+    if (!url) return null
+    const rawProvider = readString(value.provider)?.toLowerCase() || 'web'
+    const provider = musicProviders.has(rawProvider) ? rawProvider : 'web'
+    return {
+      kind: 'link',
+      name: name || 'Soundtrack link',
+      url,
+      provider,
+    }
+  }
+  return null
 }
 
 function parseAsset(value) {
@@ -144,6 +196,8 @@ function parseMemoir(value) {
   const musicCue = readString(value.musicCue)
   const assets = parseAssetList(value.assets)
   const sections = parseSectionList(value.sections)
+  const accentColor = parseHexColor(value.accentColor)
+  const musicTrack = parseMusicTrack(value.musicTrack)
 
   if (
     !id ||
@@ -189,6 +243,8 @@ function parseMemoir(value) {
     theme,
     notes,
     musicCue,
+    ...(accentColor ? { accentColor } : {}),
+    ...(musicTrack ? { musicTrack } : {}),
     assets,
     sections: repairedSections,
     diagnostics: parseDiagnostics(value.diagnostics),
@@ -249,6 +305,7 @@ export {
   parseGenerateMemoirPayload,
   parseMemoir,
   parseMemoirList,
+  parseMusicTrack,
   parseRewriteText,
   parseSection,
   themes,

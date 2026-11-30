@@ -150,7 +150,7 @@ function ContactSheetSpecimen({
       </div>
       <div className="specimen-rebate" aria-hidden="true">
         <span>TAP STRIP · SAMPLE ROLL</span>
-        <span>{isEdgeAi ? 'ZERO STORAGE' : 'LOCAL ONLY'}</span>
+        <span>{isEdgeAi ? 'PRIVATE PRESS' : 'LOCAL ONLY'}</span>
       </div>
     </div>
   )
@@ -195,7 +195,7 @@ function EmptyArchive({
         <div className="empty-colophon" aria-hidden="true">
           <span>{isEdgeAi ? 'NO LOGIN' : 'NO CLOUD'}</span>
           <span>·</span>
-          <span>{isEdgeAi ? 'ZERO-STORAGE EDGE AI' : 'ON-DEVICE AI'}</span>
+          <span>{isEdgeAi ? 'PRIVATE ARCHIVE' : 'ON-DEVICE AI'}</span>
           <span>·</span>
           <span>DARKROOM &amp; REEL EXPORT</span>
         </div>

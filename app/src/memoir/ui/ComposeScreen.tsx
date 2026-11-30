@@ -5,8 +5,9 @@ import {
   getComposeStageState,
   type ComposeGenerationProgress,
 } from '../generation.ts'
-import { extractDayPalette } from '../palette.ts'
-import type { Asset, Theme, Tone } from '../types.ts'
+import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
+import type { ChromaThemeTokens } from '../palette.ts'
+import type { Asset, MemoirMusicTrack, Theme, Tone } from '../types.ts'
 import {
   ArrowLeftIcon,
   CheckIcon,
@@ -16,6 +17,7 @@ import {
   SparkleIcon,
   TrashIcon,
   UploadIcon,
+  XIcon,
 } from './icons.tsx'
 
 const toneOptions: Array<{ value: Tone; label: string; hint: string }> = [
@@ -23,12 +25,6 @@ const toneOptions: Array<{ value: Tone; label: string; hint: string }> = [
   { value: 'playful', label: 'Playful', hint: 'bright little turns' },
   { value: 'diary', label: 'Diary', hint: 'private and close' },
   { value: 'editorial', label: 'Editorial', hint: 'polished zine' },
-]
-
-const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-  { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-  { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-  { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
 ]
 
 const storyPromptChips = [
@@ -40,10 +36,14 @@ const storyPromptChips = [
 
 type ComposeScreenProps = {
   assets: Asset[]
+  daySwatches: string[]
+  chromaTokens: ChromaThemeTokens
+  accentColor?: string
   tone: Tone
   theme: Theme
   notes: string
   musicCue: string
+  musicTrack: MemoirMusicTrack | null
   apiBase: string
   showAdvancedRuntimeSettings: boolean
   isGenerating: boolean
@@ -55,8 +55,10 @@ type ComposeScreenProps = {
   onReorderAsset: (fromIndex: number, toIndex: number) => void
   onToneChange: (tone: Tone) => void
   onThemeChange: (theme: Theme) => void
+  onAccentColorChange: (hex: string) => void
   onNotesChange: (notes: string) => void
   onMusicCueChange: (musicCue: string) => void
+  onMusicTrackChange: (track: MemoirMusicTrack | null) => void
   onApiBaseChange: (apiBase: string) => void
   onGenerate: () => void
   onCancel: () => void
@@ -103,7 +105,6 @@ const PhotoTile = memo(function PhotoTile({
     >
       <img src={asset.dataUrl} alt={asset.name} decoding="async" />
       <figcaption>{index + 1}</figcaption>
-      {index < MAX_VISION_ASSETS ? <span className="photo-tile-vision-tag">AI</span> : null}
       <div className="photo-tile-actions" aria-label={`Reorder or remove ${asset.name}`}>
         <button
           type="button"
@@ -165,7 +166,7 @@ function PhotoStrip({
       >
         <ImageIcon />
         <p>Drop 3 to 10 photos onto the light table, paste from clipboard, or tap to choose.</p>
-        <span className="dropzone-hint">Drag to reorder · 100% private on-device</span>
+        <span className="dropzone-hint">Drag to reorder · Auto Color DNA extraction</span>
       </div>
     )
   }
@@ -268,10 +269,14 @@ function ProgressPanel({
 
 export function ComposeScreen({
   assets,
+  daySwatches,
+  chromaTokens,
+  accentColor,
   tone,
   theme,
   notes,
   musicCue,
+  musicTrack,
   apiBase,
   showAdvancedRuntimeSettings,
   isGenerating,
@@ -283,16 +288,19 @@ export function ComposeScreen({
   onReorderAsset,
   onToneChange,
   onThemeChange,
+  onAccentColorChange,
   onNotesChange,
   onMusicCueChange,
+  onMusicTrackChange,
   onApiBaseChange,
   onGenerate,
   onCancel,
   onToast,
 }: ComposeScreenProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const audioInputRef = useRef<HTMLInputElement>(null)
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
-  const [daySwatches, setDaySwatches] = useState<string[]>([])
+  const [audioError, setAudioError] = useState('')
 
   const selectedCount = assets.length
   const missingPhotoCount = Math.max(0, 3 - selectedCount)
@@ -302,22 +310,19 @@ export function ComposeScreen({
       ? `Add ${missingPhotoCount} more photo${missingPhotoCount === 1 ? '' : 's'}`
       : `Develop story from ${selectedCount} photos`
 
-  useEffect(() => {
-    if (!assets.length) {
-      return
-    }
-    let cancelled = false
-    void extractDayPalette(assets).then(({ day }) => {
-      if (!cancelled) {
-        setDaySwatches(day.swatches)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [assets])
-
   const visibleSwatches = assets.length > 0 ? daySwatches : []
+
+  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
+    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
+    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
+    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
+    {
+      value: 'photo-chroma',
+      label: 'Roll chroma',
+      hint: assets.length ? 'matched to roll' : 'from your photos',
+      dots: chromaTokens.previewDots,
+    },
+  ]
 
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
@@ -358,11 +363,44 @@ export function ComposeScreen({
     }
   }
 
-  function copyHex(hex: string) {
+  function handleSwatchClick(hex: string) {
+    if (theme === 'photo-chroma') {
+      onAccentColorChange(hex)
+      onToast?.(`Roll chroma tinted to ${hex.toUpperCase()}`)
+      return
+    }
     if (navigator.clipboard?.writeText) {
       void navigator.clipboard.writeText(hex).catch(() => {})
     }
     onToast?.(`Copied ${hex.toUpperCase()}`)
+  }
+
+  function handleMusicInput(value: string) {
+    setAudioError('')
+    onMusicCueChange(value)
+    const detected = detectMusicLink(value)
+    if (detected && musicTrack?.kind !== 'audio') {
+      onMusicTrackChange(buildMusicTrackFromInput(value))
+    } else if (!detected && musicTrack?.kind === 'link') {
+      onMusicTrackChange(null)
+    }
+  }
+
+  async function handleAudioFileChange(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (!file) return
+    setAudioError('')
+    try {
+      const track = await readAudioFileAsTrack(file)
+      onMusicTrackChange(track)
+      if (!musicCue.trim()) {
+        onMusicCueChange(track.name)
+      }
+      onToast?.(`Attached audio: ${track.name}`)
+    } catch (error) {
+      setAudioError(error instanceof Error ? error.message : 'Could not attach that audio file.')
+    }
   }
 
   return (
@@ -415,22 +453,36 @@ export function ComposeScreen({
       {visibleSwatches.length > 0 ? (
         <div className="color-dna-bar" aria-label="Extracted day color palette">
           <div className="color-dna-head">
-            <span className="color-dna-label">Day Pigment Strip · Color DNA</span>
-            <span className="color-dna-label">Tap to copy hex</span>
+            <span className="color-dna-label">
+              Day Pigment Strip · {theme === 'photo-chroma' ? 'Tap swatch to tint UI' : 'Color DNA'}
+            </span>
+            <button
+              type="button"
+              className={theme === 'photo-chroma' ? 'pill-button is-active chroma-quick-btn' : 'pill-button chroma-quick-btn'}
+              onClick={() => onThemeChange('photo-chroma')}
+            >
+              <PaletteIcon />
+              <span>{theme === 'photo-chroma' ? 'Roll chroma active' : 'Match UI to roll'}</span>
+            </button>
           </div>
           <div className="color-dna-swatches">
-            {visibleSwatches.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className="swatch-chip"
-                onClick={() => copyHex(hex)}
-                title={`Copy ${hex}`}
-              >
-                <span className="swatch-dot" style={{ backgroundColor: hex }} />
-                <span>{hex.toUpperCase()}</span>
-              </button>
-            ))}
+            {visibleSwatches.map((hex) => {
+              const isSelected =
+                theme === 'photo-chroma' &&
+                (accentColor ? accentColor.toLowerCase() === hex.toLowerCase() : chromaTokens.leadHex.toLowerCase() === hex.toLowerCase())
+              return (
+                <button
+                  key={hex}
+                  type="button"
+                  className={isSelected ? 'swatch-chip is-selected' : 'swatch-chip'}
+                  onClick={() => handleSwatchClick(hex)}
+                  title={theme === 'photo-chroma' ? `Tint memoir with ${hex}` : `Copy ${hex}`}
+                >
+                  <span className="swatch-dot" style={{ backgroundColor: hex }} />
+                  <span>{hex.toUpperCase()}</span>
+                </button>
+              )
+            })}
           </div>
         </div>
       ) : null}
@@ -440,11 +492,11 @@ export function ComposeScreen({
           <div className="panel-heading">
             <SparkleIcon />
             <div>
-              <h3>AI story studio</h3>
+              <h3>Story studio</h3>
               <p>
                 {selectedCount
-                  ? `${selectedCount} selected. First ${Math.min(selectedCount, MAX_VISION_ASSETS)} frames get private on-device visual analysis.`
-                  : 'Pick your voice and film stock before developing the roll.'}
+                  ? `${selectedCount} selected. All ${Math.min(selectedCount, MAX_VISION_ASSETS)} frames are read in order alongside your personal note.`
+                  : 'Pick your voice, film stock, and optional note or song before developing.'}
               </p>
             </div>
           </div>
@@ -468,7 +520,7 @@ export function ComposeScreen({
               <PaletteIcon />
               Film stock &amp; visual mood
             </span>
-            <div className="theme-row theme-row-3" role="group" aria-label="Visual film stock">
+            <div className="theme-row theme-row-4" role="group" aria-label="Visual film stock">
               {themeOptions.map((option) => (
                 <button
                   key={option.value}
@@ -477,8 +529,8 @@ export function ComposeScreen({
                   onClick={() => onThemeChange(option.value)}
                 >
                   <span className="theme-swatch-dots" aria-hidden="true">
-                    {option.dots.map((dot) => (
-                      <i key={dot} style={{ backgroundColor: dot }} />
+                    {option.dots.map((dot, idx) => (
+                      <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
                     ))}
                   </span>
                   <strong>{option.label}</strong>
@@ -489,12 +541,12 @@ export function ComposeScreen({
           </div>
 
           <label className="field-label">
-            <span>Personal note</span>
+            <span>Personal note (woven into story &amp; shown on memoir)</span>
             <textarea
               value={notes}
               onChange={(event) => onNotesChange(event.target.value)}
               rows={3}
-              placeholder="What should the story remember about this day?"
+              placeholder="Who were you with, where did you go, or what tiny moment should the captions remember?"
             />
           </label>
 
@@ -511,17 +563,60 @@ export function ComposeScreen({
             ))}
           </div>
 
-          <label className="field-label">
+          <div className="field-label soundtrack-field">
             <span>
               <MusicIcon />
-              Music cue
+              Soundtrack (attach song file or paste Spotify / Apple Music / YouTube link)
             </span>
-            <input
-              value={musicCue}
-              onChange={(event) => onMusicCueChange(event.target.value)}
-              placeholder="A song, artist, or soundtrack that fits"
-            />
-          </label>
+            <div className="soundtrack-input-row">
+              <input
+                value={musicCue}
+                onChange={(event) => handleMusicInput(event.target.value)}
+                placeholder="Song title, or paste a Spotify / YouTube / Apple Music link"
+                disabled={isGenerating}
+              />
+              <label className={`soft-button compact-button file-action${isGenerating ? ' is-disabled' : ''}`}>
+                <UploadIcon />
+                <span>{musicTrack?.kind === 'audio' ? 'Swap MP3' : 'Attach audio'}</span>
+                <input
+                  ref={audioInputRef}
+                  type="file"
+                  accept="audio/*,.mp3,.m4a,.wav,.ogg"
+                  onChange={(event) => void handleAudioFileChange(event)}
+                  disabled={isGenerating}
+                />
+              </label>
+            </div>
+            {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
+            {musicTrack?.kind === 'audio' ? (
+              <div className="soundtrack-attached-card">
+                <div className="soundtrack-attached-head">
+                  <span className="eyebrow">ATTACHED AUDIO · PLAYS IN READER, CINEMA &amp; REEL</span>
+                  <button
+                    type="button"
+                    className="icon-button"
+                    onClick={() => onMusicTrackChange(null)}
+                    aria-label="Remove attached audio"
+                    title="Remove audio clip"
+                  >
+                    <XIcon />
+                  </button>
+                </div>
+                <audio controls preload="metadata" src={musicTrack.dataUrl} />
+              </div>
+            ) : musicTrack?.kind === 'link' ? (
+              <div className="soundtrack-link-badge">
+                <span>Linked {musicTrack.name} · Playable card in reader &amp; HTML zine</span>
+                <button
+                  type="button"
+                  className="pill-button"
+                  onClick={() => onMusicTrackChange(null)}
+                >
+                  Unlink
+                </button>
+              </div>
+            ) : null}
+          </div>
         </section>
 
         <aside className="compose-panel compose-summary">
@@ -537,11 +632,19 @@ export function ComposeScreen({
             </div>
             <div>
               <dt>Film stock</dt>
-              <dd>{theme.replace('-', ' ')}</dd>
+              <dd>{theme === 'photo-chroma' ? 'Roll chroma' : theme.replace('-', ' ')}</dd>
             </div>
             <div>
-              <dt>Exports</dt>
-              <dd>Carousel · Poster · Reel</dd>
+              <dt>Soundtrack</dt>
+              <dd>
+                {musicTrack?.kind === 'audio'
+                  ? 'Audio clip attached'
+                  : musicTrack?.kind === 'link'
+                    ? musicTrack.name
+                    : musicCue.trim()
+                      ? 'Song cue set'
+                      : 'Ambient tape'}
+              </dd>
             </div>
           </dl>
           <button type="button" className="primary-button" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating}>

@@ -13,9 +13,34 @@ export type DayPalette = {
   ambientB: string
 }
 
+export type ChromaThemeTokens = {
+  canvas: string
+  paper: string
+  surface: string
+  surfaceElevated: string
+  surfaceSubtle: string
+  ink: string
+  inkSoft: string
+  muted: string
+  accent: string
+  accentSoft: string
+  accentInk: string
+  border: string
+  borderStrong: string
+  stampShadow: string
+  stampShadowLg: string
+  blueGray: string
+  leadHex: string
+  previewDots: [string, string, string]
+}
+
 const DEFAULT_SWATCHES = ['#2f4858', '#a3475a', '#c9966b', '#52796f', '#d8cfc4']
 const MAX_CACHE_ENTRIES = 120
 const paletteCache = new Map<string, PhotoPalette>()
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value))
+}
 
 function clampByte(value: number): number {
   return Math.max(0, Math.min(255, Math.round(value)))
@@ -25,17 +50,83 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${clampByte(r).toString(16).padStart(2, '0')}${clampByte(g).toString(16).padStart(2, '0')}${clampByte(b).toString(16).padStart(2, '0')}`
 }
 
-export function hexToRgba(hex: string, alpha: number): string {
+function hexToRgbTuple(hex: string): [number, number, number] {
   const clean = hex.replace('#', '')
   if (clean.length !== 6) {
-    return `rgba(163, 71, 90, ${alpha})`
+    return [163, 71, 90]
   }
   const r = Number.parseInt(clean.slice(0, 2), 16)
   const g = Number.parseInt(clean.slice(2, 4), 16)
   const b = Number.parseInt(clean.slice(4, 6), 16)
   if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) {
-    return `rgba(163, 71, 90, ${alpha})`
+    return [163, 71, 90]
   }
+  return [r, g, b]
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255
+  const gn = g / 255
+  const bn = b / 255
+  const max = Math.max(rn, gn, bn)
+  const min = Math.min(rn, gn, bn)
+  const l = (max + min) / 2
+  const d = max - min
+  if (d === 0) return [0, 0, l]
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min)
+  let h: number
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0)
+  else if (max === gn) h = (bn - rn) / d + 2
+  else h = (rn - gn) / d + 4
+  return [h * 60, s, l]
+}
+
+function hslToHex(h: number, s: number, l: number): string {
+  const hn = ((h % 360) + 360) % 360
+  const sn = clamp(s, 0, 1)
+  const ln = clamp(l, 0, 1)
+  const c = (1 - Math.abs(2 * ln - 1)) * sn
+  const x = c * (1 - Math.abs(((hn / 60) % 2) - 1))
+  const m = ln - c / 2
+  let r: number
+  let g: number
+  let b: number
+  if (hn < 60) [r, g, b] = [c, x, 0]
+  else if (hn < 120) [r, g, b] = [x, c, 0]
+  else if (hn < 180) [r, g, b] = [0, c, x]
+  else if (hn < 240) [r, g, b] = [0, x, c]
+  else if (hn < 300) [r, g, b] = [x, 0, c]
+  else [r, g, b] = [c, 0, x]
+  return rgbToHex((r + m) * 255, (g + m) * 255, (b + m) * 255)
+}
+
+export function buildChromaCssVars(tokens: ChromaThemeTokens | null | undefined): Record<string, string> {
+  if (!tokens) return {}
+  return {
+    '--canvas': tokens.canvas,
+    '--paper': tokens.paper,
+    '--surface': tokens.surface,
+    '--surface-elevated': tokens.surfaceElevated,
+    '--surface-subtle': tokens.surfaceSubtle,
+    '--ink': tokens.ink,
+    '--ink-soft': tokens.inkSoft,
+    '--muted': tokens.muted,
+    '--accent': tokens.accent,
+    '--accent-soft': tokens.accentSoft,
+    '--accent-ink': tokens.accentInk,
+    '--cranberry': tokens.accent,
+    '--blush': tokens.accentSoft,
+    '--blue-gray': tokens.blueGray,
+    '--border': tokens.border,
+    '--border-strong': tokens.borderStrong,
+    '--stamp-shadow': tokens.stampShadow,
+    '--stamp-shadow-lg': tokens.stampShadowLg,
+    '--panel-tint': tokens.paper,
+  }
+}
+
+export function hexToRgba(hex: string, alpha: number): string {
+  const [r, g, b] = hexToRgbTuple(hex)
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
@@ -55,6 +146,82 @@ function computeSaturation(r: number, g: number, b: number): number {
 
 function computeLuminance(r: number, g: number, b: number): number {
   return (0.299 * r + 0.587 * g + 0.114 * b) / 255
+}
+
+/**
+ * Generates a readable, archival print-house theme derived from a photo roll's
+ * extracted Color DNA swatches (or a user-selected swatch from the roll).
+ */
+export function deriveChromaThemeTokens(swatches: string[], preferredAccent?: string): ChromaThemeTokens {
+  const pool = swatches.length > 0 ? swatches : DEFAULT_SWATCHES
+  const preferredValid = preferredAccent && /^#[0-9a-fA-F]{6}$/.test(preferredAccent) ? preferredAccent : null
+
+  const scored = pool.map((hex) => {
+    const rgb = hexToRgbTuple(hex)
+    const [h, s, l] = rgbToHsl(...rgb)
+    const vibrancy = s * (l > 0.16 && l < 0.84 ? 1.4 : 0.75)
+    return { hex, h, s, l, vibrancy }
+  })
+
+  const lead = preferredValid
+    ? (() => {
+        const [h, s, l] = rgbToHsl(...hexToRgbTuple(preferredValid))
+        return { hex: preferredValid, h, s, l, vibrancy: s }
+      })()
+    : [...scored].sort((a, b) => b.vibrancy - a.vibrancy)[0] ?? {
+        hex: DEFAULT_SWATCHES[1],
+        ...(() => {
+          const [h, s, l] = rgbToHsl(...hexToRgbTuple(DEFAULT_SWATCHES[1]))
+          return { h, s, l, vibrancy: s }
+        })(),
+      }
+
+  const secondary =
+    scored.find((entry) => entry.hex.toLowerCase() !== lead.hex.toLowerCase()) ?? lead
+
+  const paperHue = secondary.s > 0.1 ? secondary.h : lead.h
+  const paperSat = clamp(Math.max(secondary.s, lead.s) * 0.42, 0.12, 0.28)
+  const inkHue = lead.s > 0.08 ? lead.h : paperHue
+  const inkSat = clamp(lead.s * 0.45, 0.14, 0.34)
+
+  const canvas = hslToHex(paperHue, paperSat * 0.95, 0.86)
+  const paper = hslToHex(paperHue, paperSat, 0.925)
+  const surface = hslToHex(paperHue, paperSat * 0.85, 0.965)
+  const surfaceElevated = hslToHex(paperHue, paperSat * 0.9, 0.945)
+  const surfaceSubtle = hslToHex(paperHue, paperSat * 1.05, 0.885)
+  const blueGray = hslToHex(paperHue, paperSat * 0.9, 0.84)
+
+  const ink = hslToHex(inkHue, inkSat, 0.125)
+  const inkSoft = hslToHex(inkHue, inkSat * 0.85, 0.25)
+  const muted = hslToHex(inkHue, clamp(inkSat * 0.7, 0.1, 0.26), 0.42)
+
+  // Keep the accent bold and unmistakable while staying readable on light tinted paper
+  const accentSat = clamp(lead.s < 0.18 ? 0.38 : Math.max(lead.s, 0.48), 0.32, 0.78)
+  const accentLum = clamp(lead.l, 0.32, 0.45)
+  const accent = hslToHex(lead.h, accentSat, accentLum)
+  const accentSoft = hslToHex(lead.h, clamp(accentSat * 0.55, 0.18, 0.42), 0.87)
+  const accentInk = hslToHex(paperHue, 0.22, 0.97)
+
+  return {
+    canvas,
+    paper,
+    surface,
+    surfaceElevated,
+    surfaceSubtle,
+    ink,
+    inkSoft,
+    muted,
+    accent,
+    accentSoft,
+    accentInk,
+    border: hexToRgba(ink, 0.22),
+    borderStrong: ink,
+    stampShadow: `3px 3px 0 ${ink}`,
+    stampShadowLg: `5px 5px 0 ${ink}`,
+    blueGray,
+    leadHex: lead.hex,
+    previewDots: [paper, ink, accent],
+  }
 }
 
 export function quantizePixelsToPalette(pixels: Uint8ClampedArray | number[]): PhotoPalette {
@@ -211,15 +378,6 @@ export async function extractAssetPalette(asset: Pick<Asset, 'id' | 'dataUrl'>):
     cachePalette(cacheKey, fallback)
     return fallback
   }
-}
-
-function hexToRgbTuple(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '')
-  return [
-    Number.parseInt(clean.slice(0, 2), 16) || 0,
-    Number.parseInt(clean.slice(2, 4), 16) || 0,
-    Number.parseInt(clean.slice(4, 6), 16) || 0,
-  ]
 }
 
 export async function extractDayPalette(assets: Array<Pick<Asset, 'id' | 'dataUrl'>>): Promise<{
