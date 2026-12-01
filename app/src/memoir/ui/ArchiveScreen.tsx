@@ -1,7 +1,9 @@
-import { memo, useMemo, useState, type ChangeEvent } from 'react'
+import { memo, useMemo, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
-import { ImageIcon, PlayIcon, SearchIcon, ShieldCheckIcon, TrashIcon, UploadIcon } from './icons.tsx'
+import { PlayIcon, TrashIcon } from './icons.tsx'
+import { useDayColour, useDayColours } from './useDayColour.ts'
 
 type ArchiveScreenProps = {
   archiveReady: boolean
@@ -16,25 +18,111 @@ type ArchiveScreenProps = {
   onImport: (event: ChangeEvent<HTMLInputElement>) => void
 }
 
-function formatDate(value: string) {
+const MAX_THUMBS = 4
+const SAMPLE_TONE = 'romantic'
+
+function parseDate(value: string): Date | null {
   const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return 'Saved memoir'
+  return Number.isNaN(date.getTime()) ? null : date
+}
+
+function formatFullDate(date: Date | null) {
+  if (!date) return 'Saved memoir'
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
-function countLabel(count: number) {
-  return `${count} ${count === 1 ? 'photo' : 'photos'}`
+function formatMonthDay(date: Date | null) {
+  if (!date) return ''
+  const month = date.toLocaleDateString(undefined, { month: 'long' })
+  const weekday = date.toLocaleDateString(undefined, { weekday: 'long' })
+  return `${month}, ${weekday}`
 }
 
-function ImportButton({ onImport, compact = false }: { onImport: ArchiveScreenProps['onImport']; compact?: boolean }) {
+function formatVoice(tone: string) {
+  const words = tone.replace(/[-_]+/g, ' ').trim()
+  return words.charAt(0).toUpperCase() + words.slice(1)
+}
+
+type DiaryRowProps = {
+  date: Date | null
+  voice: string
+  title: string
+  summary: string
+  photos: string[]
+  colour: DayColour
+  openLabel: string
+  onOpen: () => void
+  actions?: ReactNode
+}
+
+/** One entry in the day book: [date block | text | photos | actions]. */
+function DiaryRow({ date, voice, title, summary, photos, colour, openLabel, onOpen, actions }: DiaryRowProps) {
+  const thumbs = photos.slice(0, MAX_THUMBS)
+
   return (
-    <label className={`btn btn-secondary file-btn${compact ? ' btn-sm' : ''}`}>
-      {compact ? <UploadIcon aria-hidden="true" /> : null}
-      <span>{compact ? 'Import' : 'Import a .memoir file'}</span>
-      <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
-    </label>
+    <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
+      <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
+        <span className="diary-date">
+          <span className="diary-day">{date ? date.getDate() : '–'}</span>
+          <span className="diary-month-day">{formatMonthDay(date)}</span>
+        </span>
+        <span className="diary-text">
+          <span className="diary-voice">{voice}</span>
+          <span className="diary-title">{title}</span>
+          {summary ? <span className="diary-summary">{summary}</span> : null}
+        </span>
+        {thumbs.length > 0 ? (
+          <span className="diary-photos" data-count={thumbs.length} aria-hidden="true">
+            {thumbs.map((src, index) => (
+              <img key={`${index}-${src.length}`} className="photo" src={src} alt="" loading="lazy" decoding="async" />
+            ))}
+          </span>
+        ) : null}
+      </button>
+      {actions ? <div className="diary-actions">{actions}</div> : null}
+    </article>
   )
 }
+
+const MemoirRow = memo(function MemoirRow({
+  memoir,
+  colour,
+  onOpen,
+  onPlayCinema,
+  onDeleteMemoir,
+}: {
+  memoir: Memoir
+  colour: DayColour
+  onOpen: (memoir: Memoir) => void
+  onPlayCinema: (memoir: Memoir) => void
+  onDeleteMemoir: (memoirId: string) => void
+}) {
+  const date = parseDate(memoir.createdAt)
+  const photos = memoir.assets.flatMap((asset) => (asset.dataUrl ? [asset.dataUrl] : []))
+
+  return (
+    <DiaryRow
+      date={date}
+      voice={formatVoice(String(memoir.tone))}
+      title={memoir.title}
+      summary={memoir.summary}
+      photos={photos}
+      colour={colour}
+      openLabel={`Open ${memoir.title}, ${formatFullDate(date)}`}
+      onOpen={() => onOpen(memoir)}
+      actions={(
+        <>
+          <button type="button" className="icon-btn" onClick={() => onPlayCinema(memoir)} aria-label={`Play ${memoir.title}`}>
+            <PlayIcon aria-hidden="true" />
+          </button>
+          <button type="button" className="icon-btn is-danger" onClick={() => onDeleteMemoir(memoir.id)} aria-label={`Delete ${memoir.title}`}>
+            <TrashIcon aria-hidden="true" />
+          </button>
+        </>
+      )}
+    />
+  )
+})
 
 function EmptyArchive({
   archiveReady,
@@ -46,112 +134,65 @@ function EmptyArchive({
   // Static preview data: no ids are generated while rendering (crypto.randomUUID is
   // missing on plain-HTTP origins). The real example is only built when it is opened.
   const [sample] = useState(getSampleFilmRollPreview)
-  const [leadAsset, ...looseAssets] = sample.assets
+  const [today] = useState(() => new Date())
+  const colour = useDayColour(sample.assets)
 
   return (
     <div className="library-empty">
       <div className="library-hero">
-        <div className="library-copy">
-          <h1>
-            A day of photos, <em>written down.</em>
-          </h1>
-          <p className="library-lead" aria-live="polite">
-            {archiveReady
-              ? 'Pick 3 to 10 photos from one day. Memoir writes the story that goes with them.'
-              : 'Opening your library…'}
-          </p>
-          <div className="library-actions">
-            <button type="button" className="btn btn-primary btn-lg" onClick={onCreate}>Choose photos</button>
-            <button type="button" className="btn btn-secondary btn-lg" onClick={onOpenSampleRoll}>See an example</button>
-          </div>
-          <label className="link-btn file-btn library-import">
-            <span>or import a .memoir file</span>
-            <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
-          </label>
+        <h1>Your days, written down.</h1>
+        <p className="library-lead" aria-live="polite">
+          {archiveReady
+            ? 'Pick 3 to 10 photos from one day. Memoir writes the story that goes with them.'
+            : 'Opening your library…'}
+        </p>
+        <div className="library-actions">
+          <button type="button" className="btn btn-primary btn-lg" onClick={onCreate}>Choose photos</button>
+          <button type="button" className="btn btn-secondary btn-lg" onClick={onOpenSampleRoll}>See an example</button>
         </div>
-
-        <button
-          type="button"
-          className="library-preview"
-          onClick={onOpenSampleRoll}
-          aria-label={`Open the example memoir, “${sample.title}”`}
-        >
-          <span className="library-preview-prints" aria-hidden="true">
-            {looseAssets.slice(0, 2).map((asset) => (
-              <img key={asset.id} className="photo" src={asset.dataUrl} alt="" />
-            ))}
-          </span>
-          <span className="memoir-page theme-soft-archive library-preview-page">
-            <span className="library-preview-meta">An example · {countLabel(sample.photoCount)}</span>
-            <span className="library-preview-title">{sample.title}</span>
-            {leadAsset ? <img className="photo library-preview-lead" src={leadAsset.dataUrl} alt="" /> : null}
-            <span className="library-preview-caption">{sample.leadCaption}</span>
-            <span className="library-preview-body">{sample.leadBody}</span>
-          </span>
-          <span className="library-preview-cta">Open the example</span>
-        </button>
+        <label className="link-btn file-btn library-import">
+          <span>or import a .memoir file</span>
+          <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
+        </label>
       </div>
 
-      <section className="library-how" aria-labelledby="library-how-title">
-        <h2 id="library-how-title" className="sr-only">How it works</h2>
-        <ol>
-          <li>
-            <span className="library-step-number" aria-hidden="true">1</span>
-            <strong>Choose photos</strong>
-          </li>
-          <li>
-            <span className="library-step-number" aria-hidden="true">2</span>
-            <strong>Pick a voice</strong>
-          </li>
-          <li>
-            <span className="library-step-number" aria-hidden="true">3</span>
-            <strong>Read, edit, share</strong>
-          </li>
-        </ol>
-        <p className="library-privacy">
-          <ShieldCheckIcon aria-hidden="true" />
-          <span>{privacyNote}</span>
-        </p>
-      </section>
+      <div className="diary library-example">
+        <DiaryRow
+          date={today}
+          voice={`Example · ${formatVoice(SAMPLE_TONE)}`}
+          title={sample.title}
+          summary={sample.leadCaption}
+          photos={sample.assets.map((asset) => asset.dataUrl)}
+          colour={colour}
+          openLabel={`Open the example memoir, ${sample.title}`}
+          onOpen={onOpenSampleRoll}
+        />
+      </div>
+
+      <p className="library-privacy">{privacyNote}</p>
     </div>
   )
 }
 
-const ArchiveCard = memo(function ArchiveCard({
-  memoir,
-  onOpen,
-  onPlayCinema,
-  onDeleteMemoir,
-}: {
-  memoir: Memoir
-  onOpen: (memoir: Memoir) => void
-  onPlayCinema: (memoir: Memoir) => void
-  onDeleteMemoir: (memoirId: string) => void
-}) {
-  return (
-    <article className="library-card">
-      <button type="button" className="library-card-open" onClick={() => onOpen(memoir)} aria-label={`Open ${memoir.title}`}>
-        <span className="library-card-media">
-          {memoir.assets[0]?.dataUrl
-            ? <img className="photo" src={memoir.assets[0].dataUrl} alt="" loading="lazy" decoding="async" />
-            : <span className="library-card-placeholder"><ImageIcon aria-hidden="true" /></span>}
-        </span>
-        <span className="library-card-title">{memoir.title}</span>
-      </button>
-      <div className="library-card-footer">
-        <p className="hint">{formatDate(memoir.createdAt)} · {countLabel(memoir.assets.length)}</p>
-        <div className="library-card-actions">
-          <button type="button" className="icon-btn" onClick={() => onPlayCinema(memoir)} aria-label={`Play ${memoir.title}`}>
-            <PlayIcon aria-hidden="true" />
-          </button>
-          <button type="button" className="icon-btn is-danger" onClick={() => onDeleteMemoir(memoir.id)} aria-label={`Delete ${memoir.title}`}>
-            <TrashIcon aria-hidden="true" />
-          </button>
-        </div>
-      </div>
-    </article>
-  )
-})
+type MonthGroup = { key: string; label: string; memoirs: Memoir[] }
+
+function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
+  const groups: MonthGroup[] = []
+  for (const memoir of memoirs) {
+    const date = parseDate(memoir.createdAt)
+    const key = date ? `${date.getFullYear()}-${date.getMonth()}` : 'undated'
+    const label = date ? date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : 'Undated'
+    const last = groups[groups.length - 1]
+    if (last && last.key === key) last.memoirs.push(memoir)
+    else groups.push({ key, label, memoirs: [memoir] })
+  }
+  return groups
+}
+
+function timeOf(memoir: Memoir) {
+  const time = new Date(memoir.createdAt).getTime()
+  return Number.isNaN(time) ? 0 : time
+}
 
 export function ArchiveScreen({
   archiveReady,
@@ -165,15 +206,20 @@ export function ArchiveScreen({
   onImport,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
-  const filteredMemoirs = useMemo(() => {
+  const colours = useDayColours(memoirs)
+  const visibleMemoirs = useMemo(() => {
     const normalizedQuery = query.trim().toLowerCase()
-    if (!normalizedQuery) return memoirs
-    return memoirs.filter((memoir) =>
-      memoir.title.toLowerCase().includes(normalizedQuery)
-      || memoir.summary.toLowerCase().includes(normalizedQuery)
-      || memoir.notes.toLowerCase().includes(normalizedQuery),
-    )
+    const matching = normalizedQuery
+      ? memoirs.filter((memoir) =>
+        memoir.title.toLowerCase().includes(normalizedQuery)
+        || memoir.summary.toLowerCase().includes(normalizedQuery)
+        || memoir.notes.toLowerCase().includes(normalizedQuery),
+      )
+      : memoirs
+    return [...matching].sort((a, b) => timeOf(b) - timeOf(a))
   }, [memoirs, query])
+  const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
+  const showMonths = groups.length > 1
 
   if (!archiveReady || memoirs.length === 0) {
     return (
@@ -186,29 +232,46 @@ export function ArchiveScreen({
   return (
     <section className="screen library-screen">
       <header className="library-header">
-        <div>
+        <div className="library-heading">
           <h1 className="screen-title">Library</h1>
-          <p className="hint">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
+          <p className="library-count">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
         </div>
-        <ImportButton onImport={onImport} compact />
+        <label className="btn btn-secondary btn-sm file-btn">
+          <span>Import</span>
+          <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
+        </label>
       </header>
 
       {memoirs.length >= 6 ? (
-        <label className="library-search">
-          <SearchIcon aria-hidden="true" />
+        <div className="library-search">
           <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
-        </label>
+        </div>
       ) : null}
 
-      {filteredMemoirs.length === 0 ? (
-        <div className="library-no-results">
+      {visibleMemoirs.length === 0 ? (
+        <div className="diary library-no-results">
           <p>No memoirs match “{query}”.</p>
           <button type="button" className="link-btn" onClick={() => setQuery('')}>Clear search</button>
         </div>
       ) : (
-        <div className="library-grid">
-          {filteredMemoirs.map((memoir) => (
-            <ArchiveCard key={memoir.id} memoir={memoir} onOpen={onOpen} onPlayCinema={onPlayCinema} onDeleteMemoir={onDeleteMemoir} />
+        <div className="diary">
+          {groups.map((group) => (
+            <section key={group.key} className="diary-group" aria-label={showMonths ? group.label : undefined}>
+              {showMonths ? <h2 className="diary-month-label">{group.label}</h2> : null}
+              <ul className="diary-rows">
+                {group.memoirs.map((memoir) => (
+                  <li key={memoir.id}>
+                    <MemoirRow
+                      memoir={memoir}
+                      colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
+                      onOpen={onOpen}
+                      onPlayCinema={onPlayCinema}
+                      onDeleteMemoir={onDeleteMemoir}
+                    />
+                  </li>
+                ))}
+              </ul>
+            </section>
           ))}
         </div>
       )}
