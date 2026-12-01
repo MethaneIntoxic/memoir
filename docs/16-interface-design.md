@@ -159,9 +159,9 @@ Empty (also the first thing visitors to the hosted site see — it must explain 
 - A preview of a real memoir page built from the sample (photo + title + first caption),
   clickable → opens the example. No fake film strip.
 - Three short steps: 1 Choose photos · 2 Pick a voice · 3 Read, fix, share — one sentence each.
-- Privacy line, runtime-specific (hosted: "Photos are sent once to write the story and
-  aren't stored. Your library stays in this browser." local: "Everything, including the
-  writing, happens on this device.").
+- Privacy line: the single sentence from `describePrivacyNote()` (app/src/memoir/privacy.ts),
+  derived from the real runtime and API host: hosted (sent once, not stored), on-device, a local
+  AI server on this computer, or "Your photos are sent to {host}". Never claim more than that.
 
 With memoirs:
 
