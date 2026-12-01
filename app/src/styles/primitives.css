@@ -22,10 +22,10 @@
 
 .screen-title {
   font-family: var(--font-story);
-  font-size: var(--text-2xl);
-  font-weight: 500;
-  line-height: 1.15;
-  letter-spacing: -0.01em;
+  font-size: clamp(2rem, 1.55rem + 1.6vw, 2.875rem);
+  font-weight: 420;
+  line-height: 1.06;
+  letter-spacing: -0.02em;
 }
 
 .sr-only {
@@ -507,4 +507,10 @@
     opacity: 0;
     transform: translate(-50%, 8px);
   }
+}
+
+.btn-lg {
+  --btn-h: 52px;
+  padding: 0 24px;
+  font-size: 1rem;
 }

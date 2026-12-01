@@ -15,8 +15,8 @@
 .compose-steps {
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
-  padding: 0 0 var(--space-6);
+  margin-top: var(--space-5);
+  padding: 0 0 var(--space-5);
 }
 
 .compose-step {
@@ -24,6 +24,8 @@
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
+  padding-block: var(--space-6);
+  border-top: 1px solid var(--line);
 }
 
 .compose-step-heading {
@@ -33,23 +35,20 @@
 }
 
 .compose-step-heading > span {
-  display: grid;
-  place-items: center;
-  flex: 0 0 28px;
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--line-strong);
-  border-radius: 50%;
-  color: var(--ink-2);
-  font-size: var(--text-sm);
-  font-weight: 600;
+  flex: 0 0 1.75rem;
+  color: var(--accent);
+  font-family: var(--font-story);
+  font-size: 1.875rem;
+  font-style: italic;
+  font-weight: 350;
+  line-height: 1;
 }
 
 .compose-step-heading h2 {
-  font-family: var(--font-ui);
-  font-size: var(--text-lg);
-  font-weight: 650;
-  line-height: 1.25;
+  font-family: var(--font-story);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  line-height: 1.2;
 }
 
 .compose-step-heading .hint { margin-top: var(--space-1); }
@@ -215,4 +214,55 @@
 
 @media (prefers-reduced-motion: reduce) {
   .compose-progress-photos img { animation: none; opacity: 1; }
+}
+
+/* Mobile: keep content clear of the fixed action bar. */
+@media (max-width: 719px) {
+  .compose-screen {
+    padding-bottom: 140px;
+  }
+}
+
+.compose-dropzone {
+  min-height: 220px;
+}
+
+@media (min-width: 720px) {
+  .compose-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    border-top: 1px solid var(--line);
+    padding-top: var(--space-5);
+  }
+
+  .compose-submit {
+    --btn-h: 52px;
+    min-width: 240px;
+    padding-inline: 28px;
+    font-size: 1rem;
+  }
+}
+
+.compose-dropzone {
+  min-height: 220px;
+}
+
+@media (min-width: 720px) {
+  .compose-actions {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--line);
+  }
+
+  .compose-submit {
+    --btn-h: 52px;
+    min-width: 240px;
+    padding-inline: 28px;
+    font-size: 1rem;
+  }
 }

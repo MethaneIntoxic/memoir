@@ -43,53 +43,83 @@ function EmptyArchive({
   onImport,
 }: Pick<ArchiveScreenProps, 'archiveReady' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'> & { isEdgeAi: boolean }) {
   const [sample] = useState(createSampleFilmRollMemoir)
-  const leadAsset = sample.assets[0]
-  const secondaryAssets = sample.assets.slice(1, 3)
+  const [leadAsset, ...looseAssets] = sample.assets
   const leadSection = sample.sections[0]
 
   return (
     <div className="library-empty">
-      <div className="library-intro">
+      <div className="library-hero">
         <div className="library-copy">
-          <h1>A day of photos, written down.</h1>
+          <h1>
+            A day of photos, <em>written down.</em>
+          </h1>
           <p className="library-lead" aria-live="polite">
             {archiveReady
               ? 'Pick 3 to 10 photos from one day. Memoir writes a short story to go with them, in the voice you choose. Change anything, then keep it or share it.'
               : 'Opening your library…'}
           </p>
           <div className="library-actions">
-            <button type="button" className="btn btn-primary" onClick={onCreate}>Choose photos</button>
-            <button type="button" className="btn btn-secondary" onClick={onOpenSampleRoll}>See an example</button>
-            <label className="btn btn-quiet file-btn">
-              <span>Import a .memoir file</span>
-              <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
-            </label>
+            <button type="button" className="btn btn-primary btn-lg" onClick={onCreate}>Choose photos</button>
+            <button type="button" className="btn btn-secondary btn-lg" onClick={onOpenSampleRoll}>See an example</button>
           </div>
-          <div className="library-how">
-            <h2>How it works</h2>
-            <ol>
-              <li><span className="library-step-number">1</span><span><strong>Choose photos</strong><span>Pick 3 to 10 photos from one day.</span></span></li>
-              <li><span className="library-step-number">2</span><span><strong>Pick a voice</strong><span>Choose the tone that sounds right to you.</span></span></li>
-              <li><span className="library-step-number">3</span><span><strong>Read, fix, share</strong><span>Change anything, then keep or share your story.</span></span></li>
-            </ol>
-          </div>
-          <p className="library-privacy">
-            <ShieldCheckIcon aria-hidden="true" />
-            <span>{isEdgeAi
-              ? "Photos are sent once to write the story and aren't stored. Your library stays in this browser."
-              : 'Everything, including the writing, happens on this device.'}</span>
-          </p>
+          <label className="link-btn file-btn library-import">
+            <span>or import a .memoir file</span>
+            <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
+          </label>
         </div>
 
-        <button type="button" className="memoir-page theme-soft-archive library-preview" onClick={onOpenSampleRoll} aria-label="Open the example memoir">
-          {leadAsset ? <img className="photo library-preview-lead" src={leadAsset.dataUrl} alt="" /> : null}
-          <span className="library-preview-title">{sample.title}</span>
-          {leadSection ? <span className="library-preview-caption">{leadSection.caption}</span> : null}
-          <span className="library-preview-secondary" aria-hidden="true">
-            {secondaryAssets.map((asset) => <img className="photo" key={asset.id} src={asset.dataUrl} alt="" />)}
+        <button
+          type="button"
+          className="library-preview"
+          onClick={onOpenSampleRoll}
+          aria-label={`Open the example memoir, “${sample.title}”`}
+        >
+          <span className="library-preview-prints" aria-hidden="true">
+            {looseAssets.slice(0, 2).map((asset) => (
+              <img key={asset.id} className="photo" src={asset.dataUrl} alt="" />
+            ))}
           </span>
+          <span className="memoir-page theme-soft-archive library-preview-page">
+            <span className="library-preview-meta">An example · {countLabel(sample.assets.length)}</span>
+            <span className="library-preview-title">{sample.title}</span>
+            {leadAsset ? <img className="photo library-preview-lead" src={leadAsset.dataUrl} alt="" /> : null}
+            {leadSection ? (
+              <>
+                <span className="library-preview-caption">{leadSection.caption}</span>
+                <span className="library-preview-body">{leadSection.body}</span>
+              </>
+            ) : null}
+          </span>
+          <span className="library-preview-cta">Open the example</span>
         </button>
       </div>
+
+      <section className="library-how" aria-labelledby="library-how-title">
+        <h2 id="library-how-title" className="sr-only">How it works</h2>
+        <ol>
+          <li>
+            <span className="library-step-number" aria-hidden="true">1</span>
+            <strong>Choose photos</strong>
+            <span>Three to ten from one day, in the order it happened.</span>
+          </li>
+          <li>
+            <span className="library-step-number" aria-hidden="true">2</span>
+            <strong>Pick a voice</strong>
+            <span>Romantic, playful, diary or editorial. Add a note if you like.</span>
+          </li>
+          <li>
+            <span className="library-step-number" aria-hidden="true">3</span>
+            <strong>Read, fix, share</strong>
+            <span>Change any word, then post it, print it or keep it.</span>
+          </li>
+        </ol>
+        <p className="library-privacy">
+          <ShieldCheckIcon aria-hidden="true" />
+          <span>{isEdgeAi
+            ? "Photos are sent once to write the story and aren't stored. Your library stays in this browser. No account needed."
+            : 'Everything, including the writing, happens on this device.'}</span>
+        </p>
+      </section>
     </div>
   )
 }
