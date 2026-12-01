@@ -89,25 +89,31 @@ export function ShareExportDialog({
   const [message, setMessage] = useState('')
   const [isError, setIsError] = useState(false)
   const [proofTray, setProofTray] = useState<ProofTray | null>(null)
-
-  const previewUrls = useMemo(() => {
-    if (!proofTray) return [] as string[]
-    if (proofTray.kind === 'slides') {
-      return proofTray.files.map((file) => URL.createObjectURL(binaryShareFileToBlob(file)))
-    }
-    return [URL.createObjectURL(binaryShareFileToBlob(proofTray.file))]
-  }, [proofTray])
-
-  useEffect(() => {
-    return () => {
-      previewUrls.forEach((url) => URL.revokeObjectURL(url))
-    }
-  }, [previewUrls])
+  const [previewUrls, setPreviewUrls] = useState<string[]>([])
+  const nativeMobile = isNativeMobile()
 
   const trayFiles = useMemo(() => {
     if (!proofTray) return [] as BinaryShareFile[]
     return proofTray.kind === 'slides' ? proofTray.files : [proofTray.file]
   }, [proofTray])
+
+  useEffect(() => {
+    if (!trayFiles.length) return
+    let cancelled = false
+    const urls: string[] = []
+    // Publish previews only after the effect survives Strict Mode's setup and cleanup replay.
+    queueMicrotask(() => {
+      if (cancelled) return
+      for (const file of trayFiles) {
+        urls.push(URL.createObjectURL(binaryShareFileToBlob(file)))
+      }
+      setPreviewUrls(urls)
+    })
+    return () => {
+      cancelled = true
+      urls.forEach((url) => URL.revokeObjectURL(url))
+    }
+  }, [trayFiles])
 
   const supportsNativeShareSheet = useMemo(() => canWebShareFiles(trayFiles), [trayFiles])
 
@@ -127,7 +133,7 @@ export function ShareExportDialog({
     setIsError(false)
     try {
       await callback()
-      setMessage(actionLabels[action])
+      setMessage(action === 'pdf' && nativeMobile ? 'Printable page ready to share.' : actionLabels[action])
     } catch (error) {
       setIsError(true)
       setMessage(friendlyExportError(error))
@@ -272,6 +278,7 @@ export function ShareExportDialog({
                 className="btn btn-quiet btn-sm"
                 onClick={() => {
                   setProofTray(null)
+                  setPreviewUrls([])
                   setMessage('')
                   setIsError(false)
                 }}
@@ -280,13 +287,14 @@ export function ShareExportDialog({
                 <ArrowLeftIcon aria-hidden="true" />
                 <span>All options</span>
               </button>
-              <h3 className="proof-tray-title">
+              <h2 className="proof-tray-title" id="share-dialog-title">
                 {proofTray.kind === 'slides'
                   ? `${proofTray.files.length} images ready`
                   : proofTray.kind === 'poster'
                     ? 'Poster ready'
                     : 'Video ready'}
-              </h3>
+              </h2>
+              <p className="sr-only" id="share-dialog-description">{memoirTitle}</p>
             </div>
 
             {proofTray.kind === 'slides' ? (
@@ -311,7 +319,7 @@ export function ShareExportDialog({
                     ))}
                   </div>
                 </div>
-                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also press and hold an image to save it.</p>
+                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also touch and hold an image to save it.</p>
                 <div className="proof-tray-actions">
                   <button type="button" className="btn btn-primary btn-block" onClick={() => void handleShareTrayFiles(proofTray.files)} disabled={busy}>
                     {supportsNativeShareSheet ? `Share all ${proofTray.files.length}` : `Download all ${proofTray.files.length}`}
@@ -331,7 +339,7 @@ export function ShareExportDialog({
                 <div className="proof-single-preview">
                   <img src={previewUrls[0]} alt={`Poster for ${memoirTitle}`} />
                 </div>
-                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also press and hold an image to save it.</p>
+                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also touch and hold an image to save it.</p>
                 <div className="proof-tray-actions">
                   <button type="button" className="btn btn-primary btn-block" onClick={() => void handleShareTrayFiles([proofTray.file])} disabled={busy}>
                     {supportsNativeShareSheet ? 'Share' : 'Download'}
@@ -383,7 +391,14 @@ export function ShareExportDialog({
                 <h3 className="label" id="share-keep-heading">Keep it</h3>
                 <ul>
                   {optionRow('web', FileTextIcon, 'Web page', 'One .html file that opens in any browser.', () => void runDirectAction('web', onExportHtml), 'Saving…')}
-                  {optionRow('pdf', FilePdfIcon, 'Print or PDF', "Opens your browser's print dialog.", () => void runDirectAction('pdf', onPrintPdf), 'Opening print dialog…')}
+                  {optionRow(
+                    'pdf',
+                    FilePdfIcon,
+                    nativeMobile ? 'Printable page' : 'Print or PDF',
+                    nativeMobile ? 'A print-ready page you can send to Files, Mail or a printer app.' : "Opens your browser's print dialog.",
+                    () => void runDirectAction('pdf', onPrintPdf),
+                    nativeMobile ? 'Preparing…' : 'Opening print dialog…',
+                  )}
                   {optionRow('portable', BookOpenIcon, 'Backup file', 'A .memoir file you can open in Memoir again later.', () => void runDirectAction('portable', onExportPortable), 'Saving…')}
                 </ul>
               </section>

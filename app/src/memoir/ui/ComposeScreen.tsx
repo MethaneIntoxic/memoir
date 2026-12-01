@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
 import { MAX_CLIENT_ASSETS, MAX_VISION_ASSETS } from '../assets.ts'
-import { composeGenerationStages, type ComposeGenerationProgress } from '../generation.ts'
+import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
 import {
@@ -112,12 +112,13 @@ function PhotoGrid({
   )
 }
 
+const progressStageLabels = new Map([
+  ['queued', 'Getting started'],
+  ['asset-analysis', 'Looking at your photos'],
+  ['memoir-draft', 'Writing your story'],
+])
+
 function ProgressView({ assets, generationProgress, onCancel }: Pick<ComposeScreenProps, 'assets' | 'generationProgress' | 'onCancel'>) {
-  const stageText: Partial<Record<(typeof composeGenerationStages)[number]['key'], string>> = {
-    queued: 'Getting started',
-    'asset-analysis': 'Looking at your photos',
-    'memoir-draft': 'Writing your story',
-  }
   return (
     <div className="compose-progress" role="status" aria-live="polite">
       <h2>Writing your story</h2>
@@ -126,7 +127,7 @@ function ProgressView({ assets, generationProgress, onCancel }: Pick<ComposeScre
       </div>
       <label className="sr-only" htmlFor="compose-progress-meter">Writing progress</label>
       <progress id="compose-progress-meter" max={100} value={generationProgress.progressPct} />
-      <p className="hint">{stageText[composeGenerationStages.find(({ key }) => key === generationProgress.stage)?.key ?? 'queued'] ?? generationProgress.label}</p>
+      <p className="hint">{progressStageLabels.get(generationProgress.stage) ?? generationProgress.label}</p>
       <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
     </div>
   )
@@ -179,6 +180,12 @@ export function ComposeScreen(props: ComposeScreenProps) {
     const detected = detectMusicLink(value)
     if (detected && musicTrack?.kind !== 'audio') onMusicTrackChange(buildMusicTrackFromInput(value))
     else if (!detected && musicTrack?.kind === 'link') onMusicTrackChange(null)
+  }
+  function removeMusicTrack() {
+    if (musicTrack?.kind === 'link' || musicCue === musicTrack?.name) {
+      onMusicCueChange('')
+    }
+    onMusicTrackChange(null)
   }
   async function handleAudioFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
@@ -245,8 +252,8 @@ export function ComposeScreen(props: ComposeScreenProps) {
                   <label className="field"><span className="field-label">Song</span><input className="input" value={musicCue} onChange={(event) => handleMusicInput(event.target.value)} placeholder="Song title, or a Spotify, Apple Music or YouTube link" disabled={isGenerating} /></label>
                   <label className="btn btn-secondary btn-sm file-btn"><UploadIcon aria-hidden="true" />Attach an audio file<input ref={audioInputRef} type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" onChange={(event) => void handleAudioFileChange(event)} disabled={isGenerating} /></label>
                   {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
-                  {musicTrack?.kind === 'audio' ? <div className="compose-audio-card"><div className="row"><span>{musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={() => onMusicTrackChange(null)}>Remove</button></div><audio controls preload="metadata" src={musicTrack.dataUrl} /><p className="hint">Plays while you read or play the memoir, and in the video.</p></div> : null}
-                  {musicTrack?.kind === 'link' ? <div className="row compose-linked-song"><span>Linked from {musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={() => onMusicTrackChange(null)}>Remove</button></div> : null}
+                  {musicTrack?.kind === 'audio' ? <div className="compose-audio-card"><div className="row"><span>{musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div><audio controls preload="metadata" src={musicTrack.dataUrl} /><p className="hint">Plays while you read or play the memoir, and in the video.</p></div> : null}
+                  {musicTrack?.kind === 'link' ? <div className="row compose-linked-song"><span>Linked from {musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div> : null}
                 </div>
               </details>
             </section></li>

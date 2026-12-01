@@ -4,7 +4,7 @@ import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import type { ChromaThemeTokens } from '../palette.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Memoir, Theme } from '../types.ts'
-import { BackIcon, CheckIcon, EditIcon, MusicIcon, PauseIcon, PlayIcon, ShareIcon } from './icons.tsx'
+import { BackIcon, CheckIcon, EditIcon, MusicIcon, PlayIcon, ShareIcon } from './icons.tsx'
 import { buildPageChromaVars, LOOK_OPTIONS } from './looks.ts'
 
 const CinemaPlayer = lazy(() => import('./CinemaPlayer.tsx').then((mod) => ({ default: mod.CinemaPlayer })))
@@ -186,25 +186,33 @@ export function ReaderScreen({
                   <MusicIcon aria-hidden="true" />
                   <span>{songName}</span>
                 </div>
-                <div className="reader-soundtrack-actions">
-                  {attachedAudio ? (
-                    <button type="button" className="btn btn-quiet btn-sm" onClick={toggleSound}>
-                      {soundOn ? <PauseIcon aria-hidden="true" /> : <PlayIcon aria-hidden="true" />}{soundOn ? 'Pause' : 'Play'}
-                    </button>
-                  ) : parsedLink ? (
-                    <>
-                      {parsedLink.embedUrl ? <button type="button" className="btn btn-quiet btn-sm" aria-expanded={showEmbedPlayer} onClick={() => setShowEmbedPlayer((open) => !open)}>{showEmbedPlayer ? 'Hide player' : 'Play here'}</button> : null}
-                      <a className="link-btn" href={parsedLink.url} target="_blank" rel="noopener noreferrer">Open in {provider}</a>
-                    </>
-                  ) : (
-                    <>
-                      <a className="link-btn" href={buildMusicSearchUrl('spotify', musicCue)} target="_blank" rel="noopener noreferrer">Find it on Spotify</a>
-                      <a className="link-btn" href={buildMusicSearchUrl('youtube', musicCue)} target="_blank" rel="noopener noreferrer">Find it on YouTube</a>
-                    </>
-                  )}
-                </div>
+                {attachedAudio ? (
+                  <audio
+                    ref={audioRef}
+                    controls
+                    loop
+                    preload="metadata"
+                    src={attachedAudio.dataUrl}
+                    aria-label={songName}
+                    onPlay={() => setSoundOn(true)}
+                    onPause={() => setSoundOn(false)}
+                  />
+                ) : (
+                  <div className="reader-soundtrack-actions">
+                    {parsedLink ? (
+                      <>
+                        {parsedLink.embedUrl ? <button type="button" className="btn btn-quiet btn-sm" aria-expanded={showEmbedPlayer} onClick={() => setShowEmbedPlayer((open) => !open)}>{showEmbedPlayer ? 'Hide player' : 'Play here'}</button> : null}
+                        <a className="link-btn" href={parsedLink.url} target="_blank" rel="noopener noreferrer">Open in {provider}</a>
+                      </>
+                    ) : (
+                      <>
+                        <a className="link-btn" href={buildMusicSearchUrl('spotify', musicCue)} target="_blank" rel="noopener noreferrer">Find it on Spotify</a>
+                        <a className="link-btn" href={buildMusicSearchUrl('youtube', musicCue)} target="_blank" rel="noopener noreferrer">Find it on YouTube</a>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
-              {attachedAudio ? <audio ref={audioRef} loop preload="metadata" src={attachedAudio.dataUrl} onPlay={() => setSoundOn(true)} onPause={() => setSoundOn(false)} /> : null}
               {showEmbedPlayer && parsedLink?.embedUrl ? <iframe className="reader-soundtrack-embed" title={`Song player for ${draft.title}`} src={parsedLink.embedUrl} loading="lazy" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" /> : null}
             </div>
           ) : null}

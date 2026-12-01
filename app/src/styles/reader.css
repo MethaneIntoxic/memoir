@@ -199,6 +199,11 @@
   color: var(--page-muted);
 }
 
+.reader-screen .reader-soundtrack-row audio {
+  width: 100%;
+  max-width: 100%;
+}
+
 .reader-screen .reader-soundtrack-actions .btn-quiet {
   color: var(--page-ink-2);
 }
@@ -326,6 +331,10 @@
     flex-basis: auto;
   }
 
+  .reader-screen .reader-soundtrack-row audio {
+    width: auto;
+  }
+
   .reader-screen .memoir-page {
     margin-inline: 0;
     padding: var(--space-8);
@@ -379,6 +388,7 @@
 @media (pointer: coarse) {
   .reader-screen .reader-toolbar .btn,
   .reader-screen .reader-look .segmented button,
+  .reader-screen .reader-soundtrack-row audio,
   .reader-screen .reader-soundtrack-actions :is(button, a) {
     min-height: 44px;
   }
