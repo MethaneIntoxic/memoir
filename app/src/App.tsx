@@ -86,7 +86,7 @@ function describeLocalAiHealth(payload: RuntimeHealth): string {
     if (runtime === 'cloudflare-workers-ai') {
       return 'Ready. Your photos are sent once to write the story and are not stored.'
     }
-    return `Ready. Stories are written on this device (${model}).`
+    return `Ready. Writing with ${model}.`
   }
 
   if (available) {
