@@ -40,7 +40,7 @@ const ChapterFields = memo(function ChapterFields({
       <div className="editor-chapter-fields">
         <label className="field">
           <span className="label">Caption</span>
-          <input className="input editor-story-field editor-caption" value={section.caption}
+          <textarea className="textarea editor-story-field editor-caption" value={section.caption} rows={2}
             onChange={(event) => onSectionChange(section.id, 'caption', event.target.value)} />
         </label>
         <label className="field">

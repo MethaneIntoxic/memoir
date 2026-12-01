@@ -53,6 +53,7 @@
 .editor-screen textarea.editor-story-field {
   field-sizing: content;
   min-height: 0;
+  resize: none;
 }
 
 .editor-screen .editor-story-field:is(:hover, :focus) {

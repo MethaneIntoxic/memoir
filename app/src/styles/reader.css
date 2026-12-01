@@ -52,6 +52,7 @@
   padding: var(--space-1);
   margin: calc(-1 * var(--space-1));
   overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .reader-screen .reader-look-dot {
