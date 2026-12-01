@@ -1,11 +1,12 @@
 import { memo, useMemo, useState, type ChangeEvent } from 'react'
 import type { Memoir } from '../types.ts'
-import { createSampleFilmRollMemoir } from '../sample-roll.ts'
+import { getSampleFilmRollPreview } from '../sample-roll.ts'
 import { ImageIcon, PlayIcon, SearchIcon, ShieldCheckIcon, TrashIcon, UploadIcon } from './icons.tsx'
 
 type ArchiveScreenProps = {
   archiveReady: boolean
   isEdgeAi?: boolean
+  privacyNote: string
   memoirs: Memoir[]
   onCreate: () => void
   onOpen: (memoir: Memoir) => void
@@ -37,14 +38,15 @@ function ImportButton({ onImport, compact = false }: { onImport: ArchiveScreenPr
 
 function EmptyArchive({
   archiveReady,
-  isEdgeAi,
+  privacyNote,
   onCreate,
   onOpenSampleRoll,
   onImport,
-}: Pick<ArchiveScreenProps, 'archiveReady' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'> & { isEdgeAi: boolean }) {
-  const [sample] = useState(createSampleFilmRollMemoir)
+}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'>) {
+  // Static preview data: no ids are generated while rendering (crypto.randomUUID is
+  // missing on plain-HTTP origins). The real example is only built when it is opened.
+  const [sample] = useState(getSampleFilmRollPreview)
   const [leadAsset, ...looseAssets] = sample.assets
-  const leadSection = sample.sections[0]
 
   return (
     <div className="library-empty">
@@ -80,15 +82,11 @@ function EmptyArchive({
             ))}
           </span>
           <span className="memoir-page theme-soft-archive library-preview-page">
-            <span className="library-preview-meta">An example · {countLabel(sample.assets.length)}</span>
+            <span className="library-preview-meta">An example · {countLabel(sample.photoCount)}</span>
             <span className="library-preview-title">{sample.title}</span>
             {leadAsset ? <img className="photo library-preview-lead" src={leadAsset.dataUrl} alt="" /> : null}
-            {leadSection ? (
-              <>
-                <span className="library-preview-caption">{leadSection.caption}</span>
-                <span className="library-preview-body">{leadSection.body}</span>
-              </>
-            ) : null}
+            <span className="library-preview-caption">{sample.leadCaption}</span>
+            <span className="library-preview-body">{sample.leadBody}</span>
           </span>
           <span className="library-preview-cta">Open the example</span>
         </button>
@@ -115,9 +113,7 @@ function EmptyArchive({
         </ol>
         <p className="library-privacy">
           <ShieldCheckIcon aria-hidden="true" />
-          <span>{isEdgeAi
-            ? "Photos are sent once to write the story and aren't stored. Your library stays in this browser. No account needed."
-            : 'Everything, including the writing, happens on this device.'}</span>
+          <span>{privacyNote}</span>
         </p>
       </section>
     </div>
@@ -163,6 +159,7 @@ const ArchiveCard = memo(function ArchiveCard({
 export function ArchiveScreen({
   archiveReady,
   isEdgeAi = false,
+  privacyNote,
   memoirs,
   onCreate,
   onOpen,
@@ -185,7 +182,7 @@ export function ArchiveScreen({
   if (!archiveReady || memoirs.length === 0) {
     return (
       <section className="screen library-screen">
-        <EmptyArchive archiveReady={archiveReady} isEdgeAi={isEdgeAi} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
+        <EmptyArchive archiveReady={archiveReady} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
       </section>
     )
   }

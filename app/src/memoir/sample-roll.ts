@@ -1,3 +1,4 @@
+import { createId } from './ids.ts'
 import type { Asset, Memoir } from './types.ts'
 
 type SceneSpec = {
@@ -267,6 +268,31 @@ function renderProceduralFilmFrame(scene: SceneSpec): string {
   return canvas.toDataURL('image/jpeg', 0.82)
 }
 
+const SAMPLE_TITLE = 'Midnight Ferry & Rainy Ramen'
+
+export type SampleRollPreview = {
+  title: string
+  photoCount: number
+  assets: Array<{ id: string; dataUrl: string }>
+  leadCaption: string
+  leadBody: string
+}
+
+/**
+ * Static data for the empty-library preview. Unlike createSampleFilmRollMemoir it
+ * generates no ids, so it is safe to call while rendering on any origin.
+ */
+export function getSampleFilmRollPreview(): SampleRollPreview {
+  const [lead] = SAMPLE_SCENES
+  return {
+    title: SAMPLE_TITLE,
+    photoCount: SAMPLE_SCENES.length,
+    assets: SAMPLE_SCENES.map((scene) => ({ id: scene.id, dataUrl: renderProceduralFilmFrame(scene) })),
+    leadCaption: lead?.caption ?? '',
+    leadBody: lead?.body ?? '',
+  }
+}
+
 export function createSampleFilmRollMemoir(): Memoir {
   const now = new Date().toISOString()
   const assets: Asset[] = SAMPLE_SCENES.map((scene) => ({
@@ -278,10 +304,10 @@ export function createSampleFilmRollMemoir(): Memoir {
   }))
 
   return {
-    id: `sample-roll-${crypto.randomUUID()}`,
+    id: `sample-roll-${createId()}`,
     createdAt: now,
     updatedAt: now,
-    title: 'Midnight Ferry & Rainy Ramen',
+    title: SAMPLE_TITLE,
     summary: 'Five candid frames from an unplanned coastal evening that refused to end early.',
     quote: 'Some nights only make sense once the train window turns them into a blur.',
     tone: 'romantic',
