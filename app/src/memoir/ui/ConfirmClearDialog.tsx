@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { TrashIcon, WarningCircleIcon, XIcon } from './icons.tsx'
+import { XIcon } from './icons.tsx'
 
 type ConfirmClearDialogProps = {
   memoirCount: number
@@ -13,9 +13,7 @@ export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: Confirm
   useEffect(() => {
     cancelButton.current?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onCancel()
-      }
+      if (event.key === 'Escape') onCancel()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -23,32 +21,20 @@ export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: Confirm
 
   return (
     <div className="dialog-backdrop">
-      <section
-        className="confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="clear-dialog-title"
-        aria-describedby="clear-dialog-description"
-      >
-        <button type="button" className="dialog-close" onClick={onCancel} aria-label="Cancel clearing archive">
+      <section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description">
+        <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">
           <XIcon aria-hidden="true" />
         </button>
-        <WarningCircleIcon className="confirm-dialog-icon" aria-hidden="true" />
-        <h2 id="clear-dialog-title">Clear local archive?</h2>
-        <p id="clear-dialog-description">
-          {memoirCount === 1
-            ? 'This permanently removes 1 memoir and its saved photos from this device.'
-            : `This permanently removes ${memoirCount} memoirs and their saved photos from this device.`}
+        <header className="dialog-header">
+          <h2 id="clear-dialog-title" className="dialog-title">Delete all memoirs?</h2>
+        </header>
+        <p id="clear-dialog-description" className="dialog-body">
+          This removes {memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} from this device. Files you&apos;ve exported aren&apos;t affected. This can&apos;t be undone.
         </p>
-        <div className="confirm-dialog-actions">
-          <button ref={cancelButton} type="button" className="soft-button" onClick={onCancel}>
-            Keep memoirs
-          </button>
-          <button type="button" className="primary-button danger-primary" onClick={onConfirm}>
-            <TrashIcon aria-hidden="true" />
-            <span>Clear archive</span>
-          </button>
-        </div>
+        <footer className="dialog-footer">
+          <button ref={cancelButton} type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn btn-danger-solid" onClick={onConfirm}>Delete all</button>
+        </footer>
       </section>
     </div>
   )
