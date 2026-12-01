@@ -116,13 +116,14 @@
 }
 
 .btn-primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--on-ink);
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--on-brand);
 }
 
 .btn-primary:hover {
-  background: color-mix(in srgb, var(--ink) 86%, var(--bg));
+  background: var(--brand-hover);
+  border-color: var(--brand-hover);
 }
 
 .btn-secondary {

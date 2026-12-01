@@ -165,8 +165,8 @@
   left: 50%;
   padding: 6px 12px;
   border-radius: 999px;
-  background: var(--ink);
-  color: var(--on-ink);
+  background: var(--brand);
+  color: var(--on-brand);
   font-size: var(--text-sm);
   font-weight: 600;
   white-space: nowrap;

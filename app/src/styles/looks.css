@@ -11,7 +11,7 @@
   --page-ink-2: #403c36;
   --page-muted: #746d62;
   --page-line: rgba(28, 26, 23, 0.14);
-  --page-accent: #a6452c;
+  --page-accent: #2b4a96;
 
   background: var(--page-bg);
   color: var(--page-ink);
@@ -24,7 +24,7 @@
   --page-ink-2: #403c36;
   --page-muted: #746d62;
   --page-line: rgba(28, 26, 23, 0.14);
-  --page-accent: #a6452c;
+  --page-accent: #2b4a96;
 }
 
 .memoir-page.theme-noir-journal {
@@ -34,7 +34,7 @@
   --page-ink-2: #cfc7b9;
   --page-muted: #9d9588;
   --page-line: rgba(239, 232, 220, 0.14);
-  --page-accent: #e3a15f;
+  --page-accent: #a9bcf5;
 }
 
 .memoir-page.theme-film-notes {
