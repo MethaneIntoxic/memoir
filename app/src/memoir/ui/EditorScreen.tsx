@@ -1,7 +1,9 @@
-import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent } from 'react'
+import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { dayColourVars } from '../day-colour.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
-import { ArrowDownIcon, ArrowUpIcon, BackIcon, MusicIcon, SaveIcon, UploadIcon, WandIcon, XIcon } from './icons.tsx'
+import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
+import { useDayColour } from './useDayColour.ts'
 
 type SectionField = 'caption' | 'body'
 
@@ -36,7 +38,10 @@ const ChapterFields = memo(function ChapterFields({
   const isBusy = busySection === section.id
   return (
     <li className="editor-chapter">
-      {asset ? <img className="photo" src={asset.dataUrl} alt={section.caption} loading="lazy" decoding="async" /> : null}
+      <div className="editor-chapter-index">
+        <p className="editor-chapter-number">{index + 1}</p>
+        {asset ? <img className="photo" src={asset.dataUrl} alt={section.caption} width={120} height={120} loading="lazy" decoding="async" /> : null}
+      </div>
       <div className="editor-chapter-fields">
         <label className="field">
           <span className="label">Caption</span>
@@ -51,10 +56,10 @@ const ChapterFields = memo(function ChapterFields({
         <div className="editor-chapter-actions">
           <div className="editor-rewrite-actions">
             <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'caption')}>
-              <WandIcon aria-hidden="true" /><span>{isBusy ? 'Rewriting…' : 'Rewrite caption'}</span>
+              {isBusy ? 'Rewriting…' : 'Rewrite caption'}
             </button>
             <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'body')}>
-              <WandIcon aria-hidden="true" /><span>{isBusy ? 'Rewriting…' : 'Rewrite text'}</span>
+              {isBusy ? 'Rewriting…' : 'Rewrite text'}
             </button>
           </div>
           <span className="sr-only" role="status">{isBusy ? `Rewriting chapter ${index + 1}…` : ''}</span>
@@ -77,6 +82,7 @@ export function EditorScreen({
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
+  const colour = useDayColour(draft.assets, draft.accentColor)
   const [audioError, setAudioError] = useState('')
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const pendingSongUpdate = useRef<'cue' | 'attachment' | null>(null)
@@ -131,17 +137,16 @@ export function EditorScreen({
   }
 
   return (
-    <section className="screen is-read editor-screen" aria-label="Edit memoir">
+    <section className="screen is-read day editor-screen" style={dayColourVars(colour) as CSSProperties} aria-label="Edit memoir">
       <div className="editor-toolbar">
         <button type="button" className="btn btn-quiet btn-sm" onClick={onDone}>
           <BackIcon aria-hidden="true" /><span>Done</span>
         </button>
-        <p className="hint editor-save-state" role="status">
-          {hasUnsavedChanges ? <span className="status-dot" aria-hidden="true" /> : null}
+        <p className="hint" role="status">
           {hasUnsavedChanges ? 'Unsaved changes' : 'All changes saved'}
         </p>
         <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} onClick={onSave}>
-          <SaveIcon aria-hidden="true" /><span>Save</span>
+          Save
         </button>
       </div>
 
@@ -176,14 +181,14 @@ export function EditorScreen({
         <h2 className="screen-title">Details</h2>
         <div className="field">
           <label className="label" htmlFor={noteId}>Your note</label>
-          <textarea className="textarea" id={noteId} value={draft.notes} rows={3} onChange={(event) => onNotesChange(event.target.value)} />
+          <textarea className="textarea editor-story-field" id={noteId} value={draft.notes} rows={3} onChange={(event) => onNotesChange(event.target.value)} />
         </div>
         <div className="field">
           <label className="label" htmlFor={songId}>Song</label>
           <div className="editor-song-input">
             <input className="input" id={songId} value={draft.musicCue} onChange={(event) => handleMusicInput(event.target.value)} placeholder="Song title or music link" />
             <label className="btn btn-secondary btn-sm file-btn">
-              <UploadIcon aria-hidden="true" /><span>Attach audio file</span>
+              Attach audio file
               <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" aria-label="Attach audio file" aria-describedby={audioError ? audioErrorId : undefined} onChange={handleAudioFileChange} />
             </label>
           </div>
@@ -191,10 +196,10 @@ export function EditorScreen({
           {draft.musicTrack?.kind === 'audio' ? (
             <div className="editor-attached-audio">
               <div className="row">
-                <MusicIcon aria-hidden="true" /><span className="editor-audio-name">{draft.musicTrack.name}</span>
+                <span className="editor-audio-name">{draft.musicTrack.name}</span>
                 <button type="button" className="icon-btn" onClick={() => onMusicTrackChange(null)} aria-label="Remove attached audio"><XIcon aria-hidden="true" /></button>
               </div>
-              <audio controls preload="metadata" src={draft.musicTrack.dataUrl} />
+              <audio controls preload="metadata" src={draft.musicTrack.dataUrl} aria-label={draft.musicTrack.name} />
             </div>
           ) : null}
         </div>
