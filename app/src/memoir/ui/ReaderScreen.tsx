@@ -141,7 +141,6 @@ export function ReaderScreen({
           </button>
         </div>
       </div>
-      {!isSaved ? <p className="hint reader-save-hint">Not saved yet. Save it to keep it in your library.</p> : null}
 
       <div className="reader-look">
         <span className="label">Look</span>
@@ -249,7 +248,7 @@ export function ReaderScreen({
                   loading={index === 0 ? 'eager' : 'lazy'} decoding="async" />
               </figure>
               <div className="chapter-copy">
-                <p className="chapter-number">Chapter {index + 1}</p>
+                <p className="chapter-number">{index + 1}</p>
                 <h2>{slide.rawCaption}</h2>
                 <p className="chapter-body">{slide.rawBody}</p>
               </div>

@@ -32,10 +32,6 @@
   opacity: 1;
 }
 
-.reader-screen .reader-save-hint {
-  margin-top: var(--space-2);
-}
-
 .reader-screen .reader-look {
   display: flex;
   flex-wrap: wrap;
