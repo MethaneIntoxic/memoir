@@ -1,10 +1,10 @@
 ﻿import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
+import { formatDayDate } from '../day-date.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
-import type { ChromaThemeTokens } from '../palette.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
-import type { Memoir, Theme } from '../types.ts'
+import type { Memoir } from '../types.ts'
 import { BackIcon, CheckIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -12,8 +12,6 @@ const CinemaPlayer = lazy(() => import('./CinemaPlayer.tsx').then((mod) => ({ de
 
 type ReaderScreenProps = {
   draft: Memoir
-  chromaTokens: ChromaThemeTokens
-  daySwatches: string[]
   isSaved: boolean
   autoOpenCinema?: boolean
   onClearAutoCinema?: () => void
@@ -21,7 +19,6 @@ type ReaderScreenProps = {
   onEdit: () => void
   onSave: () => void
   onShare: () => void
-  onThemeChange: (theme: Theme) => void
   onSelectChromaAccent: (hex: string) => void
   onToast?: (message: string, isError?: boolean) => void
 }
@@ -52,8 +49,8 @@ export function ReaderScreen({
     [musicCue, draft.musicTrack],
   )
   const date = new Date(draft.createdAt)
-  const dateLabel = date.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
-  const monthLabel = date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
+  const dateLabel = formatDayDate(draft.createdAt)
+  const monthLabel = Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })
   const voice = draft.tone.charAt(0).toUpperCase() + draft.tone.slice(1)
   const provider = parsedLink?.provider === 'spotify' ? 'Spotify'
     : parsedLink?.provider === 'youtube' ? 'YouTube'
@@ -128,7 +125,7 @@ export function ReaderScreen({
 
       <article>
         <header className="reader-cover">
-          <time className="reader-date" dateTime={draft.createdAt}>{dateLabel}</time>
+          {dateLabel ? <time className="reader-date" dateTime={draft.createdAt}>{dateLabel}</time> : null}
           <h1>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <p className="reader-summary">{draft.summary}</p>
@@ -138,8 +135,8 @@ export function ReaderScreen({
           <div className="reader-colour">
             <span className="label">Colour</span>
             <div className="reader-swatches" role="group" aria-label="Colour">
-              {swatches.map((hex) => (
-                <button key={hex} type="button" className="reader-swatch" aria-label="Use this colour"
+              {swatches.map((hex, index) => (
+                <button key={`${hex}-${index}`} type="button" className="reader-swatch" aria-label={`Use colour ${index + 1} of ${swatches.length}`}
                   aria-pressed={hex.toLowerCase() === selectedSwatch}
                   onClick={() => onSelectChromaAccent(hex)}>
                   <span style={{ backgroundColor: hex }} aria-hidden="true" />
@@ -216,10 +213,10 @@ export function ReaderScreen({
         <footer className="reader-closing">
           {swatches.length ? (
             <div className="reader-colour-strip" aria-hidden="true">
-              {swatches.map((hex) => <span key={hex} style={{ backgroundColor: hex }} />)}
+              {swatches.map((hex, index) => <span key={`${hex}-${index}`} style={{ backgroundColor: hex }} />)}
             </div>
           ) : null}
-          <p>Made {monthLabel}</p>
+          {monthLabel ? <p>Made {monthLabel}</p> : null}
         </footer>
       </article>
 

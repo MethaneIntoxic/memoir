@@ -23,6 +23,7 @@ import {
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
+import { formatDayDate } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
 
 export type ExportVisualOptions = {
@@ -72,13 +73,7 @@ async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverrid
   }
 }
 
-export function formatExportDate(createdAt: string): string {
-  return new Date(createdAt).toLocaleDateString('en-GB', {
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-  }).replaceAll(',', '').toUpperCase()
-}
+export const formatExportDate = formatDayDate
 
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
   const themePalette = await resolveHtmlThemePalette(memoir)

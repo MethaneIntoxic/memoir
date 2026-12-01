@@ -32,7 +32,6 @@ import {
   startComposeGeneration,
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
-import { deriveChromaThemeTokens, extractDayPalette } from './memoir/palette.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
@@ -147,7 +146,6 @@ function App() {
   const [clearConfirmationOpen, setClearConfirmationOpen] = useState(false)
   const [autoOpenCinema, setAutoOpenCinema] = useState(false)
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
-  const [activeDaySwatches, setActiveDaySwatches] = useState<string[]>([])
   const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const generationRunId = useRef(0)
@@ -174,24 +172,6 @@ function App() {
     liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating }
   })
 
-  // The open memoir's colours drive the "From your photos" look.
-  const draftAssets = draft?.assets
-  useEffect(() => {
-    let cancelled = false
-    void extractDayPalette(draftAssets ?? []).then(({ day }) => {
-      if (!cancelled) {
-        setActiveDaySwatches(day.swatches)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [draftAssets])
-
-  const chromaTokens = useMemo(
-    () => deriveChromaThemeTokens(activeDaySwatches, draft?.accentColor),
-    [activeDaySwatches, draft?.accentColor],
-  )
   const healthState = readHealthState(health)
 
   const showToast = useCallback((message: string, isError = false) => {
@@ -716,12 +696,6 @@ function App() {
     }
   }
 
-  function updateDraftTheme(nextTheme: Theme) {
-    if (draft) {
-      setDraft(updateMemoir(draft, { theme: nextTheme }))
-    }
-  }
-
   function updateDraftAccentColor(hex: string) {
     if (draft) {
       setDraft(updateMemoir(draft, { theme: 'photo-chroma', accentColor: hex }))
@@ -932,8 +906,6 @@ function App() {
         {view === 'reader' && draft ? (
           <ReaderScreen
             draft={draft}
-            chromaTokens={chromaTokens}
-            daySwatches={activeDaySwatches}
             isSaved={!hasUnsavedDraft}
             autoOpenCinema={autoOpenCinema}
             onClearAutoCinema={() => setAutoOpenCinema(false)}
@@ -941,7 +913,6 @@ function App() {
             onEdit={() => setView('editor')}
             onSave={persistMemoir}
             onShare={openShareDialog}
-            onThemeChange={updateDraftTheme}
             onSelectChromaAccent={updateDraftAccentColor}
             onToast={showToast}
           />
