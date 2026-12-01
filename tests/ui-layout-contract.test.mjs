@@ -13,22 +13,26 @@ async function readUiSources() {
   return Promise.all(names.map(async (name) => ({ name, source: await readFile(new URL(name, UI_DIR), 'utf8') })))
 }
 
-test('tokens define light and dark chrome without stamp shadows', async () => {
+test('tokens define a black-and-white day book chrome with light and dark modes', async () => {
   const tokens = await read('index.css')
 
-  assert.match(tokens, /:root\s*\{[^}]*--bg:/s)
-  assert.match(tokens, /--font-story:\s*'Newsreader Variable'/)
+  assert.match(tokens, /:root\s*\{[^}]*--paper:/s)
+  assert.match(tokens, /--font: 'Archivo Variable'/)
   assert.match(tokens, /@media \(prefers-color-scheme: dark\)/)
-  assert.doesNotMatch(tokens, /stamp-shadow/)
+  assert.match(tokens, /\.day\s*\{[^}]*--day-text:/s)
+  assert.doesNotMatch(tokens, /stamp-shadow|newsreader/i)
 })
 
-test('memoir looks are scoped to the page, not the app chrome', async () => {
-  const [looks, shell] = await Promise.all([read('styles/looks.css'), read('memoir/ui/MemoirShell.tsx')])
+test('the only colour comes from a day, and the shell carries none', async () => {
+  const [looks, shell, dayColour] = await Promise.all([
+    read('styles/looks.css'),
+    read('memoir/ui/MemoirShell.tsx'),
+    read('memoir/day-colour.ts'),
+  ])
 
-  for (const theme of ['soft-archive', 'noir-journal', 'film-notes']) {
-    assert.match(looks, new RegExp(`\\.memoir-page\\.theme-${theme}\\s*\\{[^}]*--page-bg:`, 's'))
-  }
-  assert.doesNotMatch(shell, /theme-/)
+  assert.match(looks, /\.memoir-page\s*\{[^}]*--page-bg:/s)
+  assert.match(dayColour, /export function deriveDayColour/)
+  assert.doesNotMatch(shell, /theme-|--day-/)
 })
 
 test('shell has a header with library, settings and new memoir, and no bottom bar or status strip', async () => {

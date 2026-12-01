@@ -14,8 +14,8 @@
   height: var(--header-h);
   padding-top: env(safe-area-inset-top);
   box-sizing: content-box;
-  background: color-mix(in srgb, var(--bg) 92%, transparent);
-  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+  border-bottom: 2px solid var(--rule-heavy);
   -webkit-backdrop-filter: saturate(140%) blur(10px);
   backdrop-filter: saturate(140%) blur(10px);
 }
@@ -40,11 +40,11 @@
   border-radius: var(--radius-sm);
   background: none;
   color: var(--ink);
-  font-family: var(--font-story);
+  font-family: var(--font);
   font-size: 1.5rem;
-  font-weight: 500;
-  font-style: italic;
-  letter-spacing: -0.01em;
+  font-weight: 850;
+  font-stretch: 75%;
+  letter-spacing: -0.02em;
   line-height: 1;
 }
 

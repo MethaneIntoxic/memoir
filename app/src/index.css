@@ -1,43 +1,42 @@
-@import '@fontsource-variable/newsreader/opsz.css';
-@import '@fontsource-variable/newsreader/opsz-italic.css';
+@import '@fontsource-variable/archivo/wdth.css';
 
 /*
- * Design tokens. See docs/16-interface-design.md before adding or changing any.
- * App chrome only — memoir looks live in styles/looks.css as --page-* tokens.
+ * "Day book" tokens. See docs/16-interface-design.md.
+ * Chrome is black, white and greys. The only colour is a day's colour, set inline per element
+ * with dayColourVars() plus the `day` class (which resolves --day-text for the colour scheme).
  */
 :root {
   color-scheme: light;
 
-  --bg: #f5f2ec;
-  --surface: #fffdf9;
-  --surface-sunk: #ece8e0;
-  --ink: #1b1c22;
-  --ink-2: #43444d;
-  --muted: #6f695f;
-  --line: rgba(28, 26, 23, 0.12);
-  --line-strong: rgba(28, 26, 23, 0.24);
-  /* Memoir writes your day down: its colour is fountain-pen ink on warm paper. */
-  --accent: #2b4a96;
-  --accent-soft: rgba(43, 74, 150, 0.1);
-  --brand: #233d82;
-  --brand-hover: #1b3170;
-  --on-brand: #ffffff;
-  --on-ink: #fffdf9;
-  --danger: #a3261b;
-  --danger-soft: rgba(163, 38, 27, 0.08);
-  --ok: #3d6b4f;
+  --paper: #ffffff;
+  --paper-2: #f2f2f0;
+  --ink: #0e0e0e;
+  --ink-2: #3d3d3b;
+  --muted: #6b6b67;
+  --rule: rgba(14, 14, 14, 0.16);
+  --rule-strong: rgba(14, 14, 14, 0.42);
+  --rule-heavy: #0e0e0e;
+  --focus: #0e0e0e;
+  --danger: #c0271b;
+  --danger-soft: rgba(192, 39, 27, 0.08);
+  --ok: #1f7a46;
   --warn: #9a6a12;
+  --hover: rgba(14, 14, 14, 0.05);
 
-  --font-story: 'Newsreader Variable', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
-  --font-ui: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font: 'Archivo Variable', 'Archivo', 'Arial Narrow', system-ui, sans-serif;
+
+  --type-date: clamp(4.5rem, 3rem + 6vw, 8rem);
+  --type-display: clamp(2.5rem, 1.6rem + 4vw, 4.75rem);
+  --type-title: clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem);
+  --type-caption: clamp(1.375rem, 1.15rem + 0.8vw, 1.75rem);
 
   --text-xs: 0.75rem;
-  --text-sm: 0.84375rem;
+  --text-sm: 0.8125rem;
   --text-md: 0.9375rem;
-  --text-lg: 1.125rem;
+  --text-lg: 1.0625rem;
   --text-xl: 1.375rem;
   --text-2xl: 1.875rem;
-  --text-3xl: clamp(2.25rem, 1.6rem + 3vw, 3.75rem);
+  --text-3xl: var(--type-display);
 
   --space-1: 4px;
   --space-2: 8px;
@@ -49,28 +48,43 @@
   --space-8: 64px;
   --space-9: 96px;
 
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 16px;
-  --radius-photo: 3px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 4px;
+  --radius-photo: 0;
 
-  --shadow-print: 0 1px 1px rgba(28, 26, 23, 0.08), 0 6px 18px -8px rgba(28, 26, 23, 0.28);
-  --shadow-pop: 0 2px 6px rgba(28, 26, 23, 0.08), 0 18px 48px -12px rgba(28, 26, 23, 0.32);
+  --shadow-pop: 0 18px 48px -16px rgba(0, 0, 0, 0.35);
 
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
-  --dur: 180ms;
+  --dur: 160ms;
 
-  --w-wide: 1120px;
+  --w-wide: 1200px;
   --w-page: 960px;
   --w-read: 760px;
   --gutter: 16px;
   --header-h: 56px;
 
-  font-family: var(--font-ui);
+  /* Aliases kept so existing screens resolve to the new system. Prefer the names above. */
+  --bg: var(--paper);
+  --surface: var(--paper);
+  --surface-sunk: var(--paper-2);
+  --line: var(--rule);
+  --line-strong: var(--rule-strong);
+  --accent: var(--ink);
+  --accent-soft: rgba(14, 14, 14, 0.06);
+  --brand: var(--ink);
+  --brand-hover: #2b2b2b;
+  --on-brand: var(--paper);
+  --on-ink: var(--paper);
+  --font-story: var(--font);
+  --font-ui: var(--font);
+  --shadow-print: none;
+
+  font-family: var(--font);
   font-size: 16px;
   line-height: 1.5;
   color: var(--ink);
-  background: var(--bg);
+  background: var(--paper);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
@@ -81,7 +95,6 @@
 @media (min-width: 720px) {
   :root {
     --gutter: 24px;
-    --header-h: 64px;
   }
 }
 
@@ -95,27 +108,34 @@
   :root {
     color-scheme: dark;
 
-    --bg: #151412;
-    --surface: #1d1c19;
-    --surface-sunk: #121110;
-    --ink: #ecebf0;
-    --ink-2: #c6c6d0;
-    --muted: #9a9387;
-    --line: rgba(237, 232, 223, 0.12);
-    --line-strong: rgba(237, 232, 223, 0.26);
-    --accent: #9fb5ff;
-    --accent-soft: rgba(159, 181, 255, 0.14);
-    --brand: #4d6cd0;
-    --brand-hover: #5d7bdc;
-    --on-brand: #ffffff;
-    --on-ink: #151412;
-    --danger: #f08a7e;
-    --danger-soft: rgba(240, 138, 126, 0.1);
-    --ok: #8cc4a0;
+    --paper: #0e0e0e;
+    --paper-2: #1a1a1a;
+    --ink: #f4f4f2;
+    --ink-2: #c9c9c5;
+    --muted: #9a9a95;
+    --rule: rgba(244, 244, 242, 0.16);
+    --rule-strong: rgba(244, 244, 242, 0.42);
+    --rule-heavy: #f4f4f2;
+    --focus: #f4f4f2;
+    --danger: #ff8a7a;
+    --danger-soft: rgba(255, 138, 122, 0.1);
+    --ok: #7fd3a0;
     --warn: #e2b55c;
+    --hover: rgba(244, 244, 242, 0.07);
+    --accent-soft: rgba(244, 244, 242, 0.08);
+    --brand-hover: #d9d9d5;
+    --shadow-pop: 0 18px 48px -16px rgba(0, 0, 0, 0.8);
+  }
+}
 
-    --shadow-print: 0 1px 1px rgba(0, 0, 0, 0.4), 0 8px 22px -8px rgba(0, 0, 0, 0.7);
-    --shadow-pop: 0 2px 6px rgba(0, 0, 0, 0.4), 0 18px 48px -12px rgba(0, 0, 0, 0.75);
+/* An element coloured by its day: put dayColourVars() inline and add class="day". */
+.day {
+  --day-text: var(--day-ink, var(--ink));
+}
+
+@media (prefers-color-scheme: dark) {
+  .day {
+    --day-text: var(--day-ink-dark, var(--ink));
   }
 }
 
@@ -135,7 +155,7 @@ body {
   min-height: 100vh;
   min-height: 100dvh;
   margin: 0;
-  background: var(--bg);
+  background: var(--paper);
   color: var(--ink);
 }
 
@@ -184,13 +204,13 @@ a {
 }
 
 :focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
 ::selection {
-  background: var(--accent-soft);
-  color: var(--ink);
+  background: var(--ink);
+  color: var(--paper);
 }
 
 @media (prefers-reduced-motion: reduce) {
