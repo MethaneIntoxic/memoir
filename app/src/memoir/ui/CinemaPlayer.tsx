@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
 import type { Memoir } from '../types.ts'
@@ -35,6 +35,8 @@ export function CinemaPlayer({
   const [isPlaying, setIsPlaying] = useState(true)
   const [speedIdx, setSpeedIdx] = useState(1)
   const [elapsedRatio, setElapsedRatio] = useState(0)
+  const overlayRef = useRef<HTMLDivElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
 
   const speed = SPEED_OPTIONS[speedIdx] ?? 1
   const slideDurationMs = Math.round(5600 / speed)
@@ -79,6 +81,27 @@ export function CinemaPlayer({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose()
+      } else if (event.key === 'Tab') {
+        // The app behind is inert; keep Tab inside the overlay as a backstop.
+        const focusable = Array.from(
+          overlayRef.current?.querySelectorAll<HTMLElement>('button:not([disabled])') ?? [],
+        )
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (!first || !last) {
+          return
+        }
+        const active = document.activeElement
+        if (!overlayRef.current?.contains(active)) {
+          event.preventDefault()
+          first.focus()
+        } else if (event.shiftKey && active === first) {
+          event.preventDefault()
+          last.focus()
+        } else if (!event.shiftKey && active === last) {
+          event.preventDefault()
+          first.focus()
+        }
       } else if (event.key === ' ') {
         event.preventDefault()
         setIsPlaying((playing) => !playing)
@@ -104,6 +127,26 @@ export function CinemaPlayer({
     }
   }, [])
 
+  // Move focus into the overlay, make the app behind inert, and put everything back on close.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    const appRoot = document.querySelector<HTMLElement>('.app')
+    const addedInert = appRoot !== null && !appRoot.hasAttribute('inert')
+    if (addedInert && appRoot) {
+      appRoot.setAttribute('inert', '')
+    }
+    closeButtonRef.current?.focus()
+
+    return () => {
+      if (addedInert && appRoot) {
+        appRoot.removeAttribute('inert')
+      }
+      if (previouslyFocused?.isConnected) {
+        previouslyFocused.focus()
+      }
+    }
+  }, [])
+
   if (!activeSlide) {
     return null
   }
@@ -114,7 +157,7 @@ export function CinemaPlayer({
     : songName ? 'Play song' : 'Sound off'
 
   const content = (
-    <div className="cinema-overlay" role="dialog" aria-modal="true" aria-label={`Slideshow for ${memoir.title}`}>
+    <div ref={overlayRef} className="cinema-overlay" role="dialog" aria-modal="true" aria-label={`Slideshow for ${memoir.title}`}>
       <header className="cinema-hud-top">
         <div className="cinema-progress-segments" aria-label="Slideshow progress">
           {slides.map((slide, idx) => {
@@ -137,7 +180,7 @@ export function CinemaPlayer({
           <span className="cinema-roll-label">
             {memoir.title} · {currentIndex + 1} of {slides.length}
           </span>
-          <button type="button" className="cinema-btn" onClick={onClose} aria-label="Close slideshow">
+          <button ref={closeButtonRef} type="button" className="cinema-btn" onClick={onClose} aria-label="Close slideshow">
             <XIcon aria-hidden="true" />
             <span>Close</span>
           </button>

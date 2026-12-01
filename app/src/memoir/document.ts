@@ -1,3 +1,4 @@
+import { createId } from './ids.ts'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 
 type CreateMemoirDraftInput = {
@@ -30,7 +31,7 @@ export function createMemoirDraft({
   const timestamp = nowIso()
 
   return {
-    id: crypto.randomUUID(),
+    id: createId(),
     createdAt: timestamp,
     updatedAt: timestamp,
     title: payload.title,
@@ -86,6 +87,23 @@ export function moveMemoirSection(memoir: Memoir, sectionId: string, direction: 
 
   sections.splice(nextIndex, 0, target)
   return updateMemoir(memoir, { sections })
+}
+
+/**
+ * Decides what the open draft becomes once a save has finished writing.
+ *
+ * `liveDraft` is the draft as it is *now* (after the write), `savedFrom` is the
+ * draft that was handed to storage, and `saved` is the copy that was stored.
+ * If the user kept editing, switched memoirs or closed the draft while the write
+ * was in flight, the live draft wins so those changes are not lost (it will
+ * correctly show as unsaved).
+ */
+export function resolveDraftAfterSave(liveDraft: Memoir | null, savedFrom: Memoir, saved: Memoir): Memoir | null {
+  if (liveDraft && liveDraft.id === savedFrom.id && liveDraft.updatedAt === savedFrom.updatedAt) {
+    return saved
+  }
+
+  return liveDraft
 }
 
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {

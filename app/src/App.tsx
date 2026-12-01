@@ -9,6 +9,7 @@ import {
 import {
   createMemoirDraft,
   moveMemoirSection,
+  resolveDraftAfterSave,
   type SectionField,
   updateMemoir,
   updateMemoirSection,
@@ -31,11 +32,12 @@ import {
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
 import { deriveChromaThemeTokens, extractDayPalette } from './memoir/palette.ts'
+import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
 import type { Asset, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
-import { readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
+import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
@@ -470,14 +472,17 @@ function App() {
       return
     }
 
-    const nextSavedDraft = updateMemoir(draft, {})
+    // Persist a snapshot. Edits made while storage is writing must not be overwritten,
+    // so the live draft is only replaced if it is still the one that was saved.
+    const savedFrom = draft
+    const nextSavedDraft = updateMemoir(savedFrom, {})
     const next = upsertMemoirInArchive(memoirs, nextSavedDraft)
 
     try {
       await writeArchive(next)
       setMemoirs(next)
       setArchiveReady(true)
-      setDraft(nextSavedDraft)
+      setDraft((liveDraft) => resolveDraftAfterSave(liveDraft, savedFrom, nextSavedDraft))
       setStage('Saved to your library')
       showToast('Saved to your library')
     } catch {
@@ -486,15 +491,16 @@ function App() {
     }
   }
 
-  function openMemoir(memoir: Memoir) {
+  // Returns whether the memoir was opened (false when the user kept their unsaved work).
+  function openMemoir(memoir: Memoir): boolean {
     // Re-opening the memoir that's already open keeps its pending edits.
     if (draft?.id === memoir.id) {
       setView('reader')
-      return
+      return true
     }
     if ((hasUnsavedCompose || (hasUnsavedDraft && draft?.id !== memoir.id))
       && !window.confirm('Discard unsaved changes and open this memoir?')) {
-      return
+      return false
     }
     if (isGenerating) {
       cancelGeneration()
@@ -504,11 +510,13 @@ function App() {
     setView('reader')
     setGenerationProgress(createIdleGenerationProgress())
     setStage(`Opened ${memoir.title}`)
+    return true
   }
 
   function playMemoirCinema(memoir: Memoir) {
-    setAutoOpenCinema(true)
-    openMemoir(memoir)
+    if (openMemoir(memoir)) {
+      setAutoOpenCinema(true)
+    }
   }
 
   function openSampleRoll() {
@@ -577,11 +585,14 @@ function App() {
   }
 
   async function clearArchive() {
+    // Only a draft that lives in the archive is deleted with it. A memoir that was
+    // never saved (a fresh story, an opened example) is the user's open work, so it stays.
+    const archivedIds = new Set(memoirs.map((memoir) => memoir.id))
     try {
       await clearArchiveStorage()
       setMemoirs([])
       setArchiveReady(true)
-      setDraft(null)
+      setDraft((liveDraft) => (liveDraft && archivedIds.has(liveDraft.id) ? null : liveDraft))
       setView('archive')
       setGenerationProgress(createIdleGenerationProgress())
       setStage('All memoirs deleted')
@@ -612,6 +623,15 @@ function App() {
 
     try {
       const importedMemoir = await importPortableMemoirFile(file)
+      // Importing opens the memoir, so it needs the same guard as openMemoir.
+      if ((hasUnsavedCompose || hasUnsavedDraft)
+        && !window.confirm('Discard unsaved changes and open this memoir?')) {
+        return
+      }
+      if (isGenerating) {
+        cancelGeneration()
+      }
+
       const next = upsertMemoirInArchive(memoirs, importedMemoir)
       await writeArchive(next)
       setMemoirs(next)
@@ -778,6 +798,13 @@ function App() {
     window.location.hostname !== '127.0.0.1' &&
     window.location.hostname !== ''
   const isEdgeAi = runtimeKind === 'cloudflare-workers-ai' || (!runtimeKind && isLikelyHostedWeb)
+  const privacyNote = describePrivacyNote({
+    runtime: runtimeKind,
+    platform: getRuntimePlatform(),
+    packagedDesktop: typeof window !== 'undefined' && window.memoirDesktop?.packaged === true,
+    apiBase: resolvedApiBase,
+    pageHostname: typeof window !== 'undefined' ? window.location.hostname : '',
+  })
   const goToLibrary = () => setView('archive')
 
   return (
@@ -804,6 +831,7 @@ function App() {
           <ArchiveScreen
             archiveReady={archiveReady}
             isEdgeAi={isEdgeAi}
+            privacyNote={privacyNote}
             memoirs={memoirs}
             onCreate={startNewMemoir}
             onOpen={openMemoir}
@@ -893,6 +921,7 @@ function App() {
               health={health}
               healthState={healthState}
               isEdgeAi={isEdgeAi}
+              privacyNote={privacyNote}
               memoirCount={memoirs.length}
               showDebugUi={showDebugUi}
               hasDraft={draft !== null}

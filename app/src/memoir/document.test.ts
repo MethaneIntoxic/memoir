@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createMemoirDraft, moveMemoirSection, updateMemoirSection } from './document.ts'
+import { createMemoirDraft, moveMemoirSection, resolveDraftAfterSave, updateMemoirSection } from './document.ts'
 import { createSampleAssets, createSampleGeneratePayload } from './test-fixtures.ts'
 
 test('createMemoirDraft keeps payload diagnostics and selected inputs together', () => {
@@ -36,4 +36,29 @@ test('section updates stay local and section moves reorder the memoir body', () 
   assert.equal(updated.sections[1]?.caption, 'A sharper middle beat.')
   assert.equal(moved.sections[1]?.id, 'section-3')
   assert.equal(untouched, original)
+})
+
+test('resolveDraftAfterSave only swaps in the saved copy when the draft was not touched meanwhile', () => {
+  const original = createMemoirDraft({
+    assets: createSampleAssets(),
+    tone: 'romantic',
+    theme: 'soft-archive',
+    notes: '',
+    musicCue: '',
+    payload: createSampleGeneratePayload(),
+  })
+  const savedFrom = { ...original, updatedAt: '2026-01-01T00:00:00.000Z' }
+  const saved = { ...savedFrom, updatedAt: '2026-01-01T00:00:05.000Z' }
+
+  // Untouched while the write was running: the saved copy replaces it.
+  assert.equal(resolveDraftAfterSave(savedFrom, savedFrom, saved), saved)
+
+  // Edited while the write was running: the live edit is kept and stays unsaved.
+  const edited = { ...savedFrom, title: 'Edited mid-save', updatedAt: '2026-01-01T00:00:02.000Z' }
+  assert.equal(resolveDraftAfterSave(edited, savedFrom, saved), edited)
+
+  // Another memoir was opened, or the draft was closed, while the write was running.
+  const other = { ...savedFrom, id: 'someone-else' }
+  assert.equal(resolveDraftAfterSave(other, savedFrom, saved), other)
+  assert.equal(resolveDraftAfterSave(null, savedFrom, saved), null)
 })

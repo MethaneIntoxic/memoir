@@ -6,6 +6,7 @@ type SettingsScreenProps = {
   health: string
   healthState: HealthState
   isEdgeAi?: boolean
+  privacyNote: string
   memoirCount: number
   showDebugUi: boolean
   hasDraft: boolean
@@ -29,6 +30,7 @@ export function SettingsScreen({
   health,
   healthState,
   isEdgeAi = false,
+  privacyNote,
   memoirCount,
   showDebugUi,
   hasDraft,
@@ -51,9 +53,7 @@ export function SettingsScreen({
             <span>Check again</span>
           </button>
         </div>
-        <p className="settings-privacy">{isEdgeAi
-          ? "Photos are sent once to write the story and aren't stored. Your library stays in this browser."
-          : 'Everything, including the writing, happens on this device.'}</p>
+        <p className="settings-privacy">{privacyNote}</p>
       </section>
 
       <section className="settings-section" aria-labelledby="settings-library-title">

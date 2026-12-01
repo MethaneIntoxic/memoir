@@ -508,22 +508,56 @@ export async function importPortableMemoirFile(file: File): Promise<Memoir> {
 }
 
 export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
-  const themePalette = await resolveHtmlThemePalette(memoir)
-  const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
   if (isNativeMobile()) {
+    const themePalette = await resolveHtmlThemePalette(memoir)
+    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
     await deliverTextFile(buildMemoirFileName(memoir.title, 'html'), html, 'text/html')
     return true
   }
-  const preview = window.open('', '_blank', 'noopener,noreferrer')
+
+  // Open the window synchronously, before any await, so it still counts as part of
+  // the click that asked for it and the popup blocker lets it through. Do not pass
+  // 'noopener': that makes window.open return null and the page could never be written.
+  const preview = window.open('', '_blank')
   if (!preview) {
     return false
   }
 
-  preview.document.write(html)
-  preview.document.close()
-  preview.focus()
-  preview.print()
-  return true
+  try {
+    preview.opener = null
+  } catch {
+    // Some browsers refuse; the window is still ours.
+  }
+
+  try {
+    preview.document.title = memoir.title
+    preview.document.body.textContent = 'Preparing print preview…'
+
+    const themePalette = await resolveHtmlThemePalette(memoir)
+    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+
+    let printed = false
+    const printOnce = () => {
+      if (printed || preview.closed) {
+        return
+      }
+      printed = true
+      preview.focus()
+      preview.print()
+    }
+
+    preview.document.open()
+    preview.document.write(html)
+    // document.open() clears listeners, so listen after writing and before closing.
+    preview.addEventListener('load', printOnce, { once: true })
+    preview.document.close()
+    // Fallback in case the load event already fired or never arrives.
+    window.setTimeout(printOnce, 1500)
+    return true
+  } catch (error) {
+    preview.close()
+    throw error
+  }
 }
 
 export {
