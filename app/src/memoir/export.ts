@@ -14,7 +14,6 @@ import {
   type Memoir,
   type MemoirDiagnosticsExportPayload,
   type MemoirSlide,
-  type Theme,
 } from '../../../packages/memoir-core/index.mjs'
 import {
   deliverBinaryFile,
@@ -23,15 +22,17 @@ import {
   isNativeMobile,
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
-import { deriveChromaThemeTokens, extractDayPalette } from './palette.ts'
+import { deriveDayColour, type DayColour } from './day-colour.ts'
+import { extractDayPalette } from './palette.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
 }
 
 export const EXPORT_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
-export const CANVAS_STORY_FONT = '"Newsreader Variable", "Iowan Old Style", Georgia, serif'
-export const CANVAS_META_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+export const CANVAS_STORY_FONT = '"Archivo Variable", Archivo, "Arial Narrow", sans-serif'
+export const CANVAS_META_FONT = CANVAS_STORY_FONT
+export const CANVAS_HEADING_SCALE = 0.72
 
 type ExportPageStyle = {
   page: string
@@ -40,70 +41,43 @@ type ExportPageStyle = {
   muted: string
   accent: string
   line: string
-}
-
-const EXPORT_PAGE_STYLES: Record<Exclude<Theme, 'photo-chroma'>, ExportPageStyle> = {
-  'soft-archive': {
-    page: '#fbf8f2',
-    ink: '#1c1a17',
-    inkSoft: '#403c36',
-    muted: '#746d62',
-    accent: '#2b4a96',
-    line: 'rgba(28, 26, 23, .14)',
-  },
-  'noir-journal': {
-    page: '#161513',
-    ink: '#efe8dc',
-    inkSoft: '#cfc7b9',
-    muted: '#9d9588',
-    accent: '#a9bcf5',
-    line: 'rgba(239, 232, 220, .14)',
-  },
-  'film-notes': {
-    page: '#eef2f6',
-    ink: '#13284a',
-    inkSoft: '#2b4064',
-    muted: '#5d6f8a',
-    accent: '#b0611c',
-    line: 'rgba(19, 40, 74, .16)',
-  },
-}
-
-async function resolvePhotoChroma(memoir: Memoir) {
-  const { day } = await extractDayPalette(memoir.assets)
-  return deriveChromaThemeTokens(day.swatches, memoir.accentColor)
+  day: DayColour
 }
 
 export async function resolveExportPageStyle(memoir: Memoir): Promise<ExportPageStyle> {
-  if (memoir.theme !== 'photo-chroma') {
-    return EXPORT_PAGE_STYLES[memoir.theme] ?? EXPORT_PAGE_STYLES['soft-archive']
-  }
-  const chroma = await resolvePhotoChroma(memoir)
+  const swatches = memoir.assets.length ? (await extractDayPalette(memoir.assets)).day.swatches : []
+  const day = deriveDayColour(swatches, memoir.accentColor)
   return {
-    page: chroma.paper,
-    ink: chroma.ink,
-    inkSoft: chroma.inkSoft,
-    muted: chroma.muted,
-    accent: chroma.accent,
-    line: chroma.border,
+    page: '#ffffff',
+    ink: '#0e0e0e',
+    inkSoft: '#3d3d3b',
+    muted: '#6b6b67',
+    accent: day.ink,
+    line: 'rgba(14, 14, 14, .16)',
+    day,
   }
 }
 
-async function resolveHtmlThemePalette(memoir: Memoir): Promise<(HtmlThemeOverride & { inkSoft: string }) | undefined> {
-  if (memoir.theme !== 'photo-chroma') {
-    return undefined
-  }
-  const chroma = await resolvePhotoChroma(memoir)
+async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverride & DayColour> {
+  const style = await resolveExportPageStyle(memoir)
+  // Keep the shared themePalette contract while supplying the Day book colours.
   return {
-    bg: chroma.canvas,
-    paper: chroma.paper,
-    card: chroma.surface,
-    ink: chroma.ink,
-    inkSoft: chroma.inkSoft,
-    muted: chroma.muted,
-    accent: chroma.accent,
-    border: chroma.border,
+    bg: style.page,
+    paper: style.page,
+    card: style.page,
+    muted: style.muted,
+    accent: style.accent,
+    border: style.line,
+    ...style.day,
   }
+}
+
+export function formatExportDate(createdAt: string): string {
+  return new Date(createdAt).toLocaleDateString('en-GB', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+  }).replaceAll(',', '').toUpperCase()
 }
 
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
@@ -213,42 +187,39 @@ function drawCroppedImage(
   context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, x, y, width, height)
 }
 
-function drawPagePhoto(
-  context: CanvasRenderingContext2D,
-  image: HTMLImageElement,
+export function drawCanvasHeading(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
+  x: number,
+  y: number,
+  lineHeight: number,
+) {
+  ctx.save()
+  ctx.translate(x, y)
+  ctx.scale(CANVAS_HEADING_SCALE, 1)
+  lines.forEach((line, index) => ctx.fillText(line, 0, index * lineHeight))
+  ctx.restore()
+}
+
+export function drawDayColourStrip(
+  ctx: CanvasRenderingContext2D,
+  day: DayColour,
   x: number,
   y: number,
   width: number,
-  height: number,
-  style: ExportPageStyle,
 ) {
-  context.save()
-  const radius = Math.min(4, width / 2, height / 2)
-  const right = x + width
-  const bottom = y + height
-  context.beginPath()
-  context.moveTo(x + radius, y)
-  context.arcTo(right, y, right, bottom, radius)
-  context.arcTo(right, bottom, x, bottom, radius)
-  context.arcTo(x, bottom, x, y, radius)
-  context.arcTo(x, y, right, y, radius)
-  context.closePath()
-  if (style !== EXPORT_PAGE_STYLES['noir-journal']) {
-    context.shadowColor = 'rgba(28, 26, 23, .15)'
-    context.shadowBlur = 12
-    context.shadowOffsetY = 4
-    context.fillStyle = style.page
-    context.fill()
-  }
-  context.shadowColor = 'transparent'
-  context.clip()
-  drawCroppedImage(context, image, x, y, width, height)
-  context.restore()
+  const swatches = day.swatches.length ? day.swatches : [day.fill]
+  swatches.forEach((swatch, index) => {
+    const left = Math.round(index * width / swatches.length)
+    const right = Math.round((index + 1) * width / swatches.length)
+    ctx.fillStyle = swatch
+    ctx.fillRect(x + left, y, right - left, 8)
+  })
 }
 
 function drawExportCredit(context: CanvasRenderingContext2D, x: number, y: number, color: string) {
   context.fillStyle = color
-  context.font = `17px ${CANVAS_META_FONT}`
+  context.font = `600 17px ${CANVAS_META_FONT}`
   context.fillText(EXPORT_STAMP_TEXT, x, y)
 }
 
@@ -267,7 +238,8 @@ function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
 async function renderInstagramSlidePng(
   slide: MemoirSlide,
   style: ExportPageStyle,
-  includeStamp = true,
+  date: string,
+  includeStamp: boolean,
 ): Promise<Uint8Array> {
   const canvas = document.createElement('canvas')
   canvas.width = slide.width
@@ -277,49 +249,63 @@ async function renderInstagramSlidePng(
     throw new Error('instagram-slide-canvas-unavailable')
   }
 
+  const dateFont = `900 72px ${CANVAS_STORY_FONT}`
+  const countFont = `600 24px ${CANVAS_META_FONT}`
+  const captionFont = `900 52px ${CANVAS_STORY_FONT}`
+  const bodyFont = `400 28px ${CANVAS_STORY_FONT}`
+  const creditFont = `600 17px ${CANVAS_META_FONT}`
+  const count = `${slide.index} of ${slide.count}`
   const [image] = await Promise.all([
     loadImage(slide.asset.dataUrl),
     loadCanvasStoryFonts(
-      [`500 52px ${CANVAS_STORY_FONT}`, `30px ${CANVAS_STORY_FONT}`],
-      `${slide.rawCaption} ${slide.rawBody}…`,
+      [dateFont, countFont, captionFont, bodyFont, ...(includeStamp ? [creditFont] : [])],
+      `${date} ${count} ${slide.rawCaption} ${slide.rawBody}… ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
     ),
   ])
 
   const margin = 64
   const contentWidth = slide.width - margin * 2
-  const photoTop = 58
-  const photoHeight = 788
-  const metaTop = photoTop + photoHeight + 28
-  const captionTop = metaTop + 36
-  const captionLineHeight = 55
-  const bodyLineHeight = 45
+  const headerHeight = 112
+  const photoHeight = 744
+  const captionTop = headerHeight + photoHeight + 24
+  const captionLineHeight = 54
+  const bodyLineHeight = 42
 
   context.fillStyle = style.page
   context.fillRect(0, 0, slide.width, slide.height)
-  drawPagePhoto(context, image, margin, photoTop, contentWidth, photoHeight, style)
+  context.fillStyle = style.day.fill
+  context.fillRect(0, 0, slide.width, headerHeight)
 
   context.textBaseline = 'top'
-  context.fillStyle = style.muted
-  context.font = `22px ${CANVAS_META_FONT}`
-  context.fillText(`${slide.index} of ${slide.count}`, margin, metaTop)
+  context.fillStyle = style.day.onFill
+  context.font = dateFont
+  drawCanvasHeading(context, [date], margin, 20, 0)
+  context.font = countFont
+  context.textAlign = 'right'
+  context.fillText(count, slide.width - margin, 46)
+  context.textAlign = 'left'
+
+  drawCroppedImage(context, image, margin, headerHeight, contentWidth, photoHeight)
 
   context.fillStyle = style.ink
-  context.font = `500 52px ${CANVAS_STORY_FONT}`
-  const captionLines = wrapCanvasText(context, slide.rawCaption, contentWidth, 3)
-  captionLines.forEach((line, index) => {
-    context.fillText(line, margin, captionTop + index * captionLineHeight)
-  })
+  context.font = captionFont
+  const captionLines = wrapCanvasText(context, slide.rawCaption, contentWidth / CANVAS_HEADING_SCALE, 3)
+  drawCanvasHeading(context, captionLines, margin, captionTop, captionLineHeight)
 
   const bodyTop = captionTop + captionLines.length * captionLineHeight + 10
-  context.fillStyle = style.inkSoft
-  context.font = `30px ${CANVAS_STORY_FONT}`
+  context.fillStyle = style.ink
+  context.font = bodyFont
   wrapCanvasText(context, slide.rawBody, contentWidth, 5).forEach((line, index) => {
     context.fillText(line, margin, bodyTop + index * bodyLineHeight)
   })
 
+  const ruleTop = slide.height - (includeStamp ? 70 : 40)
+  context.fillStyle = style.line
+  context.fillRect(margin, ruleTop, contentWidth, 1)
   if (includeStamp) {
-    drawExportCredit(context, margin, slide.height - 39, style.muted)
+    drawExportCredit(context, margin, ruleTop + 15, style.muted)
   }
+  drawDayColourStrip(context, style.day, 0, slide.height - 8, slide.width)
 
   return canvasToPngBytes(canvas)
 }
@@ -328,16 +314,18 @@ export async function prepareInstagramSlideFiles(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile[]> {
-  const includeStamp = options.includeStamp !== false
+  const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
-  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
+  const date = formatExportDate(memoir.createdAt)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
   return renderInstagramFeedSlideFiles(memoir, { renderSlide })
 }
 
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
-  const includeStamp = options.includeStamp !== false
+  const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
-  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
+  const date = formatExportDate(memoir.createdAt)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
 
   if (isNativeMobile()) {
     const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide })
@@ -353,7 +341,7 @@ export async function prepareContactSheetPosterFile(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
-  const includeStamp = options.includeStamp !== false
+  const includeStamp = options.includeStamp === true
   const width = 1080
   const height = 1350
   const canvas = document.createElement('canvas')
@@ -365,55 +353,60 @@ export async function prepareContactSheetPosterFile(
   }
 
   const quote = memoir.quote ? `“${memoir.quote}”` : memoir.summary
+  const date = formatExportDate(memoir.createdAt)
+  const count = memoir.assets.length
+  const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
+  const meta = `${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`
+  const dateFont = `900 124px ${CANVAS_STORY_FONT}`
+  const titleFont = `900 64px ${CANVAS_STORY_FONT}`
+  const metaFont = `600 24px ${CANVAS_META_FONT}`
+  const quoteFont = `400 34px ${CANVAS_STORY_FONT}`
+  const creditFont = `600 17px ${CANVAS_META_FONT}`
   const [style, images] = await Promise.all([
     resolveExportPageStyle(memoir),
     Promise.all(memoir.assets.map((asset) => loadImage(asset.dataUrl))),
     loadCanvasStoryFonts(
-      [`500 76px ${CANVAS_STORY_FONT}`, `italic 36px ${CANVAS_STORY_FONT}`],
-      `${memoir.title} ${quote}…`,
+      [dateFont, titleFont, metaFont, quoteFont, ...(includeStamp ? [creditFont] : [])],
+      `${date} ${memoir.title} ${meta} ${quote}… ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
     ),
   ])
 
-  const margin = 68
+  const margin = 64
   const contentWidth = width - margin * 2
-  const titleTop = 65
-  const titleLineHeight = 79
+  const titleTop = 152
+  const titleLineHeight = 64
   ctx.fillStyle = style.page
   ctx.fillRect(0, 0, width, height)
   ctx.textBaseline = 'top'
 
-  ctx.fillStyle = style.ink
-  ctx.font = `500 76px ${CANVAS_STORY_FONT}`
-  const titleLines = wrapCanvasText(ctx, memoir.title, contentWidth, 2)
-  titleLines.forEach((line, index) => {
-    ctx.fillText(line, margin, titleTop + index * titleLineHeight)
-  })
-
-  const count = images.length
-  const dateText = new Date(memoir.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })
-  const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
+  ctx.font = titleFont
+  const titleLines = wrapCanvasText(ctx, memoir.title, contentWidth / CANVAS_HEADING_SCALE, 2)
   const metaTop = titleTop + titleLines.length * titleLineHeight + 12
-  ctx.fillStyle = style.muted
-  ctx.font = `24px ${CANVAS_META_FONT}`
-  ctx.fillText(`${dateText} · ${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`, margin, metaTop)
-  ctx.fillStyle = style.line
-  ctx.fillRect(margin, metaTop + 48, contentWidth, 1)
+  const headerHeight = metaTop + 58
+  ctx.fillStyle = style.day.fill
+  ctx.fillRect(0, 0, width, headerHeight)
+  ctx.fillStyle = style.day.onFill
+  ctx.font = dateFont
+  drawCanvasHeading(ctx, [date], margin, 32, 0)
+  ctx.font = titleFont
+  drawCanvasHeading(ctx, titleLines, margin, titleTop, titleLineHeight)
+  ctx.font = metaFont
+  ctx.fillText(meta, margin, metaTop)
 
-  ctx.font = `italic 36px ${CANVAS_STORY_FONT}`
-  const quoteLines = wrapCanvasText(ctx, quote, contentWidth - 24, 3)
+  ctx.font = quoteFont
+  const quoteLines = wrapCanvasText(ctx, quote, contentWidth - 26, 3)
   const quoteLineHeight = 46
   const quoteHeight = quoteLines.length * quoteLineHeight
-  const quoteGap = quoteLines.length ? 36 : 0
-  const creditTop = height - margin
-  const footerTop = includeStamp ? creditTop - 28 : creditTop
+  const quoteGap = quoteLines.length ? 28 : 0
+  const footerTop = height - (includeStamp ? 74 : 40)
 
-  const gridTop = metaTop + 72
+  const gridTop = headerHeight + 32
   const cols = count <= 4 ? 2 : 3
   const rows = Math.max(1, Math.ceil(count / cols))
-  const gridHeight = footerTop - quoteGap - quoteHeight - gridTop
-  const gap = Math.min(14, gridHeight / (rows * 5))
+  const gridHeight = footerTop - 24 - quoteGap - quoteHeight - gridTop
+  const gap = 4
   const cellWidth = (contentWidth - gap * (cols - 1)) / cols
-  const cellHeight = Math.min(cellWidth * 1.1, (gridHeight - gap * (rows - 1)) / rows)
+  const cellHeight = (gridHeight - gap * (rows - 1)) / rows
 
   images.forEach((image, index) => {
     const col = index % cols
@@ -422,22 +415,25 @@ export async function prepareContactSheetPosterFile(
     const rowOffset = (cols - rowCount) * (cellWidth + gap) / 2
     const x = margin + rowOffset + col * (cellWidth + gap)
     const y = gridTop + row * (cellHeight + gap)
-    drawPagePhoto(ctx, image, x, y, cellWidth, cellHeight, style)
+    drawCroppedImage(ctx, image, x, y, cellWidth, cellHeight)
   })
 
   if (quoteLines.length) {
-    const quoteTop = gridTop + rows * cellHeight + (rows - 1) * gap + quoteGap
+    const quoteTop = count ? gridTop + gridHeight + quoteGap : gridTop
     ctx.fillStyle = style.accent
-    ctx.fillRect(margin, quoteTop, 2, quoteHeight)
+    ctx.fillRect(margin, quoteTop, 6, quoteHeight)
     ctx.fillStyle = style.inkSoft
     quoteLines.forEach((line, index) => {
-      ctx.fillText(line, margin + 24, quoteTop + index * quoteLineHeight)
+      ctx.fillText(line, margin + 26, quoteTop + index * quoteLineHeight)
     })
   }
 
+  ctx.fillStyle = style.line
+  ctx.fillRect(margin, footerTop, contentWidth, 1)
   if (includeStamp) {
-    drawExportCredit(ctx, margin, creditTop, style.muted)
+    drawExportCredit(ctx, margin, footerTop + 15, style.muted)
   }
+  drawDayColourStrip(ctx, style.day, 0, height - 8, width)
 
   const bytes = await canvasToPngBytes(canvas)
   return {
