@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   binaryShareFileToBlob,
   canWebShareFiles,
@@ -28,8 +28,6 @@ type ProofTray =
 
 type ShareExportDialogProps = {
   memoirTitle: string
-  themeClass: string
-  chromaStyle?: CSSProperties
   includeExportStamp: boolean
   onToggleExportStamp: () => void
   onClose: () => void
@@ -71,8 +69,6 @@ function friendlyExportError(error: unknown): string {
 
 export function ShareExportDialog({
   memoirTitle,
-  themeClass,
-  chromaStyle,
   includeExportStamp,
   onToggleExportStamp,
   onClose,
@@ -224,7 +220,7 @@ export function ShareExportDialog({
   }
 
   return (
-    <div className={`dialog-backdrop ${themeClass}`} style={chromaStyle}>
+    <div className="dialog-backdrop">
       <section
         className="share-dialog"
         role="dialog"

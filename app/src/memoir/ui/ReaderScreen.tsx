@@ -1,9 +1,9 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { buildMemoirSlides, type MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
-import { extractDayPalette, hexToRgba, type ChromaThemeTokens, type PhotoPalette } from '../palette.ts'
+import { extractDayPalette, type ChromaThemeTokens, type PhotoPalette } from '../palette.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
-import type { Memoir } from '../types.ts'
+import type { Memoir, Theme } from '../types.ts'
 import { DarkroomReveal } from './DarkroomReveal.tsx'
 import {
   ArrowLeftIcon,
@@ -29,17 +29,17 @@ type ReaderMode = 'spread' | 'darkroom'
 type ReaderScreenProps = {
   draft: Memoir
   chromaTokens: ChromaThemeTokens
+  daySwatches: string[]
+  isSaved: boolean
   autoOpenCinema?: boolean
-  defaultDarkroom?: boolean
   onClearAutoCinema?: () => void
-  onArchive: () => void
+  onBack: () => void
   onEdit: () => void
   onSave: () => void
   onShare: () => void
-  onSelectChromaAccent?: (hex: string) => void
-  onSwitchToChroma?: () => void
-  onAmbientChange?: (ambientA: string, ambientB: string) => void
-  onToast?: (message: string) => void
+  onThemeChange: (theme: Theme) => void
+  onSelectChromaAccent: (hex: string) => void
+  onToast?: (message: string, isError?: boolean) => void
 }
 
 const FlipSlideCard = memo(function FlipSlideCard({
@@ -150,23 +150,23 @@ const FlipSlideCard = memo(function FlipSlideCard({
 export function ReaderScreen({
   draft,
   chromaTokens,
+  daySwatches: incomingDaySwatches,
+  isSaved,
   autoOpenCinema = false,
-  defaultDarkroom = false,
   onClearAutoCinema,
-  onArchive,
+  onBack,
   onEdit,
   onSave,
   onShare,
+  onThemeChange,
   onSelectChromaAccent,
-  onSwitchToChroma,
-  onAmbientChange,
   onToast,
 }: ReaderScreenProps) {
   const slides = useMemo(() => buildMemoirSlides(draft), [draft])
   const trackRef = useRef<HTMLDivElement>(null)
   const soundscapeRef = useRef<MemoirSoundscape | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [mode, setMode] = useState<ReaderMode>(defaultDarkroom ? 'darkroom' : 'spread')
+  const [mode, setMode] = useState<ReaderMode>('spread')
   const [cinemaOpen, setCinemaOpen] = useState(false)
   const isCinemaVisible = cinemaOpen || autoOpenCinema
   const closeCinema = useCallback(() => {
@@ -199,22 +199,11 @@ export function ReaderScreen({
       if (cancelled) return
       setPerAssetPalette(perAsset)
       setDaySwatches(day.swatches)
-      onAmbientChange?.(hexToRgba(day.ambientA, 0.16), hexToRgba(day.ambientB, 0.14))
     })
     return () => {
       cancelled = true
     }
-  }, [draft.assets, onAmbientChange])
-
-  // Shift subtle ambient aura as the active photo changes
-  useEffect(() => {
-    const activeSlide = slides[activeIndex]
-    if (!activeSlide) return
-    const palette = perAssetPalette.get(activeSlide.asset.id)
-    if (palette) {
-      onAmbientChange?.(hexToRgba(palette.accent, 0.18), hexToRgba(palette.dominant, 0.14))
-    }
-  }, [activeIndex, onAmbientChange, perAssetPalette, slides])
+  }, [draft.assets])
 
   // Track which slide is currently centered with IntersectionObserver (zero scroll-handler jank)
   useEffect(() => {
@@ -350,7 +339,7 @@ export function ReaderScreen({
 
   const handleDaySwatchClick = useCallback(
     (hex: string) => {
-      if (draft.theme === 'photo-chroma' && onSelectChromaAccent) {
+      if (draft.theme === 'photo-chroma') {
         onSelectChromaAccent(hex)
         onToast?.(`Memoir tinted to ${hex.toUpperCase()}`)
         return
@@ -363,7 +352,7 @@ export function ReaderScreen({
   return (
     <section className="screen reader-screen">
       <div className="reader-toolbar">
-        <button type="button" className="soft-button compact-button" onClick={onArchive}>
+        <button type="button" className="soft-button compact-button" onClick={onBack}>
           <ArrowLeftIcon />
           <span>Archive</span>
         </button>
@@ -538,16 +527,11 @@ export function ReaderScreen({
             <span className="color-dna-label">
               Pigment Strip · {draft.theme === 'photo-chroma' ? 'Tap swatch to re-tint memoir' : 'Color DNA'}
             </span>
-            {onSwitchToChroma ? (
-              <button
-                type="button"
-                className={draft.theme === 'photo-chroma' ? 'pill-button is-active chroma-quick-btn' : 'pill-button chroma-quick-btn'}
-                onClick={onSwitchToChroma}
-              >
-                <PaletteIcon />
-                <span>{draft.theme === 'photo-chroma' ? 'Roll chroma active' : 'Match memoir to colors'}</span>
-              </button>
-            ) : null}
+            <button type="button" className="pill-button chroma-quick-btn" onClick={() => onThemeChange('photo-chroma')}>
+              <PaletteIcon />
+              <span>From your photos</span>
+            </button>
+            <span className="sr-only">{isSaved ? 'Saved' : 'Not saved'} {incomingDaySwatches.length}</span>
           </div>
           <div className="color-dna-swatches">
             {daySwatches.map((hex) => {

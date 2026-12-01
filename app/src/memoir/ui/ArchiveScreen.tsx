@@ -19,8 +19,9 @@ type ArchiveScreenProps = {
   onPlayCinema: (memoir: Memoir) => void
   onOpenSampleRoll: () => void
   onDeleteMemoir: (memoirId: string) => void
-  onClear: () => void
   onImport: (event: ChangeEvent<HTMLInputElement>) => void
+  /** @deprecated Clearing lives in Settings now; removed by the Library rewrite. */
+  onClear?: () => void
 }
 
 const TONE_FILTERS: Array<{ value: 'all' | Tone; label: string }> = [

@@ -6,14 +6,12 @@ import {
   type ComposeGenerationProgress,
 } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
-import type { ChromaThemeTokens } from '../palette.ts'
-import type { Asset, MemoirMusicTrack, Theme, Tone } from '../types.ts'
+import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
 import {
   ArrowLeftIcon,
   CheckIcon,
   ImageIcon,
   MusicIcon,
-  PaletteIcon,
   SparkleIcon,
   TrashIcon,
   UploadIcon,
@@ -36,33 +34,30 @@ const storyPromptChips = [
 
 type ComposeScreenProps = {
   assets: Asset[]
-  daySwatches: string[]
-  chromaTokens: ChromaThemeTokens
-  accentColor?: string
   tone: Tone
-  theme: Theme
   notes: string
   musicCue: string
   musicTrack: MemoirMusicTrack | null
   apiBase: string
+  /** Plain-language note when the writing model is degraded or unavailable; null when fine. */
+  runtimeNote: string | null
   showAdvancedRuntimeSettings: boolean
   isGenerating: boolean
   generationProgress: ComposeGenerationProgress
+  onBack: () => void
   onFiles: (event: ChangeEvent<HTMLInputElement>) => void
   onDropFiles: (files: File[]) => void
   onRemoveAsset: (assetId: string) => void
   onMoveAsset: (assetId: string, direction: -1 | 1) => void
   onReorderAsset: (fromIndex: number, toIndex: number) => void
   onToneChange: (tone: Tone) => void
-  onThemeChange: (theme: Theme) => void
-  onAccentColorChange: (hex: string) => void
   onNotesChange: (notes: string) => void
   onMusicCueChange: (musicCue: string) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null) => void
   onApiBaseChange: (apiBase: string) => void
   onGenerate: () => void
   onCancel: () => void
-  onToast?: (message: string) => void
+  onToast?: (message: string, isError?: boolean) => void
 }
 
 const PhotoTile = memo(function PhotoTile({
@@ -269,11 +264,7 @@ function ProgressPanel({
 
 export function ComposeScreen({
   assets,
-  daySwatches,
-  chromaTokens,
-  accentColor,
   tone,
-  theme,
   notes,
   musicCue,
   musicTrack,
@@ -287,8 +278,6 @@ export function ComposeScreen({
   onMoveAsset,
   onReorderAsset,
   onToneChange,
-  onThemeChange,
-  onAccentColorChange,
   onNotesChange,
   onMusicCueChange,
   onMusicTrackChange,
@@ -310,19 +299,6 @@ export function ComposeScreen({
       ? `Add ${missingPhotoCount} more photo${missingPhotoCount === 1 ? '' : 's'}`
       : `Develop story from ${selectedCount} photos`
 
-  const visibleSwatches = assets.length > 0 ? daySwatches : []
-
-  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
-    {
-      value: 'photo-chroma',
-      label: 'Roll chroma',
-      hint: assets.length ? 'matched to roll' : 'from your photos',
-      dots: chromaTokens.previewDots,
-    },
-  ]
 
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
@@ -361,18 +337,6 @@ export function ComposeScreen({
         onDropFiles(files)
       }
     }
-  }
-
-  function handleSwatchClick(hex: string) {
-    if (theme === 'photo-chroma') {
-      onAccentColorChange(hex)
-      onToast?.(`Roll chroma tinted to ${hex.toUpperCase()}`)
-      return
-    }
-    if (navigator.clipboard?.writeText) {
-      void navigator.clipboard.writeText(hex).catch(() => {})
-    }
-    onToast?.(`Copied ${hex.toUpperCase()}`)
   }
 
   function handleMusicInput(value: string) {
@@ -450,43 +414,6 @@ export function ComposeScreen({
         />
       </div>
 
-      {visibleSwatches.length > 0 ? (
-        <div className="color-dna-bar" aria-label="Extracted day color palette">
-          <div className="color-dna-head">
-            <span className="color-dna-label">
-              Day Pigment Strip · {theme === 'photo-chroma' ? 'Tap swatch to tint UI' : 'Color DNA'}
-            </span>
-            <button
-              type="button"
-              className={theme === 'photo-chroma' ? 'pill-button is-active chroma-quick-btn' : 'pill-button chroma-quick-btn'}
-              onClick={() => onThemeChange('photo-chroma')}
-            >
-              <PaletteIcon />
-              <span>{theme === 'photo-chroma' ? 'Roll chroma active' : 'Match UI to roll'}</span>
-            </button>
-          </div>
-          <div className="color-dna-swatches">
-            {visibleSwatches.map((hex) => {
-              const isSelected =
-                theme === 'photo-chroma' &&
-                (accentColor ? accentColor.toLowerCase() === hex.toLowerCase() : chromaTokens.leadHex.toLowerCase() === hex.toLowerCase())
-              return (
-                <button
-                  key={hex}
-                  type="button"
-                  className={isSelected ? 'swatch-chip is-selected' : 'swatch-chip'}
-                  onClick={() => handleSwatchClick(hex)}
-                  title={theme === 'photo-chroma' ? `Tint memoir with ${hex}` : `Copy ${hex}`}
-                >
-                  <span className="swatch-dot" style={{ backgroundColor: hex }} />
-                  <span>{hex.toUpperCase()}</span>
-                </button>
-              )
-            })}
-          </div>
-        </div>
-      ) : null}
-
       <div className="compose-grid">
         <section className="compose-panel">
           <div className="panel-heading">
@@ -513,31 +440,6 @@ export function ComposeScreen({
                 <span>{option.hint}</span>
               </button>
             ))}
-          </div>
-
-          <div className="field-label">
-            <span>
-              <PaletteIcon />
-              Film stock &amp; visual mood
-            </span>
-            <div className="theme-row theme-row-4" role="group" aria-label="Visual film stock">
-              {themeOptions.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={option.value === theme ? 'tone-button is-active' : 'tone-button'}
-                  onClick={() => onThemeChange(option.value)}
-                >
-                  <span className="theme-swatch-dots" aria-hidden="true">
-                    {option.dots.map((dot, idx) => (
-                      <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
-                    ))}
-                  </span>
-                  <strong>{option.label}</strong>
-                  <span>{option.hint}</span>
-                </button>
-              ))}
-            </div>
           </div>
 
           <label className="field-label">
@@ -629,10 +531,6 @@ export function ComposeScreen({
             <div>
               <dt>Voice</dt>
               <dd>{tone}</dd>
-            </div>
-            <div>
-              <dt>Film stock</dt>
-              <dd>{theme === 'photo-chroma' ? 'Roll chroma' : theme.replace('-', ' ')}</dd>
             </div>
             <div>
               <dt>Soundtrack</dt>

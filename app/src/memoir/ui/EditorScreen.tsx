@@ -1,10 +1,8 @@
 import { memo, useState, type ChangeEvent } from 'react'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
-import type { ChromaThemeTokens } from '../palette.ts'
-import type { Asset, Memoir, MemoirMusicTrack, Theme } from '../types.ts'
+import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
 import {
   ArrowLeftIcon,
-  DownloadIcon,
   EditIcon,
   EyeIcon,
   ImageIcon,
@@ -19,25 +17,21 @@ type SectionField = 'caption' | 'body'
 
 type EditorScreenProps = {
   draft: Memoir
-  chromaTokens: ChromaThemeTokens
   currentAssetMap: Map<string, Asset>
   busySection: string
   hasUnsavedChanges: boolean
   showDebugUi: boolean
-  onArchive: () => void
-  onPreviewReader: () => void
+  onDone: () => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
   onNotesChange: (notes: string) => void
   onMusicCueChange: (musicCue: string) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null) => void
-  onThemeChange: (theme: Theme) => void
   onSectionChange: (sectionId: string, field: SectionField, value: string) => void
   onRewriteSection: (sectionId: string, field: SectionField) => void
   onMoveSection: (sectionId: string, direction: -1 | 1) => void
   onSave: () => void
-  onShare: () => void
   onDiagnostics: () => void
 }
 
@@ -132,35 +126,25 @@ const StoryCard = memo(function StoryCard({
 
 export function EditorScreen({
   draft,
-  chromaTokens,
   currentAssetMap,
   busySection,
   hasUnsavedChanges,
   showDebugUi,
-  onArchive,
-  onPreviewReader,
+  onDone,
   onTitleChange,
   onSummaryChange,
   onQuoteChange,
   onNotesChange,
   onMusicCueChange,
   onMusicTrackChange,
-  onThemeChange,
   onSectionChange,
   onRewriteSection,
   onMoveSection,
   onSave,
-  onShare,
   onDiagnostics,
 }: EditorScreenProps) {
   const [audioError, setAudioError] = useState('')
 
-  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
-    { value: 'photo-chroma', label: 'Roll chroma', hint: 'matched to roll', dots: chromaTokens.previewDots },
-  ]
 
   function handleMusicInput(value: string) {
     setAudioError('')
@@ -194,13 +178,9 @@ export function EditorScreen({
       <div className="editor-main">
         <div className="editor-toolbar">
           <div className="reader-toolbar-group">
-            <button type="button" className="soft-button compact-button" onClick={onArchive}>
-              <ArrowLeftIcon />
-              <span>Archive</span>
-            </button>
-            <button type="button" className="soft-button compact-button" onClick={onPreviewReader}>
+            <button type="button" className="soft-button compact-button" onClick={onDone}>
               <EyeIcon />
-              <span>Preview reader</span>
+              <span>Done</span>
             </button>
           </div>
           {hasUnsavedChanges ? (
@@ -298,25 +278,6 @@ export function EditorScreen({
           </div>
         </section>
 
-        <div className="theme-row theme-row-4" role="group" aria-label="Memoir visual theme">
-          {themeOptions.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              className={option.value === draft.theme ? 'tone-button is-active' : 'tone-button'}
-              onClick={() => onThemeChange(option.value)}
-            >
-              <span className="theme-swatch-dots" aria-hidden="true">
-                {option.dots.map((dot, idx) => (
-                  <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
-                ))}
-              </span>
-              <strong>{option.label}</strong>
-              <span>{option.hint}</span>
-            </button>
-          ))}
-        </div>
-
         <section className="storyboard-section">
           <div className="section-heading">
             <div>
@@ -352,10 +313,6 @@ export function EditorScreen({
           <button type="button" className="primary-button" onClick={onSave}>
             <SaveIcon />
             <span>{hasUnsavedChanges ? 'Save changes' : 'Saved'}</span>
-          </button>
-          <button type="button" className="soft-button" onClick={onShare}>
-            <DownloadIcon />
-            <span>Share &amp; export</span>
           </button>
         </div>
         {showDebugUi ? (

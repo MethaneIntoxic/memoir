@@ -1,0 +1,58 @@
+/*
+ * Memoir looks. A look belongs to a memoir and is applied only to `.memoir-page`
+ * (never to app chrome). Everything inside a page uses the --page-* tokens.
+ * `theme-photo-chroma` gets its values inline from buildPageChromaVars() in ui/looks.ts.
+ */
+
+.memoir-page {
+  --page-bg: #fbf8f2;
+  --page-surface: #ffffff;
+  --page-ink: #1c1a17;
+  --page-ink-2: #403c36;
+  --page-muted: #746d62;
+  --page-line: rgba(28, 26, 23, 0.14);
+  --page-accent: #a6452c;
+
+  background: var(--page-bg);
+  color: var(--page-ink);
+}
+
+.memoir-page.theme-soft-archive {
+  --page-bg: #fbf8f2;
+  --page-surface: #ffffff;
+  --page-ink: #1c1a17;
+  --page-ink-2: #403c36;
+  --page-muted: #746d62;
+  --page-line: rgba(28, 26, 23, 0.14);
+  --page-accent: #a6452c;
+}
+
+.memoir-page.theme-noir-journal {
+  --page-bg: #161513;
+  --page-surface: #201e1b;
+  --page-ink: #efe8dc;
+  --page-ink-2: #cfc7b9;
+  --page-muted: #9d9588;
+  --page-line: rgba(239, 232, 220, 0.14);
+  --page-accent: #e3a15f;
+}
+
+.memoir-page.theme-film-notes {
+  --page-bg: #eef2f6;
+  --page-surface: #f8fafc;
+  --page-ink: #13284a;
+  --page-ink-2: #2b4064;
+  --page-muted: #5d6f8a;
+  --page-line: rgba(19, 40, 74, 0.16);
+  --page-accent: #b0611c;
+}
+
+/* Swatch previews for the look picker (static looks). */
+.look-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  flex: none;
+}

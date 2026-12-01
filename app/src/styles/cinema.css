@@ -1,0 +1,176 @@
+/* Full-screen "Play" slideshow (CinemaPlayer). Always dark, independent of app theme. */
+
+.cinema-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 14px;
+  width: 100vw;
+  height: 100dvh;
+  padding: calc(16px + env(safe-area-inset-top)) 20px calc(16px + env(safe-area-inset-bottom));
+  overflow: hidden;
+  background: #0b0a09;
+  color: #f2ede5;
+  animation: fade-in 220ms var(--ease);
+}
+
+.cinema-hud-top {
+  display: grid;
+  gap: 12px;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.cinema-progress-segments {
+  display: grid;
+  grid-auto-columns: 1fr;
+  grid-auto-flow: column;
+  gap: 4px;
+}
+
+.cinema-segment {
+  height: 3px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  overflow: hidden;
+  background: rgba(242, 237, 229, 0.22);
+}
+
+.cinema-segment-fill {
+  height: 100%;
+  background: #f2ede5;
+  transform-origin: left center;
+}
+
+.cinema-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cinema-roll-label {
+  overflow: hidden;
+  font-size: var(--text-sm);
+  color: rgba(242, 237, 229, 0.72);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cinema-stage {
+  position: relative;
+  height: 100%;
+  max-width: min(100%, 560px);
+  max-height: 100%;
+  aspect-ratio: 4 / 5;
+  margin: auto;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #161412;
+}
+
+.cinema-photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  animation: cinema-drift 7.5s ease-out forwards;
+}
+
+.cinema-photo.is-paused {
+  animation-play-state: paused;
+}
+
+@keyframes cinema-drift {
+  from {
+    transform: scale(1.01);
+  }
+  to {
+    transform: scale(1.09) translate3d(-1.2%, -1.2%, 0);
+  }
+}
+
+.cinema-scrim {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.25) 0%, transparent 30%, transparent 52%, rgba(0, 0, 0, 0.82) 100%);
+}
+
+.cinema-tap-zones {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.cinema-tap-zones button {
+  border: 0;
+  background: transparent;
+}
+
+.cinema-subtitles {
+  position: absolute;
+  right: 24px;
+  bottom: 24px;
+  left: 24px;
+  z-index: 3;
+  display: grid;
+  gap: 8px;
+  pointer-events: none;
+  animation: rise-in 460ms var(--ease) both;
+}
+
+.cinema-subtitles h3 {
+  font-family: var(--font-story);
+  font-size: clamp(1.5rem, 4vw, 2.1rem);
+  font-weight: 450;
+  line-height: 1.12;
+  color: #fff;
+  text-shadow: 0 2px 16px rgba(0, 0, 0, 0.55);
+}
+
+.cinema-subtitles p {
+  font-family: var(--font-story);
+  font-size: 1rem;
+  line-height: 1.5;
+  color: rgba(242, 237, 229, 0.9);
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.6);
+}
+
+.cinema-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.cinema-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 0 16px;
+  border: 1px solid rgba(242, 237, 229, 0.24);
+  border-radius: 999px;
+  background: rgba(242, 237, 229, 0.06);
+  color: #f2ede5;
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.cinema-btn:hover {
+  background: rgba(242, 237, 229, 0.16);
+}
+
+.cinema-btn svg {
+  width: 18px;
+  height: 18px;
+}

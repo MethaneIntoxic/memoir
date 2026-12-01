@@ -1,133 +1,76 @@
-import type { CSSProperties, ReactNode } from 'react'
-import { buildChromaCssVars, type ChromaThemeTokens } from '../palette.ts'
-import type { Theme } from '../types.ts'
-import {
-  ArchiveIcon,
-  BookIcon,
-  FilmStripIcon,
-  MenuIcon,
-  MoonIcon,
-  PaletteIcon,
-  PlusIcon,
-  SparkleIcon,
-  SunIcon,
-  UserCircleIcon,
-} from './icons.tsx'
+import type { ReactNode } from 'react'
+import { ArchiveIcon, GearIcon, PlusIcon } from './icons.tsx'
 import { StatusLine } from './StatusLine.tsx'
 
+export type MemoirView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
+
 type MemoirShellProps = {
-  view: 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
-  theme: Theme
-  themeClass: string
-  chromaTokens?: ChromaThemeTokens | null
-  ambientA?: string
-  ambientB?: string
-  health: string
+  view: MemoirView
   stage: string
-  isHostedWeb?: boolean
   isModalOpen: boolean
-  onCycleTheme: () => void
-  onArchive: () => void
+  onLibrary: () => void
   onCreate: () => void
-  onStory: () => void
   onSettings: () => void
   children: ReactNode
 }
 
-function ThemeModeIcon({ theme }: { theme: Theme }) {
-  if (theme === 'noir-journal') return <MoonIcon />
-  if (theme === 'film-notes') return <FilmStripIcon />
-  if (theme === 'photo-chroma') return <PaletteIcon />
-  return <SunIcon />
-}
-
-const THEME_BADGE: Record<Theme, string> = {
-  'soft-archive': 'RISO PAPER',
-  'noir-journal': 'CARBON LAB',
-  'film-notes': 'CYANOTYPE',
-  'photo-chroma': 'ROLL CHROMA',
-}
-
 export function MemoirShell({
   view,
-  theme,
-  themeClass,
-  chromaTokens,
-  ambientA,
-  ambientB,
-  health,
   stage,
-  isHostedWeb = false,
   isModalOpen,
-  onCycleTheme,
-  onArchive,
+  onLibrary,
   onCreate,
-  onStory,
   onSettings,
   children,
 }: MemoirShellProps) {
-  const stageStyle = {
-    ...(theme === 'photo-chroma' ? buildChromaCssVars(chromaTokens) : {}),
-    ...(ambientA ? { '--ambient-a': ambientA } : {}),
-    ...(ambientB ? { '--ambient-b': ambientB } : {}),
-  } as CSSProperties
+  const inLibrary = view === 'archive' || view === 'reader' || view === 'editor'
 
   return (
-    <div className={`app-stage ${themeClass}`} style={stageStyle}>
-      <main
-        className={`app view-${view} ${themeClass}`}
-        inert={isModalOpen ? true : undefined}
-        aria-hidden={isModalOpen ? true : undefined}
-      >
-        <header className="topbar">
-          <div className="topbar-left">
-            <button type="button" className="top-icon-button" onClick={onArchive} aria-label="Open archive">
-              <MenuIcon />
-            </button>
-            <span className="topbar-edition" aria-hidden="true">VOL. 01</span>
-          </div>
-          <div className="brand-lockup">
-            <h1>Memoir</h1>
-            <span className="brand-tag" aria-hidden="true">{THEME_BADGE[theme]}</span>
-          </div>
-          <div className="topbar-actions">
+    <div
+      className={`app view-${view}`}
+      inert={isModalOpen ? true : undefined}
+      aria-hidden={isModalOpen ? true : undefined}
+    >
+      <header className="app-header">
+        <div className="app-header-inner">
+          <button type="button" className="wordmark" onClick={onLibrary} aria-label="Memoir — go to your library">
+            Memoir
+          </button>
+
+          <nav className="app-nav" aria-label="Primary">
             <button
               type="button"
-              className="top-icon-button"
-              onClick={onCycleTheme}
-              aria-label={`Switch visual film stock (current: ${theme})`}
-              title="Switch paper / darkroom / roll chroma stock"
+              className="nav-link is-desktop-only"
+              onClick={onLibrary}
+              aria-current={inLibrary ? 'page' : undefined}
             >
-              <ThemeModeIcon theme={theme} />
+              <ArchiveIcon aria-hidden="true" />
+              <span className="nav-text">Library</span>
             </button>
-            <button type="button" className="top-icon-button" onClick={onCreate} aria-label="Create memoir">
-              <PlusIcon />
+            <button
+              type="button"
+              className="nav-link"
+              onClick={onSettings}
+              aria-current={view === 'settings' ? 'page' : undefined}
+              aria-label="Settings"
+            >
+              <GearIcon aria-hidden="true" />
+              <span className="nav-text">Settings</span>
             </button>
-          </div>
-        </header>
+            {view !== 'compose' ? (
+              <button type="button" className="btn btn-primary btn-sm" onClick={onCreate}>
+                <PlusIcon aria-hidden="true" />
+                <span>New<span className="nav-text"> memoir</span></span>
+              </button>
+            ) : null}
+          </nav>
+        </div>
+      </header>
 
-        <StatusLine health={health} stage={stage} isHostedWeb={isHostedWeb} />
+      <StatusLine stage={stage} />
 
+      <main className="app-main" id="main">
         {children}
-
-        <nav className="bottom-nav" aria-label="Primary">
-          <button type="button" onClick={onArchive} aria-current={view === 'archive' ? 'page' : undefined}>
-            <ArchiveIcon />
-            <span>Archive</span>
-          </button>
-          <button type="button" onClick={onCreate} aria-current={view === 'compose' ? 'page' : undefined}>
-            <SparkleIcon />
-            <span>Create</span>
-          </button>
-          <button type="button" onClick={onStory} aria-current={view === 'reader' || view === 'editor' ? 'page' : undefined}>
-            <BookIcon />
-            <span>Story</span>
-          </button>
-          <button type="button" onClick={onSettings} aria-current={view === 'settings' ? 'page' : undefined}>
-            <UserCircleIcon aria-hidden="true" />
-            <span>Settings</span>
-          </button>
-        </nav>
       </main>
     </div>
   )
