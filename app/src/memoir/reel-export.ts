@@ -1,6 +1,13 @@
 import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
-import { deriveChromaThemeTokens, extractDayPalette } from './palette.ts'
-import type { Memoir, Theme } from './types.ts'
+import {
+  CANVAS_META_FONT,
+  CANVAS_STORY_FONT,
+  EXPORT_STAMP_TEXT,
+  loadCanvasStoryFonts,
+  resolveExportPageStyle,
+  wrapCanvasText,
+} from './export.ts'
+import type { Memoir } from './types.ts'
 
 export type CinemaReelOptions = {
   includeStamp?: boolean
@@ -10,44 +17,6 @@ export type CinemaReelOutput = {
   bytes: Uint8Array
   mimeType: string
   extension: 'mp4' | 'webm'
-}
-
-const REEL_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
-
-type ThemeVisual = {
-  bg: string
-  ink: string
-  muted: string
-  accent: string
-  scrimTop: string
-  scrimBottom: string
-}
-
-const REEL_THEMES: Record<Exclude<Theme, 'photo-chroma'>, ThemeVisual> = {
-  'soft-archive': {
-    bg: '#151311',
-    ink: '#faf7f0',
-    muted: 'rgba(250, 247, 240, 0.8)',
-    accent: '#c43627',
-    scrimTop: 'rgba(20, 14, 15, 0.42)',
-    scrimBottom: 'rgba(18, 12, 13, 0.86)',
-  },
-  'noir-journal': {
-    bg: '#0c0c0a',
-    ink: '#ebe5d9',
-    muted: 'rgba(235, 229, 217, 0.78)',
-    accent: '#e45c33',
-    scrimTop: 'rgba(8, 8, 7, 0.45)',
-    scrimBottom: 'rgba(8, 8, 7, 0.88)',
-  },
-  'film-notes': {
-    bg: '#0f1722',
-    ink: '#f3f7fc',
-    muted: 'rgba(243, 247, 252, 0.8)',
-    accent: '#b8661e',
-    scrimTop: 'rgba(12, 20, 32, 0.44)',
-    scrimBottom: 'rgba(10, 16, 26, 0.88)',
-  },
 }
 
 export function isCinemaReelSupported(): boolean {
@@ -171,29 +140,6 @@ function drawCoverZoom(
   ctx.drawImage(image, offsetX, offsetY, drawW, drawH)
 }
 
-function wrapTextLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number, maxLines: number): string[] {
-  const words = text.split(/\s+/).filter(Boolean)
-  const lines: string[] = []
-  let current = ''
-
-  for (const word of words) {
-    const candidate = current ? `${current} ${word}` : word
-    if (ctx.measureText(candidate).width <= maxWidth) {
-      current = candidate
-    } else {
-      if (current) lines.push(current)
-      current = word
-      if (lines.length >= maxLines - 1) {
-        break
-      }
-    }
-  }
-  if (current && lines.length < maxLines) {
-    lines.push(current)
-  }
-  return lines
-}
-
 export async function renderCinemaReelMedia(
   memoir: Memoir,
   onProgress?: (pct: number) => void,
@@ -205,23 +151,17 @@ export async function renderCinemaReelMedia(
 
   const includeStamp = options.includeStamp !== false
   const slides = buildMemoirSlides(memoir)
-  const { day } = await extractDayPalette(memoir.assets)
-  const visual: ThemeVisual =
-    memoir.theme === 'photo-chroma'
-      ? (() => {
-          const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
-          return {
-            bg: chroma.ink,
-            ink: chroma.surface,
-            muted: 'rgba(250, 247, 240, 0.8)',
-            accent: chroma.leadHex,
-            scrimTop: 'rgba(14, 12, 12, 0.44)',
-            scrimBottom: 'rgba(14, 12, 12, 0.88)',
-          }
-        })()
-      : REEL_THEMES[memoir.theme] ?? REEL_THEMES['soft-archive']
-
-  const images = await Promise.all(slides.map((slide) => loadImage(slide.asset.dataUrl)))
+  const titleFont = `500 56px ${CANVAS_STORY_FONT}`
+  const captionFont = `500 42px ${CANVAS_STORY_FONT}`
+  const bodyFont = `26px ${CANVAS_STORY_FONT}`
+  const [style, images] = await Promise.all([
+    resolveExportPageStyle(memoir),
+    Promise.all(slides.map((slide) => loadImage(slide.asset.dataUrl))),
+    loadCanvasStoryFonts(
+      [titleFont, captionFont, bodyFont],
+      [memoir.title, ...slides.flatMap((slide) => [slide.rawCaption, slide.rawBody]), '…'].join(' '),
+    ),
+  ])
 
   const width = 720
   const height = 900
@@ -239,6 +179,27 @@ export async function renderCinemaReelMedia(
   if (!ctx) {
     throw new Error('cinema-reel-canvas-unavailable')
   }
+
+  const inset = 48
+  const textWidth = width - inset * 2
+  const captionLineHeight = 48
+  const bodyLineHeight = 35
+  const chapterCopy = slides.map((slide) => {
+    ctx.font = captionFont
+    const caption = wrapCanvasText(ctx, slide.rawCaption, textWidth, 2)
+    ctx.font = bodyFont
+    const body = wrapCanvasText(ctx, slide.rawBody, textWidth, 3)
+    return { caption, body, progress: `${slide.index} of ${slide.count}` }
+  })
+
+  ctx.font = titleFont
+  const titleLines = wrapCanvasText(ctx, memoir.title, textWidth, 3)
+  const date = new Date(memoir.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })
+  const scrim = ctx.createLinearGradient(0, height * 0.36, 0, height)
+  scrim.addColorStop(0, 'rgba(0, 0, 0, 0)')
+  scrim.addColorStop(0.55, 'rgba(0, 0, 0, .64)')
+  scrim.addColorStop(1, 'rgba(0, 0, 0, .9)')
+  ctx.textBaseline = 'top'
 
   const videoStream = canvas.captureStream(fps)
   const audioAttach =
@@ -283,123 +244,68 @@ export async function renderCinemaReelMedia(
 
   try {
     for (let frame = 0; frame < totalFrames; frame += 1) {
-      ctx.fillStyle = visual.bg
-      ctx.fillRect(0, 0, width, height)
-
       const slideSlot = Math.floor(frame / framesPerSlide)
       if (slideSlot < slides.length) {
-        const slide = slides[slideSlot]
+        const copy = chapterCopy[slideSlot]
         const image = images[slideSlot]
         const localT = (frame % framesPerSlide) / Math.max(1, framesPerSlide - 1)
-        const dir = slideSlot % 2 === 0 ? 1 : -1
+        const direction = slideSlot % 2 === 0 ? 1 : -1
 
-        // Smooth Ken Burns zoom + pan
+        ctx.fillStyle = '#161513'
+        ctx.fillRect(0, 0, width, height)
         ctx.save()
-        const fadeIn = Math.min(1, localT * 5)
-        ctx.globalAlpha = fadeIn
-        drawCoverZoom(ctx, image, width, height, 1.02 + localT * 0.08, dir * localT * 14, -localT * 10)
+        ctx.globalAlpha = Math.min(1, localT * 5)
+        drawCoverZoom(ctx, image, width, height, 1.02 + localT * 0.08, direction * localT * 14, -localT * 10)
         ctx.restore()
 
-        // Cinematic gradient scrim
-        const scrim = ctx.createLinearGradient(0, 0, 0, height)
-        scrim.addColorStop(0, visual.scrimTop)
-        scrim.addColorStop(0.32, 'rgba(0,0,0,0)')
-        scrim.addColorStop(0.58, 'rgba(0,0,0,0.12)')
-        scrim.addColorStop(1, visual.scrimBottom)
         ctx.fillStyle = scrim
         ctx.fillRect(0, 0, width, height)
 
-        // Top progress bars
-        const barGap = 8
-        const barMargin = 36
-        const barWidth = (width - barMargin * 2 - barGap * (slides.length - 1)) / slides.length
-        for (let idx = 0; idx < slides.length; idx += 1) {
-          const x = barMargin + idx * (barWidth + barGap)
-          ctx.fillStyle = 'rgba(255,255,255,0.25)'
-          ctx.fillRect(x, 30, barWidth, 4)
-          const fill = idx < slideSlot ? 1 : idx === slideSlot ? localT : 0
-          ctx.fillStyle = visual.ink
-          ctx.fillRect(x, 30, barWidth * fill, 4)
-        }
-
-        // Top metadata HUD
-        ctx.fillStyle = visual.muted
-        ctx.font = '700 18px ui-monospace, Menlo, monospace'
-        ctx.fillText(
-          `${memoir.title.slice(0, 28).toUpperCase()} · ${String(slide.index).padStart(2, '0')}/${String(slide.count).padStart(2, '0')}`,
-          36,
-          68,
-        )
-
-        // Kinetic subtitle rise
         const textAlpha = Math.min(1, Math.max(0, (localT - 0.08) * 3.5))
-        const riseOffset = (1 - textAlpha) * 18
+        const bodyTop = height - 56 - copy.body.length * bodyLineHeight + (1 - textAlpha) * 18
+        const captionTop = bodyTop - 10 - copy.caption.length * captionLineHeight
         ctx.save()
         ctx.globalAlpha = textAlpha
-        ctx.fillStyle = visual.ink
-        ctx.font = 'italic 500 40px Georgia, serif'
-        const captionLines = wrapTextLines(ctx, slide.rawCaption, width - 84, 2)
-        const baseCaptionY = height - 188 + riseOffset
-        captionLines.forEach((line, lineIdx) => {
-          ctx.fillText(line, 42, baseCaptionY + lineIdx * 48)
+        ctx.fillStyle = 'rgba(255, 255, 255, .85)'
+        ctx.font = `18px ${CANVAS_META_FONT}`
+        ctx.fillText(copy.progress, inset, captionTop - 33)
+
+        ctx.fillStyle = '#ffffff'
+        ctx.font = captionFont
+        copy.caption.forEach((line, index) => {
+          ctx.fillText(line, inset, captionTop + index * captionLineHeight)
         })
 
-        ctx.fillStyle = visual.muted
-        ctx.font = '400 22px "Segoe UI", Inter, sans-serif'
-        const bodyLines = wrapTextLines(ctx, slide.rawBody, width - 84, 2)
-        const baseBodyY = baseCaptionY + captionLines.length * 48 + 14
-        bodyLines.forEach((line, lineIdx) => {
-          ctx.fillText(line, 42, baseBodyY + lineIdx * 30)
+        ctx.font = bodyFont
+        copy.body.forEach((line, index) => {
+          ctx.fillText(line, inset, bodyTop + index * bodyLineHeight)
         })
         ctx.restore()
       } else {
-        // Editorial Closing Card with Day Color DNA
         const outroT = (frame - slides.length * framesPerSlide) / Math.max(1, outroFrames - 1)
+        ctx.fillStyle = style.page
+        ctx.fillRect(0, 0, width, height)
         ctx.save()
         ctx.globalAlpha = Math.min(1, outroT * 3)
-
-        ctx.fillStyle = visual.accent
-        ctx.font = '700 18px ui-monospace, Menlo, monospace'
         ctx.textAlign = 'center'
-        ctx.fillText('MEMOIR · 35MM FILM ROLL', width / 2, height * 0.31)
 
-        ctx.fillStyle = visual.ink
-        ctx.font = 'italic 500 52px Georgia, serif'
-        const titleLines = wrapTextLines(ctx, memoir.title, width - 110, 2)
-        titleLines.forEach((line, idx) => {
-          ctx.fillText(line, width / 2, height * 0.41 + idx * 60)
+        const titleLineHeight = 60
+        const titleTop = (height - titleLines.length * titleLineHeight) / 2
+        ctx.fillStyle = style.muted
+        ctx.font = `20px ${CANVAS_META_FONT}`
+        ctx.fillText(date, width / 2, titleTop - 42)
+
+        ctx.fillStyle = style.ink
+        ctx.font = titleFont
+        titleLines.forEach((line, index) => {
+          ctx.fillText(line, width / 2, titleTop + index * titleLineHeight)
         })
-
-        if (memoir.quote) {
-          ctx.fillStyle = visual.muted
-          ctx.font = 'italic 400 24px Georgia, serif'
-          const quoteLines = wrapTextLines(ctx, `“${memoir.quote}”`, width - 130, 3)
-          quoteLines.forEach((line, idx) => {
-            ctx.fillText(line, width / 2, height * 0.57 + idx * 34)
-          })
-        }
-
-        // Day Color DNA Swatches
-        const dotGap = 44
-        const startX = width / 2 - ((day.swatches.length - 1) * dotGap) / 2
-        day.swatches.forEach((hex, idx) => {
-          ctx.fillStyle = hex
-          ctx.fillRect(startX + idx * dotGap - 14, height * 0.74, 28, 22)
-        })
-
-        if (memoir.musicCue) {
-          ctx.fillStyle = visual.accent
-          ctx.font = '700 15px ui-monospace, Menlo, monospace'
-          ctx.fillText(`♪ ${memoir.musicCue.slice(0, 38).toUpperCase()}`, width / 2, height * 0.82)
-        }
 
         if (includeStamp) {
-          ctx.fillStyle = visual.muted
-          ctx.font = '700 14px ui-monospace, Menlo, monospace'
-          ctx.fillText(REEL_STAMP_TEXT, width / 2, height * 0.89)
+          ctx.fillStyle = style.muted
+          ctx.font = `15px ${CANVAS_META_FONT}`
+          ctx.fillText(EXPORT_STAMP_TEXT, width / 2, height - 54)
         }
-
-        ctx.textAlign = 'left'
         ctx.restore()
       }
 
