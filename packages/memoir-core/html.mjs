@@ -122,7 +122,7 @@ function renderMemoirHtml(memoir, options = {}) {
       return `
           <li class="chapter">
             ${photo}
-            <p class="meta">Chapter ${index + 1}</p>
+            <p class="meta">${index + 1}</p>
             <h2>${caption}</h2>
             <p class="chapter-body">${escapeHtml(section.body)}</p>
           </li>`

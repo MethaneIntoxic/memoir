@@ -743,14 +743,14 @@ function App() {
   async function exportHtml() {
     if (draft) {
       await exportMemoirHtml(draft, { includeStamp: includeExportStamp })
-      setStage('Interactive web zine exported')
+      setStage('Web page saved')
     }
   }
 
   async function exportPortable() {
     if (draft) {
       await exportPortableMemoir(draft)
-      setStage('Portable memoir exported')
+      setStage('Backup file saved')
     }
   }
 
@@ -761,7 +761,7 @@ function App() {
 
     try {
       await exportInstagramSlides(draft, { includeStamp: includeExportStamp })
-      setStage('Instagram slides exported')
+      setStage('Images saved')
     } catch (error) {
       setStage(error instanceof Error ? error.message : 'Instagram slide export failed')
       throw error
@@ -773,7 +773,7 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const files = await prepareInstagramSlideFiles(draft, { includeStamp: includeExportStamp })
-    setStage('Instagram slides prepared')
+    setStage('Images ready')
     return files
   }
 
@@ -782,7 +782,7 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const file = await prepareContactSheetPosterFile(draft, { includeStamp: includeExportStamp })
-    setStage('Contact sheet poster prepared')
+    setStage('Poster ready')
     return file
   }
 
@@ -791,7 +791,7 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const file = await prepareCinemaReelFile(draft, onProgress, { includeStamp: includeExportStamp })
-    setStage('Cinema video reel prepared')
+    setStage('Video ready')
     return file
   }
 
