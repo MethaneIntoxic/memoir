@@ -1,0 +1,17 @@
+/*
+ * Memoir pages share the app's black-and-white chrome; their only colour is the day's colour
+ * (see `.day` in index.css). The stored theme values (soft-archive, noir-journal, film-notes,
+ * photo-chroma) are kept for data compatibility but no longer change the page.
+ */
+.memoir-page {
+  --page-bg: var(--paper);
+  --page-surface: var(--paper);
+  --page-ink: var(--ink);
+  --page-ink-2: var(--ink-2);
+  --page-muted: var(--muted);
+  --page-line: var(--rule);
+  --page-accent: var(--day-text, var(--ink));
+
+  background: var(--page-bg);
+  color: var(--page-ink);
+}

@@ -1,84 +1,106 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile } from 'node:fs/promises'
 import test from 'node:test'
 
-const appCssPath = new URL('../app/src/App.css', import.meta.url)
-const appPath = new URL('../app/src/App.tsx', import.meta.url)
-const shellPath = new URL('../app/src/memoir/ui/MemoirShell.tsx', import.meta.url)
-const settingsPath = new URL('../app/src/memoir/ui/SettingsScreen.tsx', import.meta.url)
-const shareDialogPath = new URL('../app/src/memoir/ui/ShareExportDialog.tsx', import.meta.url)
-const composePath = new URL('../app/src/memoir/ui/ComposeScreen.tsx', import.meta.url)
-const statusLinePath = new URL('../app/src/memoir/ui/StatusLine.tsx', import.meta.url)
+// Contract for the interface described in docs/16-interface-design.md.
 
-test('archive and create share responsive mobile and desktop shell widths', async () => {
-  const css = await readFile(appCssPath, 'utf8')
+const read = (relative) => readFile(new URL(`../app/src/${relative}`, import.meta.url), 'utf8')
 
-  assert.match(css, /\.app\s*\{[^}]*--app-shell-width:\s*1180px/s)
-  assert.match(css, /@media \(max-width:\s*719px\)[\s\S]*?\.app,[\s\S]*?--app-shell-width:\s*430px/s)
-  assert.doesNotMatch(css, /\.app\.view-compose\s*\{[^}]*width:/s)
-  assert.match(css, /@media \(min-width:\s*980px\)[\s\S]*?\.archive-list\s*\{[^}]*repeat\(3,/s)
-  assert.match(css, /\.compose-grid\s*\{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) minmax\(280px, 340px\)/s)
+const UI_DIR = new URL('../app/src/memoir/ui/', import.meta.url)
+
+async function readUiSources() {
+  const names = (await readdir(UI_DIR)).filter((name) => name.endsWith('.tsx'))
+  return Promise.all(names.map(async (name) => ({ name, source: await readFile(new URL(name, UI_DIR), 'utf8') })))
+}
+
+test('tokens define a black-and-white day book chrome with light and dark modes', async () => {
+  const tokens = await read('index.css')
+
+  assert.match(tokens, /:root\s*\{[^}]*--paper:/s)
+  assert.match(tokens, /--font: 'Archivo Variable'/)
+  assert.match(tokens, /@media \(prefers-color-scheme: dark\)/)
+  assert.match(tokens, /\.day\s*\{[^}]*--day-text:/s)
+  assert.doesNotMatch(tokens, /stamp-shadow|newsreader/i)
 })
 
-test('fixed bottom navigation reserves safe content space', async () => {
-  const css = await readFile(appCssPath, 'utf8')
-
-  assert.match(css, /@media \(max-width:\s*719px\)[\s\S]*?--bottom-nav-space:\s*calc\(84px \+ env\(safe-area-inset-bottom\)\)/s)
-  assert.match(css, /\.app\s*\{[^}]*padding:[^;]*var\(--bottom-nav-space\)/s)
-  assert.match(css, /@media \(max-width:\s*719px\)[\s\S]*?\.bottom-nav\s*\{[^}]*position:\s*fixed/s)
-  assert.match(css, /\.bottom-nav\s*\{[^}]*position:\s*static/s)
-})
-
-test('mobile AI status stays concise while retaining full accessible diagnostics', async () => {
-  const statusLine = await readFile(statusLinePath, 'utf8')
-
-  assert.match(statusLine, /On-device AI: \$\{health\}\. Current activity: \$\{stage\}/)
-  assert.match(statusLine, /\? 'Ready'/)
-  assert.match(statusLine, /\? 'Preparing' : 'Checking'/)
-  assert.match(statusLine, /: 'Unavailable'/)
-  assert.match(statusLine, /title=\{health\}/)
-})
-
-test('wireframe-backed settings and share surfaces are reachable and functional', async () => {
-  const [shell, settings, shareDialog] = await Promise.all([
-    readFile(shellPath, 'utf8'),
-    readFile(settingsPath, 'utf8'),
-    readFile(shareDialogPath, 'utf8'),
+test('the only colour comes from a day, and the shell carries none', async () => {
+  const [looks, shell, dayColour] = await Promise.all([
+    read('styles/looks.css'),
+    read('memoir/ui/MemoirShell.tsx'),
+    read('memoir/day-colour.ts'),
   ])
 
-  assert.match(shell, /<span>Settings<\/span>/)
-  assert.match(shell, /onSettings/)
+  assert.match(looks, /\.memoir-page\s*\{[^}]*--page-bg:/s)
+  assert.match(dayColour, /export function deriveDayColour/)
+  assert.doesNotMatch(shell, /theme-|--day-/)
+})
+
+test('shell has a header with library, settings and new memoir, and no bottom bar or status strip', async () => {
+  const [shell, shellCss] = await Promise.all([read('memoir/ui/MemoirShell.tsx'), read('styles/shell.css')])
+
+  assert.match(shell, /<header className="app-header">/)
+  assert.match(shell, /Library/)
+  assert.match(shell, /Settings/)
+  assert.match(shell, /New<span className="nav-text"> memoir<\/span>/)
   assert.match(shell, /inert=\{isModalOpen \? true : undefined\}/)
   assert.match(shell, /aria-hidden=\{isModalOpen \? true : undefined\}/)
-  assert.match(settings, /Local AI status/)
-  assert.match(settings, /Theme & layout/)
-  assert.match(settings, /Share & export current memoir/)
-  assert.match(shareDialog, /role="dialog"/)
-  assert.match(shareDialog, /Save as PDF/)
-  assert.match(shareDialog, /Export portable \.memoir/)
-  assert.match(shareDialog, /Preparing social carousel/)
-  assert.match(shareDialog, /Instagram \/ TikTok carousel/)
+  assert.doesNotMatch(shell, /bottom-nav/)
+  assert.doesNotMatch(shellCss, /bottom-nav/)
+})
+
+test('activity is announced to assistive tech without a visible status strip', async () => {
+  const statusLine = await read('memoir/ui/StatusLine.tsx')
+
+  assert.match(statusLine, /className="sr-only"/)
+  assert.match(statusLine, /aria-live="polite"/)
 })
 
 test('create screen explains the minimum photo count and hides developer routing by default', async () => {
-  const compose = await readFile(composePath, 'utf8')
+  const compose = await read('memoir/ui/ComposeScreen.tsx')
 
   assert.match(compose, /missingPhotoCount = Math\.max\(0, 3 - selectedCount\)/)
-  assert.match(compose, /Add \$\{missingPhotoCount\} more photo/)
-  assert.match(compose, /showAdvancedRuntimeSettings/)
+  assert.match(compose, /more photo/)
   assert.match(compose, /showAdvancedRuntimeSettings \? \(/)
 })
 
 test('replacing or closing unsaved work is confirmation-gated', async () => {
-  const app = await readFile(appPath, 'utf8')
+  const app = await read('App.tsx')
+
   assert.match(app, /window\.addEventListener\('beforeunload', guardUnload\)/)
   assert.match(app, /Discard unsaved changes and open this memoir\?/)
   assert.match(app, /Discard unsaved changes and start a new memoir\?/)
 })
 
-test('mobile editor actions remain in document flow while desktop sidebar is sticky', async () => {
-  const css = await readFile(appCssPath, 'utf8')
+test('dialogs are modal and labelled', async () => {
+  const [share, confirm] = await Promise.all([read('memoir/ui/ShareExportDialog.tsx'), read('memoir/ui/ConfirmClearDialog.tsx')])
 
-  assert.match(css, /\.editor-sidebar\s*\{\s*position:\s*static;/s)
-  assert.match(css, /@media \(min-width:\s*980px\)[\s\S]*?\.editor-sidebar\s*\{[^}]*position:\s*sticky/s)
+  for (const source of [share, confirm]) {
+    assert.match(source, /role="(dialog|alertdialog)"/)
+    assert.match(source, /aria-modal="true"/)
+    assert.match(source, /aria-labelledby=/)
+  }
+})
+
+test('the interface speaks plainly: no film-lab costume vocabulary in visible copy', async () => {
+  const banned = [
+    /film stock/i,
+    /pigment strip/i,
+    /color dna/i,
+    /\brebate\b/i,
+    /safelight/i,
+    /light table/i,
+    /print lab/i,
+    /order slip/i,
+    /roll chroma/i,
+    /issue 00/i,
+    /vol\. 01/i,
+    /\bEXP \{/,
+    /romanticized/i,
+  ]
+
+  for (const { name, source } of await readUiSources()) {
+    for (const pattern of banned) {
+      assert.ok(!pattern.test(source), `${name} still uses ${pattern}`)
+    }
+  }
 })

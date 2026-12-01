@@ -1,55 +1,34 @@
-import { memo, useState, type ChangeEvent } from 'react'
+import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { dayColourVars } from '../day-colour.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
-import type { ChromaThemeTokens } from '../palette.ts'
-import type { Asset, Memoir, MemoirMusicTrack, Theme } from '../types.ts'
-import {
-  ArrowLeftIcon,
-  DownloadIcon,
-  EditIcon,
-  EyeIcon,
-  ImageIcon,
-  MoreIcon,
-  MusicIcon,
-  SaveIcon,
-  UploadIcon,
-  XIcon,
-} from './icons.tsx'
+import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
+import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
+import { useDayColour } from './useDayColour.ts'
 
 type SectionField = 'caption' | 'body'
 
 type EditorScreenProps = {
   draft: Memoir
-  chromaTokens: ChromaThemeTokens
   currentAssetMap: Map<string, Asset>
   busySection: string
   hasUnsavedChanges: boolean
   showDebugUi: boolean
-  onArchive: () => void
-  onPreviewReader: () => void
+  onDone: () => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
   onNotesChange: (notes: string) => void
   onMusicCueChange: (musicCue: string) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null) => void
-  onThemeChange: (theme: Theme) => void
   onSectionChange: (sectionId: string, field: SectionField, value: string) => void
   onRewriteSection: (sectionId: string, field: SectionField) => void
   onMoveSection: (sectionId: string, direction: -1 | 1) => void
   onSave: () => void
-  onShare: () => void
   onDiagnostics: () => void
 }
 
-const StoryCard = memo(function StoryCard({
-  sectionCount,
-  asset,
-  section,
-  index,
-  busySection,
-  onSectionChange,
-  onRewriteSection,
-  onMoveSection,
+const ChapterFields = memo(function ChapterFields({
+  sectionCount, asset, section, index, busySection, onSectionChange, onRewriteSection, onMoveSection,
 }: Pick<EditorScreenProps, 'busySection' | 'onSectionChange' | 'onRewriteSection' | 'onMoveSection'> & {
   sectionCount: number
   asset: Asset | undefined
@@ -57,322 +36,185 @@ const StoryCard = memo(function StoryCard({
   index: number
 }) {
   const isBusy = busySection === section.id
-
   return (
-    <article className="story-card">
-      <div className="story-card-media">
-        {asset ? (
-          <img src={asset.dataUrl} alt="" loading="lazy" decoding="async" />
-        ) : (
-          <span className="image-fallback">
-            <ImageIcon />
-          </span>
-        )}
-        <span className="chapter-number">{index + 1}</span>
+    <li className="editor-chapter">
+      <div className="editor-chapter-index">
+        <p className="editor-chapter-number">{index + 1}</p>
+        {asset ? <img className="photo" src={asset.dataUrl} alt={section.caption} width={120} height={120} loading="lazy" decoding="async" /> : null}
       </div>
-      <textarea
-        className="caption-input"
-        aria-label={`Chapter ${index + 1} caption`}
-        value={section.caption}
-        rows={2}
-        onChange={(event) => onSectionChange(section.id, 'caption', event.target.value)}
-      />
-      <textarea
-        className="body-input"
-        aria-label={`Chapter ${index + 1} body`}
-        value={section.body}
-        rows={5}
-        onChange={(event) => onSectionChange(section.id, 'body', event.target.value)}
-      />
-      <div className="card-actions">
-        <button
-          type="button"
-          className="icon-button"
-          disabled={isBusy}
-          onClick={() => onRewriteSection(section.id, 'caption')}
-          aria-label={`Polish chapter ${index + 1} caption`}
-          title="Polish caption with AI"
-        >
-          <EditIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          onClick={() => onMoveSection(section.id, -1)}
-          disabled={index === 0}
-          aria-label={`Move chapter ${index + 1} left`}
-          title="Move earlier"
-        >
-          <ArrowLeftIcon />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          onClick={() => onMoveSection(section.id, 1)}
-          disabled={index === sectionCount - 1}
-          aria-label={`Move chapter ${index + 1} right`}
-          title="Move later"
-        >
-          <ArrowLeftIcon className="move-right-icon" />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          disabled={isBusy}
-          onClick={() => onRewriteSection(section.id, 'body')}
-          aria-label={`Polish chapter ${index + 1} body`}
-          title="Polish reflection with AI"
-        >
-          <MoreIcon />
-        </button>
+      <div className="editor-chapter-fields">
+        <label className="field">
+          <span className="label">Caption</span>
+          <textarea className="textarea editor-story-field editor-caption" value={section.caption} rows={2}
+            onChange={(event) => onSectionChange(section.id, 'caption', event.target.value)} />
+        </label>
+        <label className="field">
+          <span className="label">Text</span>
+          <textarea className="textarea editor-story-field" value={section.body} rows={5}
+            onChange={(event) => onSectionChange(section.id, 'body', event.target.value)} />
+        </label>
+        <div className="editor-chapter-actions">
+          <div className="editor-rewrite-actions">
+            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'caption')}>
+              {isBusy ? 'Rewriting…' : 'Rewrite caption'}
+            </button>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'body')}>
+              {isBusy ? 'Rewriting…' : 'Rewrite text'}
+            </button>
+          </div>
+          <span className="sr-only" role="status">{isBusy ? `Rewriting chapter ${index + 1}…` : ''}</span>
+          <div className="row">
+            <button type="button" className="icon-btn" onClick={() => onMoveSection(section.id, -1)} disabled={index === 0} aria-label={`Move chapter ${index + 1} up`}>
+              <ArrowUpIcon aria-hidden="true" />
+            </button>
+            <button type="button" className="icon-btn" onClick={() => onMoveSection(section.id, 1)} disabled={index === sectionCount - 1} aria-label={`Move chapter ${index + 1} down`}>
+              <ArrowDownIcon aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       </div>
-    </article>
+    </li>
   )
 })
 
 export function EditorScreen({
-  draft,
-  chromaTokens,
-  currentAssetMap,
-  busySection,
-  hasUnsavedChanges,
-  showDebugUi,
-  onArchive,
-  onPreviewReader,
-  onTitleChange,
-  onSummaryChange,
-  onQuoteChange,
-  onNotesChange,
-  onMusicCueChange,
-  onMusicTrackChange,
-  onThemeChange,
-  onSectionChange,
-  onRewriteSection,
-  onMoveSection,
-  onSave,
-  onShare,
-  onDiagnostics,
+  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, onDone, onTitleChange,
+  onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
+  onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
+  const colour = useDayColour(draft.assets, draft.accentColor)
   const [audioError, setAudioError] = useState('')
+  const [audioFile, setAudioFile] = useState<File | null>(null)
+  const pendingSongUpdate = useRef<'cue' | 'attachment' | null>(null)
+  const noteId = useId()
+  const songId = useId()
+  const audioErrorId = useId()
 
-  const themeOptions: Array<{ value: Theme; label: string; hint: string; dots: [string, string, string] }> = [
-    { value: 'soft-archive', label: 'Riso paper', hint: 'newsprint & vermilion', dots: ['#f4f0e8', '#151311', '#c43627'] },
-    { value: 'noir-journal', label: 'Carbon lab', hint: 'darkroom & safelight', dots: ['#0f0f0d', '#ebe5d9', '#e45c33'] },
-    { value: 'film-notes', label: 'Cyanotype', hint: 'blueprint & ochre', dots: ['#edf1f5', '#0f2342', '#b8661e'] },
-    { value: 'photo-chroma', label: 'Roll chroma', hint: 'matched to roll', dots: chromaTokens.previewDots },
-  ]
+  const attachTrack = useEffectEvent((track: MemoirMusicTrack) => {
+    pendingSongUpdate.current = 'attachment'
+    onMusicTrackChange(track)
+  })
+
+  useEffect(() => {
+    if (!audioFile) return
+    let cancelled = false
+
+    void readAudioFileAsTrack(audioFile).then((track) => {
+      if (!cancelled) attachTrack(track)
+    }).catch((error: unknown) => {
+      if (!cancelled) {
+        setAudioError(error instanceof Error ? error.message : 'Could not attach that audio file.')
+      }
+    })
+
+    return () => { cancelled = true }
+  }, [audioFile])
+
+  useEffect(() => {
+    const update = pendingSongUpdate.current
+    pendingSongUpdate.current = null
+    // Each callback writes from the current draft. Apply the follow-up after that draft commits.
+    if (update === 'cue' && draft.musicTrack?.kind !== 'audio') {
+      const track = detectMusicLink(draft.musicCue) ? buildMusicTrackFromInput(draft.musicCue) : null
+      if (track || draft.musicTrack?.kind === 'link') onMusicTrackChange(track)
+    } else if (update === 'attachment' && !draft.musicCue.trim() && draft.musicTrack?.kind === 'audio') {
+      onMusicCueChange(draft.musicTrack.name)
+    }
+  }, [draft.musicCue, draft.musicTrack, onMusicCueChange, onMusicTrackChange])
 
   function handleMusicInput(value: string) {
     setAudioError('')
+    pendingSongUpdate.current = 'cue'
     onMusicCueChange(value)
-    const detected = detectMusicLink(value)
-    if (detected && draft.musicTrack?.kind !== 'audio') {
-      onMusicTrackChange(buildMusicTrackFromInput(value))
-    } else if (!detected && draft.musicTrack?.kind === 'link') {
-      onMusicTrackChange(null)
-    }
   }
 
-  async function handleAudioFileChange(event: ChangeEvent<HTMLInputElement>) {
+  function handleAudioFileChange(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
     setAudioError('')
-    try {
-      const track = await readAudioFileAsTrack(file)
-      onMusicTrackChange(track)
-      if (!draft.musicCue.trim()) {
-        onMusicCueChange(track.name)
-      }
-    } catch (error) {
-      setAudioError(error instanceof Error ? error.message : 'Could not attach that audio file.')
-    }
+    setAudioFile(file)
   }
 
   return (
-    <section className="screen editor-screen">
-      <div className="editor-main">
-        <div className="editor-toolbar">
-          <div className="reader-toolbar-group">
-            <button type="button" className="soft-button compact-button" onClick={onArchive}>
-              <ArrowLeftIcon />
-              <span>Archive</span>
-            </button>
-            <button type="button" className="soft-button compact-button" onClick={onPreviewReader}>
-              <EyeIcon />
-              <span>Preview reader</span>
-            </button>
-          </div>
-          {hasUnsavedChanges ? (
-            <span className="unsaved-badge">Unsaved edits</span>
-          ) : (
-            <p className="save-state">Editable storyboard</p>
-          )}
-        </div>
-
-        <section className="memoir-cover">
-          <div className="cover-copy">
-            <p className="eyebrow">
-              {new Date(draft.createdAt).toLocaleDateString(undefined, { month: 'long', year: 'numeric' })} · {draft.tone}
-            </p>
-            <textarea
-              className="title-input"
-              aria-label="Memoir title"
-              value={draft.title}
-              rows={4}
-              onChange={(event) => onTitleChange(event.target.value)}
-            />
-            <textarea
-              className="summary-input"
-              aria-label="Memoir summary"
-              value={draft.summary}
-              rows={3}
-              onChange={(event) => onSummaryChange(event.target.value)}
-            />
-          </div>
-          {draft.assets[0]?.dataUrl ? (
-            <img className="cover-image" src={draft.assets[0].dataUrl} alt="" decoding="async" />
-          ) : null}
-        </section>
-
-        <section className="quote-panel">
-          <textarea
-            aria-label="Memoir quote"
-            value={draft.quote}
-            rows={2}
-            onChange={(event) => onQuoteChange(event.target.value)}
-          />
-        </section>
-
-        <section className="compose-panel editor-meta-panel">
-          <label className="field-label">
-            <span>Field note (shown on memoir &amp; exports)</span>
-            <textarea
-              aria-label="Personal field note"
-              value={draft.notes}
-              rows={2}
-              placeholder="Add or edit your personal margin note for this day..."
-              onChange={(event) => onNotesChange(event.target.value)}
-            />
-          </label>
-
-          <div className="field-label soundtrack-field">
-            <span>
-              <MusicIcon />
-              Soundtrack
-            </span>
-            <div className="soundtrack-input-row">
-              <input
-                aria-label="Soundtrack title or link"
-                value={draft.musicCue}
-                onChange={(event) => handleMusicInput(event.target.value)}
-                placeholder="Song title, or paste a Spotify / YouTube / Apple Music link"
-              />
-              <label className="soft-button compact-button file-action">
-                <UploadIcon />
-                <span>{draft.musicTrack?.kind === 'audio' ? 'Swap MP3' : 'Attach audio'}</span>
-                <input
-                  type="file"
-                  accept="audio/*,.mp3,.m4a,.wav,.ogg"
-                  onChange={(event) => void handleAudioFileChange(event)}
-                />
-              </label>
-            </div>
-            {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
-            {draft.musicTrack?.kind === 'audio' ? (
-              <div className="soundtrack-attached-card">
-                <div className="soundtrack-attached-head">
-                  <span className="eyebrow">ATTACHED AUDIO · {draft.musicTrack.name}</span>
-                  <button
-                    type="button"
-                    className="icon-button"
-                    onClick={() => onMusicTrackChange(null)}
-                    aria-label="Remove attached audio"
-                  >
-                    <XIcon />
-                  </button>
-                </div>
-                <audio controls preload="metadata" src={draft.musicTrack.dataUrl} />
-              </div>
-            ) : null}
-          </div>
-        </section>
-
-        <div className="theme-row theme-row-4" role="group" aria-label="Memoir visual theme">
-          {themeOptions.map((option) => (
-            <button
-              key={option.value}
-              type="button"
-              className={option.value === draft.theme ? 'tone-button is-active' : 'tone-button'}
-              onClick={() => onThemeChange(option.value)}
-            >
-              <span className="theme-swatch-dots" aria-hidden="true">
-                {option.dots.map((dot, idx) => (
-                  <i key={`${option.value}-${idx}-${dot}`} style={{ backgroundColor: dot }} />
-                ))}
-              </span>
-              <strong>{option.label}</strong>
-              <span>{option.hint}</span>
-            </button>
-          ))}
-        </div>
-
-        <section className="storyboard-section">
-          <div className="section-heading">
-            <div>
-              <p className="eyebrow">Story map</p>
-              <h2>Chapters</h2>
-            </div>
-            <p>{draft.sections.length} beats</p>
-          </div>
-          <div className="storyboard-track">
-            {draft.sections.map((section, index) => (
-              <StoryCard
-                key={section.id}
-                sectionCount={draft.sections.length}
-                asset={currentAssetMap.get(section.assetId)}
-                section={section}
-                index={index}
-                busySection={busySection}
-                onSectionChange={onSectionChange}
-                onRewriteSection={onRewriteSection}
-                onMoveSection={onMoveSection}
-              />
-            ))}
-          </div>
-        </section>
+    <section className="screen is-read day editor-screen" style={dayColourVars(colour) as CSSProperties} aria-label="Edit memoir">
+      <div className="editor-toolbar">
+        <button type="button" className="btn btn-quiet btn-sm" onClick={onDone}>
+          <BackIcon aria-hidden="true" /><span>Done</span>
+        </button>
+        <p className="hint" role="status">
+          {hasUnsavedChanges ? 'Unsaved changes' : 'All changes saved'}
+        </p>
+        <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} onClick={onSave}>
+          Save
+        </button>
       </div>
 
-      <aside className="editor-sidebar">
-        <h3>Keep this memoir</h3>
-        <p className="editor-sidebar-copy">
-          Save it locally or share directly to Photos, Instagram, WhatsApp, or export as an interactive HTML zine.
-        </p>
-        <div className="editor-actions">
-          <button type="button" className="primary-button" onClick={onSave}>
-            <SaveIcon />
-            <span>{hasUnsavedChanges ? 'Save changes' : 'Saved'}</span>
-          </button>
-          <button type="button" className="soft-button" onClick={onShare}>
-            <DownloadIcon />
-            <span>Share &amp; export</span>
-          </button>
+      <div className="editor-cover stack">
+        <h1 className="sr-only">Edit memoir</h1>
+        <label className="field">
+          <span className="label">Title</span>
+          <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />
+        </label>
+        <label className="field">
+          <span className="label">Summary</span>
+          <textarea className="textarea editor-story-field" value={draft.summary} rows={3} onChange={(event) => onSummaryChange(event.target.value)} />
+        </label>
+        <label className="field">
+          <span className="label">Quote</span>
+          <textarea className="textarea editor-story-field editor-quote" value={draft.quote} rows={2} onChange={(event) => onQuoteChange(event.target.value)} />
+        </label>
+      </div>
+
+      <section className="editor-chapters">
+        <h2 className="screen-title">Chapters</h2>
+        <ol className="editor-chapter-list" role="list">
+          {draft.sections.map((section, index) => (
+            <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
+              section={section} index={index} busySection={busySection} onSectionChange={onSectionChange}
+              onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} />
+          ))}
+        </ol>
+      </section>
+
+      <section className="editor-details stack">
+        <h2 className="screen-title">Details</h2>
+        <div className="field">
+          <label className="label" htmlFor={noteId}>Your note</label>
+          <textarea className="textarea editor-story-field" id={noteId} value={draft.notes} rows={3} placeholder="Anything the photos don't show" onChange={(event) => onNotesChange(event.target.value)} />
         </div>
-        {showDebugUi ? (
-          <details className="debug-panel">
-            <summary>Debug details</summary>
-            <p className="diagnostic-line">Backend: {draft.diagnostics.backend}</p>
-            <p className="diagnostic-line">Model: {draft.diagnostics.model}</p>
-            <p className="diagnostic-line">Reason: {draft.diagnostics.reason}</p>
-            {draft.diagnostics.inputWarnings?.length ? (
-              <p className="diagnostic-line">Warnings: {draft.diagnostics.inputWarnings.join(', ')}</p>
-            ) : null}
-            <button type="button" className="soft-button" onClick={onDiagnostics}>
-              Download diagnostics
-            </button>
-          </details>
-        ) : null}
-      </aside>
+        <div className="field">
+          <label className="label" htmlFor={songId}>Song</label>
+          <div className="editor-song-input">
+            <input className="input" id={songId} value={draft.musicCue} onChange={(event) => handleMusicInput(event.target.value)} placeholder="Song title or music link" />
+            <label className="btn btn-secondary btn-sm file-btn">
+              Attach audio file
+              <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" aria-label="Attach audio file" aria-describedby={audioError ? audioErrorId : undefined} onChange={handleAudioFileChange} />
+            </label>
+          </div>
+          {audioError ? <p className="field-error" role="alert" id={audioErrorId}>{audioError}</p> : null}
+          {draft.musicTrack?.kind === 'audio' ? (
+            <div className="editor-attached-audio">
+              <div className="row">
+                <span className="editor-audio-name">{draft.musicTrack.name}</span>
+                <button type="button" className="icon-btn" onClick={() => onMusicTrackChange(null)} aria-label="Remove attached audio"><XIcon aria-hidden="true" /></button>
+              </div>
+              <audio controls preload="metadata" src={draft.musicTrack.dataUrl} aria-label={draft.musicTrack.name} />
+            </div>
+          ) : null}
+        </div>
+      </section>
+
+      {showDebugUi ? (
+        <details className="debug-panel">
+          <summary>Debug details</summary>
+          <p className="diagnostic-line">Backend: {draft.diagnostics.backend}</p>
+          <p className="diagnostic-line">Model: {draft.diagnostics.model}</p>
+          <p className="diagnostic-line">Reason: {draft.diagnostics.reason}</p>
+          {draft.diagnostics.inputWarnings?.length ? <p className="diagnostic-line">Warnings: {draft.diagnostics.inputWarnings.join(', ')}</p> : null}
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onDiagnostics}>Download diagnostics</button>
+        </details>
+      ) : null}
     </section>
   )
 }

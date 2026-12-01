@@ -1,0 +1,165 @@
+/* App shell: header and screen container. */
+
+.app {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.app-header {
+  position: sticky;
+  top: 0;
+  z-index: 40;
+  height: var(--header-h);
+  padding-top: env(safe-area-inset-top);
+  box-sizing: content-box;
+  background: var(--paper);
+  border-bottom: 2px solid var(--rule-heavy);
+  -webkit-backdrop-filter: saturate(140%) blur(10px);
+  backdrop-filter: saturate(140%) blur(10px);
+}
+
+.app-header-inner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  height: 100%;
+  max-width: calc(var(--w-wide) + 2 * var(--gutter));
+  margin: 0 auto;
+  padding: 0 var(--gutter);
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  margin-left: -4px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: 1.5rem;
+  font-weight: 850;
+  font-stretch: 75%;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.app-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  margin-left: auto;
+}
+
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--ink-2);
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+
+.nav-link .nav-icon {
+  display: none;
+  width: 22px;
+  height: 22px;
+}
+
+.nav-link:hover {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.nav-link[aria-current='page'] {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.app-nav .btn {
+  margin-left: var(--space-2);
+}
+
+.app-main {
+  flex: 1 1 auto;
+  width: 100%;
+  padding-bottom: calc(var(--space-8) + env(safe-area-inset-bottom));
+}
+
+/* Shared screen container. Screens set their own max-width via a modifier. */
+.screen {
+  width: 100%;
+  max-width: calc(var(--w-wide) + 2 * var(--gutter));
+  margin: 0 auto;
+  padding: var(--space-6) var(--gutter) 0;
+}
+
+.screen.is-read {
+  max-width: calc(var(--w-read) + 2 * var(--gutter));
+}
+
+.screen.is-page {
+  max-width: calc(var(--w-page) + 2 * var(--gutter));
+}
+
+@media (max-width: 719px) {
+  .nav-link .nav-text {
+    display: none;
+  }
+
+  .nav-link.is-desktop-only {
+    display: none;
+  }
+
+  .nav-link {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .nav-link .nav-icon {
+    display: block;
+  }
+
+  .screen {
+    padding-top: var(--space-5);
+  }
+}
+
+/* Shown on Library/Settings while an unsaved memoir is open, so it can't be stranded. */
+.resume-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  max-width: calc(var(--w-wide) - 0px);
+  margin: var(--space-4) var(--gutter) 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: var(--text-md);
+}
+
+@media (min-width: 1264px) {
+  .resume-bar {
+    margin-inline: auto;
+  }
+}
+
+.resume-bar strong {
+  font-family: var(--font-story);
+  font-weight: 600;
+}

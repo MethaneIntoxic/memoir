@@ -1,0 +1,146 @@
+.settings-screen {
+  padding-bottom: var(--space-8);
+}
+
+.settings-screen > .screen-title {
+  margin-bottom: var(--space-5);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding-block: var(--space-5);
+  border-top: 1px solid var(--rule);
+}
+
+.settings-screen > .settings-section:first-of-type {
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.settings-section h2 {
+  font-family: var(--font);
+  font-size: var(--text-xl);
+  font-stretch: 80%;
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.settings-health {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.settings-health p {
+  min-width: 0;
+  color: var(--ink);
+  font-size: var(--text-md);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-health p.is-warning {
+  color: var(--danger);
+}
+
+.settings-health .btn {
+  flex: none;
+}
+
+.settings-description {
+  max-width: 64ch;
+  color: var(--ink-2);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-privacy {
+  max-width: 64ch;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.settings-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+@media (min-width: 720px) {
+  .settings-section {
+    padding-block: var(--space-6);
+  }
+}
+
+@media (max-width: 520px) {
+  .settings-health {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+}
+
+@media (pointer: coarse) {
+  .settings-screen .btn-sm {
+    --btn-h: 44px;
+  }
+}
+
+/* Delete-all confirmation dialog */
+.dialog.confirm-dialog {
+  border: 1px solid var(--rule-strong);
+  border-radius: 0;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: var(--shadow-pop);
+}
+
+.confirm-dialog .dialog-header {
+  padding-right: 48px;
+  padding-bottom: var(--space-4);
+  margin-bottom: var(--space-4);
+  border-bottom: 2px solid var(--rule-heavy);
+}
+
+.confirm-dialog .dialog-title {
+  font-family: var(--font);
+  font-size: clamp(1.5rem, 1.25rem + 1vw, 1.875rem);
+  font-stretch: 75%;
+  font-weight: 800;
+  line-height: 0.98;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+
+.confirm-dialog .dialog-body {
+  color: var(--ink-2);
+  font-size: var(--text-md);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+
+.confirm-dialog .dialog-footer {
+  margin-top: var(--space-5);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--rule);
+}
+
+.confirm-dialog .btn-danger-solid:hover {
+  background: color-mix(in srgb, var(--danger) 88%, var(--ink));
+  border-color: color-mix(in srgb, var(--danger) 88%, var(--ink));
+}
+
+@media (max-width: 719px) {
+  .dialog.confirm-dialog {
+    border-radius: 0;
+    border-inline: 0;
+    border-bottom: 0;
+    border-top: 2px solid var(--rule-heavy);
+  }
+}

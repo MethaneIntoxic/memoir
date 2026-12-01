@@ -14,7 +14,6 @@ import {
   type Memoir,
   type MemoirDiagnosticsExportPayload,
   type MemoirSlide,
-  type Theme,
 } from '../../../packages/memoir-core/index.mjs'
 import {
   deliverBinaryFile,
@@ -23,98 +22,58 @@ import {
   isNativeMobile,
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
-import { deriveChromaThemeTokens, extractAssetPalette, extractDayPalette } from './palette.ts'
+import { deriveDayColour, type DayColour } from './day-colour.ts'
+import { formatDayDate } from './day-date.ts'
+import { extractDayPalette } from './palette.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
 }
 
-const EXPORT_STAMP_TEXT = 'MEMOIR 400 · memoir.memoir-press.workers.dev'
+export const EXPORT_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
+export const CANVAS_STORY_FONT = '"Archivo Variable", Archivo, "Arial Narrow", sans-serif'
+export const CANVAS_META_FONT = CANVAS_STORY_FONT
+export const CANVAS_HEADING_SCALE = 0.72
 
-type SlidePaletteStyle = {
-  outerBg: string
-  frameBg: string
-  cardBg: string
+type ExportPageStyle = {
+  page: string
   ink: string
+  inkSoft: string
   muted: string
   accent: string
-  border: string
-  sprocket: boolean
+  line: string
+  day: DayColour
 }
 
-const SLIDE_THEME_STYLES: Record<Exclude<Theme, 'photo-chroma'>, SlidePaletteStyle> = {
-  'soft-archive': {
-    outerBg: '#e8e3d9',
-    frameBg: '#f4f0e8',
-    cardBg: '#faf7f0',
-    ink: '#151311',
-    muted: '#6c655c',
-    accent: '#c43627',
-    border: '#151311',
-    sprocket: false,
-  },
-  'noir-journal': {
-    outerBg: '#070706',
-    frameBg: '#0f0f0d',
-    cardBg: '#161614',
-    ink: '#ebe5d9',
-    muted: '#8a8376',
-    accent: '#e45c33',
-    border: 'rgba(235, 229, 217, 0.36)',
-    sprocket: true,
-  },
-  'film-notes': {
-    outerBg: '#dde3e9',
-    frameBg: '#edf1f5',
-    cardBg: '#f7f9fb',
-    ink: '#0f2342',
-    muted: '#566882',
-    accent: '#b8661e',
-    border: '#0f2342',
-    sprocket: true,
-  },
-}
-
-async function resolveSlideStyleForMemoir(memoir: Memoir): Promise<{ style: SlidePaletteStyle; daySwatches: string[] }> {
-  const { day } = await extractDayPalette(memoir.assets)
-  if (memoir.theme === 'photo-chroma') {
-    const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
-    return {
-      daySwatches: day.swatches,
-      style: {
-        outerBg: chroma.canvas,
-        frameBg: chroma.paper,
-        cardBg: chroma.surface,
-        ink: chroma.ink,
-        muted: chroma.muted,
-        accent: chroma.accent,
-        border: chroma.borderStrong,
-        sprocket: false,
-      },
-    }
-  }
+export async function resolveExportPageStyle(memoir: Memoir): Promise<ExportPageStyle> {
+  const swatches = memoir.assets.length ? (await extractDayPalette(memoir.assets)).day.swatches : []
+  const day = deriveDayColour(swatches, memoir.accentColor)
   return {
-    daySwatches: day.swatches,
-    style: SLIDE_THEME_STYLES[memoir.theme] ?? SLIDE_THEME_STYLES['soft-archive'],
+    page: '#ffffff',
+    ink: '#0e0e0e',
+    inkSoft: '#3d3d3b',
+    muted: '#6b6b67',
+    accent: day.ink,
+    line: 'rgba(14, 14, 14, .16)',
+    day,
   }
 }
 
-async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverride | undefined> {
-  if (memoir.theme !== 'photo-chroma') {
-    return undefined
-  }
-  const { day } = await extractDayPalette(memoir.assets)
-  const chroma = deriveChromaThemeTokens(day.swatches, memoir.accentColor)
+async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverride & DayColour> {
+  const style = await resolveExportPageStyle(memoir)
+  // Keep the shared themePalette contract while supplying the Day book colours.
   return {
-    bg: chroma.canvas,
-    paper: chroma.paper,
-    card: chroma.surface,
-    ink: chroma.ink,
-    muted: chroma.muted,
-    accent: chroma.accent,
-    border: chroma.borderStrong,
+    bg: style.page,
+    paper: style.page,
+    card: style.page,
+    muted: style.muted,
+    accent: style.accent,
+    border: style.line,
+    ...style.day,
   }
 }
+
+export const formatExportDate = formatDayDate
 
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
   const themePalette = await resolveHtmlThemePalette(memoir)
@@ -138,40 +97,63 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   })
 }
 
-function drawWrappedText(
+export async function loadCanvasStoryFonts(fonts: string[], text: string) {
+  try {
+    if (document.fonts) {
+      await Promise.all(fonts.map((font) => document.fonts.load(font, text)))
+    }
+  } catch {
+    // Canvas will use the fallback fonts if the web font cannot load.
+  }
+}
+
+export function wrapCanvasText(
   context: CanvasRenderingContext2D,
   text: string,
-  x: number,
-  y: number,
   maxWidth: number,
-  lineHeight: number,
   maxLines: number,
-) {
-  const words = text.split(/\s+/).filter(Boolean)
+): string[] {
+  const lines: string[] = []
   let line = ''
-  let lineCount = 0
 
-  for (const word of words) {
-    const nextLine = line ? `${line} ${word}` : word
-    if (context.measureText(nextLine).width <= maxWidth) {
-      line = nextLine
+  wrap: for (const word of text.match(/\S+/g) ?? []) {
+    const candidate = line ? `${line} ${word}` : word
+    if (context.measureText(candidate).width <= maxWidth) {
+      line = candidate
       continue
     }
 
     if (line) {
-      context.fillText(line, x, y + lineCount * lineHeight)
-      lineCount += 1
+      lines.push(line)
+      if (lines.length === maxLines) break
+      line = ''
     }
 
-    line = word
-    if (lineCount >= maxLines - 1) {
-      break
+    if (context.measureText(word).width <= maxWidth) {
+      line = word
+      continue
+    }
+
+    for (const character of word) {
+      if (line && context.measureText(line + character).width > maxWidth) {
+        lines.push(line)
+        if (lines.length === maxLines) break wrap
+        line = ''
+      }
+      line += character
     }
   }
 
-  if (line && lineCount < maxLines) {
-    context.fillText(line, x, y + lineCount * lineHeight)
+  if (lines.length < maxLines) {
+    if (line) lines.push(line)
+  } else {
+    const last = Array.from(lines[maxLines - 1])
+    while (last.length && context.measureText(last.join('').trimEnd() + '…').width > maxWidth) {
+      last.pop()
+    }
+    lines[maxLines - 1] = last.join('').trimEnd() + '…'
   }
+  return lines
 }
 
 function drawCroppedImage(
@@ -200,23 +182,40 @@ function drawCroppedImage(
   context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, x, y, width, height)
 }
 
-function drawSprocketHoles(context: CanvasRenderingContext2D, width: number, height: number, fill: string) {
-  context.fillStyle = fill
-  const holeW = 14
-  const holeH = 26
-  for (let y = 74; y < height - 74; y += 64) {
-    context.fillRect(16, y, holeW, holeH)
-    context.fillRect(width - 30, y, holeW, holeH)
-  }
+export function drawCanvasHeading(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
+  x: number,
+  y: number,
+  lineHeight: number,
+) {
+  ctx.save()
+  ctx.translate(x, y)
+  ctx.scale(CANVAS_HEADING_SCALE, 1)
+  lines.forEach((line, index) => ctx.fillText(line, 0, index * lineHeight))
+  ctx.restore()
 }
 
-function drawRebateStamp(context: CanvasRenderingContext2D, width: number, y: number, color: string) {
-  context.save()
+export function drawDayColourStrip(
+  ctx: CanvasRenderingContext2D,
+  day: DayColour,
+  x: number,
+  y: number,
+  width: number,
+) {
+  const swatches = day.swatches.length ? day.swatches : [day.fill]
+  swatches.forEach((swatch, index) => {
+    const left = Math.round(index * width / swatches.length)
+    const right = Math.round((index + 1) * width / swatches.length)
+    ctx.fillStyle = swatch
+    ctx.fillRect(x + left, y, right - left, 8)
+  })
+}
+
+function drawExportCredit(context: CanvasRenderingContext2D, x: number, y: number, color: string) {
   context.fillStyle = color
-  context.font = '700 16px ui-monospace, Menlo, monospace'
-  context.textAlign = 'center'
-  context.fillText(EXPORT_STAMP_TEXT, width / 2, y)
-  context.restore()
+  context.font = `600 17px ${CANVAS_META_FONT}`
+  context.fillText(EXPORT_STAMP_TEXT, x, y)
 }
 
 function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
@@ -233,8 +232,9 @@ function canvasToPngBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
 
 async function renderInstagramSlidePng(
   slide: MemoirSlide,
-  style: SlidePaletteStyle,
-  includeStamp = true,
+  style: ExportPageStyle,
+  date: string,
+  includeStamp: boolean,
 ): Promise<Uint8Array> {
   const canvas = document.createElement('canvas')
   canvas.width = slide.width
@@ -244,69 +244,63 @@ async function renderInstagramSlidePng(
     throw new Error('instagram-slide-canvas-unavailable')
   }
 
-  const palette = await extractAssetPalette(slide.asset)
+  const dateFont = `900 72px ${CANVAS_STORY_FONT}`
+  const countFont = `600 24px ${CANVAS_META_FONT}`
+  const captionFont = `900 52px ${CANVAS_STORY_FONT}`
+  const bodyFont = `400 28px ${CANVAS_STORY_FONT}`
+  const creditFont = `600 17px ${CANVAS_META_FONT}`
+  const count = `${slide.index} of ${slide.count}`
+  const [image] = await Promise.all([
+    loadImage(slide.asset.dataUrl),
+    loadCanvasStoryFonts(
+      [dateFont, countFont, captionFont, bodyFont, ...(includeStamp ? [creditFont] : [])],
+      `${date} ${count} ${slide.rawCaption} ${slide.rawBody}… ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
+    ),
+  ])
 
-  // Archival paper / darkroom background
-  context.fillStyle = style.outerBg
+  const margin = 64
+  const contentWidth = slide.width - margin * 2
+  const headerHeight = 112
+  const photoHeight = 744
+  const captionTop = headerHeight + photoHeight + 24
+  const captionLineHeight = 54
+  const bodyLineHeight = 42
+
+  context.fillStyle = style.page
   context.fillRect(0, 0, slide.width, slide.height)
-  context.fillStyle = style.frameBg
-  context.fillRect(46, 46, slide.width - 92, slide.height - 92)
+  context.fillStyle = style.day.fill
+  context.fillRect(0, 0, slide.width, headerHeight)
 
-  if (style.sprocket) {
-    drawSprocketHoles(
-      context,
-      slide.width,
-      slide.height,
-      slide.theme === 'noir-journal' ? 'rgba(243, 238, 229, 0.14)' : 'rgba(20, 34, 52, 0.12)',
-    )
-  }
-
-  // Editorial top masthead strip
-  context.fillStyle = style.muted
-  context.font = '700 22px ui-monospace, Menlo, monospace'
-  context.fillText(slide.rawTitle.slice(0, 34).toUpperCase(), 84, 92)
+  context.textBaseline = 'top'
+  context.fillStyle = style.day.onFill
+  context.font = dateFont
+  drawCanvasHeading(context, [date], margin, 20, 0)
+  context.font = countFont
   context.textAlign = 'right'
-  context.fillStyle = style.accent
-  context.fillText(`${String(slide.index).padStart(2, '0')} / ${String(slide.count).padStart(2, '0')} · ${slide.tone.toUpperCase()}`, slide.width - 84, 92)
+  context.fillText(count, slide.width - margin, 46)
   context.textAlign = 'left'
 
-  // Framed 4:5 photo card
-  const image = await loadImage(slide.asset.dataUrl)
-  drawCroppedImage(context, image, 84, 118, 912, 792)
+  drawCroppedImage(context, image, margin, headerHeight, contentWidth, photoHeight)
 
-  // Editorial caption sheet below image
-  context.fillStyle = style.cardBg
-  context.fillRect(84, 910, 912, 346)
-  context.strokeStyle = style.border
-  context.lineWidth = 3
-  context.strokeRect(84, 118, 912, 1138)
+  context.fillStyle = style.ink
+  context.font = captionFont
+  const captionLines = wrapCanvasText(context, slide.rawCaption, contentWidth / CANVAS_HEADING_SCALE, 3)
+  drawCanvasHeading(context, captionLines, margin, captionTop, captionLineHeight)
 
-  // Color DNA 5-swatch bar inside the print card
-  context.fillStyle = style.muted
-  context.font = '700 20px ui-monospace, Menlo, monospace'
-  context.fillText('COLOR DNA', 124, 964)
-  palette.swatches.forEach((hex, idx) => {
-    const sx = 278 + idx * 42
-    context.fillStyle = hex
-    context.fillRect(sx - 13, 945, 26, 22)
-    context.strokeStyle = style.border
-    context.lineWidth = 1.5
-    context.strokeRect(sx - 13, 945, 26, 22)
+  const bodyTop = captionTop + captionLines.length * captionLineHeight + 10
+  context.fillStyle = style.ink
+  context.font = bodyFont
+  wrapCanvasText(context, slide.rawBody, contentWidth, 5).forEach((line, index) => {
+    context.fillText(line, margin, bodyTop + index * bodyLineHeight)
   })
 
-  // Headline caption in editorial serif
-  context.fillStyle = style.ink
-  context.font = 'italic 500 50px Georgia, "Times New Roman", serif'
-  drawWrappedText(context, slide.rawCaption, 124, 1036, 832, 58, 2)
-
-  // Supporting story body
-  context.fillStyle = style.muted
-  context.font = '400 29px "Avenir Next", "Segoe UI", Inter, sans-serif'
-  drawWrappedText(context, slide.rawBody, 124, 1164, 832, 40, 2)
-
+  const ruleTop = slide.height - (includeStamp ? 70 : 40)
+  context.fillStyle = style.line
+  context.fillRect(margin, ruleTop, contentWidth, 1)
   if (includeStamp) {
-    drawRebateStamp(context, slide.width, slide.height - 16, style.muted)
+    drawExportCredit(context, margin, ruleTop + 15, style.muted)
   }
+  drawDayColourStrip(context, style.day, 0, slide.height - 8, slide.width)
 
   return canvasToPngBytes(canvas)
 }
@@ -315,16 +309,18 @@ export async function prepareInstagramSlideFiles(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile[]> {
-  const includeStamp = options.includeStamp !== false
-  const { style } = await resolveSlideStyleForMemoir(memoir)
-  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
+  const includeStamp = options.includeStamp === true
+  const style = await resolveExportPageStyle(memoir)
+  const date = formatExportDate(memoir.createdAt)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
   return renderInstagramFeedSlideFiles(memoir, { renderSlide })
 }
 
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
-  const includeStamp = options.includeStamp !== false
-  const { style } = await resolveSlideStyleForMemoir(memoir)
-  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, includeStamp)
+  const includeStamp = options.includeStamp === true
+  const style = await resolveExportPageStyle(memoir)
+  const date = formatExportDate(memoir.createdAt)
+  const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
 
   if (isNativeMobile()) {
     const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide })
@@ -340,7 +336,7 @@ export async function prepareContactSheetPosterFile(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
-  const includeStamp = options.includeStamp !== false
+  const includeStamp = options.includeStamp === true
   const width = 1080
   const height = 1350
   const canvas = document.createElement('canvas')
@@ -348,115 +344,91 @@ export async function prepareContactSheetPosterFile(
   canvas.height = height
   const ctx = canvas.getContext('2d')
   if (!ctx) {
-    throw new Error('contact-sheet-canvas-unavailable')
+    throw new Error('poster-canvas-unavailable')
   }
 
-  const { style, daySwatches } = await resolveSlideStyleForMemoir(memoir)
-  const frames = memoir.assets.slice(0, 9)
-  const images = await Promise.all(frames.map((asset) => loadImage(asset.dataUrl)))
+  const quote = memoir.quote ? `“${memoir.quote}”` : memoir.summary
+  const date = formatExportDate(memoir.createdAt)
+  const count = memoir.assets.length
+  const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
+  const meta = `${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`
+  const dateFont = `900 124px ${CANVAS_STORY_FONT}`
+  const titleFont = `900 64px ${CANVAS_STORY_FONT}`
+  const metaFont = `600 24px ${CANVAS_META_FONT}`
+  const quoteFont = `400 34px ${CANVAS_STORY_FONT}`
+  const creditFont = `600 17px ${CANVAS_META_FONT}`
+  const [style, images] = await Promise.all([
+    resolveExportPageStyle(memoir),
+    Promise.all(memoir.assets.map((asset) => loadImage(asset.dataUrl))),
+    loadCanvasStoryFonts(
+      [dateFont, titleFont, metaFont, quoteFont, ...(includeStamp ? [creditFont] : [])],
+      `${date} ${memoir.title} ${meta} ${quote}… ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
+    ),
+  ])
 
-  // Background + frame
-  ctx.fillStyle = style.outerBg
+  const margin = 64
+  const contentWidth = width - margin * 2
+  const titleTop = 152
+  const titleLineHeight = 64
+  ctx.fillStyle = style.page
   ctx.fillRect(0, 0, width, height)
-  ctx.fillStyle = style.cardBg
-  ctx.fillRect(42, 42, width - 84, height - 84)
-  ctx.strokeStyle = style.border
-  ctx.lineWidth = 3
-  ctx.strokeRect(42, 42, width - 84, height - 84)
+  ctx.textBaseline = 'top'
 
-  if (style.sprocket) {
-    drawSprocketHoles(
-      ctx,
-      width,
-      height,
-      memoir.theme === 'noir-journal' ? 'rgba(243, 238, 229, 0.16)' : 'rgba(20, 34, 52, 0.12)',
-    )
-  }
+  ctx.font = titleFont
+  const titleLines = wrapCanvasText(ctx, memoir.title, contentWidth / CANVAS_HEADING_SCALE, 2)
+  const metaTop = titleTop + titleLines.length * titleLineHeight + 12
+  const headerHeight = metaTop + 58
+  ctx.fillStyle = style.day.fill
+  ctx.fillRect(0, 0, width, headerHeight)
+  ctx.fillStyle = style.day.onFill
+  ctx.font = dateFont
+  drawCanvasHeading(ctx, [date], margin, 32, 0)
+  ctx.font = titleFont
+  drawCanvasHeading(ctx, titleLines, margin, titleTop, titleLineHeight)
+  ctx.font = metaFont
+  ctx.fillText(meta, margin, metaTop)
 
-  // Masthead
-  const dateText = new Date(memoir.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }).toUpperCase()
-  ctx.fillStyle = style.accent
-  ctx.font = '700 22px ui-monospace, Menlo, monospace'
-  ctx.fillText(`MEMOIR CONTACT SHEET · ${dateText} · ${memoir.tone.toUpperCase()}`, 82, 108)
+  ctx.font = quoteFont
+  const quoteLines = wrapCanvasText(ctx, quote, contentWidth - 26, 3)
+  const quoteLineHeight = 46
+  const quoteHeight = quoteLines.length * quoteLineHeight
+  const quoteGap = quoteLines.length ? 28 : 0
+  const footerTop = height - (includeStamp ? 74 : 40)
 
-  ctx.fillStyle = style.ink
-  ctx.font = 'italic 500 66px Georgia, "Times New Roman", serif'
-  drawWrappedText(ctx, memoir.title, 82, 184, width - 164, 72, 2)
-
-  // Balanced contact sheet grid
-  const count = images.length
+  const gridTop = headerHeight + 32
   const cols = count <= 4 ? 2 : 3
-  const rows = Math.ceil(count / cols)
-  const hasNote = Boolean(memoir.notes.trim())
-  const gridTop = 286
-  const gridLeft = 82
-  const gridW = width - 164
-  const gridH = hasNote ? 700 : 740
-  const gap = 18
-  const cellW = (gridW - gap * (cols - 1)) / cols
-  const cellH = (gridH - gap * (rows - 1)) / rows
+  const rows = Math.max(1, Math.ceil(count / cols))
+  const gridHeight = footerTop - 24 - quoteGap - quoteHeight - gridTop
+  const gap = 4
+  const cellWidth = (contentWidth - gap * (cols - 1)) / cols
+  const cellHeight = (gridHeight - gap * (rows - 1)) / rows
 
-  images.forEach((img, idx) => {
-    const col = idx % cols
-    const row = Math.floor(idx / cols)
-    const x = gridLeft + col * (cellW + gap)
-    const y = gridTop + row * (cellH + gap)
-
-    drawCroppedImage(ctx, img, x, y, cellW, cellH)
-    ctx.strokeStyle = style.border
-    ctx.lineWidth = 2
-    ctx.strokeRect(x, y, cellW, cellH)
-
-    // 35mm frame number corner stamp
-    ctx.fillStyle = 'rgba(14, 16, 15, 0.72)'
-    ctx.fillRect(x + 10, y + 10, 58, 28)
-    ctx.fillStyle = '#f8f5ef'
-    ctx.font = '700 16px ui-monospace, Menlo, monospace'
-    ctx.fillText(`${String(idx + 1).padStart(2, '0')}A`, x + 22, y + 30)
+  images.forEach((image, index) => {
+    const col = index % cols
+    const row = Math.floor(index / cols)
+    const rowCount = Math.min(cols, count - row * cols)
+    const rowOffset = (cols - rowCount) * (cellWidth + gap) / 2
+    const x = margin + rowOffset + col * (cellWidth + gap)
+    const y = gridTop + row * (cellHeight + gap)
+    drawCroppedImage(ctx, image, x, y, cellWidth, cellHeight)
   })
 
-  // Pull quote & optional personal field note
-  const quoteY = hasNote ? 1044 : 1094
-  ctx.fillStyle = style.ink
-  ctx.font = 'italic 400 30px Georgia, serif'
-  drawWrappedText(ctx, memoir.quote ? `“${memoir.quote}”` : memoir.summary, 82, quoteY, width - 164, 38, 2)
-
-  if (hasNote) {
-    ctx.fillStyle = style.muted
-    ctx.font = '600 18px ui-monospace, Menlo, monospace'
-    const compactNote = `NOTE: ${memoir.notes.trim().replace(/\s+/g, ' ').slice(0, 86)}`
-    ctx.fillText(compactNote, 82, 1152)
-  }
-
-  // Bottom Day Color DNA strip
-  const dnaY = 1202
-  ctx.fillStyle = style.muted
-  ctx.font = '700 18px ui-monospace, Menlo, monospace'
-  ctx.fillText('DAY COLOR DNA', 82, dnaY)
-
-  daySwatches.forEach((hex, idx) => {
-    const sx = 82 + idx * 144
-    ctx.fillStyle = hex
-    ctx.fillRect(sx, dnaY + 14, 128, 30)
-    ctx.strokeStyle = style.border
-    ctx.lineWidth = 1.5
-    ctx.strokeRect(sx, dnaY + 14, 128, 30)
-    ctx.fillStyle = style.muted
-    ctx.font = '600 16px ui-monospace, Menlo, monospace'
-    ctx.fillText(hex.toUpperCase(), sx, dnaY + 66)
-  })
-
-  if (memoir.musicCue) {
-    ctx.textAlign = 'right'
+  if (quoteLines.length) {
+    const quoteTop = count ? gridTop + gridHeight + quoteGap : gridTop
     ctx.fillStyle = style.accent
-    ctx.font = '600 20px "Avenir Next", Inter, sans-serif'
-    ctx.fillText(`♪ ${memoir.musicCue.slice(0, 28)}`, width - 82, dnaY + 40)
-    ctx.textAlign = 'left'
+    ctx.fillRect(margin, quoteTop, 6, quoteHeight)
+    ctx.fillStyle = style.inkSoft
+    quoteLines.forEach((line, index) => {
+      ctx.fillText(line, margin + 26, quoteTop + index * quoteLineHeight)
+    })
   }
 
+  ctx.fillStyle = style.line
+  ctx.fillRect(margin, footerTop, contentWidth, 1)
   if (includeStamp) {
-    drawRebateStamp(ctx, width, height - 14, style.muted)
+    drawExportCredit(ctx, margin, footerTop + 15, style.muted)
   }
+  drawDayColourStrip(ctx, style.day, 0, height - 8, width)
 
   const bytes = await canvasToPngBytes(canvas)
   return {
@@ -508,22 +480,56 @@ export async function importPortableMemoirFile(file: File): Promise<Memoir> {
 }
 
 export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
-  const themePalette = await resolveHtmlThemePalette(memoir)
-  const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
   if (isNativeMobile()) {
+    const themePalette = await resolveHtmlThemePalette(memoir)
+    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
     await deliverTextFile(buildMemoirFileName(memoir.title, 'html'), html, 'text/html')
     return true
   }
-  const preview = window.open('', '_blank', 'noopener,noreferrer')
+
+  // Open the window synchronously, before any await, so it still counts as part of
+  // the click that asked for it and the popup blocker lets it through. Do not pass
+  // 'noopener': that makes window.open return null and the page could never be written.
+  const preview = window.open('', '_blank')
   if (!preview) {
     return false
   }
 
-  preview.document.write(html)
-  preview.document.close()
-  preview.focus()
-  preview.print()
-  return true
+  try {
+    preview.opener = null
+  } catch {
+    // Some browsers refuse; the window is still ours.
+  }
+
+  try {
+    preview.document.title = memoir.title
+    preview.document.body.textContent = 'Preparing print preview…'
+
+    const themePalette = await resolveHtmlThemePalette(memoir)
+    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+
+    let printed = false
+    const printOnce = () => {
+      if (printed || preview.closed) {
+        return
+      }
+      printed = true
+      preview.focus()
+      preview.print()
+    }
+
+    preview.document.open()
+    preview.document.write(html)
+    // document.open() clears listeners, so listen after writing and before closing.
+    preview.addEventListener('load', printOnce, { once: true })
+    preview.document.close()
+    // Fallback in case the load event already fired or never arrives.
+    window.setTimeout(printOnce, 1500)
+    return true
+  } catch (error) {
+    preview.close()
+    throw error
+  }
 }
 
 export {

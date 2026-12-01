@@ -1,3 +1,4 @@
+import { createId } from './ids.ts'
 import type { Asset } from './types.ts'
 
 export const MAX_CLIENT_ASSETS = 10
@@ -74,7 +75,7 @@ export async function sanitizeImage(file: File): Promise<Asset> {
     context.drawImage(decoded.source, 0, 0, width, height)
 
     return {
-      id: crypto.randomUUID(),
+      id: createId(),
       name: file.name.replace(/\.[^.]+$/, '') || 'photo',
       dataUrl: canvas.toDataURL('image/jpeg', MOBILE_IMAGE_JPEG_QUALITY),
       width,

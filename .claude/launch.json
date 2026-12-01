@@ -1,0 +1,32 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "memoir-dev",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "scripts/dev-browser.mjs"
+      ],
+      "port": 5173
+    },
+    {
+      "name": "memoir-api",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "server/server.mjs"
+      ],
+      "port": 8787
+    },
+    {
+      "name": "memoir-vite",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "app",
+        "run",
+        "dev"
+      ],
+      "port": 5173
+    }
+  ]
+}

@@ -1,5 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
-import './App.css'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import './styles/index.css'
 import {
   MAX_CLIENT_ASSETS,
   MAX_CLIENT_PAYLOAD_BYTES,
@@ -8,7 +8,9 @@ import {
 } from './memoir/assets.ts'
 import {
   createMemoirDraft,
+  isDraftUnsaved,
   moveMemoirSection,
+  resolveDraftAfterSave,
   type SectionField,
   updateMemoir,
   updateMemoirSection,
@@ -30,33 +32,26 @@ import {
   startComposeGeneration,
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
-import { buildChromaCssVars, deriveChromaThemeTokens, extractDayPalette } from './memoir/palette.ts'
+import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
 import type { Asset, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
-import { readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
+import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
-import { MemoirShell } from './memoir/ui/MemoirShell.tsx'
+import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
+import { readHealthState } from './memoir/ui/health.ts'
 
 const EditorScreen = lazy(() => import('./memoir/ui/EditorScreen.tsx').then((mod) => ({ default: mod.EditorScreen })))
 const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then((mod) => ({ default: mod.SettingsScreen })))
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
-const THEME_CYCLE: Theme[] = ['soft-archive', 'noir-journal', 'film-notes', 'photo-chroma']
-const DARKROOM_PREF_KEY = 'memoir.pref.default-darkroom'
+const DEFAULT_THEME: Theme = 'soft-archive'
+const CHECKING_HEALTH = 'Checking the writing model…'
 const EXPORT_STAMP_PREF_KEY = 'memoir.pref.export-stamp'
-
-function readDefaultDarkroomPref(): boolean {
-  try {
-    return typeof window !== 'undefined' && window.localStorage.getItem(DARKROOM_PREF_KEY) === '1'
-  } catch {
-    return false
-  }
-}
 
 function readExportStampPref(): boolean {
   try {
@@ -80,34 +75,36 @@ function createIdleGenerationProgress(): ComposeGenerationProgress {
 function describeLocalAiHealth(payload: RuntimeHealth): string {
   const { available, modelInstalled, model, runtime, platform, phase } = payload
 
+  // Keep these sentences plain: they are shown as-is in Settings and on the New memoir screen.
+  // readHealthState() classifies them by the words "ready", "checking" and "preparing".
   if (phase === 'copying' || phase === 'verifying' || phase === 'loading') {
-    return `Preparing ${model} on this device${payload.progressPct === undefined ? '' : ` (${payload.progressPct}%)`}`
+    return `Preparing the writing model on this device${payload.progressPct === undefined ? '' : ` (${payload.progressPct}%)`}`
   }
 
   if (available && modelInstalled) {
     if (runtime === 'cloudflare-workers-ai') {
-      return 'Story studio ready (photos are never stored)'
+      return 'Ready. Your photos are sent once to write the story and are not stored.'
     }
-    return `Local AI ready on ${model}`
+    return `Ready. Writing with ${model}.`
   }
 
   if (available) {
     if (runtime === 'embedded-llama') {
-      return `Bundled local AI is running, but ${model} is unavailable in the packaged runtime`
+      return `The built-in writing model (${model}) could not load. You'll get a simpler draft.`
     }
 
-    return `Ollama is running, but ${model} is not pulled yet`
+    return `The local AI server is running, but ${model} isn't installed. You'll get a simpler draft.`
   }
 
   if (runtime === 'embedded-llama') {
-    return 'Bundled local AI is unavailable, fallback drafting will be used'
+    return "The built-in writing model isn't available. You'll get a simpler draft."
   }
 
   if (platform === 'android' || platform === 'ios') {
-    return `On-device AI is unavailable (${payload.reason || 'native runtime unavailable'}). Mobile will not send memoir data to a server.`
+    return `The on-device writing model isn't available (${payload.reason || 'native runtime unavailable'}). Nothing is sent to a server.`
   }
 
-  return 'Local AI server is unavailable, fallback drafting will be used'
+  return "The local AI server isn't running. You'll get a simpler draft."
 }
 
 function isDebugUiEnabled(): boolean {
@@ -128,20 +125,18 @@ function isDebugUiEnabled(): boolean {
 }
 
 function App() {
-  const [view, setView] = useState<'archive' | 'compose' | 'reader' | 'editor' | 'settings'>('archive')
+  const [view, setView] = useState<MemoirView>('archive')
   const [memoirs, setMemoirs] = useState<Memoir[]>([])
   const [archiveReady, setArchiveReady] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
-  const [theme, setTheme] = useState<Theme>('soft-archive')
-  const [composeAccentColor, setComposeAccentColor] = useState<string | undefined>(undefined)
   const [notes, setNotes] = useState('')
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   const [draft, setDraft] = useState<Memoir | null>(null)
   const [apiBase, setApiBase] = useState(() => readApiBase())
-  const [health, setHealth] = useState('Checking studio...')
-  const [runtimeKind, setRuntimeKind] = useState('')
+  // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
+  const [healthResult, setHealthResult] = useState<{ apiBase: string; runtimeKind: string; text: string } | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
   const [stage, setStage] = useState('Idle')
   const [generationProgress, setGenerationProgress] = useState<ComposeGenerationProgress>(() => createIdleGenerationProgress())
@@ -150,64 +145,50 @@ function App() {
   const [shareOpen, setShareOpen] = useState(false)
   const [clearConfirmationOpen, setClearConfirmationOpen] = useState(false)
   const [autoOpenCinema, setAutoOpenCinema] = useState(false)
-  const [defaultDarkroom, setDefaultDarkroom] = useState(() => readDefaultDarkroomPref())
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
-  const [ambientColors, setAmbientColors] = useState<{ a?: string; b?: string }>({})
-  const [activeDaySwatches, setActiveDaySwatches] = useState<string[]>([])
-  const [toast, setToast] = useState('')
+  const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const generationRunId = useRef(0)
   const generationAbort = useRef<AbortController | null>(null)
   const resolvedApiBase = useMemo(() => normalizeApiBase(apiBase), [apiBase])
+  const currentHealth = healthResult?.apiBase === resolvedApiBase ? healthResult : null
+  const health = currentHealth?.text ?? CHECKING_HEALTH
+  const runtimeKind = currentHealth?.runtimeKind ?? ''
   const showDebugUi = useMemo(() => isDebugUiEnabled(), [])
   const currentAssetMap = useMemo(
     () => new Map((draft?.assets || []).map((asset) => [asset.id, asset])),
     [draft],
   )
-  const savedDraft = useMemo(
-    () => (draft ? memoirs.find((memoir) => memoir.id === draft.id) || null : null),
-    [draft, memoirs],
-  )
-  const hasUnsavedDraft = draft !== null && (!savedDraft || draft.updatedAt !== savedDraft.updatedAt)
+  // A draft is saved only while it is the very same object as its archive entry.
+  const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = draft === null
     && (assets.length > 0 || notes.trim().length > 0 || musicCue.trim().length > 0 || musicTrack !== null)
 
-  // Extract live day swatches from whichever photo roll is active so Roll Chroma updates immediately
-  const paletteSourceAssets = useMemo(() => {
-    if (view === 'compose') return assets
-    if (draft?.assets?.length) return draft.assets
-    if (assets.length) return assets
-    return memoirs[0]?.assets ?? []
-  }, [assets, draft, memoirs, view])
-
+  // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
+  const memoirsRef = useRef<Memoir[]>(memoirs)
+  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating })
   useEffect(() => {
-    let cancelled = false
-    void extractDayPalette(paletteSourceAssets).then(({ day }) => {
-      if (!cancelled) {
-        setActiveDaySwatches(day.swatches)
-      }
-    })
-    return () => {
-      cancelled = true
-    }
-  }, [paletteSourceAssets])
+    memoirsRef.current = memoirs
+    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating }
+  })
 
-  const activeAccentColor = draft ? draft.accentColor : composeAccentColor
-  const chromaTokens = useMemo(
-    () => deriveChromaThemeTokens(activeDaySwatches, activeAccentColor),
-    [activeAccentColor, activeDaySwatches],
-  )
+  const healthState = readHealthState(health)
 
-  const showToast = useCallback((message: string) => {
-    setToast(message)
+  const showToast = useCallback((message: string, isError = false) => {
+    setToast({ message, isError })
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current)
     }
     toastTimerRef.current = window.setTimeout(() => {
-      setToast('')
+      setToast(null)
       toastTimerRef.current = null
-    }, 2400)
+    }, isError ? 5200 : 2600)
   }, [])
+
+  // Each screen starts at the top.
+  useEffect(() => {
+    window.scrollTo({ top: 0 })
+  }, [view])
 
   useEffect(() => {
     return () => {
@@ -265,16 +246,25 @@ function App() {
   useEffect(() => {
     let cancelled = false
 
+    // A response for an API base that is no longer current is ignored (the cleanup sets `cancelled`).
     readRuntimeHealth(resolvedApiBase)
       .then((payload) => {
         if (!cancelled) {
-          setRuntimeKind(payload.runtime || '')
-          setHealth(describeLocalAiHealth(payload))
+          setHealthResult({
+            apiBase: resolvedApiBase,
+            runtimeKind: payload.runtime || '',
+            text: describeLocalAiHealth(payload),
+          })
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setHealth('Local AI status check failed; no memoir data was sent')
+          // Forget what the last server said about itself.
+          setHealthResult({
+            apiBase: resolvedApiBase,
+            runtimeKind: '',
+            text: "Couldn't reach the writing model. Nothing was sent.",
+          })
         }
       })
 
@@ -288,8 +278,10 @@ function App() {
       const remainingSlots = MAX_CLIENT_ASSETS - assets.length
       if (remainingSlots <= 0) {
         setStage(`You can add up to ${MAX_CLIENT_ASSETS} photos`)
+        showToast(`A memoir can have up to ${MAX_CLIENT_ASSETS} photos.`)
         return
       }
+      const skipped = incomingFiles.length - remainingSlots
       const files = incomingFiles.slice(0, Math.max(0, remainingSlots))
       if (!files.length) {
         return
@@ -304,12 +296,16 @@ function App() {
         const nextCount = Math.min(MAX_CLIENT_ASSETS, assets.length + nextAssets.length)
         setStage(
           nextCount > MAX_VISION_ASSETS
-            ? `Ready. First ${MAX_VISION_ASSETS} photos get live visual analysis.`
-            : 'Ready to develop the story',
+            ? `${nextCount} photos added. The first ${MAX_VISION_ASSETS} are looked at in detail.`
+            : `${nextCount} ${nextCount === 1 ? 'photo' : 'photos'} added`,
         )
-        showToast(`Added ${nextAssets.length} ${nextAssets.length === 1 ? 'frame' : 'frames'}`)
+        if (skipped > 0) {
+          showToast(`Added ${nextAssets.length}. A memoir can have up to ${MAX_CLIENT_ASSETS} photos.`)
+        }
       } catch (error) {
-        setStage(error instanceof Error ? error.message : 'Photo import failed')
+        const message = error instanceof Error ? error.message : "Those photos couldn't be added. Try different files."
+        setStage(message)
+        showToast(message, true)
       }
     },
     [assets.length, showToast],
@@ -385,6 +381,7 @@ function App() {
     const payloadBytes = JSON.stringify({ assets, tone, notes, musicCue }).length
     if (payloadBytes > MAX_CLIENT_PAYLOAD_BYTES) {
       setStage('Selected photos are still too large. Remove a few and try again.')
+      showToast('These photos are too large together. Remove one or two and try again.', true)
       return
     }
 
@@ -399,9 +396,9 @@ function App() {
       status: 'running',
       stage: 'queued',
       progressPct: 2,
-      label: 'Preparing story build',
+      label: 'Getting started',
     })
-    setStage('Preparing story build')
+    setStage('Writing your story')
 
     try {
       const payload = await startComposeGeneration({
@@ -423,23 +420,19 @@ function App() {
         return
       }
 
-      setStage('Opening memoir reader')
-
       const memoir = createMemoirDraft({
         assets,
         tone,
-        theme,
+        theme: DEFAULT_THEME,
         notes,
         musicCue,
-        accentColor: composeAccentColor,
         musicTrack,
         payload,
       })
 
       setDraft(memoir)
       setView('reader')
-      setStage('Draft ready')
-      showToast('Story developed')
+      setStage('Your story is ready. It is not saved yet.')
     } catch (error) {
       if (generationRunId.current !== runId) {
         return
@@ -478,25 +471,35 @@ function App() {
       return
     }
 
-    const nextSavedDraft = updateMemoir(draft, {})
-    const next = upsertMemoirInArchive(memoirs, nextSavedDraft)
+    // Persist a snapshot. Edits made while storage is writing must not be overwritten,
+    // so the live draft is only replaced if it is still the one that was saved.
+    const savedFrom = draft
+    const nextSavedDraft = updateMemoir(savedFrom, {})
+    const next = upsertMemoirInArchive(memoirsRef.current, nextSavedDraft)
 
     try {
       await writeArchive(next)
-      setMemoirs(next)
+      setMemoirs((currentMemoirs) => upsertMemoirInArchive(currentMemoirs, nextSavedDraft))
       setArchiveReady(true)
-      setDraft(nextSavedDraft)
-      setStage('Saved to archive')
-      showToast('Saved to local archive')
+      setDraft((liveDraft) => resolveDraftAfterSave(liveDraft, savedFrom, nextSavedDraft))
+      setStage('Saved to your library')
+      showToast('Saved to your library')
     } catch {
-      setStage('Archive save failed')
+      setStage('Save failed')
+      showToast("Couldn't save. Your browser may be out of storage space.", true)
     }
   }
 
-  function openMemoir(memoir: Memoir) {
+  // Returns whether the memoir was opened (false when the user kept their unsaved work).
+  function openMemoir(memoir: Memoir): boolean {
+    // Re-opening the memoir that's already open keeps its pending edits.
+    if (draft?.id === memoir.id) {
+      setView('reader')
+      return true
+    }
     if ((hasUnsavedCompose || (hasUnsavedDraft && draft?.id !== memoir.id))
       && !window.confirm('Discard unsaved changes and open this memoir?')) {
-      return
+      return false
     }
     if (isGenerating) {
       cancelGeneration()
@@ -504,15 +507,15 @@ function App() {
 
     setDraft(memoir)
     setView('reader')
-    setTheme(memoir.theme)
-    setTone(memoir.tone)
     setGenerationProgress(createIdleGenerationProgress())
-    setStage('Opened from archive')
+    setStage(`Opened ${memoir.title}`)
+    return true
   }
 
   function playMemoirCinema(memoir: Memoir) {
-    setAutoOpenCinema(true)
-    openMemoir(memoir)
+    if (openMemoir(memoir)) {
+      setAutoOpenCinema(true)
+    }
   }
 
   function openSampleRoll() {
@@ -526,12 +529,9 @@ function App() {
 
     const sample = createSampleFilmRollMemoir()
     setDraft(sample)
-    setTheme(sample.theme)
-    setTone(sample.tone)
     setGenerationProgress(createIdleGenerationProgress())
     setView('reader')
-    setStage('Sample film roll loaded')
-    showToast('Try Roll Chroma, flipping prints, Darkroom, or Cinema reel')
+    setStage('Example memoir opened')
   }
 
   async function deleteMemoir(memoirId: string) {
@@ -548,9 +548,10 @@ function App() {
         setDraft(null)
       }
       setStage('Memoir deleted')
-      showToast('Removed from archive')
+      showToast(`Deleted “${target.title}”`)
     } catch {
       setStage('Delete failed')
+      showToast("Couldn't delete that memoir. Try again.", true)
     }
   }
 
@@ -575,10 +576,8 @@ function App() {
     setNotes('')
     setMusicCue('')
     setMusicTrack(null)
-    setComposeAccentColor(undefined)
     setTone('romantic')
     setDraft(null)
-    setAmbientColors({})
     setGenerationProgress(createIdleGenerationProgress())
     setStage('Idle')
     setView('compose')
@@ -587,16 +586,20 @@ function App() {
   async function clearArchive() {
     try {
       await clearArchiveStorage()
+      // Only an unchanged copy of an archive entry goes with the archive. A memoir with
+      // unsaved work (a fresh story, an opened example, edits to a saved memoir) stays open,
+      // and shows up as unsaved once the archive is empty.
+      const archived = memoirsRef.current
       setMemoirs([])
       setArchiveReady(true)
-      setDraft(null)
-      setAmbientColors({})
+      setDraft((liveDraft) => (liveDraft && !isDraftUnsaved(liveDraft, archived) ? null : liveDraft))
       setView('archive')
       setGenerationProgress(createIdleGenerationProgress())
-      setStage('Archive cleared')
-      showToast('Local archive cleared')
+      setStage('All memoirs deleted')
+      showToast('All memoirs deleted')
     } catch {
-      setStage('Archive clear failed')
+      setStage('Delete failed')
+      showToast("Couldn't delete your memoirs. Try again.", true)
     }
   }
 
@@ -618,21 +621,41 @@ function App() {
       return
     }
 
+    let importedMemoir: Memoir
     try {
-      const importedMemoir = await importPortableMemoirFile(file)
-      const next = upsertMemoirInArchive(memoirs, importedMemoir)
-      await writeArchive(next)
-      setMemoirs(next)
-      setArchiveReady(true)
-      setDraft(importedMemoir)
-      setTheme(importedMemoir.theme)
-      setTone(importedMemoir.tone)
-      setGenerationProgress(createIdleGenerationProgress())
-      setView('reader')
-      setStage('Portable memoir imported')
-      showToast('Imported portable memoir')
+      importedMemoir = await importPortableMemoirFile(file)
     } catch (error) {
-      setStage(error instanceof Error ? error.message : 'Portable memoir import failed')
+      setStage(error instanceof Error ? error.message : 'Import failed')
+      showToast("That file couldn't be opened. Make sure it's a .memoir file exported from Memoir.", true)
+      return
+    }
+
+    // Importing opens the memoir, so it needs the same guard as openMemoir. The file took a
+    // while to read, so this checks the state as it is now, then opens the memoir with no
+    // wait in between.
+    const live = liveStateRef.current
+    if ((live.hasUnsavedCompose || live.hasUnsavedDraft)
+      && !window.confirm('Discard unsaved changes and open this memoir?')) {
+      return
+    }
+    if (live.isGenerating) {
+      cancelGeneration()
+    }
+
+    setDraft(importedMemoir)
+    setGenerationProgress(createIdleGenerationProgress())
+    setView('reader')
+
+    try {
+      await writeArchive(upsertMemoirInArchive(memoirsRef.current, importedMemoir))
+      // The same object goes into the archive, so the imported memoir reads as saved.
+      setMemoirs((currentMemoirs) => upsertMemoirInArchive(currentMemoirs, importedMemoir))
+      setArchiveReady(true)
+      setStage('Memoir imported')
+      showToast(`Imported “${importedMemoir.title}”`)
+    } catch {
+      setStage('Memoir opened, not saved')
+      showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
     }
   }
 
@@ -662,49 +685,21 @@ function App() {
       setDraft((currentDraft) =>
         currentDraft ? updateMemoirSection(currentDraft, sectionId, field, text) : currentDraft,
       )
-      setStage('Section polished')
-      showToast('Passage polished')
+      setStage('Rewritten')
+      showToast(field === 'caption' ? 'Caption rewritten' : 'Text rewritten')
     } catch (error) {
-      setStage(describeGenerationFailure(error))
+      const message = describeGenerationFailure(error)
+      setStage(message)
+      showToast(message, true)
     } finally {
       setBusySection('')
     }
   }
 
-  function updateDraftTheme(nextTheme: Theme) {
-    setTheme(nextTheme)
-    if (draft) {
-      setDraft(updateMemoir(draft, { theme: nextTheme }))
-    }
-  }
-
   function updateDraftAccentColor(hex: string) {
     if (draft) {
-      setTheme('photo-chroma')
       setDraft(updateMemoir(draft, { theme: 'photo-chroma', accentColor: hex }))
-    } else {
-      setTheme('photo-chroma')
-      setComposeAccentColor(hex)
     }
-  }
-
-  function cycleTheme() {
-    const active = draft?.theme || theme
-    const next = THEME_CYCLE[(THEME_CYCLE.indexOf(active) + 1) % THEME_CYCLE.length] ?? 'soft-archive'
-    updateDraftTheme(next)
-    showToast(`Film stock: ${next === 'photo-chroma' ? 'Roll chroma' : next.replace('-', ' ')}`)
-  }
-
-  function toggleDefaultDarkroom() {
-    setDefaultDarkroom((current) => {
-      const next = !current
-      try {
-        window.localStorage.setItem(DARKROOM_PREF_KEY, next ? '1' : '0')
-      } catch {
-        // Ignore storage write error
-      }
-      return next
-    })
   }
 
   function toggleExportStamp() {
@@ -722,14 +717,14 @@ function App() {
   async function exportHtml() {
     if (draft) {
       await exportMemoirHtml(draft, { includeStamp: includeExportStamp })
-      setStage('Interactive web zine exported')
+      setStage('Web page saved')
     }
   }
 
   async function exportPortable() {
     if (draft) {
       await exportPortableMemoir(draft)
-      setStage('Portable memoir exported')
+      setStage('Backup file saved')
     }
   }
 
@@ -740,7 +735,7 @@ function App() {
 
     try {
       await exportInstagramSlides(draft, { includeStamp: includeExportStamp })
-      setStage('Instagram slides exported')
+      setStage('Images saved')
     } catch (error) {
       setStage(error instanceof Error ? error.message : 'Instagram slide export failed')
       throw error
@@ -752,7 +747,7 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const files = await prepareInstagramSlideFiles(draft, { includeStamp: includeExportStamp })
-    setStage('Instagram slides prepared')
+    setStage('Images ready')
     return files
   }
 
@@ -761,7 +756,7 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const file = await prepareContactSheetPosterFile(draft, { includeStamp: includeExportStamp })
-    setStage('Contact sheet poster prepared')
+    setStage('Poster ready')
     return file
   }
 
@@ -770,27 +765,28 @@ function App() {
       throw new Error('no-active-memoir')
     }
     const file = await prepareCinemaReelFile(draft, onProgress, { includeStamp: includeExportStamp })
-    setStage('Cinema video reel prepared')
+    setStage('Video ready')
     return file
   }
 
   async function printPdf() {
     if (draft) {
       const opened = await openMemoirPrintPreview(draft, { includeStamp: includeExportStamp })
-      setStage(opened ? 'Print or share opened' : 'Print preview was blocked')
+      setStage(opened ? 'Print preview opened' : 'Print preview was blocked')
+      if (!opened) {
+        throw new Error('print-preview-blocked')
+      }
     }
   }
 
   function openShareDialog() {
-    if (!draft) {
-      setStage('Open a memoir before exporting')
-      return
+    if (draft) {
+      setShareOpen(true)
     }
-    setShareOpen(true)
   }
 
   function refreshLocalAiHealth() {
-    setHealth('Checking local AI...')
+    setHealthResult(null)
     setHealthRefresh((current) => current + 1)
   }
 
@@ -801,12 +797,6 @@ function App() {
     }
   }
 
-  const handleAmbientChange = useCallback((a: string, b: string) => {
-    setAmbientColors({ a, b })
-  }, [])
-
-  const activeTheme = draft?.theme || theme
-  const themeClass = `theme-${activeTheme}`
   const isLikelyHostedWeb =
     typeof window !== 'undefined' &&
     !window.memoirDesktop?.packaged &&
@@ -814,41 +804,46 @@ function App() {
     window.location.hostname !== '127.0.0.1' &&
     window.location.hostname !== ''
   const isEdgeAi = runtimeKind === 'cloudflare-workers-ai' || (!runtimeKind && isLikelyHostedWeb)
-  const chromaStyle = useMemo(
-    () => (activeTheme === 'photo-chroma' ? (buildChromaCssVars(chromaTokens) as CSSProperties) : undefined),
-    [activeTheme, chromaTokens],
-  )
+  const privacyNote = describePrivacyNote({
+    runtime: runtimeKind,
+    platform: getRuntimePlatform(),
+    packagedDesktop: typeof window !== 'undefined' && window.memoirDesktop?.packaged === true,
+    apiBase: resolvedApiBase,
+    pageHostname: typeof window !== 'undefined' ? window.location.hostname : '',
+  })
+  const goToLibrary = () => setView('archive')
 
   return (
     <>
       <MemoirShell
         view={view}
-        theme={activeTheme}
-        themeClass={themeClass}
-        chromaTokens={chromaTokens}
-        ambientA={ambientColors.a}
-        ambientB={ambientColors.b}
-        health={health}
         stage={stage}
-        isHostedWeb={isEdgeAi}
         isModalOpen={shareOpen || clearConfirmationOpen}
-        onCycleTheme={cycleTheme}
-        onArchive={() => setView('archive')}
+        onLibrary={goToLibrary}
         onCreate={startNewMemoir}
-        onStory={() => (draft ? setView('reader') : setView('archive'))}
         onSettings={() => setView('settings')}
       >
+        {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
+          <div className="resume-bar" role="region" aria-label="Unsaved memoir">
+            <p>
+              <strong>{draft.title}</strong> isn't saved yet.
+            </p>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('reader')}>
+              Go back to it
+            </button>
+          </div>
+        ) : null}
         {view === 'archive' ? (
           <ArchiveScreen
             archiveReady={archiveReady}
             isEdgeAi={isEdgeAi}
+            privacyNote={privacyNote}
             memoirs={memoirs}
             onCreate={startNewMemoir}
             onOpen={openMemoir}
             onPlayCinema={playMemoirCinema}
             onOpenSampleRoll={openSampleRoll}
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
-            onClear={requestClearArchive}
             onImport={handlePortableImport}
           />
         ) : null}
@@ -856,26 +851,22 @@ function App() {
         {view === 'compose' ? (
           <ComposeScreen
             assets={assets}
-            daySwatches={activeDaySwatches}
-            chromaTokens={chromaTokens}
-            accentColor={composeAccentColor}
             tone={tone}
-            theme={theme}
             notes={notes}
             musicCue={musicCue}
             musicTrack={musicTrack}
             apiBase={apiBase}
+            runtimeNote={healthState === 'warning' ? health : null}
             showAdvancedRuntimeSettings={showDebugUi}
             isGenerating={isGenerating}
             generationProgress={generationProgress}
+            onBack={goToLibrary}
             onFiles={handleFiles}
             onDropFiles={(files) => void ingestImageFiles(files)}
             onRemoveAsset={removeAsset}
             onMoveAsset={moveAsset}
             onReorderAsset={reorderAsset}
             onToneChange={setTone}
-            onThemeChange={setTheme}
-            onAccentColorChange={updateDraftAccentColor}
             onNotesChange={setNotes}
             onMusicCueChange={setMusicCue}
             onMusicTrackChange={setMusicTrack}
@@ -890,13 +881,11 @@ function App() {
           <Suspense fallback={null}>
             <EditorScreen
               draft={draft}
-              chromaTokens={chromaTokens}
               currentAssetMap={currentAssetMap}
               busySection={busySection}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
-              onArchive={() => setView('archive')}
-              onPreviewReader={() => setView('reader')}
+              onDone={() => setView('reader')}
               onTitleChange={(title) => setDraft(updateMemoir(draft, { title }))}
               onSummaryChange={(summary) => setDraft(updateMemoir(draft, { summary }))}
               onQuoteChange={(quote) => setDraft(updateMemoir(draft, { quote }))}
@@ -905,12 +894,10 @@ function App() {
               onMusicTrackChange={(nextTrack) =>
                 setDraft(updateMemoir(draft, { musicTrack: nextTrack ?? undefined }))
               }
-              onThemeChange={updateDraftTheme}
               onSectionChange={(sectionId, field, value) => setDraft(updateMemoirSection(draft, sectionId, field, value))}
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
               onSave={persistMemoir}
-              onShare={openShareDialog}
               onDiagnostics={downloadDiagnostics}
             />
           </Suspense>
@@ -919,20 +906,14 @@ function App() {
         {view === 'reader' && draft ? (
           <ReaderScreen
             draft={draft}
-            chromaTokens={chromaTokens}
+            isSaved={!hasUnsavedDraft}
             autoOpenCinema={autoOpenCinema}
-            defaultDarkroom={defaultDarkroom}
             onClearAutoCinema={() => setAutoOpenCinema(false)}
-            onArchive={() => setView('archive')}
+            onBack={goToLibrary}
             onEdit={() => setView('editor')}
             onSave={persistMemoir}
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
-            onSwitchToChroma={() => {
-              updateDraftTheme('photo-chroma')
-              showToast('Matched memoir to roll colors — tap any swatch to re-tint')
-            }}
-            onAmbientChange={handleAmbientChange}
             onToast={showToast}
           />
         ) : null}
@@ -941,16 +922,15 @@ function App() {
           <Suspense fallback={null}>
             <SettingsScreen
               health={health}
+              healthState={healthState}
               isEdgeAi={isEdgeAi}
-              chromaTokens={chromaTokens}
+              privacyNote={privacyNote}
               memoirCount={memoirs.length}
-              theme={activeTheme}
+              showDebugUi={showDebugUi}
               hasDraft={draft !== null}
-              defaultDarkroom={defaultDarkroom}
               onRefreshHealth={refreshLocalAiHealth}
-              onThemeChange={updateDraftTheme}
-              onToggleDefaultDarkroom={toggleDefaultDarkroom}
-              onOpenExports={openShareDialog}
+              onImport={handlePortableImport}
+              onOpenSampleRoll={openSampleRoll}
               onExportDiagnostics={downloadDiagnostics}
               onRequestClearArchive={requestClearArchive}
             />
@@ -962,8 +942,6 @@ function App() {
         <Suspense fallback={null}>
           <ShareExportDialog
             memoirTitle={draft.title}
-            themeClass={themeClass}
-            chromaStyle={chromaStyle}
             includeExportStamp={includeExportStamp}
             onToggleExportStamp={toggleExportStamp}
             onClose={() => setShareOpen(false)}
@@ -989,8 +967,8 @@ function App() {
       ) : null}
 
       {toast ? (
-        <div className="memoir-toast" role="status" aria-live="polite">
-          {toast}
+        <div className={toast.isError ? 'toast is-error' : 'toast'} role={toast.isError ? 'alert' : 'status'} aria-live="polite">
+          {toast.message}
         </div>
       ) : null}
     </>

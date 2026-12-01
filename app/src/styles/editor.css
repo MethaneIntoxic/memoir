@@ -1,0 +1,239 @@
+.screen.editor-screen {
+  padding-top: 0;
+}
+
+.editor-toolbar {
+  position: sticky;
+  top: calc(var(--header-h) + 2px + env(safe-area-inset-top));
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper);
+}
+
+.editor-toolbar > .btn-primary {
+  margin-inline-start: auto;
+}
+
+.editor-cover {
+  gap: var(--space-3);
+  margin-top: var(--space-5);
+}
+
+.editor-screen .field {
+  gap: var(--space-1);
+}
+
+.editor-screen .field .label {
+  padding-inline: calc(var(--space-2) + 1.5px);
+}
+
+.editor-screen .editor-story-field {
+  padding: var(--space-2);
+  padding-bottom: calc(var(--space-2) + 0.5px);
+  border: 1.5px solid transparent;
+  border-bottom: 1px solid var(--rule);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  box-shadow: none;
+  transition: border-color var(--dur) var(--ease);
+}
+
+.editor-screen .editor-story-field:is(:hover, :focus) {
+  padding-bottom: var(--space-2);
+  border: 1.5px solid var(--ink);
+  box-shadow: none;
+}
+
+.editor-screen :is(.editor-story-field, .editor-song-input .input):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.editor-story-field {
+  field-sizing: content;
+  min-height: 0;
+  resize: none;
+  color: var(--ink-2);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.editor-story-field.editor-title {
+  color: var(--ink);
+  font-size: var(--type-title);
+  font-stretch: 75%;
+  font-weight: 800;
+  line-height: 0.98;
+}
+
+.editor-story-field.editor-quote {
+  color: var(--ink);
+  font-size: clamp(1.5rem, 1.25rem + 1vw, 2rem);
+  font-stretch: 80%;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.editor-story-field.editor-caption {
+  color: var(--ink);
+  font-size: var(--type-caption);
+  font-stretch: 80%;
+  font-weight: 750;
+  line-height: 1.02;
+}
+
+.editor-chapters,
+.editor-details {
+  margin-top: var(--space-7);
+}
+
+.editor-chapter-list {
+  margin-top: var(--space-4);
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.editor-chapter {
+  display: grid;
+  gap: var(--space-4);
+  padding-block: var(--space-5);
+}
+
+.editor-chapter + .editor-chapter {
+  border-top: 1px solid var(--rule);
+}
+
+.editor-chapter-index {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
+.editor-chapter-number {
+  color: var(--day-text);
+  font-size: 2.5rem;
+  font-stretch: 62%;
+  font-weight: 900;
+  line-height: 0.82;
+}
+
+.editor-chapter-index .photo {
+  width: 120px;
+  height: 120px;
+}
+
+.editor-chapter-fields {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.editor-chapter-actions,
+.editor-rewrite-actions,
+.editor-song-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.editor-chapter-actions > .row {
+  gap: var(--space-1);
+  margin-inline-start: auto;
+}
+
+.editor-rewrite-actions .btn {
+  padding-inline: var(--space-2);
+}
+
+.editor-details {
+  padding-top: var(--space-5);
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.editor-details > .field + .field {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--rule);
+}
+
+.editor-song-input .input {
+  flex: 1 1 240px;
+  max-width: 100%;
+}
+
+.editor-attached-audio {
+  display: grid;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-top: 1px solid var(--rule);
+}
+
+.editor-attached-audio .icon-btn {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.editor-audio-name {
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-attached-audio audio {
+  width: 100%;
+  max-width: 100%;
+}
+
+.editor-screen .debug-panel {
+  margin-top: var(--space-7);
+  padding-block: var(--space-4);
+  border-block: 1px solid var(--rule);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-screen .debug-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.editor-screen .debug-panel > :not(summary) {
+  margin-top: var(--space-2);
+}
+
+@media (min-width: 720px) {
+  .editor-toolbar {
+    gap: var(--space-3);
+  }
+
+  .editor-cover {
+    gap: var(--space-4);
+    margin-top: var(--space-6);
+  }
+
+  .editor-chapter {
+    grid-template-columns: 120px minmax(0, 1fr);
+    align-items: start;
+    gap: var(--space-5);
+    padding-block: var(--space-6);
+  }
+
+  .editor-chapter-index {
+    flex-direction: column;
+  }
+}
+
+@media (pointer: coarse) {
+  .editor-screen :is(.btn, .input, .editor-story-field, audio),
+  .editor-screen .debug-panel > summary {
+    min-height: 44px;
+  }
+
+  .editor-screen .debug-panel > summary {
+    align-content: center;
+  }
+}

@@ -1,5 +1,7 @@
 # Memoir design QA
 
+> Historical record of the previous (film-lab themed) interface. The current interface is specified in [docs/16-interface-design.md](docs/16-interface-design.md), which supersedes the layout, navigation and copy decisions below.
+
 - Source visual truth: `wireframes/home_empty_state/screen.png`
 - Implementation: `output/design-qa/mobile-390x844-final.png`
 - Combined comparison: `output/design-qa/home-empty-comparison-final.png`
