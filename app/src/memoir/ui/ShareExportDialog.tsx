@@ -319,7 +319,6 @@ export function ShareExportDialog({
                     ))}
                   </div>
                 </div>
-                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also touch and hold an image to save it.</p>
                 <div className="proof-tray-actions">
                   <button type="button" className="btn btn-primary btn-block" onClick={() => void handleShareTrayFiles(proofTray.files)} disabled={busy}>
                     {supportsNativeShareSheet ? `Share all ${proofTray.files.length}` : `Download all ${proofTray.files.length}`}
@@ -339,7 +338,6 @@ export function ShareExportDialog({
                 <div className="proof-single-preview">
                   <img src={previewUrls[0]} alt={`Poster for ${memoirTitle}`} />
                 </div>
-                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save to Photos or post directly. You can also touch and hold an image to save it.</p>
                 <div className="proof-tray-actions">
                   <button type="button" className="btn btn-primary btn-block" onClick={() => void handleShareTrayFiles([proofTray.file])} disabled={busy}>
                     {supportsNativeShareSheet ? 'Share' : 'Download'}
@@ -356,7 +354,6 @@ export function ShareExportDialog({
                 <div className="proof-single-preview">
                   <video src={previewUrls[0]} controls playsInline loop />
                 </div>
-                <p className="hint proof-mobile-hint">On a phone, Share opens your share sheet so you can save the video or post it directly.</p>
                 <div className="proof-tray-actions">
                   <button type="button" className="btn btn-primary btn-block" onClick={() => void handleShareTrayFiles([proofTray.file])} disabled={busy}>
                     {supportsNativeShareSheet ? 'Share video' : 'Download video'}
@@ -381,25 +378,25 @@ export function ShareExportDialog({
               <section className="share-group" aria-labelledby="share-post-heading">
                 <h3 className="label" id="share-post-heading">Post it</h3>
                 <ul>
-                  {optionRow('slides', ImagesSquareIcon, 'Carousel images', 'One 4:5 image per photo, for Instagram or TikTok.', () => void handlePrepareSlides(), 'Making images…')}
-                  {optionRow('reel', VideoIcon, 'Video', 'A slideshow with your song, for Reels or TikTok.', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
-                  {optionRow('poster', GridIcon, 'Poster', 'All your photos and the title on one 4:5 image.', () => void handlePreparePoster(), 'Making poster…')}
+                  {optionRow('slides', ImagesSquareIcon, 'Carousel images', 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
+                  {optionRow('reel', VideoIcon, 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
+                  {optionRow('poster', GridIcon, 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
                 </ul>
               </section>
 
               <section className="share-group" aria-labelledby="share-keep-heading">
                 <h3 className="label" id="share-keep-heading">Keep it</h3>
                 <ul>
-                  {optionRow('web', FileTextIcon, 'Web page', 'One .html file that opens in any browser.', () => void runDirectAction('web', onExportHtml), 'Saving…')}
+                  {optionRow('web', FileTextIcon, 'Web page', 'Opens in any browser', () => void runDirectAction('web', onExportHtml), 'Saving…')}
                   {optionRow(
                     'pdf',
                     FilePdfIcon,
                     nativeMobile ? 'Printable page' : 'Print or PDF',
-                    nativeMobile ? 'A print-ready page you can send to Files, Mail or a printer app.' : "Opens your browser's print dialog.",
+                    nativeMobile ? 'Send to Files or a printer app' : 'Print it or save as PDF',
                     () => void runDirectAction('pdf', onPrintPdf),
                     nativeMobile ? 'Preparing…' : 'Opening print dialog…',
                   )}
-                  {optionRow('portable', BookOpenIcon, 'Backup file', 'A .memoir file you can open in Memoir again later.', () => void runDirectAction('portable', onExportPortable), 'Saving…')}
+                  {optionRow('portable', BookOpenIcon, 'Backup file', 'Open it in Memoir later', () => void runDirectAction('portable', onExportPortable), 'Saving…')}
                 </ul>
               </section>
             </div>

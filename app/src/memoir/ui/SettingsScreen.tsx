@@ -70,7 +70,6 @@ export function SettingsScreen({
 
       <section className="settings-section settings-danger-zone" aria-labelledby="settings-delete-title">
         <h2 id="settings-delete-title">Delete everything</h2>
-        <p className="settings-description">Removes every memoir from this browser/device. Files you&apos;ve exported aren&apos;t affected.</p>
         <button type="button" className="btn btn-danger" onClick={onRequestClearArchive} disabled={memoirCount === 0}>Delete all memoirs</button>
       </section>
     </section>

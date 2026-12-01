@@ -57,7 +57,7 @@ function EmptyArchive({
           </h1>
           <p className="library-lead" aria-live="polite">
             {archiveReady
-              ? 'Pick 3 to 10 photos from one day. Memoir writes a short story to go with them, in the voice you choose. Change anything, then keep it or share it.'
+              ? 'Pick 3 to 10 photos from one day. Memoir writes the story that goes with them.'
               : 'Opening your library…'}
           </p>
           <div className="library-actions">
@@ -98,17 +98,14 @@ function EmptyArchive({
           <li>
             <span className="library-step-number" aria-hidden="true">1</span>
             <strong>Choose photos</strong>
-            <span>Three to ten from one day, in the order it happened.</span>
           </li>
           <li>
             <span className="library-step-number" aria-hidden="true">2</span>
             <strong>Pick a voice</strong>
-            <span>Romantic, playful, diary or editorial. Add a note if you like.</span>
           </li>
           <li>
             <span className="library-step-number" aria-hidden="true">3</span>
-            <strong>Read, fix, share</strong>
-            <span>Change any word, then post it, print it or keep it.</span>
+            <strong>Read, edit, share</strong>
           </li>
         </ol>
         <p className="library-privacy">
@@ -158,7 +155,6 @@ const ArchiveCard = memo(function ArchiveCard({
 
 export function ArchiveScreen({
   archiveReady,
-  isEdgeAi = false,
   privacyNote,
   memoirs,
   onCreate,
@@ -192,7 +188,7 @@ export function ArchiveScreen({
       <header className="library-header">
         <div>
           <h1 className="screen-title">Library</h1>
-          <p className="hint">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}, saved {isEdgeAi ? 'in this browser' : 'on this device'}</p>
+          <p className="hint">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
         </div>
         <ImportButton onImport={onImport} compact />
       </header>

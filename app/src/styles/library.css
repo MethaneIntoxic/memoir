@@ -220,12 +220,12 @@
 .library-how li {
   display: grid;
   grid-template-columns: 2.25rem minmax(0, 1fr);
+  align-items: center;
   column-gap: var(--space-3);
-  row-gap: 2px;
 }
 
 .library-step-number {
-  grid-row: span 2;
+  align-self: center;
   color: var(--accent);
   font-family: var(--font-story);
   font-size: 2rem;

@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
-import { MAX_CLIENT_ASSETS, MAX_VISION_ASSETS } from '../assets.ts'
+import { MAX_CLIENT_ASSETS } from '../assets.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
@@ -213,28 +213,27 @@ export function ComposeScreen(props: ComposeScreenProps) {
       <header className="compose-header">
         <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}><BackIcon aria-hidden="true" />Library</button>
         <h1 className="screen-title">New memoir</h1>
-        <p className="hint">Three steps. Only the photos are required.</p>
       </header>
 
       {isWriting ? <ProgressView assets={assets} generationProgress={generationProgress} onCancel={onCancel} /> : (
         <>
           <ol className={`compose-steps${isDraggingFiles ? ' is-dragging' : ''}`}>
             <li><section className="compose-step">
-              <div className="compose-step-heading"><span aria-hidden="true">1</span><div><h2>Photos</h2><p className="hint">The order here is the order of the story.</p></div></div>
+              <div className="compose-step-heading"><span aria-hidden="true">1</span><div><h2>Photos</h2></div></div>
               <input ref={fileInputRef} className="sr-only" type="file" accept="image/*" multiple onChange={onFiles} disabled={isGenerating || selectedCount >= MAX_CLIENT_ASSETS} aria-label="Choose photos" />
               {!assets.length ? (
                 <button type="button" className={`compose-dropzone${isDraggingFiles ? ' is-dragging' : ''}`} onClick={() => fileInputRef.current?.click()} disabled={isGenerating}>
-                  <ImageIcon aria-hidden="true" /><strong>Choose 3 to 10 photos</strong><span className="hint">or drop them here, or paste</span>
+                  <ImageIcon aria-hidden="true" /><strong>Choose 3 to 10 photos</strong><span className="hint">or drop them here</span>
                 </button>
               ) : (
                 <>
                   <PhotoGrid assets={assets} isGenerating={isGenerating} onRemoveAsset={onRemoveAsset} onMoveAsset={onMoveAsset} onReorderAsset={onReorderAsset} onOpenPicker={() => fileInputRef.current?.click()} />
-                  <p className="hint compose-photo-count">{selectedCount} of {MAX_CLIENT_ASSETS}{selectedCount > MAX_VISION_ASSETS ? ` · The first ${MAX_VISION_ASSETS} are looked at in detail.` : ''}</p>
+                  <p className="hint compose-photo-count">{selectedCount} of {MAX_CLIENT_ASSETS}, in story order</p>
                 </>
               )}
             </section></li>
             <li><section className="compose-step">
-              <div className="compose-step-heading"><span aria-hidden="true">2</span><div><h2>Voice</h2><p className="hint">How the story should sound.</p></div></div>
+              <div className="compose-step-heading"><span aria-hidden="true">2</span><div><h2>Voice</h2></div></div>
               <div className="compose-voice-grid" role="radiogroup" aria-label="Voice">
                 {toneOptions.map((option, index) => (
                   <button key={option.value} ref={(node) => { voiceRefs.current[index] = node }} type="button" role="radio" aria-checked={option.value === tone} tabIndex={option.value === tone ? 0 : -1} className="choice" onClick={() => onToneChange(option.value)} onKeyDown={(event) => handleVoiceKeyDown(event, index)}>
@@ -245,14 +244,14 @@ export function ComposeScreen(props: ComposeScreenProps) {
             </section></li>
             <li><section className="compose-step">
               <div className="compose-step-heading"><span aria-hidden="true">3</span><div className="compose-detail-heading"><h2>Details</h2><span className="compose-optional">Optional</span></div></div>
-              <label className="field"><span className="field-label">Anything the photos don't show?</span><textarea className="textarea" value={notes} onChange={(event) => onNotesChange(event.target.value)} rows={3} /><span className="field-hint">Names, places, what happened in between. The story will use it.</span></label>
+              <label className="field"><span className="field-label">Anything the photos don't show?</span><textarea className="textarea" value={notes} onChange={(event) => onNotesChange(event.target.value)} rows={3} placeholder="Names, places, what happened in between" /></label>
               <details className="compose-song" open={isSongOpen} onToggle={(event) => setIsSongOpen(event.currentTarget.open)}>
                 <summary><MusicIcon aria-hidden="true" />Add a song (optional)</summary>
                 <div className="compose-song-content">
                   <label className="field"><span className="field-label">Song</span><input className="input" value={musicCue} onChange={(event) => handleMusicInput(event.target.value)} placeholder="Song title, or a Spotify, Apple Music or YouTube link" disabled={isGenerating} /></label>
                   <label className="btn btn-secondary btn-sm file-btn"><UploadIcon aria-hidden="true" />Attach an audio file<input ref={audioInputRef} type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" onChange={(event) => void handleAudioFileChange(event)} disabled={isGenerating} /></label>
                   {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
-                  {musicTrack?.kind === 'audio' ? <div className="compose-audio-card"><div className="row"><span>{musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div><audio controls preload="metadata" src={musicTrack.dataUrl} /><p className="hint">Plays while you read or play the memoir, and in the video.</p></div> : null}
+                  {musicTrack?.kind === 'audio' ? <div className="compose-audio-card"><div className="row"><span>{musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div><audio controls preload="metadata" src={musicTrack.dataUrl} /></div> : null}
                   {musicTrack?.kind === 'link' ? <div className="row compose-linked-song"><span>Linked from {musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div> : null}
                 </div>
               </details>
@@ -260,7 +259,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
           </ol>
           <div className="compose-actions">
             {isFailed ? <div className="compose-failure" role="alert"><strong>We couldn't write this one.</strong><p>{generationProgress.label}</p><button type="button" className="btn btn-secondary btn-sm" onClick={onGenerate}>Try again</button></div> : null}
-            {generationProgress.status === 'cancelled' ? <p className="hint">Cancelled. Your photos are still here.</p> : null}
+            {generationProgress.status === 'cancelled' ? <p className="hint">Cancelled.</p> : null}
             <button type="button" className="btn btn-primary compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating}>
               {selectedCount >= 3 ? <SparkleIcon aria-hidden="true" /> : null}{actionLabel}
             </button>

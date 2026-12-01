@@ -81,7 +81,6 @@ export function EditorScreen({
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const pendingSongUpdate = useRef<'cue' | 'attachment' | null>(null)
   const noteId = useId()
-  const noteHintId = useId()
   const songId = useId()
   const audioErrorId = useId()
 
@@ -177,8 +176,7 @@ export function EditorScreen({
         <h2 className="screen-title">Details</h2>
         <div className="field">
           <label className="label" htmlFor={noteId}>Your note</label>
-          <textarea className="textarea" id={noteId} value={draft.notes} rows={3} aria-describedby={noteHintId} onChange={(event) => onNotesChange(event.target.value)} />
-          <span className="field-hint" id={noteHintId}>Shown on the memoir and in exports.</span>
+          <textarea className="textarea" id={noteId} value={draft.notes} rows={3} onChange={(event) => onNotesChange(event.target.value)} />
         </div>
         <div className="field">
           <label className="label" htmlFor={songId}>Song</label>
