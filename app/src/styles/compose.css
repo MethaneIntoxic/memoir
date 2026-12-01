@@ -93,6 +93,8 @@
   position: relative;
   aspect-ratio: 1;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   background: var(--paper-2);
 }
 
@@ -366,11 +368,11 @@
 }
 
 .compose-progress progress::-webkit-progress-value {
-  background: var(--day-fill);
+  background: var(--day-text);
 }
 
 .compose-progress progress::-moz-progress-bar {
-  background: var(--day-fill);
+  background: var(--day-text);
 }
 
 @media (min-width: 520px) {
