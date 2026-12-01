@@ -1,179 +1,191 @@
-.editor-screen .editor-toolbar {
+.screen.editor-screen {
+  padding-top: 0;
+}
+
+.editor-toolbar {
   position: sticky;
-  top: calc(var(--header-h) + env(safe-area-inset-top));
+  top: calc(var(--header-h) + 2px + env(safe-area-inset-top));
   z-index: 10;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   padding-block: var(--space-2);
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
+  border-bottom: 1px solid var(--rule);
+  background: var(--paper);
 }
 
-.editor-screen .editor-toolbar > .btn-primary {
+.editor-toolbar > .btn-primary {
   margin-inline-start: auto;
 }
 
-.editor-screen .editor-save-state {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.editor-screen .editor-save-state .status-dot {
-  width: var(--space-1);
-  height: var(--space-1);
-  background: var(--accent);
-}
-
-.editor-screen .editor-cover {
+.editor-cover {
+  gap: var(--space-3);
   margin-top: var(--space-5);
 }
 
-.editor-screen .editor-cover .field,
-.editor-screen .editor-chapter-fields .field {
+.editor-screen .field {
   gap: var(--space-1);
 }
 
-.editor-screen .editor-cover .label,
-.editor-screen .editor-chapter-fields .label {
-  padding-inline: calc(var(--space-3) + 1px);
+.editor-screen .field .label {
+  padding-inline: calc(var(--space-2) + 1.5px);
 }
 
-.editor-screen .editor-story-field {
-  padding: var(--space-2) var(--space-3);
-  border-color: transparent;
+.editor-screen :is(.editor-story-field, .editor-song-input .input) {
+  padding: var(--space-2);
+  border: 1.5px solid transparent;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--ink-2);
-  font-family: var(--font-story);
-  font-size: var(--text-lg);
-  line-height: 1.55;
+  box-shadow: none;
+  transition: border-color var(--dur) var(--ease);
 }
 
-.editor-screen textarea.editor-story-field {
-  field-sizing: content;
-  min-height: 0;
-  resize: none;
+.editor-screen :is(.editor-story-field, .editor-song-input .input):is(:hover, :focus) {
+  border-color: var(--ink);
 }
 
-.editor-screen .editor-story-field:is(:hover, :focus) {
-  border-color: var(--line-strong);
-}
-
-.editor-screen .editor-story-field:focus-visible {
-  outline: 2px solid var(--accent);
+.editor-screen :is(.editor-story-field, .editor-song-input .input):focus-visible {
+  outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
 
-.editor-screen .editor-story-field.editor-title {
+.editor-story-field {
+  field-sizing: content;
+  min-height: 0;
+  resize: none;
+  color: var(--ink-2);
+  font-size: var(--text-lg);
+  line-height: 1.6;
+}
+
+.editor-story-field.editor-title {
   color: var(--ink);
-  font-size: var(--text-3xl);
-  font-weight: 450;
-  line-height: 1.08;
+  font-size: var(--type-title);
+  font-stretch: 75%;
+  font-weight: 800;
+  line-height: 0.98;
 }
 
-.editor-screen .editor-story-field.editor-quote {
-  font-style: italic;
-}
-
-.editor-screen .editor-story-field.editor-caption {
+.editor-story-field.editor-quote {
   color: var(--ink);
-  font-size: var(--text-xl);
-  font-weight: 500;
-  line-height: 1.25;
+  font-size: clamp(1.5rem, 1.25rem + 1vw, 2rem);
+  font-weight: 700;
+  line-height: 1.15;
 }
 
-.editor-screen .editor-chapters,
-.editor-screen .editor-details {
+.editor-story-field.editor-caption {
+  color: var(--ink);
+  font-size: var(--type-caption);
+  font-stretch: 80%;
+  font-weight: 750;
+  line-height: 1.02;
+}
+
+.editor-chapters,
+.editor-details {
   margin-top: var(--space-7);
 }
 
-.editor-screen .editor-chapter-list {
+.editor-chapter-list {
   margin-top: var(--space-4);
+  border-top: 2px solid var(--rule-heavy);
 }
 
-.editor-screen .editor-chapter {
+.editor-chapter {
   display: grid;
   gap: var(--space-4);
   padding-block: var(--space-5);
-  border-top: 1px solid var(--line);
 }
 
-.editor-screen .editor-chapter > .photo {
+.editor-chapter + .editor-chapter {
+  border-top: 1px solid var(--rule);
+}
+
+.editor-chapter-index {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+}
+
+.editor-chapter-number {
+  color: var(--day-text);
+  font-size: 2.5rem;
+  font-stretch: 62%;
+  font-weight: 900;
+  line-height: 0.82;
+}
+
+.editor-chapter-index .photo {
   width: 120px;
-  max-width: 100%;
-  height: auto;
-  aspect-ratio: 4 / 5;
+  height: 120px;
 }
 
-.editor-screen .editor-chapter-fields {
+.editor-chapter-fields {
   display: grid;
   gap: var(--space-3);
   min-width: 0;
 }
 
-.editor-screen .editor-chapter-actions,
-.editor-screen .editor-rewrite-actions,
-.editor-screen .editor-song-input {
+.editor-chapter-actions,
+.editor-rewrite-actions,
+.editor-song-input {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
 
-.editor-screen .editor-chapter-actions > .row {
+.editor-chapter-actions > .row {
   gap: var(--space-1);
   margin-inline-start: auto;
 }
 
-.editor-screen .editor-rewrite-actions .btn {
+.editor-rewrite-actions .btn {
   padding-inline: var(--space-2);
 }
 
-.editor-screen .editor-details {
+.editor-details {
   padding-top: var(--space-5);
-  border-top: 1px solid var(--line);
+  border-top: 2px solid var(--rule-heavy);
 }
 
-.editor-screen .editor-song-input .input {
+.editor-details > .field + .field {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--rule);
+}
+
+.editor-song-input .input {
   flex: 1 1 240px;
+  max-width: 100%;
 }
 
-.editor-screen .editor-attached-audio {
+.editor-attached-audio {
   display: grid;
   gap: var(--space-2);
-  padding: var(--space-3);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
-  background: var(--surface);
+  padding-block: var(--space-2);
+  border-top: 1px solid var(--rule);
 }
 
-.editor-screen .editor-attached-audio .row > svg {
-  flex: none;
-  width: var(--space-4);
-  height: var(--space-4);
-  color: var(--muted);
-}
-
-.editor-screen .editor-attached-audio .icon-btn {
+.editor-attached-audio .icon-btn {
   flex: none;
   margin-inline-start: auto;
 }
 
-.editor-screen .editor-audio-name {
+.editor-audio-name {
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
 }
 
-.editor-screen .editor-attached-audio audio {
+.editor-attached-audio audio {
   width: 100%;
+  max-width: 100%;
 }
 
 .editor-screen .debug-panel {
   margin-top: var(--space-7);
-  padding: var(--space-4);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  padding-block: var(--space-4);
+  border-block: 1px solid var(--rule);
   color: var(--ink-2);
   font-size: var(--text-sm);
   overflow-wrap: anywhere;
@@ -189,35 +201,29 @@
 }
 
 @media (min-width: 720px) {
-  .editor-screen .editor-toolbar {
+  .editor-toolbar {
     gap: var(--space-3);
   }
 
-  .editor-screen .editor-cover {
-    gap: var(--space-5);
+  .editor-cover {
+    gap: var(--space-4);
     margin-top: var(--space-6);
   }
 
-  .editor-screen .editor-chapter {
-    grid-template-columns: 160px minmax(0, 1fr);
+  .editor-chapter {
+    grid-template-columns: 120px minmax(0, 1fr);
     align-items: start;
     gap: var(--space-5);
     padding-block: var(--space-6);
   }
 
-  .editor-screen .editor-chapter > .photo {
-    width: 100%;
-  }
-
-  .editor-screen .editor-chapter-fields {
-    grid-column: 2;
+  .editor-chapter-index {
+    flex-direction: column;
   }
 }
 
 @media (pointer: coarse) {
-  .editor-screen .btn,
-  .editor-screen .editor-song-input .input,
-  .editor-screen .editor-caption,
+  .editor-screen :is(.btn, .input, .editor-story-field, audio),
   .editor-screen .debug-panel > summary {
     min-height: 44px;
   }
