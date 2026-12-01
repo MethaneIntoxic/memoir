@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState, type ChangeEvent, type DragEvent, type KeyboardEvent } from 'react'
+import { memo, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent } from 'react'
 import { MAX_CLIENT_ASSETS } from '../assets.ts'
+import { dayColourVars, type DayColour } from '../day-colour.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
@@ -7,14 +8,9 @@ import {
   ArrowLeftIcon,
   ArrowRightIcon,
   BackIcon,
-  CheckIcon,
-  ImageIcon,
-  MusicIcon,
-  PlusIcon,
-  SparkleIcon,
-  UploadIcon,
   XIcon,
 } from './icons.tsx'
+import { useDayColour } from './useDayColour.ts'
 
 const toneOptions: Array<{ value: Tone; label: string; sample: string }> = [
   { value: 'romantic', label: 'Romantic', sample: 'The light went gold, and so did everything else.' },
@@ -78,7 +74,7 @@ const PhotoTile = memo(function PhotoTile({
     >
       <img className="photo" src={asset.dataUrl} alt={asset.name} decoding="async" />
       <figcaption>{index + 1}</figcaption>
-      <div className="compose-photo-actions" aria-label={`Actions for ${asset.name}`}>
+      <div className="compose-photo-actions" role="group" aria-label={`Actions for ${asset.name}`}>
         <button type="button" className="icon-btn" onClick={() => onMoveAsset(asset.id, -1)} disabled={isGenerating || index === 0} aria-label={`Move ${asset.name} earlier`}><ArrowLeftIcon aria-hidden="true" /></button>
         <button type="button" className="icon-btn" onClick={() => onMoveAsset(asset.id, 1)} disabled={isGenerating || index === total - 1} aria-label={`Move ${asset.name} later`}><ArrowRightIcon aria-hidden="true" /></button>
         <button type="button" className="icon-btn" onClick={() => onRemoveAsset(asset.id)} disabled={isGenerating} aria-label={`Remove ${asset.name}`}><XIcon aria-hidden="true" /></button>
@@ -105,7 +101,7 @@ function PhotoGrid({
       ))}
       {assets.length < MAX_CLIENT_ASSETS ? (
         <button type="button" className="compose-add-tile" onClick={onOpenPicker} disabled={isGenerating}>
-          <PlusIcon aria-hidden="true" /><span>Add more</span>
+          Add more
         </button>
       ) : null}
     </div>
@@ -118,18 +114,20 @@ const progressStageLabels = new Map([
   ['memoir-draft', 'Writing your story'],
 ])
 
-function ProgressView({ assets, generationProgress, onCancel }: Pick<ComposeScreenProps, 'assets' | 'generationProgress' | 'onCancel'>) {
+function ProgressView({
+  assets, colour, generationProgress, onCancel,
+}: Pick<ComposeScreenProps, 'assets' | 'generationProgress' | 'onCancel'> & { colour: DayColour }) {
   return (
-    <div className="compose-progress" role="status" aria-live="polite">
+    <section className="day compose-progress" style={dayColourVars(colour) as CSSProperties}>
       <h2>Writing your story</h2>
-      <div className="compose-progress-photos" aria-label="Your photos in story order">
-        {assets.map((asset, index) => <img key={asset.id} src={asset.dataUrl} alt={asset.name} style={{ animationDelay: `${index * 160}ms` }} />)}
+      <div className="compose-progress-photos" role="group" aria-label="Your photos in story order">
+        {assets.map((asset) => <img key={asset.id} className="photo" src={asset.dataUrl} alt={asset.name} />)}
       </div>
       <label className="sr-only" htmlFor="compose-progress-meter">Writing progress</label>
       <progress id="compose-progress-meter" max={100} value={generationProgress.progressPct} />
-      <p className="hint">{progressStageLabels.get(generationProgress.stage) ?? generationProgress.label}</p>
+      <p className="hint" role="status">{progressStageLabels.get(generationProgress.stage) ?? generationProgress.label}</p>
       <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
-    </div>
+    </section>
   )
 }
 
@@ -141,19 +139,19 @@ export function ComposeScreen(props: ComposeScreenProps) {
     onApiBaseChange, onGenerate, onCancel, onToast,
   } = props
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const audioInputRef = useRef<HTMLInputElement>(null)
   const voiceRefs = useRef<Array<HTMLButtonElement | null>>([])
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
   const [audioError, setAudioError] = useState('')
   const [isSongOpen, setIsSongOpen] = useState(Boolean(musicCue || musicTrack))
   const selectedCount = assets.length
   const missingPhotoCount = Math.max(0, 3 - selectedCount)
+  const colour = useDayColour(assets)
   const isWriting = generationProgress.status === 'running' || isGenerating
   const isFailed = generationProgress.status === 'failed'
 
   useEffect(() => {
     const onPaste = (event: ClipboardEvent) => {
-      if (isGenerating) return
+      if (isWriting) return
       const imageFiles = Array.from(event.clipboardData?.items || [])
         .filter((item) => item.type.startsWith('image/'))
         .map((item) => item.getAsFile())
@@ -162,15 +160,18 @@ export function ComposeScreen(props: ComposeScreenProps) {
     }
     window.addEventListener('paste', onPaste)
     return () => window.removeEventListener('paste', onPaste)
-  }, [isGenerating, onDropFiles])
+  }, [isWriting, onDropFiles])
 
   function handleZoneDragOver(event: DragEvent<HTMLElement>) {
-    if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setIsDraggingFiles(true) }
+    if (event.dataTransfer.types.includes('Files')) {
+      event.preventDefault()
+      if (!isWriting) setIsDraggingFiles(true)
+    }
   }
   function handleZoneDrop(event: DragEvent<HTMLElement>) {
     if (!event.dataTransfer.files?.length) { setIsDraggingFiles(false); return }
     event.preventDefault(); setIsDraggingFiles(false)
-    if (!isGenerating) {
+    if (!isWriting) {
       const files = Array.from(event.dataTransfer.files).filter((file) => file.type.startsWith('image/'))
       if (files.length) onDropFiles(files)
     }
@@ -209,70 +210,184 @@ export function ComposeScreen(props: ComposeScreenProps) {
     : missingPhotoCount > 0 ? `Add ${missingPhotoCount} more photo${missingPhotoCount === 1 ? '' : 's'}` : 'Write my story'
 
   return (
-    <section className="screen is-read compose-screen" onDragOver={handleZoneDragOver} onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setIsDraggingFiles(false) }} onDrop={handleZoneDrop}>
+    <section
+      className="screen is-read compose-screen"
+      onDragOver={handleZoneDragOver}
+      onDragLeave={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node)) setIsDraggingFiles(false)
+      }}
+      onDrop={handleZoneDrop}
+    >
       <header className="compose-header">
-        <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}><BackIcon aria-hidden="true" />Library</button>
+        <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}>
+          <BackIcon aria-hidden="true" />
+          Library
+        </button>
         <h1 className="screen-title">New memoir</h1>
       </header>
 
-      {isWriting ? <ProgressView assets={assets} generationProgress={generationProgress} onCancel={onCancel} /> : (
+      {isWriting ? (
+        <ProgressView assets={assets} colour={colour} generationProgress={generationProgress} onCancel={onCancel} />
+      ) : (
         <>
-          <ol className={`compose-steps${isDraggingFiles ? ' is-dragging' : ''}`}>
-            <li><section className="compose-step">
-              <div className="compose-step-heading"><span aria-hidden="true">1</span><div><h2>Photos</h2></div></div>
-              <input ref={fileInputRef} className="sr-only" type="file" accept="image/*" multiple onChange={onFiles} disabled={isGenerating || selectedCount >= MAX_CLIENT_ASSETS} aria-label="Choose photos" />
-              {!assets.length ? (
-                <button type="button" className={`compose-dropzone${isDraggingFiles ? ' is-dragging' : ''}`} onClick={() => fileInputRef.current?.click()} disabled={isGenerating}>
-                  <ImageIcon aria-hidden="true" /><strong>Choose 3 to 10 photos</strong><span className="hint">or drop them here</span>
-                </button>
-              ) : (
-                <>
-                  <PhotoGrid assets={assets} isGenerating={isGenerating} onRemoveAsset={onRemoveAsset} onMoveAsset={onMoveAsset} onReorderAsset={onReorderAsset} onOpenPicker={() => fileInputRef.current?.click()} />
-                  <p className="hint compose-photo-count">{selectedCount} of {MAX_CLIENT_ASSETS}, in story order</p>
-                </>
-              )}
-            </section></li>
-            <li><section className="compose-step">
-              <div className="compose-step-heading"><span aria-hidden="true">2</span><div><h2>Voice</h2></div></div>
-              <div className="compose-voice-grid" role="radiogroup" aria-label="Voice">
-                {toneOptions.map((option, index) => (
-                  <button key={option.value} ref={(node) => { voiceRefs.current[index] = node }} type="button" role="radio" aria-checked={option.value === tone} tabIndex={option.value === tone ? 0 : -1} className="choice" onClick={() => onToneChange(option.value)} onKeyDown={(event) => handleVoiceKeyDown(event, index)}>
-                    <strong>{option.label}{option.value === tone ? <CheckIcon aria-hidden="true" /> : null}</strong><span>{option.sample}</span>
-                  </button>
-                ))}
+          {isFailed ? (
+            <div className="compose-failure">
+              <div role="alert">
+                <strong>We couldn't write this one.</strong>
+                <p>{generationProgress.label}</p>
               </div>
-            </section></li>
-            <li><section className="compose-step">
-              <div className="compose-step-heading"><span aria-hidden="true">3</span><div className="compose-detail-heading"><h2>Details</h2><span className="compose-optional">Optional</span></div></div>
-              <label className="field"><span className="field-label">Anything the photos don't show?</span><textarea className="textarea" value={notes} onChange={(event) => onNotesChange(event.target.value)} rows={3} placeholder="Names, places, what happened in between" /></label>
-              <details className="compose-song" open={isSongOpen} onToggle={(event) => setIsSongOpen(event.currentTarget.open)}>
-                <summary><MusicIcon aria-hidden="true" />Add a song (optional)</summary>
-                <div className="compose-song-content">
-                  <label className="field"><span className="field-label">Song</span><input className="input" value={musicCue} onChange={(event) => handleMusicInput(event.target.value)} placeholder="Song title, or a Spotify, Apple Music or YouTube link" disabled={isGenerating} /></label>
-                  <label className="btn btn-secondary btn-sm file-btn"><UploadIcon aria-hidden="true" />Attach an audio file<input ref={audioInputRef} type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" onChange={(event) => void handleAudioFileChange(event)} disabled={isGenerating} /></label>
-                  {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
-                  {musicTrack?.kind === 'audio' ? <div className="compose-audio-card"><div className="row"><span>{musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div><audio controls preload="metadata" src={musicTrack.dataUrl} /></div> : null}
-                  {musicTrack?.kind === 'link' ? <div className="row compose-linked-song"><span>Linked from {musicTrack.name}</span><button type="button" className="btn btn-quiet btn-sm" onClick={removeMusicTrack}>Remove</button></div> : null}
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onGenerate} disabled={missingPhotoCount > 0}>
+                Try again
+              </button>
+            </div>
+          ) : null}
+          <ol className="compose-steps" role="list">
+            <li>
+              <section className="day compose-step" style={selectedCount ? dayColourVars(colour) as CSSProperties : undefined}>
+                <div className="compose-step-heading">
+                  <span className="compose-step-number" aria-hidden="true">1</span>
+                  <h2>Photos</h2>
                 </div>
-              </details>
-            </section></li>
+                <input
+                  ref={fileInputRef}
+                  className="sr-only"
+                  type="file"
+                  accept="image/*"
+                  multiple
+                  tabIndex={-1}
+                  onChange={onFiles}
+                  disabled={isGenerating || selectedCount >= MAX_CLIENT_ASSETS}
+                  aria-label="Choose photos"
+                />
+                {selectedCount ? (
+                  <div className={`compose-photos${isDraggingFiles ? ' is-dragging' : ''}`}>
+                    <PhotoGrid
+                      assets={assets}
+                      isGenerating={isGenerating}
+                      onRemoveAsset={onRemoveAsset}
+                      onMoveAsset={onMoveAsset}
+                      onReorderAsset={onReorderAsset}
+                      onOpenPicker={() => fileInputRef.current?.click()}
+                    />
+                    {colour.swatches.length ? (
+                      <div className="compose-day-strip" aria-hidden="true">
+                        {colour.swatches.map((swatch, index) => (
+                          <span key={`${swatch}-${index}`} style={{ backgroundColor: swatch }} />
+                        ))}
+                      </div>
+                    ) : null}
+                    <p className="label compose-photo-count">{selectedCount} of {MAX_CLIENT_ASSETS}, in story order</p>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className={`compose-dropzone${isDraggingFiles ? ' is-dragging' : ''}`}
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isGenerating}
+                  >
+                    <strong>Choose 3 to 10 photos</strong>
+                    <span className="hint">or drop them here</span>
+                  </button>
+                )}
+              </section>
+            </li>
+            <li>
+              <section className="compose-step">
+                <div className="compose-step-heading">
+                  <span className="compose-step-number" aria-hidden="true">2</span>
+                  <h2 id="compose-voice-heading">Voice</h2>
+                </div>
+                <div className="compose-voices" role="radiogroup" aria-labelledby="compose-voice-heading">
+                  {toneOptions.map((option, index) => (
+                    <button
+                      key={option.value}
+                      ref={(node) => { voiceRefs.current[index] = node }}
+                      type="button"
+                      role="radio"
+                      aria-checked={option.value === tone}
+                      tabIndex={option.value === tone ? 0 : -1}
+                      className="choice"
+                      onClick={() => onToneChange(option.value)}
+                      onKeyDown={(event) => handleVoiceKeyDown(event, index)}
+                    >
+                      <strong>{option.label}</strong>
+                      <span>{option.sample}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            </li>
+            <li>
+              <section className="compose-step">
+                <div className="compose-step-heading">
+                  <span className="compose-step-number" aria-hidden="true">3</span>
+                  <h2>Details</h2>
+                  <span className="label"><span aria-hidden="true">· </span>optional</span>
+                </div>
+                <label className="field">
+                  <span className="field-label">Anything the photos don't show?</span>
+                  <textarea
+                    className="textarea"
+                    value={notes}
+                    onChange={(event) => onNotesChange(event.target.value)}
+                    rows={3}
+                    placeholder="Names, places, what happened in between"
+                  />
+                </label>
+                <details className="compose-song" open={isSongOpen} onToggle={(event) => setIsSongOpen(event.currentTarget.open)}>
+                  <summary>Add a song</summary>
+                  <div className="compose-song-content">
+                    <label className="field">
+                      <span className="field-label">Song</span>
+                      <input
+                        className="input"
+                        value={musicCue}
+                        onChange={(event) => handleMusicInput(event.target.value)}
+                        placeholder="Song title, or a Spotify, Apple Music or YouTube link"
+                        disabled={isGenerating}
+                      />
+                    </label>
+                    <label className="btn btn-secondary file-btn">
+                      Attach an audio file
+                      <input type="file" accept="audio/*,.mp3,.m4a,.wav,.ogg" onChange={(event) => void handleAudioFileChange(event)} disabled={isGenerating} />
+                    </label>
+                    {audioError ? <p className="field-error" role="alert">{audioError}</p> : null}
+                    {musicTrack ? (
+                      <div className="compose-song-track">
+                        <div className="row">
+                          <span>{musicTrack.kind === 'link' ? `Linked from ${musicTrack.name}` : musicTrack.name}</span>
+                          <button type="button" className="btn btn-quiet" onClick={removeMusicTrack}>Remove</button>
+                        </div>
+                        {musicTrack.kind === 'audio' ? (
+                          <audio controls preload="metadata" src={musicTrack.dataUrl} aria-label={musicTrack.name} />
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </details>
+              </section>
+            </li>
           </ol>
-          <div className="compose-actions">
-            {isFailed ? <div className="compose-failure" role="alert"><strong>We couldn't write this one.</strong><p>{generationProgress.label}</p><button type="button" className="btn btn-secondary btn-sm" onClick={onGenerate}>Try again</button></div> : null}
-            {generationProgress.status === 'cancelled' ? <p className="hint">Cancelled.</p> : null}
-            <button type="button" className="btn btn-primary compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating}>
-              {selectedCount >= 3 ? <SparkleIcon aria-hidden="true" /> : null}{actionLabel}
-            </button>
-            {runtimeNote ? <p className="hint compose-runtime-note"><span className="status-dot is-warning" aria-hidden="true" />{runtimeNote}</p> : null}
-          </div>
         </>
       )}
       {showAdvancedRuntimeSettings ? (
         <details className="compose-developer-settings">
           <summary>Developer: API base</summary>
-          <label className="field"><span className="field-label">API base</span><input className="input" value={apiBase} onChange={(event) => onApiBaseChange(event.target.value)} placeholder="/api or http://127.0.0.1:8787/api" /></label>
+          <label className="field">
+            <span className="field-label">API base</span>
+            <input className="input" value={apiBase} onChange={(event) => onApiBaseChange(event.target.value)} placeholder="/api or http://127.0.0.1:8787/api" />
+          </label>
         </details>
       ) : null}
+      {isWriting ? null : (
+        <div className="compose-actions">
+          {generationProgress.status === 'cancelled' ? <p className="hint" role="status">Cancelled.</p> : null}
+          {runtimeNote ? <p className="hint compose-runtime-note">{runtimeNote}</p> : null}
+          <button type="button" className="btn btn-primary btn-lg compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating}>
+            {actionLabel}
+          </button>
+        </div>
+      )}
     </section>
   )
 }
