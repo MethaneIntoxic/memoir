@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ArchiveIcon, GearIcon, PlusIcon } from './icons.tsx'
+import { GearIcon, PlusIcon } from './icons.tsx'
 import { StatusLine } from './StatusLine.tsx'
 
 export type MemoirView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
@@ -44,7 +44,6 @@ export function MemoirShell({
               onClick={onLibrary}
               aria-current={inLibrary ? 'page' : undefined}
             >
-              <ArchiveIcon aria-hidden="true" />
               <span className="nav-text">Library</span>
             </button>
             <button
@@ -54,7 +53,7 @@ export function MemoirShell({
               aria-current={view === 'settings' ? 'page' : undefined}
               aria-label="Settings"
             >
-              <GearIcon aria-hidden="true" />
+              <GearIcon className="nav-icon" aria-hidden="true" />
               <span className="nav-text">Settings</span>
             </button>
             {view !== 'compose' ? (

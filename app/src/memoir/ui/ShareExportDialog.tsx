@@ -7,17 +7,7 @@ import {
   shareBinaryFilesViaWebShare,
   type BinaryShareFile,
 } from '../../platform/export-adapter.ts'
-import {
-  ArrowLeftIcon,
-  ArrowRightIcon,
-  BookOpenIcon,
-  FilePdfIcon,
-  FileTextIcon,
-  GridIcon,
-  ImagesSquareIcon,
-  VideoIcon,
-  XIcon,
-} from './icons.tsx'
+import { ArrowLeftIcon, XIcon } from './icons.tsx'
 
 type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'slides-zip' | 'poster' | 'reel'
 
@@ -230,7 +220,6 @@ export function ShareExportDialog({
 
   function optionRow(
     action: ShareAction,
-    Icon: typeof ImagesSquareIcon,
     title: string,
     description: string,
     onClick: () => void,
@@ -239,12 +228,11 @@ export function ShareExportDialog({
     return (
       <li>
         <button type="button" className="share-option" onClick={onClick} disabled={busy}>
-          <span className="share-option-icon"><Icon aria-hidden="true" /></span>
           <span className="share-option-copy">
             <strong aria-live={busyAction === action ? 'polite' : undefined}>{busyAction === action ? progress : title}</strong>
             <span className="hint">{description}</span>
           </span>
-          {busyAction === action ? <span className="share-spinner" aria-hidden="true" /> : <ArrowRightIcon className="share-option-arrow" aria-hidden="true" />}
+          {busyAction === action ? <span className="share-spinner" aria-hidden="true" /> : null}
         </button>
       </li>
     )
@@ -378,25 +366,24 @@ export function ShareExportDialog({
               <section className="share-group" aria-labelledby="share-post-heading">
                 <h3 className="label" id="share-post-heading">Post it</h3>
                 <ul>
-                  {optionRow('slides', ImagesSquareIcon, 'Carousel images', 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
-                  {optionRow('reel', VideoIcon, 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
-                  {optionRow('poster', GridIcon, 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
+                  {optionRow('slides', 'Carousel images', 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
+                  {optionRow('reel', 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
+                  {optionRow('poster', 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
                 </ul>
               </section>
 
               <section className="share-group" aria-labelledby="share-keep-heading">
                 <h3 className="label" id="share-keep-heading">Keep it</h3>
                 <ul>
-                  {optionRow('web', FileTextIcon, 'Web page', 'Opens in any browser', () => void runDirectAction('web', onExportHtml), 'Saving…')}
+                  {optionRow('web', 'Web page', 'Opens in any browser', () => void runDirectAction('web', onExportHtml), 'Saving…')}
                   {optionRow(
                     'pdf',
-                    FilePdfIcon,
                     nativeMobile ? 'Printable page' : 'Print or PDF',
                     nativeMobile ? 'Send to Files or a printer app' : 'Print it or save as PDF',
                     () => void runDirectAction('pdf', onPrintPdf),
                     nativeMobile ? 'Preparing…' : 'Opening print dialog…',
                   )}
-                  {optionRow('portable', BookOpenIcon, 'Backup file', 'Open it in Memoir later', () => void runDirectAction('portable', onExportPortable), 'Saving…')}
+                  {optionRow('portable', 'Backup file', 'Open it in Memoir later', () => void runDirectAction('portable', onExportPortable), 'Saving…')}
                 </ul>
               </section>
             </div>
