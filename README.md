@@ -6,10 +6,10 @@ Memoir turns a day of photos into a short written story. Pick 3 to 10 photos, ch
 
 ## Highlights
 
-- **A quiet, bookish interface**: the photos and the words are the product; the app chrome stays out of the way. Light and dark modes, Newsreader for story text (bundled, no CDN), plain-language copy. See [interface design](docs/16-interface-design.md).
-- **Guided creation**: three steps (photos, voice, optional details and song). Each voice shows a sample sentence so you can hear the difference before you write.
-- **A reader that reads like a book**: chapters laid out vertically, four looks per memoir (Paper, Night, Blueprint, or colours taken from your photos), and a full-screen Play slideshow with your song.
-- **Share or keep**: 1080×1350 carousel images, a 4:5 poster, a local `MediaRecorder` video, a standalone HTML page, print/PDF, and a re-importable `.memoir` backup.
+- **Day book design**: your memoirs form a diary, each entry led by its date in big condensed numerals, and every day is coloured by its own photos. There is no brand colour: the only colour in the interface comes from your days. Archivo (bundled, no CDN), black-and-white ruled layout, light and dark modes. See [interface design](docs/16-interface-design.md).
+- **Guided creation**: three steps (photos, voice, optional details and song). The day's colour appears as you add photos, and each voice shows a sample sentence.
+- **Reading**: a day-coloured header with the date, ruled chapters, a colour you can re-pick from the day's own palette, and a full-screen Play slideshow with your song.
+- **Share or keep**, in the same Day book style: 1080×1350 carousel images, a 4:5 poster, a local `MediaRecorder` video, a standalone HTML page, print/PDF, and a re-importable `.memoir` backup.
 - **Hosted Web (Cloudflare Workers Free Tier)**: Serves static assets via Workers Assets with zero-storage ephemeral vision + scrapbook story drafting via Cloudflare Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`), protected by edge rate limiting (`worker/index.mjs`, `cloudflare.config.ts`). Your archive stays strictly in your browser’s IndexedDB.
 
 ## Current implementation
