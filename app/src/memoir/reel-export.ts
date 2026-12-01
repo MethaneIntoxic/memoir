@@ -1,8 +1,12 @@
 import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
 import {
+  CANVAS_HEADING_SCALE,
   CANVAS_META_FONT,
   CANVAS_STORY_FONT,
   EXPORT_STAMP_TEXT,
+  drawCanvasHeading,
+  drawDayColourStrip,
+  formatExportDate,
   loadCanvasStoryFonts,
   resolveExportPageStyle,
   wrapCanvasText,
@@ -149,17 +153,27 @@ export async function renderCinemaReelMedia(
     throw new Error('cinema-reel-unsupported')
   }
 
-  const includeStamp = options.includeStamp !== false
+  const includeStamp = options.includeStamp === true
   const slides = buildMemoirSlides(memoir)
-  const titleFont = `500 56px ${CANVAS_STORY_FONT}`
-  const captionFont = `500 42px ${CANVAS_STORY_FONT}`
-  const bodyFont = `26px ${CANVAS_STORY_FONT}`
+  const date = formatExportDate(memoir.createdAt)
+  const dateFont = `900 94px ${CANVAS_STORY_FONT}`
+  const titleFont = `900 56px ${CANVAS_STORY_FONT}`
+  const captionFont = `900 42px ${CANVAS_STORY_FONT}`
+  const bodyFont = `400 24px ${CANVAS_STORY_FONT}`
+  const countFont = `600 18px ${CANVAS_META_FONT}`
+  const creditFont = `600 15px ${CANVAS_META_FONT}`
   const [style, images] = await Promise.all([
     resolveExportPageStyle(memoir),
     Promise.all(slides.map((slide) => loadImage(slide.asset.dataUrl))),
     loadCanvasStoryFonts(
-      [titleFont, captionFont, bodyFont],
-      [memoir.title, ...slides.flatMap((slide) => [slide.rawCaption, slide.rawBody]), '…'].join(' '),
+      [dateFont, titleFont, captionFont, bodyFont, countFont, ...(includeStamp ? [creditFont] : [])],
+      [
+        date,
+        memoir.title,
+        ...slides.flatMap((slide) => [slide.rawCaption, slide.rawBody, `${slide.index} of ${slide.count}`]),
+        '…',
+        includeStamp ? EXPORT_STAMP_TEXT : '',
+      ].join(' '),
     ),
   ])
 
@@ -186,19 +200,18 @@ export async function renderCinemaReelMedia(
   const bodyLineHeight = 35
   const chapterCopy = slides.map((slide) => {
     ctx.font = captionFont
-    const caption = wrapCanvasText(ctx, slide.rawCaption, textWidth, 2)
+    const caption = wrapCanvasText(ctx, slide.rawCaption, textWidth / CANVAS_HEADING_SCALE, 2)
     ctx.font = bodyFont
     const body = wrapCanvasText(ctx, slide.rawBody, textWidth, 3)
-    return { caption, body, progress: `${slide.index} of ${slide.count}` }
+    const progress = `${slide.index} of ${slide.count}`
+    ctx.font = countFont
+    return { caption, body, progress, tabWidth: Math.ceil(ctx.measureText(progress).width) + 24 }
   })
 
   ctx.font = titleFont
-  const titleLines = wrapCanvasText(ctx, memoir.title, textWidth, 3)
-  const date = new Date(memoir.createdAt).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })
-  const scrim = ctx.createLinearGradient(0, height * 0.36, 0, height)
-  scrim.addColorStop(0, 'rgba(0, 0, 0, 0)')
-  scrim.addColorStop(0.55, 'rgba(0, 0, 0, .64)')
-  scrim.addColorStop(1, 'rgba(0, 0, 0, .9)')
+  const titleLines = wrapCanvasText(ctx, memoir.title, textWidth / CANVAS_HEADING_SCALE, 3)
+  const titleLineHeight = 58
+  const dateTop = Math.round((height - 106 - titleLines.length * titleLineHeight) / 2)
   ctx.textBaseline = 'top'
 
   const videoStream = canvas.captureStream(fps)
@@ -251,30 +264,26 @@ export async function renderCinemaReelMedia(
         const localT = (frame % framesPerSlide) / Math.max(1, framesPerSlide - 1)
         const direction = slideSlot % 2 === 0 ? 1 : -1
 
-        ctx.fillStyle = '#161513'
-        ctx.fillRect(0, 0, width, height)
-        ctx.save()
-        ctx.globalAlpha = Math.min(1, localT * 5)
         drawCoverZoom(ctx, image, width, height, 1.02 + localT * 0.08, direction * localT * 14, -localT * 10)
-        ctx.restore()
-
-        ctx.fillStyle = scrim
-        ctx.fillRect(0, 0, width, height)
 
         const textAlpha = Math.min(1, Math.max(0, (localT - 0.08) * 3.5))
-        const bodyTop = height - 56 - copy.body.length * bodyLineHeight + (1 - textAlpha) * 18
+        const bodyTop = height - 48 - copy.body.length * bodyLineHeight
         const captionTop = bodyTop - 10 - copy.caption.length * captionLineHeight
+        const scrimTop = captionTop - 22
+        const tabTop = scrimTop - 34
         ctx.save()
         ctx.globalAlpha = textAlpha
-        ctx.fillStyle = 'rgba(255, 255, 255, .85)'
-        ctx.font = `18px ${CANVAS_META_FONT}`
-        ctx.fillText(copy.progress, inset, captionTop - 33)
+        ctx.fillStyle = 'rgba(0, 0, 0, .76)'
+        ctx.fillRect(0, scrimTop, width, height - scrimTop)
+        ctx.fillStyle = style.day.fill
+        ctx.fillRect(inset, tabTop, copy.tabWidth, 34)
+        ctx.fillStyle = style.day.onFill
+        ctx.font = countFont
+        ctx.fillText(copy.progress, inset + 12, tabTop + 8)
 
         ctx.fillStyle = '#ffffff'
         ctx.font = captionFont
-        copy.caption.forEach((line, index) => {
-          ctx.fillText(line, inset, captionTop + index * captionLineHeight)
-        })
+        drawCanvasHeading(ctx, copy.caption, inset, captionTop, captionLineHeight)
 
         ctx.font = bodyFont
         copy.body.forEach((line, index) => {
@@ -283,28 +292,21 @@ export async function renderCinemaReelMedia(
         ctx.restore()
       } else {
         const outroT = (frame - slides.length * framesPerSlide) / Math.max(1, outroFrames - 1)
-        ctx.fillStyle = style.page
+        ctx.fillStyle = style.day.fill
         ctx.fillRect(0, 0, width, height)
+        drawDayColourStrip(ctx, style.day, 0, height - 8, width)
+
         ctx.save()
         ctx.globalAlpha = Math.min(1, outroT * 3)
-        ctx.textAlign = 'center'
-
-        const titleLineHeight = 60
-        const titleTop = (height - titleLines.length * titleLineHeight) / 2
-        ctx.fillStyle = style.muted
-        ctx.font = `20px ${CANVAS_META_FONT}`
-        ctx.fillText(date, width / 2, titleTop - 42)
-
-        ctx.fillStyle = style.ink
+        ctx.fillStyle = style.day.onFill
+        ctx.font = dateFont
+        drawCanvasHeading(ctx, [date], inset, dateTop, 0)
         ctx.font = titleFont
-        titleLines.forEach((line, index) => {
-          ctx.fillText(line, width / 2, titleTop + index * titleLineHeight)
-        })
+        drawCanvasHeading(ctx, titleLines, inset, dateTop + 106, titleLineHeight)
 
         if (includeStamp) {
-          ctx.fillStyle = style.muted
-          ctx.font = `15px ${CANVAS_META_FONT}`
-          ctx.fillText(EXPORT_STAMP_TEXT, width / 2, height - 54)
+          ctx.font = creditFont
+          ctx.fillText(EXPORT_STAMP_TEXT, inset, height - 48)
         }
         ctx.restore()
       }
