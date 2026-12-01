@@ -1,1 +1,236 @@
-/* share screen styles. Owned by the share step of the UI overhaul. See docs/16-interface-design.md. */
+/* Share dialog */
+.dialog.share-dialog {
+  width: min(100%, 560px);
+}
+
+.share-dialog .share-dialog-description {
+  color: var(--ink-2);
+  font-family: var(--font-story);
+  font-size: var(--text-lg);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.share-dialog .share-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.share-dialog .share-group > .label {
+  display: block;
+  margin-bottom: var(--space-2);
+}
+
+.share-dialog .share-group li + li {
+  border-top: 1px solid var(--line);
+}
+
+.share-dialog .share-option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 64px;
+  padding: var(--space-2) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.share-dialog .share-option:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.share-dialog .share-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.share-dialog .share-option-icon {
+  display: grid;
+  flex: 0 0 40px;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-md);
+  background: var(--surface-sunk);
+  color: var(--ink-2);
+}
+
+.share-dialog .share-option-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.share-dialog .share-option-copy {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.share-dialog .share-option-copy strong {
+  font-size: var(--text-md);
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.share-dialog .share-option-copy .hint {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.share-dialog .share-option-arrow {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+}
+
+.share-dialog .share-spinner {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: share-spin 700ms linear infinite;
+}
+
+@keyframes share-spin {
+  to { transform: rotate(360deg); }
+}
+
+.share-dialog .share-dialog-footer {
+  justify-content: flex-start;
+  margin-top: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--line);
+}
+
+.share-dialog .share-stamp-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-height: 44px;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.share-dialog .share-stamp-toggle input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+}
+
+.share-dialog .share-message {
+  margin-top: var(--space-3);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+
+.share-dialog .share-message.is-error {
+  color: var(--danger);
+}
+
+.share-dialog .proof-tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+
+.share-dialog .proof-tray-title {
+  color: var(--ink-2);
+  font-size: var(--text-md);
+  font-weight: 600;
+  text-align: right;
+}
+
+.share-dialog .proof-slides-container {
+  margin-inline: calc(-1 * var(--space-5));
+  overflow: hidden;
+}
+
+.share-dialog .proof-slides-strip {
+  display: flex;
+  gap: var(--space-3);
+  overflow-x: auto;
+  padding: 0 var(--space-5) var(--space-2);
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+.share-dialog .proof-slide-thumb {
+  flex: 0 0 132px;
+  scroll-snap-align: start;
+}
+
+.share-dialog .proof-slide-thumb img {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+  border-radius: var(--radius-photo);
+  object-fit: cover;
+}
+
+.share-dialog .proof-slide-thumb figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding-top: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-xs);
+}
+
+.share-dialog .proof-mobile-hint {
+  margin-top: var(--space-3);
+}
+
+.share-dialog .proof-tray-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+  margin-top: var(--space-4);
+}
+
+.share-dialog .proof-single-preview {
+  display: grid;
+  max-height: min(52dvh, 480px);
+  place-items: center;
+  overflow: auto;
+  border-radius: var(--radius-md);
+  background: var(--surface-sunk);
+}
+
+.share-dialog .proof-single-preview img,
+.share-dialog .proof-single-preview video {
+  display: block;
+  max-width: 100%;
+  max-height: min(52dvh, 480px);
+  object-fit: contain;
+}
+
+@media (pointer: coarse) {
+  .share-dialog .share-option {
+    min-height: 64px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .share-dialog .share-spinner {
+    animation-duration: 1.4s;
+  }
+}
