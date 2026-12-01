@@ -108,10 +108,15 @@ export function CinemaPlayer({
     return null
   }
 
+  const songName = memoir.musicTrack?.kind === 'audio' ? memoir.musicTrack.name : null
+  const soundLabel = soundOn
+    ? songName ? (songName.length > 24 ? `${songName.slice(0, 23)}…` : songName) : 'Sound on'
+    : songName ? 'Play song' : 'Sound off'
+
   const content = (
-    <div className="cinema-overlay" role="dialog" aria-modal="true" aria-label={`Cinema reel for ${memoir.title}`}>
+    <div className="cinema-overlay" role="dialog" aria-modal="true" aria-label={`Slideshow for ${memoir.title}`}>
       <header className="cinema-hud-top">
-        <div className="cinema-progress-segments" aria-label="Chapter progress">
+        <div className="cinema-progress-segments" aria-label="Slideshow progress">
           {slides.map((slide, idx) => {
             const scale = idx < currentIndex ? 1 : idx === currentIndex ? elapsedRatio : 0
             return (
@@ -120,7 +125,7 @@ export function CinemaPlayer({
                 type="button"
                 className="cinema-segment"
                 onClick={() => goToIndex(idx)}
-                aria-label={`Jump to chapter ${idx + 1}`}
+                aria-label={`Go to photo ${idx + 1}`}
               >
                 <div className="cinema-segment-fill" style={{ transform: `scaleX(${scale})` }} />
               </button>
@@ -130,10 +135,10 @@ export function CinemaPlayer({
 
         <div className="cinema-meta-bar">
           <span className="cinema-roll-label">
-            {memoir.title} · {String(currentIndex + 1).padStart(2, '0')}/{String(slides.length).padStart(2, '0')} · {memoir.tone}
+            {memoir.title} · {currentIndex + 1} of {slides.length}
           </span>
-          <button type="button" className="cinema-btn" onClick={onClose} aria-label="Close cinema player">
-            <XIcon />
+          <button type="button" className="cinema-btn" onClick={onClose} aria-label="Close slideshow">
+            <XIcon aria-hidden="true" />
             <span>Close</span>
           </button>
         </div>
@@ -150,12 +155,12 @@ export function CinemaPlayer({
         <div className="cinema-tap-zones">
           <button
             type="button"
-            aria-label="Previous chapter"
+            aria-label="Previous photo"
             onClick={() => goToIndex((currentIndex - 1 + slides.length) % slides.length)}
           />
           <button
             type="button"
-            aria-label="Next chapter"
+            aria-label="Next photo"
             onClick={() => goToIndex((currentIndex + 1) % slides.length)}
           />
         </div>
@@ -171,18 +176,18 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex - 1 + slides.length) % slides.length)}
-          aria-label="Previous chapter"
+          aria-label="Previous photo"
         >
-          <ArrowLeftIcon />
+          <ArrowLeftIcon aria-hidden="true" />
         </button>
 
         <button
           type="button"
           className="cinema-btn"
           onClick={() => setIsPlaying((playing) => !playing)}
-          aria-label={isPlaying ? 'Pause reel' : 'Play reel'}
+          aria-label={isPlaying ? 'Pause' : 'Play'}
         >
-          {isPlaying ? <PauseIcon /> : <PlayIcon />}
+          {isPlaying ? <PauseIcon aria-hidden="true" /> : <PlayIcon aria-hidden="true" />}
           <span>{isPlaying ? 'Pause' : 'Play'}</span>
         </button>
 
@@ -190,16 +195,16 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex + 1) % slides.length)}
-          aria-label="Next chapter"
+          aria-label="Next photo"
         >
-          <ArrowRightIcon />
+          <ArrowRightIcon aria-hidden="true" />
         </button>
 
         <button
           type="button"
           className="cinema-btn"
           onClick={() => setSpeedIdx((idx) => (idx + 1) % SPEED_OPTIONS.length)}
-          aria-label="Change playback speed"
+          aria-label="Change speed"
         >
           <span>{speed}×</span>
         </button>
@@ -208,18 +213,10 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={onToggleSound}
-          aria-label={soundOn ? 'Mute soundtrack' : 'Play soundtrack'}
+          aria-label={songName && soundOn ? `${soundLabel}, pause song` : undefined}
         >
-          {soundOn ? <VolumeHighIcon /> : <VolumeMuteIcon />}
-          <span>
-            {soundOn
-              ? memoir.musicTrack?.kind === 'audio'
-                ? `♪ ${memoir.musicTrack.name.slice(0, 18)}`
-                : 'Sound on'
-              : memoir.musicTrack?.kind === 'audio'
-                ? 'Play song'
-                : 'Ambient sound'}
-          </span>
+          {soundOn ? <VolumeHighIcon aria-hidden="true" /> : <VolumeMuteIcon aria-hidden="true" />}
+          <span>{soundLabel}</span>
         </button>
       </footer>
     </div>

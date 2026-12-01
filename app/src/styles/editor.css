@@ -1,1 +1,227 @@
-/* editor screen styles. Owned by the editor step of the UI overhaul. See docs/16-interface-design.md. */
+.editor-screen .editor-toolbar {
+  position: sticky;
+  top: calc(var(--header-h) + env(safe-area-inset-top));
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-block: var(--space-2);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.editor-screen .editor-toolbar > .btn-primary {
+  margin-inline-start: auto;
+}
+
+.editor-screen .editor-save-state {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.editor-screen .editor-save-state .status-dot {
+  width: var(--space-1);
+  height: var(--space-1);
+  background: var(--accent);
+}
+
+.editor-screen .editor-cover {
+  margin-top: var(--space-5);
+}
+
+.editor-screen .editor-cover .field,
+.editor-screen .editor-chapter-fields .field {
+  gap: var(--space-1);
+}
+
+.editor-screen .editor-cover .label,
+.editor-screen .editor-chapter-fields .label {
+  padding-inline: calc(var(--space-3) + 1px);
+}
+
+.editor-screen .editor-story-field {
+  padding: var(--space-2) var(--space-3);
+  border-color: transparent;
+  background: transparent;
+  color: var(--ink-2);
+  font-family: var(--font-story);
+  font-size: var(--text-lg);
+  line-height: 1.55;
+}
+
+.editor-screen textarea.editor-story-field {
+  field-sizing: content;
+  min-height: 0;
+}
+
+.editor-screen .editor-story-field:is(:hover, :focus) {
+  border-color: var(--line-strong);
+}
+
+.editor-screen .editor-story-field:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.editor-screen .editor-story-field.editor-title {
+  color: var(--ink);
+  font-size: var(--text-3xl);
+  font-weight: 450;
+  line-height: 1.08;
+}
+
+.editor-screen .editor-story-field.editor-quote {
+  font-style: italic;
+}
+
+.editor-screen .editor-story-field.editor-caption {
+  color: var(--ink);
+  font-size: var(--text-xl);
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.editor-screen .editor-chapters,
+.editor-screen .editor-details {
+  margin-top: var(--space-7);
+}
+
+.editor-screen .editor-chapter-list {
+  margin-top: var(--space-4);
+}
+
+.editor-screen .editor-chapter {
+  display: grid;
+  gap: var(--space-4);
+  padding-block: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.editor-screen .editor-chapter > .photo {
+  width: 120px;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 4 / 5;
+}
+
+.editor-screen .editor-chapter-fields {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.editor-screen .editor-chapter-actions,
+.editor-screen .editor-rewrite-actions,
+.editor-screen .editor-song-input {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.editor-screen .editor-chapter-actions > .row {
+  gap: var(--space-1);
+  margin-inline-start: auto;
+}
+
+.editor-screen .editor-rewrite-actions .btn {
+  padding-inline: var(--space-2);
+}
+
+.editor-screen .editor-details {
+  padding-top: var(--space-5);
+  border-top: 1px solid var(--line);
+}
+
+.editor-screen .editor-song-input .input {
+  flex: 1 1 240px;
+}
+
+.editor-screen .editor-attached-audio {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+
+.editor-screen .editor-attached-audio .row > svg {
+  flex: none;
+  width: var(--space-4);
+  height: var(--space-4);
+  color: var(--muted);
+}
+
+.editor-screen .editor-attached-audio .icon-btn {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.editor-screen .editor-audio-name {
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-screen .editor-attached-audio audio {
+  width: 100%;
+}
+
+.editor-screen .debug-panel {
+  margin-top: var(--space-7);
+  padding: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.editor-screen .debug-panel > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.editor-screen .debug-panel > :not(summary) {
+  margin-top: var(--space-2);
+}
+
+@media (min-width: 720px) {
+  .editor-screen .editor-toolbar {
+    gap: var(--space-3);
+  }
+
+  .editor-screen .editor-cover {
+    gap: var(--space-5);
+    margin-top: var(--space-6);
+  }
+
+  .editor-screen .editor-chapter {
+    grid-template-columns: 160px minmax(0, 1fr);
+    align-items: start;
+    gap: var(--space-5);
+    padding-block: var(--space-6);
+  }
+
+  .editor-screen .editor-chapter > .photo {
+    width: 100%;
+  }
+
+  .editor-screen .editor-chapter-fields {
+    grid-column: 2;
+  }
+}
+
+@media (pointer: coarse) {
+  .editor-screen .btn,
+  .editor-screen .editor-song-input .input,
+  .editor-screen .editor-caption,
+  .editor-screen .debug-panel > summary {
+    min-height: 44px;
+  }
+
+  .editor-screen .debug-panel > summary {
+    align-content: center;
+  }
+}
