@@ -37,15 +37,35 @@ function readAbsoluteHost(apiBase: string): { hostname: string; host: string } |
   }
 }
 
+function remoteNote(host: string): string {
+  return `Your photos are sent to ${host} to write the story. ${NEUTRAL_NOTE}`
+}
+
 /**
  * One plain sentence about where photos go, based only on what is actually known.
+ *
+ * The API destination is resolved first: whatever a server says about its own
+ * runtime, a remote API base always means the photos leave this device.
  */
 export function describePrivacyNote(input: PrivacyNoteInput): string {
+  // The native bridge never talks to the API base.
   if (input.platform === 'android' || input.platform === 'ios') {
     return DEVICE_NOTE
   }
 
-  if (input.packagedDesktop || input.runtime === 'embedded-llama') {
+  const absolute = readAbsoluteHost(input.apiBase)
+  if (absolute && !isLocalHostname(absolute.hostname)) {
+    return remoteNote(absolute.host)
+  }
+
+  if (input.packagedDesktop) {
+    return DEVICE_NOTE
+  }
+
+  // The embedded model only counts as on-device when it is reached locally:
+  // through a relative or local API base, from a page that is itself local.
+  const pageIsLocal = input.pageHostname === '' || isLocalHostname(input.pageHostname)
+  if (input.runtime === 'embedded-llama' && pageIsLocal) {
     return DEVICE_NOTE
   }
 
@@ -53,11 +73,8 @@ export function describePrivacyNote(input: PrivacyNoteInput): string {
     return HOSTED_NOTE
   }
 
-  const absolute = readAbsoluteHost(input.apiBase)
   if (absolute) {
-    return isLocalHostname(absolute.hostname)
-      ? LOCAL_SERVER_NOTE
-      : `Your photos are sent to ${absolute.host} to write the story. ${NEUTRAL_NOTE}`
+    return LOCAL_SERVER_NOTE
   }
 
   // A relative API base is served by the page's own host.
@@ -71,5 +88,5 @@ export function describePrivacyNote(input: PrivacyNoteInput): string {
     return NEUTRAL_NOTE
   }
 
-  return `Your photos are sent to ${input.pageHostname} to write the story. ${NEUTRAL_NOTE}`
+  return remoteNote(input.pageHostname)
 }
