@@ -2,13 +2,14 @@
 
 **Live Web App (Free, No Login):** https://memoir.memoir-press.workers.dev/
 
-Memoir turns 3 to 10 camera roll photos into a tactile 35mm scrapbook zine — featuring a brush-to-develop Darkroom tray, 3D flip prints, automatic Color DNA palettes, procedural lo-fi Cinema Reels, Contact Sheet posters, and standalone interactive HTML zines. One React 19/Vite interface ships as a zero-storage Cloudflare Workers web app, a packaged Electron desktop app, and native Capacitor projects for Android and iOS.
+Memoir turns a day of photos into a short written story. Pick 3 to 10 photos, choose a voice, and Memoir writes a title, captions and a few lines for each photo. Read it, fix anything, and keep it as carousel images, a video, a poster, a web page, a PDF or a backup file. One React 19/Vite interface ships as a Cloudflare Workers web app, a packaged Electron desktop app, and native Capacitor projects for Android and iOS.
 
 ## Highlights
 
-- **35mm Print-House Atelier UI**: Three living film stocks (**Riso Paper**, **Carbon Lab**, **Cyanotype**), drag-to-reorder filmstrips, 1-click offline **Sample Roll**, and zero external font/CDN dependencies.
-- **Interactive Rituals**: Canvas chemical-wash **Darkroom Develop tray**, **3D Flip Prints** with back-of-print notes, clickable Pantone **Color DNA** pigment strips, and fullscreen **Cinema Mode** with a procedural Web Audio soundscape.
-- **Print Lab Exports**: 1080×1350 Instagram/TikTok carousels, 4:5 **Contact Sheet Poster** (`.png`), local `MediaRecorder` **Cinema Story Reel** (`.webm`), standalone **Interactive HTML Zine** (with built-in 3D flip & Darkroom reveal), portable `.memoir` archive, and print/PDF.
+- **A quiet, bookish interface**: the photos and the words are the product; the app chrome stays out of the way. Light and dark modes, Newsreader for story text (bundled, no CDN), plain-language copy. See [interface design](docs/16-interface-design.md).
+- **Guided creation**: three steps (photos, voice, optional details and song). Each voice shows a sample sentence so you can hear the difference before you write.
+- **A reader that reads like a book**: chapters laid out vertically, four looks per memoir (Paper, Night, Blueprint, or colours taken from your photos), and a full-screen Play slideshow with your song.
+- **Share or keep**: 1080×1350 carousel images, a 4:5 poster, a local `MediaRecorder` video, a standalone HTML page, print/PDF, and a re-importable `.memoir` backup.
 - **Hosted Web (Cloudflare Workers Free Tier)**: Serves static assets via Workers Assets with zero-storage ephemeral vision + scrapbook story drafting via Cloudflare Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`), protected by edge rate limiting (`worker/index.mjs`, `cloudflare.config.ts`). Your archive stays strictly in your browser’s IndexedDB.
 
 ## Current implementation

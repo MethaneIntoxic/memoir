@@ -12,7 +12,7 @@ export type CinemaReelOutput = {
   extension: 'mp4' | 'webm'
 }
 
-const REEL_STAMP_TEXT = 'MEMOIR 400 · memoir.memoir-press.workers.dev'
+const REEL_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
 
 type ThemeVisual = {
   bg: string

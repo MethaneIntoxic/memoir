@@ -29,7 +29,7 @@ export type ExportVisualOptions = {
   includeStamp?: boolean
 }
 
-const EXPORT_STAMP_TEXT = 'MEMOIR 400 · memoir.memoir-press.workers.dev'
+const EXPORT_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
 
 type SlidePaletteStyle = {
   outerBg: string
