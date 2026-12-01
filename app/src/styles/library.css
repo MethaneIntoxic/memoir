@@ -1,1 +1,331 @@
-/* library screen styles. Owned by the library step of the UI overhaul. See docs/16-interface-design.md. */
+.library-screen {
+  padding-bottom: var(--space-8);
+}
+
+.library-empty {
+  padding-block: var(--space-5) var(--space-7);
+}
+
+.library-intro {
+  display: grid;
+  gap: var(--space-7);
+  align-items: center;
+}
+
+.library-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.library-copy h1 {
+  max-width: 12ch;
+  font-family: var(--font-story);
+  font-size: var(--text-3xl);
+  font-weight: 500;
+  line-height: 1.04;
+  letter-spacing: -0.025em;
+}
+
+.library-lead {
+  max-width: 54ch;
+  color: var(--ink-2);
+  font-size: var(--text-lg);
+  line-height: 1.55;
+}
+
+.library-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.library-how {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--line);
+}
+
+.library-how h2 {
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+
+.library-how ol {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.library-how li {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: start;
+}
+
+.library-how li > span:last-child {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.library-how strong {
+  color: var(--ink);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.library-step-number {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+
+.library-privacy {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--muted);
+  font-size: var(--text-sm);
+}
+
+.library-privacy svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  color: var(--ink-2);
+}
+
+.library-preview {
+  display: flex;
+  width: min(100%, 430px);
+  justify-self: center;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-print);
+  text-align: left;
+  cursor: pointer;
+  transition: transform var(--dur) var(--ease);
+}
+
+.library-preview:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+
+.library-preview-lead {
+  width: 100%;
+  aspect-ratio: 4 / 5;
+}
+
+.library-preview-title {
+  color: var(--page-ink);
+  font-family: var(--font-story);
+  font-size: var(--text-xl);
+  line-height: 1.12;
+}
+
+.library-preview-caption {
+  color: var(--page-ink-2);
+  font-family: var(--font-story);
+  font-size: var(--text-lg);
+  line-height: 1.3;
+}
+
+.library-preview-secondary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.library-preview-secondary img {
+  aspect-ratio: 4 / 5;
+}
+
+.library-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-5);
+}
+
+.library-header > div {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.library-search {
+  position: relative;
+  display: block;
+  max-width: 480px;
+  margin-bottom: var(--space-5);
+}
+
+.library-search > svg {
+  position: absolute;
+  z-index: 1;
+  top: 50%;
+  left: 14px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.library-search .input {
+  min-height: 44px;
+  padding-left: 42px;
+}
+
+.library-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-6);
+}
+
+.library-card {
+  min-width: 0;
+}
+
+.library-card-open {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-3);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  text-align: left;
+}
+
+.library-card-media {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 5;
+}
+
+.library-card-media .photo {
+  transition: transform var(--dur) var(--ease);
+}
+
+.library-card-open:hover .photo,
+.library-card-open:focus-visible .photo {
+  transform: translateY(-2px);
+}
+
+.library-card-placeholder {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  border-radius: var(--radius-photo);
+  background: var(--surface-sunk);
+  color: var(--muted);
+}
+
+.library-card-placeholder svg {
+  width: 32px;
+  height: 32px;
+}
+
+.library-card-title {
+  overflow: hidden;
+  color: var(--ink);
+  font-family: var(--font-story);
+  font-size: var(--text-xl);
+  line-height: 1.2;
+  text-overflow: ellipsis;
+}
+
+.library-card-footer {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.library-card-footer > .hint {
+  min-width: 0;
+}
+
+.library-card-actions {
+  display: flex;
+  flex: none;
+  gap: var(--space-1);
+}
+
+.library-no-results {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+  padding-block: var(--space-5);
+  color: var(--ink-2);
+}
+
+@media (min-width: 520px) {
+  .library-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 720px) {
+  .library-empty {
+    padding-top: var(--space-7);
+  }
+
+  .library-preview {
+    width: min(100%, 400px);
+    transform: rotate(1deg);
+  }
+}
+
+@media (min-width: 1024px) {
+  .library-intro {
+    grid-template-columns: minmax(0, 1.05fr) minmax(300px, 0.8fr);
+    gap: var(--space-8);
+  }
+
+  .library-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .library-card-actions {
+    opacity: 0;
+    transition: opacity var(--dur) var(--ease);
+  }
+
+  .library-card:hover .library-card-actions,
+  .library-card:focus-within .library-card-actions {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .library-preview {
+    transform: none;
+  }
+}
