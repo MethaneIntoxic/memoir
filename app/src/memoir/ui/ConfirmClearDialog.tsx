@@ -21,7 +21,7 @@ export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: Confirm
 
   return (
     <div className="dialog-backdrop">
-      <section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description">
+      <section className="dialog confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description">
         <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">
           <XIcon aria-hidden="true" />
         </button>
