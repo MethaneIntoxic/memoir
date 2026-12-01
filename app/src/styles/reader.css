@@ -204,6 +204,13 @@
   max-width: 100%;
 }
 
+.reader-screen .reader-audio-error {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--page-ink);
+  font-weight: 600;
+}
+
 .reader-screen .reader-soundtrack-actions .btn-quiet {
   color: var(--page-ink-2);
 }

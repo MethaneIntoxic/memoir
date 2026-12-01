@@ -23,7 +23,35 @@ test('native mobile and packaged desktop keep everything on the device', () => {
   assert.equal(describePrivacyNote({ ...base, platform: 'android' }), device)
   assert.equal(describePrivacyNote({ ...base, platform: 'ios', runtime: 'native-runtime' }), device)
   assert.equal(describePrivacyNote({ ...base, platform: 'desktop', packagedDesktop: true }), device)
-  assert.equal(describePrivacyNote({ ...base, platform: 'desktop', runtime: 'embedded-llama' }), device)
+  assert.equal(
+    describePrivacyNote({ ...base, platform: 'desktop', runtime: 'embedded-llama', pageHostname: 'localhost' }),
+    device,
+  )
+  assert.equal(
+    describePrivacyNote({ ...base, platform: 'desktop', runtime: 'embedded-llama', apiBase: 'http://127.0.0.1:8787/api', pageHostname: '' }),
+    device,
+  )
+})
+
+test('a remote server that reports the embedded runtime is still remote', () => {
+  assert.equal(
+    describePrivacyNote({ ...base, runtime: 'embedded-llama', apiBase: 'https://ai.example.org/api', pageHostname: 'localhost' }),
+    'Your photos are sent to ai.example.org to write the story. Your library stays in this browser.',
+  )
+  assert.equal(
+    describePrivacyNote({ ...base, runtime: 'embedded-llama', apiBase: 'http://192.168.1.20:8787' }),
+    'Your photos are sent to 192.168.1.20:8787 to write the story. Your library stays in this browser.',
+  )
+  // A hosted page's own server claiming an embedded model is not on this device either.
+  assert.equal(
+    describePrivacyNote({ ...base, runtime: 'embedded-llama' }),
+    'Your photos are sent to memoir.example.dev to write the story. Your library stays in this browser.',
+  )
+  // Even a packaged desktop app that was pointed at a remote server says so.
+  assert.equal(
+    describePrivacyNote({ ...base, platform: 'desktop', packagedDesktop: true, apiBase: 'https://ai.example.org/api' }),
+    'Your photos are sent to ai.example.org to write the story. Your library stays in this browser.',
+  )
 })
 
 test('a dev server on this computer is described as local', () => {

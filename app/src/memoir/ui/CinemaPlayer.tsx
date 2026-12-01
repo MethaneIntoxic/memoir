@@ -103,6 +103,10 @@ export function CinemaPlayer({
           first.focus()
         }
       } else if (event.key === ' ') {
+        // A focused control handles Space itself (Close, Play, speed, ...).
+        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) {
+          return
+        }
         event.preventDefault()
         setIsPlaying((playing) => !playing)
       } else if (event.key === 'ArrowRight') {
@@ -129,7 +133,10 @@ export function CinemaPlayer({
 
   // Move focus into the overlay, make the app behind inert, and put everything back on close.
   useEffect(() => {
-    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    // <body> is not worth returning to; the screen behind decides where focus goes then.
+    const previouslyFocused = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+      ? document.activeElement
+      : null
     const appRoot = document.querySelector<HTMLElement>('.app')
     const addedInert = appRoot !== null && !appRoot.hasAttribute('inert')
     if (addedInert && appRoot) {

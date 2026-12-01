@@ -35,6 +35,9 @@ export function ReaderScreen({
   const [cinemaOpen, setCinemaOpen] = useState(false)
   const [soundOn, setSoundOn] = useState(false)
   const [showEmbedPlayer, setShowEmbedPlayer] = useState(false)
+  const [failedAudioUrl, setFailedAudioUrl] = useState<string | null>(null)
+  const toolbarActionsRef = useRef<HTMLDivElement | null>(null)
+  const wasCinemaVisibleRef = useRef(false)
   const attachedAudio = draft.musicTrack?.kind === 'audio' ? draft.musicTrack : null
   const musicCue = draft.musicCue.trim()
   const parsedLink = useMemo(
@@ -60,6 +63,22 @@ export function ReaderScreen({
     setCinemaOpen(false)
     onClearAutoCinema?.()
   }, [onClearAutoCinema])
+
+  // When the slideshow closes and focus has nowhere to go (the Library's Play button is gone
+  // once this screen is showing), put it on this screen's Play button. The player's own cleanup
+  // has already returned focus to its opener if that is still on the page.
+  const cinemaVisible = cinemaOpen || autoOpenCinema
+  useEffect(() => {
+    if (wasCinemaVisibleRef.current && !cinemaVisible) {
+      const active = document.activeElement
+      if (!active || active === document.body) {
+        const playButtons = toolbarActionsRef.current?.querySelectorAll<HTMLButtonElement>('button[data-reader-play]') ?? []
+        // One of the two Play buttons is hidden at any width; focus the one that is shown.
+        Array.from(playButtons).find((button) => button.getClientRects().length > 0)?.focus()
+      }
+    }
+    wasCinemaVisibleRef.current = cinemaVisible
+  }, [cinemaVisible])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -101,11 +120,11 @@ export function ReaderScreen({
         <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}>
           <BackIcon aria-hidden="true" /><span>Library</span>
         </button>
-        <div className="reader-toolbar-actions">
-          <button type="button" className="icon-btn reader-compact-action" aria-label="Play" onClick={() => setCinemaOpen(true)}>
+        <div className="reader-toolbar-actions" ref={toolbarActionsRef}>
+          <button type="button" className="icon-btn reader-compact-action" aria-label="Play" data-reader-play onClick={() => setCinemaOpen(true)}>
             <PlayIcon aria-hidden="true" />
           </button>
-          <button type="button" className="btn btn-quiet btn-sm reader-wide-action" onClick={() => setCinemaOpen(true)}>
+          <button type="button" className="btn btn-quiet btn-sm reader-wide-action" data-reader-play onClick={() => setCinemaOpen(true)}>
             <PlayIcon aria-hidden="true" /><span>Play</span>
           </button>
           <button type="button" className="icon-btn reader-compact-action" aria-label="Edit" onClick={onEdit}>
@@ -196,6 +215,7 @@ export function ReaderScreen({
                     aria-label={songName}
                     onPlay={() => setSoundOn(true)}
                     onPause={() => setSoundOn(false)}
+                    onError={() => setFailedAudioUrl(attachedAudio.dataUrl)}
                   />
                 ) : (
                   <div className="reader-soundtrack-actions">
@@ -212,6 +232,9 @@ export function ReaderScreen({
                     )}
                   </div>
                 )}
+                {attachedAudio && failedAudioUrl === attachedAudio.dataUrl ? (
+                  <p className="reader-audio-error" role="alert">This audio file can't be played. Attach it again in Edit.</p>
+                ) : null}
               </div>
               {showEmbedPlayer && parsedLink?.embedUrl ? <iframe className="reader-soundtrack-embed" title={`Song player for ${draft.title}`} src={parsedLink.embedUrl} loading="lazy" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" /> : null}
             </div>

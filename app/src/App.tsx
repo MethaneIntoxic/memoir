@@ -8,6 +8,7 @@ import {
 } from './memoir/assets.ts'
 import {
   createMemoirDraft,
+  isDraftUnsaved,
   moveMemoirSection,
   resolveDraftAfterSave,
   type SectionField,
@@ -50,6 +51,7 @@ const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx')
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
 const DEFAULT_THEME: Theme = 'soft-archive'
+const CHECKING_HEALTH = 'Checking the writing model…'
 const EXPORT_STAMP_PREF_KEY = 'memoir.pref.export-stamp'
 
 function readExportStampPref(): boolean {
@@ -134,8 +136,8 @@ function App() {
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   const [draft, setDraft] = useState<Memoir | null>(null)
   const [apiBase, setApiBase] = useState(() => readApiBase())
-  const [health, setHealth] = useState('Checking the writing model…')
-  const [runtimeKind, setRuntimeKind] = useState('')
+  // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
+  const [healthResult, setHealthResult] = useState<{ apiBase: string; runtimeKind: string; text: string } | null>(null)
   const [isGenerating, setIsGenerating] = useState(false)
   const [stage, setStage] = useState('Idle')
   const [generationProgress, setGenerationProgress] = useState<ComposeGenerationProgress>(() => createIdleGenerationProgress())
@@ -151,18 +153,26 @@ function App() {
   const generationRunId = useRef(0)
   const generationAbort = useRef<AbortController | null>(null)
   const resolvedApiBase = useMemo(() => normalizeApiBase(apiBase), [apiBase])
+  const currentHealth = healthResult?.apiBase === resolvedApiBase ? healthResult : null
+  const health = currentHealth?.text ?? CHECKING_HEALTH
+  const runtimeKind = currentHealth?.runtimeKind ?? ''
   const showDebugUi = useMemo(() => isDebugUiEnabled(), [])
   const currentAssetMap = useMemo(
     () => new Map((draft?.assets || []).map((asset) => [asset.id, asset])),
     [draft],
   )
-  const savedDraft = useMemo(
-    () => (draft ? memoirs.find((memoir) => memoir.id === draft.id) || null : null),
-    [draft, memoirs],
-  )
-  const hasUnsavedDraft = draft !== null && (!savedDraft || draft.updatedAt !== savedDraft.updatedAt)
+  // A draft is saved only while it is the very same object as its archive entry.
+  const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = draft === null
     && (assets.length > 0 || notes.trim().length > 0 || musicCue.trim().length > 0 || musicTrack !== null)
+
+  // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
+  const memoirsRef = useRef<Memoir[]>(memoirs)
+  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating })
+  useEffect(() => {
+    memoirsRef.current = memoirs
+    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating }
+  })
 
   // The open memoir's colours drive the "From your photos" look.
   const draftAssets = draft?.assets
@@ -256,16 +266,25 @@ function App() {
   useEffect(() => {
     let cancelled = false
 
+    // A response for an API base that is no longer current is ignored (the cleanup sets `cancelled`).
     readRuntimeHealth(resolvedApiBase)
       .then((payload) => {
         if (!cancelled) {
-          setRuntimeKind(payload.runtime || '')
-          setHealth(describeLocalAiHealth(payload))
+          setHealthResult({
+            apiBase: resolvedApiBase,
+            runtimeKind: payload.runtime || '',
+            text: describeLocalAiHealth(payload),
+          })
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setHealth("Couldn't reach the writing model. Nothing was sent.")
+          // Forget what the last server said about itself.
+          setHealthResult({
+            apiBase: resolvedApiBase,
+            runtimeKind: '',
+            text: "Couldn't reach the writing model. Nothing was sent.",
+          })
         }
       })
 
@@ -476,11 +495,11 @@ function App() {
     // so the live draft is only replaced if it is still the one that was saved.
     const savedFrom = draft
     const nextSavedDraft = updateMemoir(savedFrom, {})
-    const next = upsertMemoirInArchive(memoirs, nextSavedDraft)
+    const next = upsertMemoirInArchive(memoirsRef.current, nextSavedDraft)
 
     try {
       await writeArchive(next)
-      setMemoirs(next)
+      setMemoirs((currentMemoirs) => upsertMemoirInArchive(currentMemoirs, nextSavedDraft))
       setArchiveReady(true)
       setDraft((liveDraft) => resolveDraftAfterSave(liveDraft, savedFrom, nextSavedDraft))
       setStage('Saved to your library')
@@ -585,14 +604,15 @@ function App() {
   }
 
   async function clearArchive() {
-    // Only a draft that lives in the archive is deleted with it. A memoir that was
-    // never saved (a fresh story, an opened example) is the user's open work, so it stays.
-    const archivedIds = new Set(memoirs.map((memoir) => memoir.id))
     try {
       await clearArchiveStorage()
+      // Only an unchanged copy of an archive entry goes with the archive. A memoir with
+      // unsaved work (a fresh story, an opened example, edits to a saved memoir) stays open,
+      // and shows up as unsaved once the archive is empty.
+      const archived = memoirsRef.current
       setMemoirs([])
       setArchiveReady(true)
-      setDraft((liveDraft) => (liveDraft && archivedIds.has(liveDraft.id) ? null : liveDraft))
+      setDraft((liveDraft) => (liveDraft && !isDraftUnsaved(liveDraft, archived) ? null : liveDraft))
       setView('archive')
       setGenerationProgress(createIdleGenerationProgress())
       setStage('All memoirs deleted')
@@ -621,29 +641,41 @@ function App() {
       return
     }
 
+    let importedMemoir: Memoir
     try {
-      const importedMemoir = await importPortableMemoirFile(file)
-      // Importing opens the memoir, so it needs the same guard as openMemoir.
-      if ((hasUnsavedCompose || hasUnsavedDraft)
-        && !window.confirm('Discard unsaved changes and open this memoir?')) {
-        return
-      }
-      if (isGenerating) {
-        cancelGeneration()
-      }
-
-      const next = upsertMemoirInArchive(memoirs, importedMemoir)
-      await writeArchive(next)
-      setMemoirs(next)
-      setArchiveReady(true)
-      setDraft(importedMemoir)
-      setGenerationProgress(createIdleGenerationProgress())
-      setView('reader')
-      setStage('Memoir imported')
-      showToast(`Imported “${importedMemoir.title}”`)
+      importedMemoir = await importPortableMemoirFile(file)
     } catch (error) {
       setStage(error instanceof Error ? error.message : 'Import failed')
       showToast("That file couldn't be opened. Make sure it's a .memoir file exported from Memoir.", true)
+      return
+    }
+
+    // Importing opens the memoir, so it needs the same guard as openMemoir. The file took a
+    // while to read, so this checks the state as it is now, then opens the memoir with no
+    // wait in between.
+    const live = liveStateRef.current
+    if ((live.hasUnsavedCompose || live.hasUnsavedDraft)
+      && !window.confirm('Discard unsaved changes and open this memoir?')) {
+      return
+    }
+    if (live.isGenerating) {
+      cancelGeneration()
+    }
+
+    setDraft(importedMemoir)
+    setGenerationProgress(createIdleGenerationProgress())
+    setView('reader')
+
+    try {
+      await writeArchive(upsertMemoirInArchive(memoirsRef.current, importedMemoir))
+      // The same object goes into the archive, so the imported memoir reads as saved.
+      setMemoirs((currentMemoirs) => upsertMemoirInArchive(currentMemoirs, importedMemoir))
+      setArchiveReady(true)
+      setStage('Memoir imported')
+      showToast(`Imported “${importedMemoir.title}”`)
+    } catch {
+      setStage('Memoir opened, not saved')
+      showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
     }
   }
 
@@ -780,7 +812,7 @@ function App() {
   }
 
   function refreshLocalAiHealth() {
-    setHealth('Checking the writing model…')
+    setHealthResult(null)
     setHealthRefresh((current) => current + 1)
   }
 
