@@ -135,3 +135,31 @@
     padding-top: var(--space-5);
   }
 }
+
+/* Shown on Library/Settings while an unsaved memoir is open, so it can't be stranded. */
+.resume-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  max-width: calc(var(--w-wide) - 0px);
+  margin: var(--space-4) var(--gutter) 0;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: var(--text-md);
+}
+
+@media (min-width: 1184px) {
+  .resume-bar {
+    margin-inline: auto;
+  }
+}
+
+.resume-bar strong {
+  font-family: var(--font-story);
+  font-weight: 600;
+}

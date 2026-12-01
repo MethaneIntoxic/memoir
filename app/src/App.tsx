@@ -487,6 +487,11 @@ function App() {
   }
 
   function openMemoir(memoir: Memoir) {
+    // Re-opening the memoir that's already open keeps its pending edits.
+    if (draft?.id === memoir.id) {
+      setView('reader')
+      return
+    }
     if ((hasUnsavedCompose || (hasUnsavedDraft && draft?.id !== memoir.id))
       && !window.confirm('Discard unsaved changes and open this memoir?')) {
       return
@@ -785,6 +790,16 @@ function App() {
         onCreate={startNewMemoir}
         onSettings={() => setView('settings')}
       >
+        {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
+          <div className="resume-bar" role="region" aria-label="Unsaved memoir">
+            <p>
+              <strong>{draft.title}</strong> isn't saved yet.
+            </p>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('reader')}>
+              Go back to it
+            </button>
+          </div>
+        ) : null}
         {view === 'archive' ? (
           <ArchiveScreen
             archiveReady={archiveReady}
