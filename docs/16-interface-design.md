@@ -44,15 +44,15 @@ This is what makes Memoir look like no other app: the interface is built from th
 One family: **Archivo** (bundled: `@fontsource-variable/archivo`, width axis 62–125, weight 100–900),
 `--font` everywhere. Width is part of the type scale (`font-stretch` percentages):
 
-| Token | Use | Size | Width | Weight |
+| Token | Use | Size | `font-stretch` | Weight |
 | --- | --- | --- | --- | --- |
-| `--type-date` | date numerals (library rows, reader header) | clamp(4.5rem, 3rem + 6vw, 8rem) | 62% | 900, line-height .82 |
-| `--type-display` | landing headline, screen titles | clamp(2.5rem, 1.6rem + 4vw, 4.75rem) | 75% | 800, line-height .92 |
-| `--type-title` | memoir titles | clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem) | 75% | 800, line-height .98 |
-| `--type-caption` | chapter captions | clamp(1.375rem, 1.15rem + .8vw, 1.75rem) | 80% | 750, line-height 1.02 |
-| body | story body text | 1.0625rem | 100% | 400, line-height 1.6 |
-| ui | controls, labels | 0.9375rem | 100% | 500–650 |
-| small | meta, counts | 0.8125rem | 100% | 600 |
+| `--type-date` | date numerals (library rows, reader header) | clamp(4.5rem, 3rem + 6vw, 8rem) | font-stretch 62% | 900, line-height .82 |
+| `--type-display` | landing headline, screen titles | clamp(2.5rem, 1.6rem + 4vw, 4.75rem) | font-stretch 75% | 800, line-height .92 |
+| `--type-title` | memoir titles | clamp(1.75rem, 1.3rem + 1.6vw, 2.5rem) | font-stretch 75% | 800, line-height .98 |
+| `--type-caption` | chapter captions | clamp(1.375rem, 1.15rem + .8vw, 1.75rem) | font-stretch 80% | 750, line-height 1.02 |
+| body | story body text | 1.0625rem | font-stretch 100% | 400, line-height 1.6 |
+| ui | controls, labels | 0.9375rem | font-stretch 100% | 500–650 |
+| small | meta, counts | 0.8125rem | font-stretch 100% | 600 |
 
 Condensed widths are only for numerals and headings, never for running text. Meta lines use
 `font-variant-numeric: tabular-nums`. Uppercase is allowed only for the reader header's short date
@@ -114,7 +114,8 @@ Steps as ruled sections with big numerals (date style at ~3rem) — "1 Photos", 
 8px tall, full width) appears under the photo grid and the step-1 numeral takes `--day-text`: the day's
 colour forming is the feedback. Voice options are ruled rows (radio) with the voice name and its sample
 sentence. Sticky action bar on mobile; primary "Write my story" / "Add N more photos". Writing state: the
-photos in a row, a thin progress bar in `--day-fill`, the stage in words, Cancel.
+photos in a row, a thin progress bar in `var(--day-text)` (not `--day-fill`, which can lack contrast
+against the `--paper-2` track), the stage in words, Cancel.
 
 ### Reader (`view: reader`)
 
@@ -123,7 +124,7 @@ photos in a row, a thin progress bar in `--day-fill`, the stage in words, Cancel
   `--type-date`, then title (`--type-title`), meta "5 photos · Romantic", summary.
 - "Colour" control: the day's swatches as small square buttons; choosing one sets the memoir's accent
   (`onSelectChromaAccent`). No other look picker.
-- Quote: large, width 80%, 4px left bar in `--day-text`. Note and song: plain ruled rows.
+- Quote: large, font-stretch 80%, 4px left bar in `--day-text`. Note and song: plain ruled rows.
 - Chapters on a ruled grid: numeral (date style ~4rem, `--day-text`) + caption (`--type-caption`) +
   body; photo full width under (mobile) or beside (≥1024px, alternating). 1px rule between chapters.
 - Footer: the day colour strip.

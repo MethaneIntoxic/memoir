@@ -69,9 +69,10 @@
   font-weight: 500;
 }
 
-.nav-link svg {
-  width: 18px;
-  height: 18px;
+.nav-link .nav-icon {
+  display: none;
+  width: 22px;
+  height: 22px;
 }
 
 .nav-link:hover {
@@ -126,9 +127,8 @@
     justify-content: center;
   }
 
-  .nav-link svg {
-    width: 22px;
-    height: 22px;
+  .nav-link .nav-icon {
+    display: block;
   }
 
   .screen {
@@ -153,7 +153,7 @@
   font-size: var(--text-md);
 }
 
-@media (min-width: 1184px) {
+@media (min-width: 1264px) {
   .resume-bar {
     margin-inline: auto;
   }

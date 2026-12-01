@@ -38,18 +38,15 @@
 }
 
 .settings-health p {
-  display: flex;
   min-width: 0;
-  align-items: flex-start;
-  gap: var(--space-2);
   color: var(--ink);
   font-size: var(--text-md);
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
-.settings-health .status-dot {
-  margin-top: 7px;
+.settings-health p.is-warning {
+  color: var(--danger);
 }
 
 .settings-health .btn {

@@ -1,6 +1,5 @@
 import type { ChangeEvent } from 'react'
 import type { HealthState } from './health.ts'
-import { RefreshIcon } from './icons.tsx'
 
 type SettingsScreenProps = {
   health: string
@@ -47,10 +46,9 @@ export function SettingsScreen({
       <section className="settings-section" aria-labelledby="settings-writing-title">
         <h2 id="settings-writing-title">How stories are written</h2>
         <div className="settings-health">
-          <p role="status"><span className={`status-dot is-${healthState}`} aria-hidden="true" />{health}</p>
+          <p className={healthState === 'warning' ? 'is-warning' : undefined} role="status">{health}</p>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onRefreshHealth}>
-            <RefreshIcon aria-hidden="true" />
-            <span>Check again</span>
+            Check again
           </button>
         </div>
         <p className="settings-privacy">{privacyNote}</p>

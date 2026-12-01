@@ -181,7 +181,7 @@ export function EditorScreen({
         <h2 className="screen-title">Details</h2>
         <div className="field">
           <label className="label" htmlFor={noteId}>Your note</label>
-          <textarea className="textarea editor-story-field" id={noteId} value={draft.notes} rows={3} onChange={(event) => onNotesChange(event.target.value)} />
+          <textarea className="textarea editor-story-field" id={noteId} value={draft.notes} rows={3} placeholder="Anything the photos don't show" onChange={(event) => onNotesChange(event.target.value)} />
         </div>
         <div className="field">
           <label className="label" htmlFor={songId}>Song</label>

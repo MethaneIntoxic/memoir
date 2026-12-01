@@ -82,26 +82,6 @@
   cursor: not-allowed;
 }
 
-.share-dialog .share-option-icon {
-  display: inline-flex;
-  flex: 0 0 20px;
-  align-items: center;
-  justify-content: center;
-  width: 20px;
-  height: 20px;
-  color: var(--ink-2);
-  transition: color var(--dur) var(--ease);
-}
-
-.share-dialog .share-option:hover:not(:disabled) .share-option-icon {
-  color: var(--ink);
-}
-
-.share-dialog .share-option-icon svg {
-  width: 20px;
-  height: 20px;
-}
-
 .share-dialog .share-option-copy {
   display: flex;
   flex: 1 1 auto;
@@ -124,19 +104,6 @@
   font-size: var(--text-sm);
   line-height: 1.35;
   overflow-wrap: anywhere;
-}
-
-.share-dialog .share-option-arrow {
-  flex: 0 0 18px;
-  width: 18px;
-  height: 18px;
-  color: var(--muted);
-  transition: transform var(--dur) var(--ease), color var(--dur) var(--ease);
-}
-
-.share-dialog .share-option:hover:not(:disabled) .share-option-arrow {
-  color: var(--ink);
-  transform: translateX(2px);
 }
 
 .share-dialog .share-spinner {

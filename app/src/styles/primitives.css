@@ -360,29 +360,6 @@
   background: var(--paper-2);
 }
 
-/* ---------- Status dot ---------- */
-
-.status-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--muted);
-}
-
-.status-dot.is-ready {
-  background: var(--ok);
-}
-
-.status-dot.is-checking {
-  background: var(--warn);
-}
-
-.status-dot.is-warning {
-  background: var(--danger);
-}
-
 /* ---------- Dialog ---------- */
 
 .dialog-backdrop {

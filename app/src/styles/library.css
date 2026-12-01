@@ -245,9 +245,10 @@
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 2px;
   width: 100%;
-  max-width: 232px;
+  max-width: min(100%, 252px);
+  min-width: 0;
   padding: 0 var(--space-2) var(--space-3) var(--space-3);
-  box-sizing: content-box;
+  box-sizing: border-box;
 }
 
 .diary-photos .photo {
