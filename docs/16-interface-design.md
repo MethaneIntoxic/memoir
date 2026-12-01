@@ -42,6 +42,9 @@ of those, it doesn't belong.
 - Buttons are verbs: "Choose photos", "Write my story", "Save", "Share", "Edit",
   "Play", "Rewrite".
 - Errors say what happened and what to do next, in one sentence.
+- No helper text by default. Add a line under a control only when the person cannot act correctly
+  without it, or would otherwise lose something (warnings, errors, privacy, destructive actions).
+  Prefer a placeholder, a better label or a better button name over an explanation.
 
 ## Typography
 
@@ -73,17 +76,19 @@ App chrome uses tokens on `:root`, with a dark variant under `prefers-color-sche
 | `--bg` | #f5f2ec | #151412 | page background |
 | `--surface` | #fffdf9 | #1d1c19 | cards, inputs, dialogs |
 | `--surface-sunk` | #ece8e0 | #121110 | wells, dropzone, photo placeholders |
-| `--ink` | #1c1a17 | #ede8df | primary text, primary button fill |
+| `--ink` | #1b1c22 | #ecebf0 | primary text (blue-black ink) |
 | `--ink-2` | #45413b | #c9c3b8 | secondary text |
 | `--muted` | #6f695f | #9a9387 | hints, meta |
 | `--line` | rgba(28,26,23,.12) | rgba(237,232,223,.12) | hairlines, borders |
 | `--line-strong` | rgba(28,26,23,.24) | rgba(237,232,223,.26) | input borders, outlined buttons |
-| `--accent` | #a6452c | #e08a6d | selection, focus ring, links, active state — sparingly |
+| `--accent` | #2b4a96 | #9fb5ff | fountain-pen ink: selection, focus ring, links, italic emphasis |
+| `--brand` | #233d82 | #4d6cd0 | primary button fill (`--on-brand` text) |
 | `--accent-soft` | rgba(166,69,44,.10) | rgba(224,138,109,.14) | selected backgrounds |
 | `--on-ink` | #fffdf9 | #151412 | text on `--ink` fills |
 | `--danger` | #a3261b | #f08a7e | destructive text/borders |
 
-Rules: the accent is never a large fill. Primary buttons are `--ink` filled. Selected
+Identity: Memoir writes your day down, so its colour is fountain-pen ink (blue-black) on warm paper.
+Rules: the accent is never a large fill. Primary buttons are `--brand` filled. Selected
 options get an `--accent` border + `--accent-soft` background + a check.
 
 ### Memoir looks (themes)
@@ -96,7 +101,7 @@ classes redefine `--page-bg`, `--page-ink`, `--page-ink-2`, `--page-muted`, `--p
 
 | Value (stored, do not rename) | Label | Hint |
 | --- | --- | --- |
-| `soft-archive` | Paper | Warm white, black ink |
+| `soft-archive` | Paper | Warm white, blue-black ink accent |
 | `noir-journal` | Night | Dark page, cream ink |
 | `film-notes` | Blueprint | Pale blue, navy ink |
 | `photo-chroma` | From your photos | Colours taken from this memoir |
