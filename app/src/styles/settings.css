@@ -53,10 +53,28 @@
   flex: none;
 }
 
+.settings-usage {
+  width: 100%;
+}
+
+.settings-meta {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
 .settings-description {
   max-width: 64ch;
   color: var(--ink-2);
   font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+}
+
+.settings-backup-status {
+  max-width: 64ch;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  line-height: 1.45;
   font-variant-numeric: tabular-nums;
 }
 
