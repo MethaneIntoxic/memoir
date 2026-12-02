@@ -1,5 +1,5 @@
 import type { Memoir } from './types.ts'
-import { normalizeApiBase, parseMemoirList } from './validation.ts'
+import { normalizeApiBase, parseMemoir } from './validation.ts'
 
 const archiveKey = 'memoir.archive.v2'
 const legacyArchiveKey = 'memoir.archive.v1'
@@ -79,16 +79,56 @@ function isKnownArchivePayload(value: unknown): boolean {
   return Array.isArray(value) || isArchiveStoreV2(value) || isArchiveStoreV3(value)
 }
 
-export function parseArchiveMemoirs(value: unknown): Memoir[] {
+/** A stored record that could not be read as a memoir. The id and title are only what could be seen. */
+export type UnreadableArchiveRecord = { id: string | null; title: string | null }
+
+export type ArchiveReport = {
+  memoirs: Memoir[]
+  unreadable: UnreadableArchiveRecord[]
+}
+
+function storedRecords(value: unknown): unknown[] {
   if (Array.isArray(value)) {
-    return parseMemoirList(value)
+    return value
   }
 
   if (isArchiveStoreV2(value) || isArchiveStoreV3(value)) {
-    return parseMemoirList(value.memoirs)
+    return value.memoirs
   }
 
   return []
+}
+
+function describeUnreadable(record: unknown): UnreadableArchiveRecord {
+  if (!isRecord(record)) {
+    return { id: null, title: null }
+  }
+
+  return {
+    id: typeof record.id === 'string' && record.id ? record.id : null,
+    title: typeof record.title === 'string' && record.title.trim() ? record.title : null,
+  }
+}
+
+/** Same memoirs as parseArchiveMemoirs, plus the stored records that were left out. */
+export function parseArchiveReport(value: unknown): ArchiveReport {
+  const memoirs: Memoir[] = []
+  const unreadable: UnreadableArchiveRecord[] = []
+
+  for (const record of storedRecords(value)) {
+    const memoir = parseMemoir(record)
+    if (memoir) {
+      memoirs.push(memoir)
+    } else {
+      unreadable.push(describeUnreadable(record))
+    }
+  }
+
+  return { memoirs, unreadable }
+}
+
+export function parseArchiveMemoirs(value: unknown): Memoir[] {
+  return parseArchiveReport(value).memoirs
 }
 
 export function createArchiveStore(memoirs: Memoir[], updatedAt = new Date().toISOString()): ArchiveStoreV3 {
@@ -99,19 +139,19 @@ export function createArchiveStore(memoirs: Memoir[], updatedAt = new Date().toI
   }
 }
 
-function readArchiveFromLocalStorage(): { exists: boolean; memoirs: Memoir[] } {
+function readArchiveFromLocalStorage(): { exists: boolean } & ArchiveReport {
   const currentArchive = readStoredJson(archiveKey)
   if (currentArchive.exists) {
     return {
       exists: true,
-      memoirs: parseArchiveMemoirs(currentArchive.value),
+      ...parseArchiveReport(currentArchive.value),
     }
   }
 
   const legacyArchive = readStoredJson(legacyArchiveKey)
   return {
     exists: legacyArchive.exists,
-    memoirs: parseArchiveMemoirs(legacyArchive.value),
+    ...parseArchiveReport(legacyArchive.value),
   }
 }
 
@@ -222,28 +262,49 @@ async function clearIndexedDbArchive(): Promise<void> {
   }
 }
 
-export async function readArchive(): Promise<Memoir[]> {
+function readLocalArchiveReport(): ArchiveReport {
+  const { memoirs, unreadable } = readArchiveFromLocalStorage()
+  return { memoirs, unreadable }
+}
+
+async function loadArchive(migrateLegacy: boolean): Promise<ArchiveReport> {
   if (!getIndexedDb()) {
-    return readArchiveFromLocalStorage().memoirs
+    return readLocalArchiveReport()
   }
 
   try {
     const storedArchive = await readArchiveFromIndexedDb()
     if (storedArchive.exists && isKnownArchivePayload(storedArchive.value)) {
-      return parseArchiveMemoirs(storedArchive.value)
+      return parseArchiveReport(storedArchive.value)
     }
 
     const legacyArchive = readArchiveFromLocalStorage()
     if (legacyArchive.exists) {
-      await writeArchiveToIndexedDb(legacyArchive.memoirs)
-      clearLocalArchiveStorage()
-      return legacyArchive.memoirs
+      if (migrateLegacy) {
+        await writeArchiveToIndexedDb(legacyArchive.memoirs)
+        clearLocalArchiveStorage()
+      }
+      return { memoirs: legacyArchive.memoirs, unreadable: legacyArchive.unreadable }
     }
 
-    return storedArchive.exists ? [] : legacyArchive.memoirs
+    return storedArchive.exists
+      ? { memoirs: [], unreadable: [] }
+      : { memoirs: legacyArchive.memoirs, unreadable: legacyArchive.unreadable }
   } catch {
-    return readArchiveFromLocalStorage().memoirs
+    return readLocalArchiveReport()
   }
+}
+
+export async function readArchive(): Promise<Memoir[]> {
+  return (await loadArchive(true)).memoirs
+}
+
+/**
+ * Like readArchive, but also lists the stored records that were left out because they could not be
+ * read as memoirs. It never writes, migrates or deletes anything.
+ */
+export async function readArchiveWithReport(): Promise<ArchiveReport> {
+  return loadArchive(false)
 }
 
 export async function writeArchive(memoirs: Memoir[]): Promise<void> {

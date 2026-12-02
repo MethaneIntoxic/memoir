@@ -7,6 +7,7 @@ import {
   mobileRuntimeManifests,
   nativeBridgeContracts,
   parseGenerateMemoirPayload,
+  parseMemoir,
   parsePortableMemoirArchive,
   releaseArtifacts,
 } from '../packages/memoir-core/index.mjs'
@@ -105,6 +106,16 @@ test('portable memoir archive round-trips a memoir with manifest, export metadat
   assert.equal(parsed.memoir.title, memoir.title)
   assert.equal(parsed.memoir.assets[1].dataUrl, memoir.assets[1].dataUrl)
   assert.equal(parsed.memoir.sections[2].caption, memoir.sections[2].caption)
+})
+
+test('a soundtrack link that loads once loads again, even when normalising makes it longer', () => {
+  const memoir = createSampleMemoir()
+  const url = `https://example.com/${'é'.repeat(100)}`
+  const once = parseMemoir({ ...memoir, musicTrack: { kind: 'link', name: 'Song', url } })
+  assert.equal(once.musicTrack.kind, 'link')
+  assert.ok(once.musicTrack.url.length > 600)
+  assert.deepEqual(parseMemoir(once), once)
+  assert.equal(parseMemoir({ ...memoir, musicTrack: { kind: 'link', name: 'Song', url: 'ftp://example.com/a' } }).musicTrack, undefined)
 })
 
 test('diagnostics export excludes raw image data and declares portable memoir support', () => {

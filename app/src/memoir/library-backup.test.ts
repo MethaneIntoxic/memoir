@@ -235,8 +235,19 @@ function makePhotoMemoir(id: string, photoBytes: number, photos = 2, seed = 1): 
 
 const NOW = '2026-06-14T12:00:00.000Z'
 
+/** Creates a backup and asserts that nothing had to be skipped. */
+async function backup(
+  memoirs: readonly Memoir[],
+  now: Date | string | number,
+  limits?: Parameters<typeof createLibraryBackup>[2],
+): Promise<Blob> {
+  const result = await createLibraryBackup(memoirs, now, limits)
+  assert.deepEqual(result.skipped, [])
+  return result.blob
+}
+
 async function smallBackup(): Promise<Blob> {
-  return createLibraryBackup([makeMemoir('only')], NOW)
+  return backup([makeMemoir('only')], NOW)
 }
 
 /* ---------- round trip ---------- */
@@ -245,10 +256,11 @@ test('every memoir field survives a round trip, including optional and audio fie
   const audioBytes = seededBytes(5000, 7)
   const full = makeMemoir('full', {
     accentColor: '#3a5a78',
+    dayDate: '2026-05-01',
     musicCue: 'Slow piano',
     musicTrack: { kind: 'audio', name: 'Hum', dataUrl: dataUrl('audio/mpeg', audioBytes) },
     assets: [
-      { id: 'a1', name: 'one.png', dataUrl: dataUrl('image/png', seededBytes(900, 1)), width: 640, height: 480 },
+      { id: 'a1', name: 'one.png', dataUrl: dataUrl('image/png', seededBytes(900, 1)), width: 640, height: 480, takenAt: '2026-04-30' },
       { id: 'a2', name: 'two.webp', dataUrl: dataUrl('image/webp', seededBytes(1100, 2)), width: 320, height: 200 },
       { id: 'a3', name: 'three.jpg', dataUrl: dataUrl('image/jpeg', seededBytes(1300, 3)), width: 100, height: 100 },
     ],
@@ -281,7 +293,7 @@ test('every memoir field survives a round trip, including optional and audio fie
   const input = [full, link, plain]
   assert.deepEqual(parseMemoir(full), full, 'fixture must be in canonical form')
 
-  const blob = await createLibraryBackup(input, new Date(NOW))
+  const blob = await backup(input, new Date(NOW))
   assert.equal(blob.type, LIBRARY_BACKUP_MIME)
 
   const restored = await readLibraryBackup(blob)
@@ -297,7 +309,7 @@ test('the backup is an ordinary stored ZIP with no nested .memoir files and each
   const memoir = makeMemoir('big', {
     musicTrack: { kind: 'audio', name: 'Long', dataUrl: dataUrl('audio/mpeg', audioBytes) },
   })
-  const blob = await createLibraryBackup([memoir], NOW)
+  const blob = await backup([memoir], NOW)
 
   // Audio is stored once: the file is about as big as the audio, not twice.
   assert.ok(blob.size > audioBytes.byteLength)
@@ -319,7 +331,7 @@ test('the backup is an ordinary stored ZIP with no nested .memoir files and each
 })
 
 test('an empty library backs up and restores, and restoring nothing keeps the same records', async () => {
-  const blob = await createLibraryBackup([], NOW)
+  const blob = await backup([], NOW)
   const restored = await readLibraryBackup(blob)
   assert.equal(restored.ok, true)
   if (restored.ok) {
@@ -336,7 +348,7 @@ test('an empty library backs up and restores, and restoring nothing keeps the sa
 })
 
 test('accepts a File and a slice of a larger Blob', async () => {
-  const blob = await createLibraryBackup([makeMemoir('f1'), makeMemoir('f2')], NOW)
+  const blob = await backup([makeMemoir('f1'), makeMemoir('f2')], NOW)
   const file = new File([blob], 'backup.zip', { type: 'application/zip' })
   const restored = await readLibraryBackup(file)
   assert.equal(restored.ok, true)
@@ -362,7 +374,7 @@ test('finding 4: two photos with the same id both survive', async () => {
     ],
     sections: [{ id: 's1', assetId: 'same', caption: 'c', body: 'b' }],
   })
-  const blob = await createLibraryBackup([memoir], NOW)
+  const blob = await backup([memoir], NOW)
   const paths = unzip(await bytesOf(blob)).map((entry) => entry.path)
   assert.equal(new Set(paths).size, paths.length)
   assert.equal(paths.filter((path) => path.startsWith('blobs/')).length, 2)
@@ -378,56 +390,123 @@ test('finding 4: two photos with the same id both survive', async () => {
   }
 })
 
-test('finding 6: two memoirs with the same id in the library survive a backup, and a merge never drops either', async () => {
+test('duplicate ids: two memoirs with the same id survive create and read, and merge keeps both', async () => {
   const one = makeMemoir('twin', { title: 'First twin', updatedAt: '2026-05-01T10:00:00.000Z' })
   const two = makeMemoir('twin', { title: 'Second twin', updatedAt: '2026-05-02T10:00:00.000Z' })
 
-  const blob = await createLibraryBackup([one, two], NOW)
+  const blob = await backup([one, two], NOW)
   const restored = await readLibraryBackup(blob)
   assert.equal(restored.ok, true)
-  if (restored.ok) {
-    assert.deepEqual(restored.memoirs, [one, two])
+  if (!restored.ok) {
+    return
   }
+  assert.deepEqual(restored.memoirs, [one, two])
 
-  // Existing duplicates are kept, as the same objects, even when something newer arrives.
-  const newer = makeMemoir('twin', { title: 'Newer', updatedAt: '2026-06-01T10:00:00.000Z' })
+  // Into an empty library: both arrive, the second under a new id, and the person can be told.
+  const intoEmpty = mergeLibrary([], restored.memoirs)
+  assert.equal(intoEmpty.memoirs.length, 2)
+  assert.equal(intoEmpty.added, 2)
+  assert.equal(intoEmpty.unchanged, 0)
+  assert.deepEqual(intoEmpty.memoirs[0], restored.memoirs[0])
+  assert.equal(intoEmpty.memoirs[0].id, 'twin')
+  assert.notEqual(intoEmpty.memoirs[1].id, 'twin')
+  assert.deepEqual({ ...intoEmpty.memoirs[1], id: 'twin' }, two)
+  assert.equal(intoEmpty.renamed.length, 1)
+  assert.equal(intoEmpty.renamed[0].title, 'Second twin')
+  assert.equal(intoEmpty.renamed[0].id, 'twin')
+  assert.equal(intoEmpty.renamed[0].newId, intoEmpty.memoirs[1].id)
+
+  // Into a library that already holds one of them: that one is unchanged, the other still arrives.
+  const existingOne = makeMemoir('twin', { title: 'First twin', updatedAt: '2026-05-01T10:00:00.000Z' })
+  const populated = mergeLibrary([existingOne, makeMemoir('other')], restored.memoirs)
+  assert.equal(populated.memoirs.length, 3)
+  assert.equal(populated.memoirs[0], existingOne)
+  assert.equal(populated.unchanged, 1)
+  assert.equal(populated.added, 1)
+  assert.equal(populated.updated, 0)
+  assert.equal(new Set(populated.memoirs.map((memoir) => memoir.id)).size, 3)
+  assert.equal(populated.memoirs.some((memoir) => memoir.title === 'Second twin'), true)
+
+  // Restoring the same backup again into the merged library adds nothing it already holds.
+  const again = mergeLibrary(intoEmpty.memoirs, restored.memoirs)
+  assert.equal(again.unchanged, 1)
+  assert.equal(again.added, 1)
+})
+
+test('duplicate ids already in the library are never dropped, and a different incoming copy is kept under a new id', () => {
+  const one = makeMemoir('twin', { title: 'First twin', updatedAt: '2026-05-01T10:00:00.000Z' })
+  const two = makeMemoir('twin', { title: 'Second twin', updatedAt: '2026-05-02T10:00:00.000Z' })
   const other = makeMemoir('other')
   const existing = [one, other, two]
-  const merged = mergeLibrary(existing, [newer])
-  assert.equal(merged.memoirs.length, 3)
-  assert.equal(merged.memoirs[0], one)
-  assert.equal(merged.memoirs[1], other)
-  assert.equal(merged.memoirs[2], two)
-  assert.equal(merged.unchanged, 1)
-  assert.equal(merged.updated, 0)
 
   const emptyRestore = mergeLibrary(existing, [])
   assert.equal(emptyRestore.memoirs.length, 3)
   existing.forEach((item, index) => assert.equal(emptyRestore.memoirs[index], item))
+
+  const identical = mergeLibrary(existing, [makeMemoir('twin', { title: 'Second twin', updatedAt: '2026-05-02T10:00:00.000Z' })])
+  assert.equal(identical.unchanged, 1)
+  assert.equal(identical.memoirs.length, 3)
+
+  const newer = makeMemoir('twin', { title: 'Newer', updatedAt: '2026-06-01T10:00:00.000Z' })
+  const merged = mergeLibrary(existing, [newer])
+  assert.equal(merged.memoirs.length, 4)
+  assert.equal(merged.memoirs[0], one)
+  assert.equal(merged.memoirs[1], other)
+  assert.equal(merged.memoirs[2], two)
+  assert.equal(merged.added, 1)
+  assert.equal(merged.unchanged, 0)
+  assert.equal(merged.memoirs[3].title, 'Newer')
+  assert.notEqual(merged.memoirs[3].id, 'twin')
+  assert.equal(merged.renamed[0].title, 'Newer')
 })
 
-test('finding 6: a backup with two incoming memoirs of the same id fails the restore with a clear message', () => {
-  const existing = [makeMemoir('keep')]
-  const incoming = [makeMemoir('x', { title: 'A' }), makeMemoir('x', { title: 'B' })]
-  assert.throws(() => mergeLibrary(existing, incoming), /two memoirs with the same id/i)
-  assert.equal(existing.length, 1)
+test('two incoming memoirs with one id: identical copies merge, different ones both arrive', () => {
+  const a = makeMemoir('x', { title: 'A' })
+  const aAgain = makeMemoir('x', { title: 'A' })
+  const b = makeMemoir('x', { title: 'B' })
+  const c = makeMemoir('x', { title: 'C' })
+
+  const same = mergeLibrary([], [a, aAgain])
+  assert.equal(same.memoirs.length, 1)
+  assert.deepEqual([same.added, same.unchanged, same.renamed.length], [1, 1, 0])
+
+  const different = mergeLibrary([makeMemoir('keep')], [a, b, c, aAgain])
+  assert.equal(different.memoirs.length, 4)
+  assert.deepEqual([different.added, different.unchanged, different.updated], [3, 1, 0])
+  assert.equal(new Set(different.memoirs.map((memoir) => memoir.id)).size, 4)
+  assert.deepEqual(different.renamed.map((item) => item.title), ['B', 'C'])
+  assert.deepEqual(different.memoirs.map((memoir) => memoir.title).sort(), ['A', 'B', 'C', 'Memoir keep'])
+})
+
+test('a new id never collides with an id already in the library or the backup', () => {
+  const ids = ['fresh-1', 'x', 'fresh-2']
+  const result = mergeLibrary(
+    [makeMemoir('fresh-1')],
+    [makeMemoir('x', { title: 'A' }), makeMemoir('x', { title: 'B' })],
+    { createId: () => ids.shift() ?? 'fresh-3' },
+  )
+  assert.equal(result.memoirs[2].id, 'fresh-2')
 })
 
 test('finding 3: remote image URLs and inline data are refused when creating and when restoring', async () => {
   const remote = makeMemoir('remote', {
+    title: 'Remote',
     assets: [{ id: 'r1', name: 'r.jpg', dataUrl: 'https://example.com/r.jpg', width: 10, height: 10 }],
     sections: [{ id: 's1', assetId: 'r1', caption: 'c', body: 'b' }],
   })
-  await assert.rejects(createLibraryBackup([remote], NOW), /isn't saved inside the memoir/i)
-
   const svg = makeMemoir('svg', {
+    title: 'Svg',
     assets: [{ id: 'v1', name: 'v.svg', dataUrl: dataUrl('image/svg+xml', seededBytes(40, 1)), width: 10, height: 10 }],
     sections: [{ id: 's1', assetId: 'v1', caption: 'c', body: 'b' }],
   })
-  await assert.rejects(createLibraryBackup([svg], NOW), /supported image/i)
-
-  const remoteAudio = makeMemoir('remote-audio', { musicTrack: { kind: 'audio', name: 'x', dataUrl: 'https://example.com/a.mp3' } })
-  await assert.rejects(createLibraryBackup([remoteAudio], NOW))
+  const html = makeMemoir('html', {
+    title: 'Html',
+    assets: [{ id: 'h1', name: 'h.png', dataUrl: dataUrl('text/html', seededBytes(40, 1)), width: 10, height: 10 }],
+    sections: [{ id: 's1', assetId: 'h1', caption: 'c', body: 'b' }],
+  })
+  const remoteAudio = makeMemoir('remote-audio', { title: 'Remote audio', musicTrack: { kind: 'audio', name: 'x', dataUrl: 'https://example.com/a.mp3' } })
+  await assert.rejects(createLibraryBackup([remote], NOW), /Remote/)
+  await assert.rejects(createLibraryBackup([svg, html, remoteAudio], NOW), /Svg.*Html.*Remote audio/s)
 
   const good = await smallBackup()
   const asRemote = await tamper(good, ({ json, setJson }) => {
@@ -454,7 +533,7 @@ test('finding 3: remote image URLs and inline data are refused when creating and
     await expectRejected(wrongType)
   }
 
-  const audioBlob = await createLibraryBackup(
+  const audioBlob = await backup(
     [makeMemoir('au', { musicTrack: { kind: 'audio', name: 'a', dataUrl: dataUrl('audio/mpeg', seededBytes(50, 3)) } })],
     NOW,
   )
@@ -498,16 +577,8 @@ test('finding 3: many asset records pointing at one stored image cannot expand a
   await expectRejected(trimmed)
 })
 
-test('finding 3: reading has a decoded-data budget separate from the file size limit', async () => {
-  const blob = await createLibraryBackup([makePhotoMemoir('budget', 20_000)], NOW)
-  const error = await expectRejected(blob, /more data than its file size allows/i, { maxDecodedBytes: 1000 })
-  assert.ok(error)
-  const ok = await readLibraryBackup(blob)
-  assert.equal(ok.ok, true)
-})
-
 test('finding 5: files missing from the manifest, extra files, and mismatched metadata fail the whole restore', async () => {
-  const good = await createLibraryBackup([makeMemoir('one'), makeMemoir('two')], NOW)
+  const good = await backup([makeMemoir('one'), makeMemoir('two')], NOW)
 
   // A memoir file in the ZIP that the manifest does not list.
   const extraMemoir = await tamper(good, ({ entries }) => {
@@ -606,7 +677,7 @@ test('finding 5: files missing from the manifest, extra files, and mismatched me
 })
 
 test('finding 5: the central directory, local headers and manifest must agree byte for byte', async () => {
-  const good = await bytesOf(await createLibraryBackup([makeMemoir('one'), makeMemoir('two')], NOW))
+  const good = await bytesOf(await backup([makeMemoir('one'), makeMemoir('two')], NOW))
   const central = centralPositions(good)
   const view = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 
@@ -714,7 +785,7 @@ test('a tiny file that claims huge sizes fails fast without reading or allocatin
 
 test('restoring reads one entry at a time, so memory stays near one memoir, not the whole archive', async () => {
   const memoirs = Array.from({ length: 12 }, (_, index) => makePhotoMemoir(`m${index}`, 150_000, 3, index * 10))
-  const blob = await createLibraryBackup(memoirs, NOW)
+  const blob = await backup(memoirs, NOW)
   const bytes = await bytesOf(blob)
 
   const memoirBytes = Math.ceil(bytes.byteLength / memoirs.length)
@@ -772,7 +843,7 @@ test('creating joins one memoir at a time and never one array of the whole archi
   globalThis.Blob = SpyBlob as typeof Blob
   let blob: Blob
   try {
-    blob = await createLibraryBackup(memoirs, NOW)
+    blob = await backup(memoirs, NOW)
   } finally {
     globalThis.Blob = RealBlob
   }
@@ -787,7 +858,7 @@ test('creating joins one memoir at a time and never one array of the whole archi
 
 test('600 small memoirs back up and restore, with no memoir-count cap below the ZIP32 limit', async () => {
   const memoirs = Array.from({ length: 600 }, (_, index) => makeMemoir(`bulk-${index}`, { title: `Bulk ${index}` }))
-  const blob = await createLibraryBackup(memoirs, NOW)
+  const blob = await backup(memoirs, NOW)
   const restored = await readLibraryBackup(blob)
   assert.equal(restored.ok, true)
   if (restored.ok) {
@@ -803,11 +874,11 @@ test('ZIP32 limits are enforced with a clear message when creating and reading',
 
   // Each sample memoir is 1 memoir file + 3 photos = 4 entries; the manifest makes it 13.
   await assert.rejects(createLibraryBackup(three, NOW, { maxEntries: 12 }), /too many photos and memoirs for one backup file/i)
-  const fits = await createLibraryBackup(three, NOW, { maxEntries: 13 })
+  const fits = await backup(three, NOW, { maxEntries: 13 })
 
   await assert.rejects(createLibraryBackup(three, NOW, { maxBytes: 256 }), /too large for one backup file/i)
   await assert.rejects(createLibraryBackup(three, NOW, { maxBytes: fits.size - 1 }), /too large for one backup file/i)
-  assert.equal((await createLibraryBackup(three, NOW, { maxBytes: fits.size })).size, fits.size)
+  assert.equal((await backup(three, NOW, { maxBytes: fits.size })).size, fits.size)
 
   await expectRejected(fits, /more files than Memoir can restore/i, { maxEntries: 12 })
   await expectRejected(fits, /too large to restore/i, { maxBytes: fits.size - 1 })
@@ -817,9 +888,7 @@ test('ZIP32 limits are enforced with a clear message when creating and reading',
   assert.equal((await readLibraryBackup(fits, { maxEntries: 10_000_000, maxBytes: 2 ** 40 })).ok, true)
 })
 
-test('creating rejects invalid memoirs and invalid dates', async () => {
-  const broken = { ...makeMemoir('bad'), sections: [] }
-  await assert.rejects(createLibraryBackup([broken], NOW), /incomplete/i)
+test('creating rejects invalid dates and a list that is not a list', async () => {
   await assert.rejects(createLibraryBackup([makeMemoir('m1')], 'not-a-date'), /valid date/i)
   await assert.rejects(createLibraryBackup('nope' as unknown as Memoir[], NOW))
 })
@@ -843,27 +912,6 @@ test('files that are not library backups get clear messages', async () => {
   const noManifest = new Blob([zip([{ path: 'hello.txt', content: encoder.encode('hi') }]) as BlobPart])
   await expectRejected(noManifest, /isn't a Memoir library backup/i)
 })
-
-test('restore of a duplicate id inside the file is returned in full and refused at merge', async () => {
-  const blob = await createLibraryBackup([makeMemoir('a'), makeMemoir('b')], NOW)
-  const forged = await tamper(blob, ({ manifest, json, setJson }) => {
-    const second = json('memoirs/000002.json')
-    second.id = 'a'
-    setJson('memoirs/000002.json', second)
-    ;(manifest.memoirs as Json[])[1].id = 'a'
-  })
-  const restored = await readLibraryBackup(forged)
-  assert.equal(restored.ok, true)
-  if (restored.ok) {
-    assert.deepEqual(
-      restored.memoirs.map((memoir) => memoir.id),
-      ['a', 'a'],
-    )
-    assert.throws(() => mergeLibrary([makeMemoir('keep')], restored.memoirs), /same id/i)
-  }
-})
-
-/* ---------- merge ---------- */
 
 test('mergeLibrary merges by id, keeps newer updatedAt, never deletes, and preserves untouched references', () => {
   const keptOnlyLocal = makeMemoir('local-only', { title: 'Local only', updatedAt: '2026-05-01T10:00:00.000Z' })
@@ -922,4 +970,285 @@ test('mergeLibrary rejects any invalid incoming memoir before returning and hand
   const invalidIncoming = { ...makeMemoir('bad'), assets: [] }
   assert.throws(() => mergeLibrary(existing, [makeMemoir('ok'), invalidIncoming]))
   assert.equal(existing.length, 2)
+})
+
+/* ---------- skipping, media types, budgets ---------- */
+
+test('dates survive: dayDate on the memoir and takenAt on each photo', async () => {
+  const memoir = makeMemoir('dated', { dayDate: '2026-03-09' })
+  memoir.assets = memoir.assets.map((asset, index) => ({ ...asset, takenAt: `2026-03-0${index + 1}` }))
+  assert.deepEqual(parseMemoir(memoir), memoir)
+  const restored = await readLibraryBackup(await backup([memoir], NOW))
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [memoir])
+  }
+})
+
+test('one odd memoir never stops the rest: it is skipped, named by title, and the others are backed up', async () => {
+  const good1 = makeMemoir('good-1', { title: 'Good one' })
+  const good2 = makeMemoir('good-2', { title: 'Good two' })
+  const noPhotoData = { ...makeMemoir('broken-1', { title: 'Beach day' }), assets: [{ id: 'a1', name: 'wave.jpg', width: 1, height: 1 }] }
+  const remote = makeMemoir('remote', {
+    title: 'Garden',
+    assets: [
+      { id: 'r0', name: 'ok.jpg', dataUrl: dataUrl('image/jpeg', seededBytes(20, 1)), width: 1, height: 1 },
+      { id: 'r1', name: 'far.jpg', dataUrl: 'https://example.com/far.jpg', width: 1, height: 1 },
+    ],
+    sections: [{ id: 's1', assetId: 'r0', caption: 'c', body: 'b' }],
+  })
+  const svg = makeMemoir('svg', {
+    title: 'Drawing',
+    assets: [{ id: 'v1', name: 'logo.svg', dataUrl: dataUrl('image/svg+xml', seededBytes(40, 1)), width: 1, height: 1 }],
+    sections: [{ id: 's1', assetId: 'v1', caption: 'c', body: 'b' }],
+  })
+  const html = makeMemoir('html', {
+    title: 'Notes',
+    assets: [{ id: 'h1', name: 'h.png', dataUrl: dataUrl('text/html', seededBytes(40, 1)), width: 1, height: 1 }],
+    sections: [{ id: 's1', assetId: 'h1', caption: 'c', body: 'b' }],
+  })
+  const badAudio = makeMemoir('audio', { title: 'Song day', musicTrack: { kind: 'audio', name: 'Hum', dataUrl: 'https://example.com/a.mp3' } })
+  const badBase64 = makeMemoir('b64', {
+    title: 'Damaged',
+    assets: [{ id: 'd1', name: 'd.jpg', dataUrl: 'data:image/jpeg;base64,@@@@@', width: 1, height: 1 }],
+    sections: [{ id: 's1', assetId: 'd1', caption: 'c', body: 'b' }],
+  })
+  const untitled = { id: 'no-title', nonsense: true }
+
+  const result = await createLibraryBackup(
+    [good1, noPhotoData as unknown as Memoir, remote, svg, html, badAudio, badBase64, untitled as unknown as Memoir, good2],
+    NOW,
+  )
+  assert.deepEqual(result.skipped.map((item) => item.title), ['Beach day', 'Garden', 'Drawing', 'Notes', 'Song day', 'Damaged', 'no-title'])
+  const reason = (title: string) => result.skipped.find((item) => item.title === title)?.reason ?? ''
+  assert.match(reason('Beach day'), /photo 1/i)
+  assert.match(reason('Beach day'), /wave\.jpg/)
+  assert.match(reason('Garden'), /photo 2/i)
+  assert.match(reason('Garden'), /far\.jpg/)
+  assert.match(reason('Garden'), /link/i)
+  assert.match(reason('Drawing'), /logo\.svg/)
+  assert.match(reason('Drawing'), /svg/i)
+  assert.match(reason('Notes'), /text\/html/)
+  assert.match(reason('Song day'), /audio/i)
+  assert.match(reason('Damaged'), /photo 1/i)
+
+  const restored = await readLibraryBackup(result.blob)
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [good1, good2])
+  }
+  // Nothing in the archive refers to a skipped memoir.
+  const paths = unzip(await bytesOf(result.blob)).map((entry) => entry.path)
+  assert.equal(paths.filter((path) => path.startsWith('memoirs/')).length, 2)
+})
+
+test('when every memoir fails, creating throws and names them', async () => {
+  const a = { ...makeMemoir('a', { title: 'Alpha' }), assets: [{ id: 'a1', name: 'a.jpg', width: 1, height: 1 }] }
+  await assert.rejects(createLibraryBackup([a as unknown as Memoir], NOW), /Alpha/)
+  // An empty library is not a failure.
+  const empty = await createLibraryBackup([], NOW)
+  assert.deepEqual(empty.skipped, [])
+})
+
+test('any image or audio type the app loaded is packed, and the restored data URL keeps its type', async () => {
+  const memoir = makeMemoir('types', {
+    assets: [
+      { id: 'a1', name: 'a.bmp', dataUrl: dataUrl('image/bmp', seededBytes(60, 1)), width: 1, height: 1 },
+      { id: 'a2', name: 'a.heic', dataUrl: dataUrl('image/heic', seededBytes(60, 2)), width: 1, height: 1 },
+      { id: 'a3', name: 'a.tiff', dataUrl: dataUrl('image/x-tiff+weird', seededBytes(60, 3)), width: 1, height: 1 },
+    ],
+    sections: [{ id: 's1', assetId: 'a1', caption: 'c', body: 'b' }],
+    musicTrack: { kind: 'audio', name: 'AIFF', dataUrl: dataUrl('audio/x-aiff', seededBytes(60, 4)) },
+  })
+  const blob = await backup([memoir], NOW)
+  const restored = await readLibraryBackup(blob)
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [memoir])
+    for (const item of restored.memoirs[0].assets) {
+      assert.match(item.dataUrl, /^data:image\/[a-z0-9.+-]+;base64,/)
+    }
+    const track = restored.memoirs[0].musicTrack
+    assert.ok(track && track.kind === 'audio' && track.dataUrl.startsWith('data:audio/'))
+  }
+})
+
+test('restored bytes only ever become an image or audio data URL', async () => {
+  const good = await backup(
+    [makeMemoir('au', { musicTrack: { kind: 'audio', name: 'a', dataUrl: dataUrl('audio/mpeg', seededBytes(50, 3)) } })],
+    NOW,
+  )
+  const types = ['text/html', 'application/javascript', 'image/svg+xml', 'image/svg', 'IMAGE/PNG', 'image/png; charset=x', 'image/', 'image', '../image/png', 'data:image/png']
+  for (const mimeType of types) {
+    const asPhoto = await tamper(good, ({ json, setJson }) => {
+      const memoir = json('memoirs/000001.json')
+      ;(memoir.assets as Json[])[0].mimeType = mimeType
+      setJson('memoirs/000001.json', memoir)
+    })
+    await expectRejected(asPhoto)
+    const asAudio = await tamper(good, ({ json, setJson }) => {
+      const memoir = json('memoirs/000001.json')
+      ;(memoir.musicTrack as Json).mimeType = mimeType
+      setJson('memoirs/000001.json', memoir)
+    })
+    await expectRejected(asAudio)
+  }
+  // A photo that carries an audio type is refused too.
+  const swapped = await tamper(good, ({ json, setJson }) => {
+    const memoir = json('memoirs/000001.json')
+    ;(memoir.assets as Json[])[0].mimeType = 'audio/mpeg'
+    setJson('memoirs/000001.json', memoir)
+  })
+  await expectRejected(swapped)
+})
+
+test('a broken photo comes back as it was: image bytes are not inspected', async () => {
+  const memoir = makeMemoir('broken-bytes', {
+    assets: [{ id: 'a1', name: 'a.png', dataUrl: dataUrl('image/png', encoder.encode('this is not a png')), width: 99999, height: 99999 }],
+    sections: [{ id: 's1', assetId: 'a1', caption: 'c', body: 'b' }],
+  })
+  const restored = await readLibraryBackup(await backup([memoir], NOW))
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [memoir])
+  }
+})
+
+test('soundtrack links: a long non-ASCII link keeps its track through backup and restore', async () => {
+  const url = `https://example.com/${'é'.repeat(100)}`
+  const memoir = parseMemoir({ ...makeMemoir('link'), musicTrack: { kind: 'link', name: 'Long', url, provider: 'web' } }) as Memoir
+  assert.equal(memoir.musicTrack?.kind, 'link')
+  const restored = await readLibraryBackup(await backup([memoir], NOW))
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [memoir])
+  }
+})
+
+test('a restore that would drop a soundtrack link or audio is refused', async () => {
+  const withLink = await backup([makeMemoir('l', { musicTrack: { kind: 'link', name: 'S', url: 'https://example.com/s', provider: 'web' } })], NOW)
+  for (const track of [
+    { kind: 'link', name: 'S', url: 'ftp://example.com/s' },
+    { kind: 'link', name: 'S', url: 'not a url' },
+    { kind: 'link', name: 'S' },
+  ]) {
+    const dropped = await tamper(withLink, ({ json, setJson }) => {
+      const memoir = json('memoirs/000001.json')
+      memoir.musicTrack = track
+      setJson('memoirs/000001.json', memoir)
+    })
+    await expectRejected(dropped)
+  }
+
+  const withAudio = await backup([makeMemoir('a', { musicTrack: { kind: 'audio', name: 'A', dataUrl: dataUrl('audio/mpeg', seededBytes(30, 1)) } })], NOW)
+  const unknownKind = await tamper(withAudio, ({ json, setJson }) => {
+    const memoir = json('memoirs/000001.json')
+    ;(memoir.musicTrack as Json).kind = 'cassette'
+    setJson('memoirs/000001.json', memoir)
+  })
+  await expectRejected(unknownKind)
+})
+
+test('an unreadable soundtrack skips only its memoir when creating', async () => {
+  const bad = { ...makeMemoir('bad', { title: 'Bad song' }), musicTrack: { kind: 'link', name: 'x', url: 'ftp://nope' } }
+  const result = await createLibraryBackup([bad as unknown as Memoir, makeMemoir('fine', { title: 'Fine' })], NOW)
+  assert.deepEqual(result.skipped.map((item) => item.title), ['Bad song'])
+  assert.match(result.skipped[0].reason, /soundtrack/i)
+})
+
+function spyOn(blob: Blob, reads: number[]): Blob {
+  return {
+    size: blob.size,
+    slice(start?: number, end?: number) {
+      const part = blob.slice(start, end)
+      return {
+        arrayBuffer: () => {
+          reads.push(part.size)
+          return part.arrayBuffer()
+        },
+      }
+    },
+  } as unknown as Blob
+}
+
+test('reading charges its budget before reading, decoding or parsing an entry', async () => {
+  const blob = await backup([makePhotoMemoir('budget', 20_000, 3)], NOW)
+  const reads: number[] = []
+
+  const error = await expectRejected(spyOn(blob, reads), /more data than its file size allows/i, { maxDecodedBytes: 3000 })
+  assert.ok(error)
+  // Only the end record and the directory were read; the 60 KB of photos and the manifest were not.
+  assert.ok(Math.max(...reads) < 3000, `largest read ${Math.max(...reads)}`)
+  assert.ok(reads.reduce((sum, value) => sum + value, 0) < 5000)
+})
+
+test('the decoded budget counts what is retained: the smallest budget that works covers every data URL', async () => {
+  const memoirs = [makePhotoMemoir('r1', 3000, 2, 1), makePhotoMemoir('r2', 5000, 1, 2)]
+  const blob = await backup(memoirs, NOW)
+  const retained = memoirs.reduce((sum, memoir) => sum + memoir.assets.reduce((inner, asset) => inner + asset.dataUrl.length, 0), 0)
+
+  let low = 0
+  let high = blob.size * 2
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2)
+    const result = await readLibraryBackup(blob, { maxDecodedBytes: mid })
+    if (result.ok) {
+      high = mid
+    } else {
+      low = mid + 1
+    }
+  }
+  assert.ok(low >= retained, `minimum budget ${low} must cover ${retained} retained characters`)
+  assert.ok(low < retained * 1.5)
+  assert.equal((await readLibraryBackup(blob, { maxDecodedBytes: low - 1 })).ok, false)
+
+  // Creating applies the same rule: whatever it writes within a limit can be read within that limit.
+  for (const limit of [0, 500, Math.floor(low * 0.7), low - 1, low, low + 10, blob.size * 3]) {
+    const created = await createLibraryBackup(memoirs, NOW, { maxDecodedBytes: limit }).catch(() => null)
+    if (created) {
+      const restored = await readLibraryBackup(created.blob, { maxDecodedBytes: limit })
+      assert.equal(restored.ok, true, `limit ${limit}`)
+      if (restored.ok) {
+        assert.equal(restored.memoirs.length + created.skipped.length, memoirs.length)
+      }
+    }
+  }
+  await assert.rejects(createLibraryBackup(memoirs, NOW, { maxDecodedBytes: low - 1 }))
+  assert.equal((await createLibraryBackup(memoirs, NOW, { maxDecodedBytes: low })).skipped.length, 0)
+})
+
+test('a memoir that does not fit the decoded budget is skipped with a reason, the rest still back up', async () => {
+  const small = makeMemoir('small', { title: 'Small' })
+  const big = makePhotoMemoir('big', 40_000, 2)
+  const smallOnly = await backup([small], NOW)
+  const readsFine = await readLibraryBackup(smallOnly, { maxDecodedBytes: smallOnly.size * 2 })
+  assert.equal(readsFine.ok, true)
+
+  const result = await createLibraryBackup([small, { ...big, title: 'Big' }], NOW, { maxDecodedBytes: smallOnly.size * 2 })
+  assert.deepEqual(result.skipped.map((item) => item.title), ['Big'])
+  assert.match(result.skipped[0].reason, /too large/i)
+  const restored = await readLibraryBackup(result.blob, { maxDecodedBytes: smallOnly.size * 2 })
+  assert.equal(restored.ok, true)
+  if (restored.ok) {
+    assert.deepEqual(restored.memoirs, [small])
+  }
+})
+
+test('manifest and memoir JSON are capped at 16 MiB and never read when larger', async () => {
+  const good = await smallBackup()
+  const padding = 'a'.repeat(17 * 1024 * 1024)
+  for (const target of ['manifest', 'memoir'] as const) {
+    const huge = await tamper(good, ({ manifest, json, setJson }) => {
+      if (target === 'manifest') {
+        manifest.padding = padding
+      } else {
+        const memoir = json('memoirs/000001.json')
+        memoir.padding = padding
+        setJson('memoirs/000001.json', memoir)
+      }
+    })
+    const reads: number[] = []
+    await expectRejected(spyOn(huge, reads))
+    assert.ok(Math.max(...reads) < 1024 * 1024, `${target}: largest read ${Math.max(...reads)}`)
+  }
 })
