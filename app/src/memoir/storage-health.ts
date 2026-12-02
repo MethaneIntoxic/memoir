@@ -24,6 +24,9 @@ export type StorageHealth = {
 const MINUTE_MS = 60_000
 const HOUR_MS = 60 * MINUTE_MS
 const DAY_MS = 24 * HOUR_MS
+/** How far ahead of this device's clock a stored time may be before it is treated as unknown. */
+const CLOCK_SKEW_MS = 5 * MINUTE_MS
+const ISO_TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
 function getStorageManager(): StorageManagerLike | null {
   try {
@@ -50,6 +53,15 @@ function getLocalStorage(): KeyValueStorageLike | null {
 function toValidDate(value: Date | string | number): Date | null {
   const date = value instanceof Date ? new Date(value.getTime()) : new Date(value)
   return Number.isNaN(date.getTime()) ? null : date
+}
+
+/** Accepts only the exact text Date.toISOString() writes. Returns the time in ms, or null. */
+function parseStoredIso(value: string): number | null {
+  if (!ISO_TIMESTAMP.test(value)) {
+    return null
+  }
+  const ms = Date.parse(value)
+  return Number.isNaN(ms) || new Date(ms).toISOString() !== value ? null : ms
 }
 
 function readFiniteNonNegativeNumber(value: unknown): number | null {
@@ -136,7 +148,10 @@ export async function readStorageHealth(
   }
 }
 
-export function readLastBackupAt(storage?: KeyValueStorageLike | null): string | null {
+export function readLastBackupAt(
+  storage?: KeyValueStorageLike | null,
+  now: Date | string | number = new Date(),
+): string | null {
   const store = storage !== undefined ? storage : getLocalStorage()
   if (!store) {
     return null
@@ -147,8 +162,9 @@ export function readLastBackupAt(storage?: KeyValueStorageLike | null): string |
     if (!raw) {
       return null
     }
-    const date = toValidDate(raw.trim())
-    return date ? date.toISOString() : null
+    const ms = parseStoredIso(raw)
+    const nowMs = (toValidDate(now) ?? new Date()).getTime()
+    return ms === null || ms > nowMs + CLOCK_SKEW_MS ? null : raw
   } catch {
     return null
   }
@@ -199,13 +215,17 @@ export function formatLastBackup(
     return 'Not backed up'
   }
 
-  const backupDate = toValidDate(lastBackupAt)
-  if (!backupDate) {
+  const backupMs =
+    typeof lastBackupAt === 'string' ? parseStoredIso(lastBackupAt) : (toValidDate(lastBackupAt)?.getTime() ?? null)
+  if (backupMs === null) {
     return 'Not backed up'
   }
 
   const nowDate = toValidDate(now) ?? new Date()
-  const diffMs = nowDate.getTime() - backupDate.getTime()
+  const diffMs = nowDate.getTime() - backupMs
+  if (diffMs < -CLOCK_SKEW_MS) {
+    return 'Not backed up'
+  }
 
   if (diffMs < MINUTE_MS) {
     return 'Last backed up just now'

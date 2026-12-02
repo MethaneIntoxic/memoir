@@ -1,20 +1,37 @@
-import {
-  PORTABLE_MEMOIR_FORMAT,
-  buildPortableMemoirArchive,
-  parseMemoir,
-  parsePortableMemoirArchive,
-  type Memoir,
-} from '../../../packages/memoir-core/index.mjs'
+import { PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
+
+/*
+ * Library backup: one stored (uncompressed) ZIP32 file.
+ *
+ *   memoirs/000001.json            memoir 1, photos and audio replaced by references
+ *   blobs/000001-photo-0001.jpg    each photo or audio file, stored once, named by position
+ *   blobs/000001-audio.mp3
+ *   memoirs/000002.json
+ *   ...
+ *   manifest.json                  always last; lists every other file with its size and CRC
+ *
+ * Writing builds one Blob per memoir and joins the Blobs, so about one memoir of bytes is
+ * held at a time. Reading slices the file entry by entry. The manifest, the local headers and
+ * the central directory must all describe exactly the same files, laid out end to end.
+ */
 
 export const LIBRARY_BACKUP_FORMAT = 'com.memoir.library-backup' as const
 export const LIBRARY_BACKUP_VERSION = 1 as const
 export const LIBRARY_BACKUP_MIME = 'application/zip' as const
-export const MAX_LIBRARY_BACKUP_MEMOIRS = 500
-export const MAX_LIBRARY_BACKUP_BYTES = 200 * 1024 * 1024
+
+/** ZIP32 holds at most 65,535 entries (the manifest is one) and files under 4 GiB. */
+export const ZIP32_MAX_ENTRIES = 0xffff
+export const ZIP32_MAX_BYTES = 0xfffffffe
+/** No single file inside a backup may be larger than this. */
+export const MAX_BACKUP_ENTRY_BYTES = 256 * 1024 * 1024
 
 export type LibraryBackupLimits = {
-  maxMemoirs?: number
+  /** Most entries in the archive, manifest included. Never more than ZIP32_MAX_ENTRIES. */
+  maxEntries?: number
+  /** Largest archive in bytes. Never more than ZIP32_MAX_BYTES. */
   maxBytes?: number
+  /** Most decoded characters reading may produce. Defaults to a multiple of the file's real size. */
+  maxDecodedBytes?: number
 }
 
 export type LibraryBackupReadResult =
@@ -35,16 +52,17 @@ export type LibraryMergeResult = {
   unchanged: number
 }
 
-type ZipEntryInput = {
+type ManifestFile = {
   path: string
-  content: Uint8Array
+  size: number
+  crc32: number
 }
 
-type ManifestEntry = {
+type ManifestMemoir = {
   id: string
-  path: string
   updatedAt: string
-  byteLength: number
+  path: string
+  blobs: string[]
 }
 
 type LibraryBackupManifest = {
@@ -52,19 +70,68 @@ type LibraryBackupManifest = {
   version: typeof LIBRARY_BACKUP_VERSION
   createdAt: string
   memoirCount: number
-  entries: ManifestEntry[]
+  memoirs: ManifestMemoir[]
+  files: ManifestFile[]
+}
+
+type CentralEntry = {
+  path: string
+  nameBytes: Uint8Array
+  crc: number
+  size: number
+  offset: number
 }
 
 const LOCAL_FILE_HEADER_SIG = 0x04034b50
 const CENTRAL_DIR_HEADER_SIG = 0x02014b50
 const END_OF_CENTRAL_DIR_SIG = 0x06054b50
-const ZIP_FLAG_DATA_DESCRIPTOR = 0x0008
+const ZIP_VERSION = 20
 const ZIP_FLAG_UTF8 = 0x0800
 const ZIP_METHOD_STORE = 0
+const ZIP_TIME = 0
+const ZIP_DATE = 33
+const LOCAL_HEADER_BYTES = 30
+const CENTRAL_HEADER_BYTES = 46
+const END_RECORD_BYTES = 22
+const MAX_NAME_BYTES = 255
 const MANIFEST_PATH = 'manifest.json'
+const MEMOIR_DIR = 'memoirs/'
+const BLOB_DIR = 'blobs/'
+
+const IMAGE_TYPES: Readonly<Record<string, string>> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'image/avif': 'avif',
+}
+
+const AUDIO_TYPES: Readonly<Record<string, string>> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/webm': 'webm',
+  'audio/flac': 'flac',
+}
+
+const MSG_DAMAGED = "This backup file is damaged or isn't a valid Memoir library backup. Nothing was changed."
+const MSG_TOO_LARGE_TO_READ = 'This backup file is too large to restore. Nothing was changed.'
+const MSG_TOO_LARGE_TO_WRITE =
+  'Your library is too large for one backup file (the limit is just under 4 GiB). Nothing was saved.'
+const MSG_TOO_MANY_TO_WRITE =
+  'Your library has too many photos and memoirs for one backup file (the limit is 65,535 files). Nothing was saved.'
 
 const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
+
+class BackupError extends Error {}
 
 const crcTable = new Uint32Array(256)
 for (let n = 0; n < 256; n += 1) {
@@ -77,239 +144,14 @@ for (let n = 0; n < 256; n += 1) {
 
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff
-  for (const byte of bytes) {
-    crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8)
+  for (let index = 0; index < bytes.length; index += 1) {
+    crc = crcTable[(crc ^ bytes[index]) & 0xff] ^ (crc >>> 8)
   }
   return (crc ^ 0xffffffff) >>> 0
 }
 
-function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
-  let total = 0
-  for (const part of parts) {
-    total += part.byteLength
-  }
-  const output = new Uint8Array(total)
-  let offset = 0
-  for (const part of parts) {
-    output.set(part, offset)
-    offset += part.byteLength
-  }
-  return output
-}
-
-function encodeStoreZip(entries: readonly ZipEntryInput[]): Uint8Array {
-  const localParts: Uint8Array[] = []
-  const centralParts: Uint8Array[] = []
-  let offset = 0
-
-  for (const entry of entries) {
-    const nameBytes = textEncoder.encode(entry.path)
-    const content = entry.content
-    const crc = crc32(content)
-
-    const localHeader = new Uint8Array(30)
-    const localView = new DataView(localHeader.buffer)
-    localView.setUint32(0, LOCAL_FILE_HEADER_SIG, true)
-    localView.setUint16(4, 20, true)
-    localView.setUint16(6, ZIP_FLAG_UTF8, true)
-    localView.setUint16(8, ZIP_METHOD_STORE, true)
-    localView.setUint16(10, 0, true)
-    localView.setUint16(12, 33, true)
-    localView.setUint32(14, crc, true)
-    localView.setUint32(18, content.byteLength, true)
-    localView.setUint32(22, content.byteLength, true)
-    localView.setUint16(26, nameBytes.byteLength, true)
-    localView.setUint16(28, 0, true)
-
-    localParts.push(localHeader, nameBytes, content)
-
-    const centralHeader = new Uint8Array(46)
-    const centralView = new DataView(centralHeader.buffer)
-    centralView.setUint32(0, CENTRAL_DIR_HEADER_SIG, true)
-    centralView.setUint16(4, 20, true)
-    centralView.setUint16(6, 20, true)
-    centralView.setUint16(8, ZIP_FLAG_UTF8, true)
-    centralView.setUint16(10, ZIP_METHOD_STORE, true)
-    centralView.setUint16(12, 0, true)
-    centralView.setUint16(14, 33, true)
-    centralView.setUint32(16, crc, true)
-    centralView.setUint32(20, content.byteLength, true)
-    centralView.setUint32(24, content.byteLength, true)
-    centralView.setUint16(28, nameBytes.byteLength, true)
-    centralView.setUint16(30, 0, true)
-    centralView.setUint16(32, 0, true)
-    centralView.setUint16(34, 0, true)
-    centralView.setUint16(36, 0, true)
-    centralView.setUint32(38, 0, true)
-    centralView.setUint32(42, offset, true)
-    centralParts.push(centralHeader, nameBytes)
-
-    offset += localHeader.byteLength + nameBytes.byteLength + content.byteLength
-  }
-
-  const centralDirectory = concatBytes(centralParts)
-  const end = new Uint8Array(22)
-  const endView = new DataView(end.buffer)
-  endView.setUint32(0, END_OF_CENTRAL_DIR_SIG, true)
-  endView.setUint16(4, 0, true)
-  endView.setUint16(6, 0, true)
-  endView.setUint16(8, entries.length, true)
-  endView.setUint16(10, entries.length, true)
-  endView.setUint32(12, centralDirectory.byteLength, true)
-  endView.setUint32(16, offset, true)
-  endView.setUint16(20, 0, true)
-
-  return concatBytes([...localParts, centralDirectory, end])
-}
-
-function isSafeArchivePath(path: string): boolean {
-  if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0')) {
-    return false
-  }
-  const segments = path.split('/')
-  return segments.every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
-}
-
-type ZipDecodeResult =
-  | { ok: true; entries: Map<string, Uint8Array> }
-  | { ok: false; code: 'corrupt' | 'unsupported-compression' | 'too-many-entries' | 'too-large' }
-
-function decodeStoreZip(
-  data: Uint8Array,
-  limits: { maxEntries: number; maxTotalBytes: number },
-): ZipDecodeResult {
-  if (data.byteLength < 22) {
-    return { ok: false, code: 'corrupt' }
-  }
-
-  const entries = new Map<string, Uint8Array>()
-  let offset = 0
-  let totalContentBytes = 0
-
-  while (offset + 4 <= data.byteLength) {
-    const view = new DataView(data.buffer, data.byteOffset + offset, data.byteLength - offset)
-    const signature = view.getUint32(0, true)
-    if (signature === CENTRAL_DIR_HEADER_SIG || signature === END_OF_CENTRAL_DIR_SIG) {
-      break
-    }
-    if (signature !== LOCAL_FILE_HEADER_SIG || offset + 30 > data.byteLength) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    if (entries.size >= limits.maxEntries) {
-      return { ok: false, code: 'too-many-entries' }
-    }
-
-    const flags = view.getUint16(6, true)
-    const method = view.getUint16(8, true)
-    if ((flags & ZIP_FLAG_DATA_DESCRIPTOR) !== 0) {
-      return { ok: false, code: 'corrupt' }
-    }
-    if (method !== ZIP_METHOD_STORE) {
-      return { ok: false, code: 'unsupported-compression' }
-    }
-
-    const expectedCrc = view.getUint32(14, true)
-    const compressedSize = view.getUint32(18, true)
-    const uncompressedSize = view.getUint32(22, true)
-    const fileNameLength = view.getUint16(26, true)
-    const extraLength = view.getUint16(28, true)
-
-    if (compressedSize !== uncompressedSize) {
-      return { ok: false, code: 'corrupt' }
-    }
-    if (uncompressedSize > limits.maxTotalBytes || totalContentBytes + uncompressedSize > limits.maxTotalBytes) {
-      return { ok: false, code: 'too-large' }
-    }
-
-    const nameStart = offset + 30
-    const contentStart = nameStart + fileNameLength + extraLength
-    const contentEnd = contentStart + compressedSize
-    if (contentStart > data.byteLength || contentEnd > data.byteLength) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    let path: string
-    try {
-      path = textDecoder.decode(data.subarray(nameStart, nameStart + fileNameLength))
-    } catch {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    if (!isSafeArchivePath(path) || entries.has(path)) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    const content = data.slice(contentStart, contentEnd)
-    if (crc32(content) !== expectedCrc) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    entries.set(path, content)
-    totalContentBytes += uncompressedSize
-    offset = contentEnd
-  }
-
-  const centralDirStart = offset
-  let centralEntries = 0
-  while (offset + 4 <= data.byteLength) {
-    const view = new DataView(data.buffer, data.byteOffset + offset, data.byteLength - offset)
-    const signature = view.getUint32(0, true)
-    if (signature === END_OF_CENTRAL_DIR_SIG) {
-      break
-    }
-    if (signature !== CENTRAL_DIR_HEADER_SIG || offset + 46 > data.byteLength) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    const fileNameLength = view.getUint16(28, true)
-    const extraLength = view.getUint16(30, true)
-    const commentLength = view.getUint16(32, true)
-    const nextOffset = offset + 46 + fileNameLength + extraLength + commentLength
-    if (nextOffset > data.byteLength) {
-      return { ok: false, code: 'corrupt' }
-    }
-
-    centralEntries += 1
-    offset = nextOffset
-  }
-
-  if (offset + 22 > data.byteLength) {
-    return { ok: false, code: 'corrupt' }
-  }
-
-  const eocdView = new DataView(data.buffer, data.byteOffset + offset, data.byteLength - offset)
-  if (eocdView.getUint32(0, true) !== END_OF_CENTRAL_DIR_SIG) {
-    return { ok: false, code: 'corrupt' }
-  }
-
-  const eocdTotalEntries = eocdView.getUint16(10, true)
-  const eocdCentralSize = eocdView.getUint32(12, true)
-  const eocdCentralOffset = eocdView.getUint32(16, true)
-  const eocdCommentLength = eocdView.getUint16(20, true)
-  if (
-    offset + 22 + eocdCommentLength !== data.byteLength
-    || eocdTotalEntries !== entries.size
-    || centralEntries !== entries.size
-    || eocdCentralSize !== offset - centralDirStart
-    || eocdCentralOffset !== centralDirStart
-  ) {
-    return { ok: false, code: 'corrupt' }
-  }
-
-  return { ok: true, entries }
-}
-
-function resolveLimits(limits?: LibraryBackupLimits): { maxMemoirs: number; maxBytes: number } {
-  const maxMemoirs =
-    typeof limits?.maxMemoirs === 'number' && Number.isFinite(limits.maxMemoirs) && limits.maxMemoirs >= 0
-      ? Math.floor(limits.maxMemoirs)
-      : MAX_LIBRARY_BACKUP_MEMOIRS
-  const maxBytes =
-    typeof limits?.maxBytes === 'number' && Number.isFinite(limits.maxBytes) && limits.maxBytes >= 0
-      ? Math.floor(limits.maxBytes)
-      : MAX_LIBRARY_BACKUP_BYTES
-  return { maxMemoirs, maxBytes }
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function toValidDate(value: Date | string | number): Date | null {
@@ -317,43 +159,164 @@ function toValidDate(value: Date | string | number): Date | null {
   return Number.isNaN(date.getTime()) ? null : date
 }
 
-function safePathSegment(value: string, fallback: string): string {
-  return (
-    value
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || fallback
-  )
-}
-
-function encodeJson(value: unknown): Uint8Array {
-  return textEncoder.encode(`${JSON.stringify(value, null, 2)}\n`)
-}
-
-function decodeJson(bytes: Uint8Array): unknown {
-  return JSON.parse(textDecoder.decode(bytes))
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function parseTimestampMs(value: string): number | null {
   const parsed = Date.parse(value)
   return Number.isNaN(parsed) ? null : parsed
 }
 
-function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): boolean {
-  const existingMs = parseTimestampMs(existingUpdatedAt)
-  const incomingMs = parseTimestampMs(incomingUpdatedAt)
-  if (incomingMs === null) {
+function resolveLimits(limits?: LibraryBackupLimits): { maxEntries: number; maxBytes: number; maxDecodedBytes: number | null } {
+  const pick = (value: unknown, ceiling: number): number =>
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.min(Math.floor(value), ceiling) : ceiling
+  return {
+    maxEntries: pick(limits?.maxEntries, ZIP32_MAX_ENTRIES),
+    maxBytes: pick(limits?.maxBytes, ZIP32_MAX_BYTES),
+    maxDecodedBytes:
+      typeof limits?.maxDecodedBytes === 'number' && Number.isFinite(limits.maxDecodedBytes) && limits.maxDecodedBytes >= 0
+        ? Math.floor(limits.maxDecodedBytes)
+        : null,
+  }
+}
+
+function isSafeArchivePath(path: string): boolean {
+  if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0')) {
     return false
   }
-  if (existingMs === null) {
-    return true
+  return path.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
+}
+
+function lookupType(types: Readonly<Record<string, string>>, mimeType: string): string | undefined {
+  return Object.hasOwn(types, mimeType) ? types[mimeType] : undefined
+}
+
+function omitKeys(record: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)))
+}
+
+function pad(value: number, width: number): string {
+  return String(value).padStart(width, '0')
+}
+
+/* ---------- base64 ---------- */
+
+function base64ToBytes(base64: string): Uint8Array | null {
+  try {
+    const binary = atob(base64)
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) {
+      bytes[index] = binary.charCodeAt(index)
+    }
+    return bytes
+  } catch {
+    return null
   }
-  return incomingMs > existingMs
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  // A multiple of three bytes per chunk means no padding appears before the last chunk.
+  const chunkBytes = 3 * 8192
+  const pieces: string[] = []
+  for (let start = 0; start < bytes.length; start += chunkBytes) {
+    pieces.push(btoa(String.fromCharCode(...bytes.subarray(start, start + chunkBytes))))
+  }
+  return pieces.join('')
+}
+
+type PackagedBlob = { mimeType: string; extension: string; bytes: Uint8Array }
+
+function packageDataUrl(
+  dataUrl: unknown,
+  allowed: Readonly<Record<string, string>>,
+): PackagedBlob | null {
+  if (typeof dataUrl !== 'string') {
+    return null
+  }
+  const split = dataUrl.indexOf(';base64,')
+  if (!dataUrl.startsWith('data:') || split < 0) {
+    return null
+  }
+  const mimeType = dataUrl.slice(5, split).toLowerCase()
+  const extension = lookupType(allowed, mimeType)
+  if (!extension) {
+    return null
+  }
+  const bytes = base64ToBytes(dataUrl.slice(split + 8))
+  if (!bytes || bytes.byteLength === 0) {
+    return null
+  }
+  return { mimeType, extension, bytes }
+}
+
+/* ---------- writing ---------- */
+
+type WriterState = {
+  offset: number
+  entryCount: number
+  central: Uint8Array[]
+  files: ManifestFile[]
+  maxEntries: number
+  maxBytes: number
+}
+
+function addEntry(state: WriterState, sink: Uint8Array[], path: string, content: Uint8Array, isManifest = false): void {
+  if (content.byteLength > MAX_BACKUP_ENTRY_BYTES) {
+    throw new Error('One photo or memoir is too large to include in a backup. Nothing was saved.')
+  }
+  if (state.entryCount + 1 > state.maxEntries) {
+    throw new Error(MSG_TOO_MANY_TO_WRITE)
+  }
+  const nameBytes = textEncoder.encode(path)
+  const crc = crc32(content)
+
+  const local = new Uint8Array(LOCAL_HEADER_BYTES)
+  const lv = new DataView(local.buffer)
+  lv.setUint32(0, LOCAL_FILE_HEADER_SIG, true)
+  lv.setUint16(4, ZIP_VERSION, true)
+  lv.setUint16(6, ZIP_FLAG_UTF8, true)
+  lv.setUint16(8, ZIP_METHOD_STORE, true)
+  lv.setUint16(10, ZIP_TIME, true)
+  lv.setUint16(12, ZIP_DATE, true)
+  lv.setUint32(14, crc, true)
+  lv.setUint32(18, content.byteLength, true)
+  lv.setUint32(22, content.byteLength, true)
+  lv.setUint16(26, nameBytes.byteLength, true)
+  lv.setUint16(28, 0, true)
+
+  const central = new Uint8Array(CENTRAL_HEADER_BYTES)
+  const cv = new DataView(central.buffer)
+  cv.setUint32(0, CENTRAL_DIR_HEADER_SIG, true)
+  cv.setUint16(4, ZIP_VERSION, true)
+  cv.setUint16(6, ZIP_VERSION, true)
+  cv.setUint16(8, ZIP_FLAG_UTF8, true)
+  cv.setUint16(10, ZIP_METHOD_STORE, true)
+  cv.setUint16(12, ZIP_TIME, true)
+  cv.setUint16(14, ZIP_DATE, true)
+  cv.setUint32(16, crc, true)
+  cv.setUint32(20, content.byteLength, true)
+  cv.setUint32(24, content.byteLength, true)
+  cv.setUint16(28, nameBytes.byteLength, true)
+  cv.setUint32(42, state.offset, true)
+  state.central.push(central, nameBytes)
+
+  sink.push(local, nameBytes, content)
+  state.offset += LOCAL_HEADER_BYTES + nameBytes.byteLength + content.byteLength
+  state.entryCount += 1
+  if (!isManifest) {
+    state.files.push({ path, size: content.byteLength, crc32: crc })
+  }
+  if (state.offset > state.maxBytes) {
+    throw new Error(MSG_TOO_LARGE_TO_WRITE)
+  }
+}
+
+let lastYield = 0
+
+async function yieldToBrowser(): Promise<void> {
+  const now = Date.now()
+  if (now - lastYield < 16) {
+    return
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  lastYield = Date.now()
 }
 
 export function buildLibraryBackupFileName(now: Date | string | number = new Date()): string {
@@ -367,12 +330,12 @@ export function buildLibraryBackupFileName(now: Date | string | number = new Dat
   return `memoir-library-${year}-${month}-${day}.zip`
 }
 
-export function createLibraryBackup(
+export async function createLibraryBackup(
   memoirs: readonly Memoir[],
   now: Date | string | number = new Date(),
   limits?: LibraryBackupLimits,
-): Uint8Array {
-  const resolvedLimits = resolveLimits(limits)
+): Promise<Blob> {
+  const resolved = resolveLimits(limits)
   const backupDate = toValidDate(now)
   if (!backupDate) {
     throw new Error('Backup time must be a valid date.')
@@ -380,266 +343,537 @@ export function createLibraryBackup(
   if (!Array.isArray(memoirs)) {
     throw new Error('Memoirs list is invalid.')
   }
-  if (memoirs.length > resolvedLimits.maxMemoirs) {
-    throw new Error(`A backup can hold at most ${resolvedLimits.maxMemoirs} memoirs.`)
-  }
 
-  const seenIds = new Set<string>()
-  const validatedMemoirs: Memoir[] = []
-  for (const item of memoirs) {
-    const parsed = parseMemoir(item)
+  const state: WriterState = {
+    offset: 0,
+    entryCount: 0,
+    central: [],
+    files: [],
+    maxEntries: resolved.maxEntries,
+    maxBytes: resolved.maxBytes,
+  }
+  const pieces: Blob[] = []
+  const manifestMemoirs: ManifestMemoir[] = []
+
+  for (let index = 0; index < memoirs.length; index += 1) {
+    const parsed = parseMemoir(memoirs[index])
     if (!parsed) {
-      throw new Error("One of your memoirs is incomplete and couldn't be backed up.")
+      throw new Error("One of your memoirs is incomplete and couldn't be backed up. Nothing was saved.")
     }
-    if (seenIds.has(parsed.id)) {
-      throw new Error("Duplicate memoirs can't be saved in the same backup.")
+    const label = parsed.title || parsed.id
+    if (isRecord(memoirs[index]) && memoirs[index].musicTrack != null && !parsed.musicTrack) {
+      throw new Error(`The soundtrack in "${label}" isn't valid, so it can't be backed up. Nothing was saved.`)
     }
-    seenIds.add(parsed.id)
-    validatedMemoirs.push(parsed)
-  }
+    const number = pad(index + 1, 6)
 
-  const packagedEntries: Array<{ meta: ManifestEntry; bytes: Uint8Array }> = []
-  let runningBytes = 0
-
-  for (let index = 0; index < validatedMemoirs.length; index += 1) {
-    const memoir = validatedMemoirs[index]
-    let portableBytes: Uint8Array
-    try {
-      portableBytes = buildPortableMemoirArchive(memoir)
-    } catch {
-      throw new Error(`"${memoir.title || memoir.id}" couldn't be packaged for backup.`)
-    }
-
-    runningBytes += portableBytes.byteLength
-    if (runningBytes > resolvedLimits.maxBytes) {
-      throw new Error('Your library is too large for a single backup file.')
-    }
-
-    const path = `memoirs/${String(index + 1).padStart(4, '0')}-${safePathSegment(memoir.id, `memoir-${index + 1}`)}.memoir`
-    packagedEntries.push({
-      meta: {
-        id: memoir.id,
-        path,
-        updatedAt: memoir.updatedAt,
-        byteLength: portableBytes.byteLength,
-      },
-      bytes: portableBytes,
+    const blobs: Array<{ path: string; bytes: Uint8Array }> = []
+    const assets = parsed.assets.map((asset, assetIndex) => {
+      const packaged = packageDataUrl(asset.dataUrl, IMAGE_TYPES)
+      if (!packaged) {
+        throw new Error(
+          `A photo in "${label}" isn't saved inside the memoir (or isn't a supported image), so it can't be backed up. Nothing was saved.`,
+        )
+      }
+      const path = `${BLOB_DIR}${number}-photo-${pad(assetIndex + 1, 4)}.${packaged.extension}`
+      blobs.push({ path, bytes: packaged.bytes })
+      return { id: asset.id, name: asset.name, width: asset.width, height: asset.height, file: path, mimeType: packaged.mimeType }
     })
+
+    let musicTrack: unknown = parsed.musicTrack
+    if (parsed.musicTrack?.kind === 'audio') {
+      const packaged = packageDataUrl(parsed.musicTrack.dataUrl, AUDIO_TYPES)
+      if (!packaged) {
+        throw new Error(
+          `The audio in "${label}" isn't saved inside the memoir (or isn't a supported type), so it can't be backed up. Nothing was saved.`,
+        )
+      }
+      const path = `${BLOB_DIR}${number}-audio.${packaged.extension}`
+      blobs.push({ path, bytes: packaged.bytes })
+      musicTrack = { kind: 'audio', name: parsed.musicTrack.name, file: path, mimeType: packaged.mimeType }
+    }
+
+    const memoirPath = `${MEMOIR_DIR}${number}.json`
+    const memoirJson: Record<string, unknown> = { ...parsed, assets }
+    if (musicTrack !== undefined) {
+      memoirJson.musicTrack = musicTrack
+    }
+
+    const sink: Uint8Array[] = []
+    addEntry(state, sink, memoirPath, textEncoder.encode(`${JSON.stringify(memoirJson)}\n`))
+    for (const blob of blobs) {
+      addEntry(state, sink, blob.path, blob.bytes)
+    }
+    // Hand the bytes to the Blob now so they can be released before the next memoir.
+    pieces.push(new Blob(sink as BlobPart[]))
+
+    manifestMemoirs.push({
+      id: parsed.id,
+      updatedAt: parsed.updatedAt,
+      path: memoirPath,
+      blobs: blobs.map((blob) => blob.path),
+    })
+    await yieldToBrowser()
   }
 
   const manifest: LibraryBackupManifest = {
     format: LIBRARY_BACKUP_FORMAT,
     version: LIBRARY_BACKUP_VERSION,
     createdAt: backupDate.toISOString(),
-    memoirCount: packagedEntries.length,
-    entries: packagedEntries.map((entry) => entry.meta),
+    memoirCount: manifestMemoirs.length,
+    memoirs: manifestMemoirs,
+    files: state.files,
+  }
+  const tail: Uint8Array[] = []
+  addEntry(state, tail, MANIFEST_PATH, textEncoder.encode(`${JSON.stringify(manifest)}\n`), true)
+
+  const centralOffset = state.offset
+  let centralSize = 0
+  for (const part of state.central) {
+    centralSize += part.byteLength
+  }
+  if (centralOffset + centralSize + END_RECORD_BYTES > resolved.maxBytes) {
+    throw new Error(MSG_TOO_LARGE_TO_WRITE)
   }
 
-  const archiveBytes = encodeStoreZip([
-    { path: MANIFEST_PATH, content: encodeJson(manifest) },
-    ...packagedEntries.map((entry) => ({ path: entry.meta.path, content: entry.bytes })),
-  ])
+  const end = new Uint8Array(END_RECORD_BYTES)
+  const ev = new DataView(end.buffer)
+  ev.setUint32(0, END_OF_CENTRAL_DIR_SIG, true)
+  ev.setUint16(8, state.entryCount, true)
+  ev.setUint16(10, state.entryCount, true)
+  ev.setUint32(12, centralSize, true)
+  ev.setUint32(16, centralOffset, true)
 
-  if (archiveBytes.byteLength > resolvedLimits.maxBytes) {
-    throw new Error('Your library is too large for a single backup file.')
-  }
-
-  return archiveBytes
+  return new Blob([...pieces, ...(tail as BlobPart[]), ...(state.central as BlobPart[]), end as BlobPart], {
+    type: LIBRARY_BACKUP_MIME,
+  })
 }
 
-export function readLibraryBackup(
-  bytes: ArrayBuffer | Uint8Array,
-  limits?: LibraryBackupLimits,
-): LibraryBackupReadResult {
-  const resolvedLimits = resolveLimits(limits)
-  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+/* ---------- reading ---------- */
 
-  if (data.byteLength === 0) {
-    return { ok: false, error: 'This backup file is empty.' }
+async function readRange(file: Blob, start: number, end: number): Promise<Uint8Array> {
+  const buffer = await file.slice(start, end).arrayBuffer()
+  if (buffer.byteLength !== end - start) {
+    throw new BackupError(MSG_DAMAGED)
   }
-  if (data.byteLength > resolvedLimits.maxBytes) {
-    return { ok: false, error: 'This backup file is too large to restore.' }
-  }
+  return new Uint8Array(buffer)
+}
 
-  const decoded = decodeStoreZip(data, {
-    maxEntries: resolvedLimits.maxMemoirs + 1,
-    maxTotalBytes: resolvedLimits.maxBytes,
-  })
-  if (!decoded.ok) {
-    if (decoded.code === 'too-large') {
-      return { ok: false, error: 'This backup file is too large to restore.' }
+function parseEndRecord(bytes: Uint8Array, fileSize: number, maxEntries: number): { count: number; centralSize: number; centralOffset: number } {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const count = view.getUint16(10, true)
+  const centralSize = view.getUint32(12, true)
+  const centralOffset = view.getUint32(16, true)
+  if (
+    view.getUint32(0, true) !== END_OF_CENTRAL_DIR_SIG
+    || view.getUint16(4, true) !== 0
+    || view.getUint16(6, true) !== 0
+    || view.getUint16(8, true) !== count
+    || view.getUint16(20, true) !== 0
+    || count < 1
+    || centralOffset + centralSize + END_RECORD_BYTES !== fileSize
+  ) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  if (count > maxEntries) {
+    throw new BackupError(
+      `This backup has more files than Memoir can restore (${count.toLocaleString('en-US')}). Nothing was changed.`,
+    )
+  }
+  if (centralSize < count * CENTRAL_HEADER_BYTES || centralSize > count * (CENTRAL_HEADER_BYTES + MAX_NAME_BYTES)) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  return { count, centralSize, centralOffset }
+}
+
+function parseCentralDirectory(bytes: Uint8Array, count: number, centralOffset: number): CentralEntry[] {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const entries: CentralEntry[] = []
+  const names = new Set<string>()
+  let position = 0
+  let expectedOffset = 0
+
+  for (let index = 0; index < count; index += 1) {
+    if (position + CENTRAL_HEADER_BYTES > bytes.byteLength) {
+      throw new BackupError(MSG_DAMAGED)
     }
-    if (decoded.code === 'too-many-entries') {
-      return {
-        ok: false,
-        error: `This backup contains more than ${resolvedLimits.maxMemoirs} memoirs and can't be restored.`,
-      }
+    const nameLength = view.getUint16(position + 28, true)
+    const size = view.getUint32(position + 24, true)
+    const offset = view.getUint32(position + 42, true)
+    if (
+      view.getUint32(position, true) !== CENTRAL_DIR_HEADER_SIG
+      || view.getUint16(position + 4, true) !== ZIP_VERSION
+      || view.getUint16(position + 6, true) !== ZIP_VERSION
+      || view.getUint16(position + 8, true) !== ZIP_FLAG_UTF8
+      || view.getUint16(position + 10, true) !== ZIP_METHOD_STORE
+      || view.getUint16(position + 12, true) !== ZIP_TIME
+      || view.getUint16(position + 14, true) !== ZIP_DATE
+      || view.getUint32(position + 20, true) !== size
+      || view.getUint16(position + 30, true) !== 0
+      || view.getUint16(position + 32, true) !== 0
+      || view.getUint16(position + 34, true) !== 0
+      || view.getUint16(position + 36, true) !== 0
+      || view.getUint32(position + 38, true) !== 0
+      || nameLength === 0
+      || nameLength > MAX_NAME_BYTES
+      || position + CENTRAL_HEADER_BYTES + nameLength > bytes.byteLength
+      || size > MAX_BACKUP_ENTRY_BYTES
+    ) {
+      throw new BackupError(MSG_DAMAGED)
     }
-    if (decoded.code === 'unsupported-compression') {
-      return { ok: false, error: "This backup file uses a format Memoir can't read." }
+    const nameBytes = bytes.slice(position + CENTRAL_HEADER_BYTES, position + CENTRAL_HEADER_BYTES + nameLength)
+    let path: string
+    try {
+      path = textDecoder.decode(nameBytes)
+    } catch {
+      throw new BackupError(MSG_DAMAGED)
     }
-    return { ok: false, error: "This backup file is damaged or isn't a valid Memoir library backup." }
+    if (!isSafeArchivePath(path) || names.has(path)) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    names.add(path)
+
+    // Entries sit end to end from byte 0 to the central directory: no gaps, no overlap.
+    if (offset !== expectedOffset) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    expectedOffset += LOCAL_HEADER_BYTES + nameLength + size
+    entries.push({ path, nameBytes, crc: view.getUint32(position + 16, true), size, offset })
+    position += CENTRAL_HEADER_BYTES + nameLength
   }
 
-  const manifestBytes = decoded.entries.get(MANIFEST_PATH)
-  if (!manifestBytes) {
-    return { ok: false, error: "This file isn't a Memoir library backup." }
+  if (position !== bytes.byteLength || expectedOffset !== centralOffset) {
+    throw new BackupError(MSG_DAMAGED)
   }
+  return entries
+}
 
-  let manifestRaw: unknown
+async function readEntry(file: Blob, entry: CentralEntry): Promise<Uint8Array> {
+  const headerBytes = LOCAL_HEADER_BYTES + entry.nameBytes.byteLength
+  const bytes = await readRange(file, entry.offset, entry.offset + headerBytes + entry.size)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  if (
+    view.getUint32(0, true) !== LOCAL_FILE_HEADER_SIG
+    || view.getUint16(4, true) !== ZIP_VERSION
+    || view.getUint16(6, true) !== ZIP_FLAG_UTF8
+    || view.getUint16(8, true) !== ZIP_METHOD_STORE
+    || view.getUint16(10, true) !== ZIP_TIME
+    || view.getUint16(12, true) !== ZIP_DATE
+    || view.getUint32(14, true) !== entry.crc
+    || view.getUint32(18, true) !== entry.size
+    || view.getUint32(22, true) !== entry.size
+    || view.getUint16(26, true) !== entry.nameBytes.byteLength
+    || view.getUint16(28, true) !== 0
+  ) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  for (let index = 0; index < entry.nameBytes.byteLength; index += 1) {
+    if (bytes[LOCAL_HEADER_BYTES + index] !== entry.nameBytes[index]) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+  }
+  const data = bytes.subarray(headerBytes)
+  if (crc32(data) !== entry.crc) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  return data
+}
+
+function parseJson(bytes: Uint8Array): unknown {
   try {
-    manifestRaw = decodeJson(manifestBytes)
+    return JSON.parse(textDecoder.decode(bytes))
   } catch {
-    return { ok: false, error: "This backup file is damaged and couldn't be read." }
+    throw new BackupError(MSG_DAMAGED)
   }
+}
 
-  if (!isRecord(manifestRaw)) {
-    return { ok: false, error: "This backup file is damaged and couldn't be read." }
+function readManifest(value: unknown): LibraryBackupManifest {
+  if (!isRecord(value)) {
+    throw new BackupError(MSG_DAMAGED)
   }
-
-  if (manifestRaw.format === PORTABLE_MEMOIR_FORMAT) {
-    return {
-      ok: false,
-      error: 'This is a single memoir file, not a library backup. Use Import a .memoir file instead.',
-    }
+  if (value.format === PORTABLE_MEMOIR_FORMAT) {
+    throw new BackupError('This is a single memoir file, not a library backup. Use Import a .memoir file instead.')
   }
-  if (manifestRaw.format !== LIBRARY_BACKUP_FORMAT) {
-    return { ok: false, error: "This file isn't a Memoir library backup." }
+  if (value.format !== LIBRARY_BACKUP_FORMAT) {
+    throw new BackupError("This file isn't a Memoir library backup.")
   }
-  if (manifestRaw.version !== LIBRARY_BACKUP_VERSION) {
-    return {
-      ok: false,
-      error: "This backup was made with an unsupported version of Memoir and can't be restored here.",
-    }
-  }
-  if (typeof manifestRaw.createdAt !== 'string' || parseTimestampMs(manifestRaw.createdAt) === null) {
-    return { ok: false, error: "This backup file is damaged and couldn't be read." }
-  }
-  if (!Array.isArray(manifestRaw.entries)) {
-    return { ok: false, error: "This backup file is damaged and couldn't be read." }
+  if (value.version !== LIBRARY_BACKUP_VERSION) {
+    throw new BackupError("This backup was made with a different version of Memoir and can't be restored here.")
   }
   if (
-    manifestRaw.memoirCount !== undefined
-    && manifestRaw.memoirCount !== manifestRaw.entries.length
+    typeof value.createdAt !== 'string'
+    || parseTimestampMs(value.createdAt) === null
+    || !Array.isArray(value.memoirs)
+    || !Array.isArray(value.files)
+    || value.memoirCount !== value.memoirs.length
   ) {
-    return { ok: false, error: "This backup file is damaged and couldn't be read." }
-  }
-  if (manifestRaw.entries.length > resolvedLimits.maxMemoirs) {
-    return {
-      ok: false,
-      error: `This backup contains more than ${resolvedLimits.maxMemoirs} memoirs and can't be restored.`,
-    }
+    throw new BackupError(MSG_DAMAGED)
   }
 
-  const seenPaths = new Set<string>()
-  const seenIds = new Set<string>()
-  const validatedMemoirs: Memoir[] = []
-
-  for (const rawEntry of manifestRaw.entries) {
-    if (!isRecord(rawEntry) || typeof rawEntry.path !== 'string' || !isSafeArchivePath(rawEntry.path)) {
-      return { ok: false, error: "One of the memoirs in this backup couldn't be read. Nothing was changed." }
-    }
-    if (seenPaths.has(rawEntry.path)) {
-      return { ok: false, error: "This backup file is damaged and couldn't be read." }
-    }
-    seenPaths.add(rawEntry.path)
-
-    const entryBytes = decoded.entries.get(rawEntry.path)
-    if (!entryBytes) {
-      return { ok: false, error: "One of the memoirs in this backup is missing. Nothing was changed." }
-    }
+  const memoirs: ManifestMemoir[] = value.memoirs.map((item: unknown) => {
     if (
-      rawEntry.byteLength !== undefined
-      && (typeof rawEntry.byteLength !== 'number' || entryBytes.byteLength !== rawEntry.byteLength)
+      !isRecord(item)
+      || typeof item.id !== 'string'
+      || !item.id
+      || typeof item.updatedAt !== 'string'
+      || typeof item.path !== 'string'
+      || !item.path.startsWith(MEMOIR_DIR)
+      || !Array.isArray(item.blobs)
+      || !item.blobs.every((blob: unknown) => typeof blob === 'string' && blob.startsWith(BLOB_DIR))
     ) {
-      return { ok: false, error: "One of the memoirs in this backup is damaged. Nothing was changed." }
+      throw new BackupError(MSG_DAMAGED)
     }
+    return { id: item.id, updatedAt: item.updatedAt, path: item.path, blobs: [...(item.blobs as string[])] }
+  })
 
-    let parsedMemoir: Memoir | null
-    try {
-      const portable = parsePortableMemoirArchive(entryBytes)
-      parsedMemoir = parseMemoir(portable.memoir)
-    } catch {
-      return { ok: false, error: "One of the memoirs in this backup couldn't be read. Nothing was changed." }
+  const files: ManifestFile[] = value.files.map((item: unknown) => {
+    if (
+      !isRecord(item)
+      || typeof item.path !== 'string'
+      || typeof item.size !== 'number'
+      || typeof item.crc32 !== 'number'
+    ) {
+      throw new BackupError(MSG_DAMAGED)
     }
-
-    if (!parsedMemoir) {
-      return { ok: false, error: "One of the memoirs in this backup couldn't be read. Nothing was changed." }
-    }
-    if (typeof rawEntry.id !== 'string' || rawEntry.id !== parsedMemoir.id) {
-      return { ok: false, error: "One of the memoirs in this backup didn't match its manifest. Nothing was changed." }
-    }
-    if (seenIds.has(parsedMemoir.id)) {
-      return { ok: false, error: "This backup contains duplicate memoirs and couldn't be restored." }
-    }
-
-    seenIds.add(parsedMemoir.id)
-    validatedMemoirs.push(parsedMemoir)
-  }
+    return { path: item.path, size: item.size, crc32: item.crc32 }
+  })
 
   return {
-    ok: true,
-    createdAt: manifestRaw.createdAt,
-    memoirs: validatedMemoirs,
+    format: LIBRARY_BACKUP_FORMAT,
+    version: LIBRARY_BACKUP_VERSION,
+    createdAt: value.createdAt,
+    memoirCount: memoirs.length,
+    memoirs,
+    files,
   }
 }
 
-export function mergeLibrary(
-  existing: readonly Memoir[],
-  incoming: readonly Memoir[],
-): LibraryMergeResult {
-  const validatedIncoming: Memoir[] = []
-  const incomingIndexById = new Map<string, number>()
+function describeMemoirBlobs(json: Record<string, unknown>): Array<{ target: Record<string, unknown>; types: Readonly<Record<string, string>> }> {
+  const targets: Array<{ target: Record<string, unknown>; types: Readonly<Record<string, string>> }> = []
+  if (!Array.isArray(json.assets)) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  for (const asset of json.assets) {
+    if (!isRecord(asset)) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    targets.push({ target: asset, types: IMAGE_TYPES })
+  }
+  if (isRecord(json.musicTrack) && json.musicTrack.kind === 'audio') {
+    targets.push({ target: json.musicTrack, types: AUDIO_TYPES })
+  }
+  return targets
+}
 
+async function readLibraryBackupOrThrow(
+  file: Blob,
+  limits?: LibraryBackupLimits,
+): Promise<{ createdAt: string; memoirs: Memoir[] }> {
+  const resolved = resolveLimits(limits)
+  const size = file.size
+  if (size === 0) {
+    throw new BackupError('This backup file is empty.')
+  }
+  if (size > resolved.maxBytes) {
+    throw new BackupError(MSG_TOO_LARGE_TO_READ)
+  }
+  if (size < END_RECORD_BYTES) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+
+  let decodedLeft = resolved.maxDecodedBytes ?? Math.ceil(size * 1.5) + 65_536
+  const spend = (amount: number): void => {
+    decodedLeft -= amount
+    if (decodedLeft < 0) {
+      throw new BackupError("This backup expands to more data than its file size allows, so it can't be restored.")
+    }
+  }
+
+  const end = parseEndRecord(await readRange(file, size - END_RECORD_BYTES, size), size, resolved.maxEntries)
+  const entries = parseCentralDirectory(
+    await readRange(file, end.centralOffset, end.centralOffset + end.centralSize),
+    end.count,
+    end.centralOffset,
+  )
+
+  // The manifest is found by name first, so other kinds of Memoir files get a clear message.
+  const manifestEntry = entries.find((entry) => entry.path === MANIFEST_PATH)
+  if (!manifestEntry) {
+    throw new BackupError("This file isn't a Memoir library backup.")
+  }
+  const manifestBytes = await readEntry(file, manifestEntry)
+  spend(manifestBytes.byteLength)
+  const manifest = readManifest(parseJson(manifestBytes))
+  if (manifestEntry !== entries[entries.length - 1]) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+
+  // Manifest, local headers and central directory must name the same files in the same order.
+  const expectedPaths: string[] = []
+  const memoirIds = new Set<string>()
+  for (const item of manifest.memoirs) {
+    expectedPaths.push(item.path, ...item.blobs)
+    memoirIds.add(item.id)
+  }
+  const stored = entries.slice(0, -1)
+  if (expectedPaths.length !== stored.length || manifest.files.length !== stored.length) {
+    throw new BackupError(MSG_DAMAGED)
+  }
+  for (let index = 0; index < stored.length; index += 1) {
+    const entry = stored[index]
+    const listed = manifest.files[index]
+    if (
+      entry.path !== expectedPaths[index]
+      || listed.path !== entry.path
+      || listed.size !== entry.size
+      || listed.crc32 !== entry.crc
+    ) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+  }
+
+  const byPath = new Map(stored.map((entry) => [entry.path, entry]))
+  const memoirs: Memoir[] = []
+  const usedBlobs = new Set<string>()
+
+  for (const item of manifest.memoirs) {
+    const memoirEntry = byPath.get(item.path)
+    if (!memoirEntry) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    const memoirBytes = await readEntry(file, memoirEntry)
+    spend(memoirBytes.byteLength)
+    const raw = parseJson(memoirBytes)
+    if (!isRecord(raw) || raw.id !== item.id || raw.updatedAt !== item.updatedAt) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+
+    const targets = describeMemoirBlobs(raw)
+    const refs = targets.map(({ target }) => target.file)
+    if (refs.length !== item.blobs.length || refs.some((ref, index) => ref !== item.blobs[index])) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+
+    // Photos and audio must be packaged bytes of an allowed type: no inline or remote URLs.
+    const filled: Array<{ target: Record<string, unknown>; dataUrl: string }> = []
+    for (const { target, types } of targets) {
+      const path = target.file
+      const mimeType = target.mimeType
+      if (
+        typeof path !== 'string'
+        || typeof mimeType !== 'string'
+        || !lookupType(types, mimeType)
+        || 'dataUrl' in target
+        || usedBlobs.has(path)
+      ) {
+        throw new BackupError(MSG_DAMAGED)
+      }
+      usedBlobs.add(path)
+      const blobEntry = byPath.get(path)
+      if (!blobEntry || blobEntry.size === 0) {
+        throw new BackupError(MSG_DAMAGED)
+      }
+      const blobBytes = await readEntry(file, blobEntry)
+      const dataUrl = `data:${mimeType};base64,${bytesToBase64(blobBytes)}`
+      spend(dataUrl.length)
+      filled.push({ target, dataUrl })
+    }
+
+    const filledByTarget = new Map(filled.map(({ target, dataUrl }) => [target, dataUrl]))
+    const assets = (raw.assets as Record<string, unknown>[]).map((asset) => {
+      return { ...omitKeys(asset, ['file', 'mimeType']), dataUrl: filledByTarget.get(asset) }
+    })
+    const candidate: Record<string, unknown> = { ...raw, assets }
+    if (isRecord(raw.musicTrack) && filledByTarget.has(raw.musicTrack)) {
+      candidate.musicTrack = {
+        ...omitKeys(raw.musicTrack, ['file', 'mimeType']),
+        dataUrl: filledByTarget.get(raw.musicTrack),
+      }
+    }
+
+    const parsed = parseMemoir(candidate)
+    if (
+      !parsed
+      || parsed.id !== item.id
+      || parsed.assets.length !== assets.length
+      || (filledByTarget.size > assets.length && parsed.musicTrack?.kind !== 'audio')
+    ) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    memoirs.push(parsed)
+  }
+
+  return { createdAt: manifest.createdAt, memoirs }
+}
+
+export async function readLibraryBackup(file: Blob, limits?: LibraryBackupLimits): Promise<LibraryBackupReadResult> {
+  try {
+    const result = await readLibraryBackupOrThrow(file, limits)
+    return { ok: true, createdAt: result.createdAt, memoirs: result.memoirs }
+  } catch (error) {
+    return { ok: false, error: error instanceof BackupError ? error.message : MSG_DAMAGED }
+  }
+}
+
+/* ---------- merging ---------- */
+
+function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): boolean {
+  const existingMs = parseTimestampMs(existingUpdatedAt)
+  const incomingMs = parseTimestampMs(incomingUpdatedAt)
+  if (incomingMs === null) {
+    return false
+  }
+  if (existingMs === null) {
+    return true
+  }
+  return incomingMs > existingMs
+}
+
+/**
+ * Adds backup memoirs to the library. Never removes anything: every existing record is kept as the
+ * same object, even when two share an id. A newer incoming copy replaces an existing one only when
+ * exactly one existing record has that id. Throws before returning if the backup is invalid.
+ */
+export function mergeLibrary(existing: readonly Memoir[], incoming: readonly Memoir[]): LibraryMergeResult {
+  const validatedIncoming: Memoir[] = []
+  const incomingIds = new Set<string>()
   for (const rawItem of incoming) {
     const parsed = parseMemoir(rawItem)
     if (!parsed) {
       throw new Error("One of the memoirs in this backup couldn't be read. Nothing was changed.")
     }
-
-    const existingIncomingIndex = incomingIndexById.get(parsed.id)
-    if (existingIncomingIndex === undefined) {
-      incomingIndexById.set(parsed.id, validatedIncoming.length)
-      validatedIncoming.push(parsed)
-    } else if (isIncomingNewer(validatedIncoming[existingIncomingIndex].updatedAt, parsed.updatedAt)) {
-      validatedIncoming[existingIncomingIndex] = parsed
+    if (incomingIds.has(parsed.id)) {
+      throw new Error('This backup has two memoirs with the same id, so it was not restored. Nothing was changed.')
     }
+    incomingIds.add(parsed.id)
+    validatedIncoming.push(parsed)
   }
 
-  const merged: Memoir[] = []
-  const indexById = new Map<string, number>()
-  for (const item of existing) {
-    const priorIndex = indexById.get(item.id)
-    if (priorIndex === undefined) {
-      indexById.set(item.id, merged.length)
-      merged.push(item)
-    } else if (isIncomingNewer(merged[priorIndex].updatedAt, item.updatedAt)) {
-      merged[priorIndex] = item
+  const merged = [...existing]
+  const indexesById = new Map<string, number[]>()
+  merged.forEach((item, index) => {
+    const indexes = indexesById.get(item.id)
+    if (indexes) {
+      indexes.push(index)
+    } else {
+      indexesById.set(item.id, [index])
     }
-  }
+  })
 
   let added = 0
   let updated = 0
   let unchanged = 0
-
   for (const candidate of validatedIncoming) {
-    const existingIndex = indexById.get(candidate.id)
-    if (existingIndex === undefined) {
-      indexById.set(candidate.id, merged.length)
+    const indexes = indexesById.get(candidate.id)
+    if (!indexes) {
       merged.push(candidate)
       added += 1
-    } else if (isIncomingNewer(merged[existingIndex].updatedAt, candidate.updatedAt)) {
-      merged[existingIndex] = candidate
+    } else if (indexes.length === 1 && isIncomingNewer(merged[indexes[0]].updatedAt, candidate.updatedAt)) {
+      merged[indexes[0]] = candidate
       updated += 1
     } else {
       unchanged += 1
     }
   }
 
-  return {
-    memoirs: merged,
-    added,
-    updated,
-    unchanged,
-  }
+  return { memoirs: merged, added, updated, unchanged }
 }

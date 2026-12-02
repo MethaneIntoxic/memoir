@@ -175,6 +175,51 @@ test('last-backup time reads, writes, clears, and ignores corrupt or throwing st
   assert.equal(clearLastBackupAt(brokenStorage), false)
 })
 
+test('a damaged stored backup time is unknown, not a date', () => {
+  const now = new Date('2026-06-14T12:00:00.000Z')
+  const storage = createMemoryStorage()
+  for (const bad of [
+    '0',
+    '12',
+    '2026',
+    'June 14 2026',
+    '2026-06-14',
+    '2026-06-14T09:30:00Z',
+    '2026-06-14T09:30:00.000+02:00',
+    '2026-02-30T09:30:00.000Z',
+    ' 2026-06-14T09:30:00.000Z',
+    '2026-06-14T09:30:00.000Z ',
+    '1e12',
+    '-1',
+  ]) {
+    storage.data.set(LAST_BACKUP_STORAGE_KEY, bad)
+    assert.equal(readLastBackupAt(storage, now), null, `should reject ${JSON.stringify(bad)}`)
+  }
+
+  storage.data.set(LAST_BACKUP_STORAGE_KEY, '2026-06-14T09:30:00.000Z')
+  assert.equal(readLastBackupAt(storage, now), '2026-06-14T09:30:00.000Z')
+})
+
+test('a stored backup time far in the future is unknown, a few minutes of clock skew is fine', () => {
+  const now = new Date('2026-06-14T12:00:00.000Z')
+  const storage = createMemoryStorage()
+
+  storage.data.set(LAST_BACKUP_STORAGE_KEY, '2031-06-14T12:00:00.000Z')
+  assert.equal(readLastBackupAt(storage, now), null)
+  assert.equal(formatLastBackup('2031-06-14T12:00:00.000Z', now), 'Not backed up')
+  assert.equal(formatLastBackup(new Date('2031-06-14T12:00:00.000Z'), now), 'Not backed up')
+
+  storage.data.set(LAST_BACKUP_STORAGE_KEY, '2026-06-14T12:03:00.000Z')
+  assert.equal(readLastBackupAt(storage, now), '2026-06-14T12:03:00.000Z')
+
+  storage.data.set(LAST_BACKUP_STORAGE_KEY, '2026-06-14T12:30:00.000Z')
+  assert.equal(readLastBackupAt(storage, now), null)
+
+  // Without a clock argument it compares with the real clock.
+  storage.data.set(LAST_BACKUP_STORAGE_KEY, new Date(Date.now() + 365 * 24 * 60 * 60_000).toISOString())
+  assert.equal(readLastBackupAt(storage), null)
+})
+
 test('formatLastBackup turns backup timestamps into plain words relative to now', () => {
   const now = new Date('2026-06-14T12:00:00.000Z')
   const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_000).toISOString()
@@ -187,6 +232,7 @@ test('formatLastBackup turns backup timestamps into plain words relative to now'
   assert.equal(formatLastBackup('not-a-date', now), 'Not backed up')
 
   assert.equal(formatLastBackup(new Date(now.getTime() + 5_000), now), 'Last backed up just now')
+  assert.equal(formatLastBackup(new Date(now.getTime() + 4 * 60_000), now), 'Last backed up just now')
   assert.equal(formatLastBackup(now, now), 'Last backed up just now')
   assert.equal(formatLastBackup(new Date(now.getTime() - 45_000), now), 'Last backed up just now')
 
