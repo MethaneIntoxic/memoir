@@ -28,6 +28,11 @@
   gap: var(--space-1);
 }
 
+.editor-date .input {
+  max-width: 16rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .editor-screen .field .label {
   padding-inline: calc(var(--space-2) + 1.5px);
 }

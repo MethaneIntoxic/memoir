@@ -1,3 +1,5 @@
+import { normalizeStoredDay } from './dates.mjs'
+
 const tones = ['romantic', 'playful', 'diary', 'editorial']
 const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
 const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
@@ -96,7 +98,10 @@ function parseAsset(value) {
     return null
   }
 
-  return { id, name, dataUrl, width, height }
+  // An unusable capture date is dropped; the photo itself stays.
+  const takenAt = normalizeStoredDay(value.takenAt)
+
+  return { id, name, dataUrl, width, height, ...(takenAt ? { takenAt } : {}) }
 }
 
 function parseSection(value) {
@@ -198,6 +203,8 @@ function parseMemoir(value) {
   const sections = parseSectionList(value.sections)
   const accentColor = parseHexColor(value.accentColor)
   const musicTrack = parseMusicTrack(value.musicTrack)
+  // An unusable day is dropped; the memoir falls back to the local day it was created.
+  const dayDate = normalizeStoredDay(value.dayDate)
 
   if (
     !id ||
@@ -236,6 +243,7 @@ function parseMemoir(value) {
     id,
     createdAt,
     updatedAt,
+    ...(dayDate ? { dayDate } : {}),
     title,
     summary,
     quote,

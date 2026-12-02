@@ -1,5 +1,14 @@
 import { memo, useMemo, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
+import {
+  compareMemoirsNewestFirst,
+  dayOfMonth,
+  formatFullDay,
+  formatMonthWeekday,
+  formatMonthYear,
+  memoirDay,
+  todayDay,
+} from '../day-date.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
 import { PlayIcon, TrashIcon } from './icons.tsx'
@@ -21,30 +30,14 @@ type ArchiveScreenProps = {
 const MAX_THUMBS = 4
 const SAMPLE_TONE = 'romantic'
 
-function parseDate(value: string): Date | null {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? null : date
-}
-
-function formatFullDate(date: Date | null) {
-  if (!date) return 'Saved memoir'
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-}
-
-function formatMonthDay(date: Date | null) {
-  if (!date) return ''
-  const month = date.toLocaleDateString(undefined, { month: 'long' })
-  const weekday = date.toLocaleDateString(undefined, { weekday: 'long' })
-  return `${month}, ${weekday}`
-}
-
 function formatVoice(tone: string) {
   const words = tone.replace(/[-_]+/g, ' ').trim()
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
 type DiaryRowProps = {
-  date: Date | null
+  /** The row's day as YYYY-MM-DD, or '' when it has none. */
+  day: string
   voice: string
   title: string
   summary: string
@@ -56,15 +49,15 @@ type DiaryRowProps = {
 }
 
 /** One entry in the day book: [date block | text | photos | actions]. */
-function DiaryRow({ date, voice, title, summary, photos, colour, openLabel, onOpen, actions }: DiaryRowProps) {
+function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
       <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
         <span className="diary-date">
-          <span className="diary-day">{date ? date.getDate() : '–'}</span>
-          <span className="diary-month-day">{formatMonthDay(date)}</span>
+          <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
+          <span className="diary-month-day">{formatMonthWeekday(day)}</span>
         </span>
         <span className="diary-text">
           <span className="diary-voice">{voice}</span>
@@ -97,18 +90,18 @@ const MemoirRow = memo(function MemoirRow({
   onPlayCinema: (memoir: Memoir) => void
   onDeleteMemoir: (memoirId: string) => void
 }) {
-  const date = parseDate(memoir.createdAt)
+  const day = memoirDay(memoir)
   const photos = memoir.assets.flatMap((asset) => (asset.dataUrl ? [asset.dataUrl] : []))
 
   return (
     <DiaryRow
-      date={date}
+      day={day}
       voice={formatVoice(String(memoir.tone))}
       title={memoir.title}
       summary={memoir.summary}
       photos={photos}
       colour={colour}
-      openLabel={`Open ${memoir.title}, ${formatFullDate(date)}`}
+      openLabel={`Open ${memoir.title}, ${formatFullDay(day) || 'Saved memoir'}`}
       onOpen={() => onOpen(memoir)}
       actions={(
         <>
@@ -134,7 +127,7 @@ function EmptyArchive({
   // Static preview data: no ids are generated while rendering (crypto.randomUUID is
   // missing on plain-HTTP origins). The real example is only built when it is opened.
   const [sample] = useState(getSampleFilmRollPreview)
-  const [today] = useState(() => new Date())
+  const [today] = useState(todayDay)
   const colour = useDayColour(sample.assets)
 
   return (
@@ -158,7 +151,7 @@ function EmptyArchive({
 
       <div className="diary library-example">
         <DiaryRow
-          date={today}
+          day={today}
           voice={`Example · ${formatVoice(SAMPLE_TONE)}`}
           title={sample.title}
           summary={sample.leadCaption}
@@ -179,19 +172,14 @@ type MonthGroup = { key: string; label: string; memoirs: Memoir[] }
 function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
   const groups: MonthGroup[] = []
   for (const memoir of memoirs) {
-    const date = parseDate(memoir.createdAt)
-    const key = date ? `${date.getFullYear()}-${date.getMonth()}` : 'undated'
-    const label = date ? date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : 'Undated'
+    const day = memoirDay(memoir)
+    const key = day ? day.slice(0, 7) : 'undated'
+    const label = formatMonthYear(day) || 'Undated'
     const last = groups[groups.length - 1]
     if (last && last.key === key) last.memoirs.push(memoir)
     else groups.push({ key, label, memoirs: [memoir] })
   }
   return groups
-}
-
-function timeOf(memoir: Memoir) {
-  const time = new Date(memoir.createdAt).getTime()
-  return Number.isNaN(time) ? 0 : time
 }
 
 export function ArchiveScreen({
@@ -216,7 +204,7 @@ export function ArchiveScreen({
         || memoir.notes.toLowerCase().includes(normalizedQuery),
       )
       : memoirs
-    return [...matching].sort((a, b) => timeOf(b) - timeOf(a))
+    return [...matching].sort(compareMemoirsNewestFirst)
   }, [memoirs, query])
   const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
   const showMonths = groups.length > 1

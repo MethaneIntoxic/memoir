@@ -1,3 +1,4 @@
+export * from './dates.mjs'
 export * from './html.mjs'
 export * from './platform.mjs'
 export * from './portable.mjs'

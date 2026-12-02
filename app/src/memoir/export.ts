@@ -23,7 +23,7 @@ import {
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
-import { formatDayDate } from './day-date.ts'
+import { formatDayDate, memoirDay } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
 
 export type ExportVisualOptions = {
@@ -311,7 +311,7 @@ export async function prepareInstagramSlideFiles(
 ): Promise<BinaryShareFile[]> {
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
-  const date = formatExportDate(memoir.createdAt)
+  const date = formatExportDate(memoirDay(memoir))
   const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
   return renderInstagramFeedSlideFiles(memoir, { renderSlide })
 }
@@ -319,7 +319,7 @@ export async function prepareInstagramSlideFiles(
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
-  const date = formatExportDate(memoir.createdAt)
+  const date = formatExportDate(memoirDay(memoir))
   const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
 
   if (isNativeMobile()) {
@@ -348,7 +348,7 @@ export async function prepareContactSheetPosterFile(
   }
 
   const quote = memoir.quote ? `“${memoir.quote}”` : memoir.summary
-  const date = formatExportDate(memoir.createdAt)
+  const date = formatExportDate(memoirDay(memoir))
   const count = memoir.assets.length
   const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
   const meta = `${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`

@@ -1,4 +1,5 @@
 import { createId } from './ids.ts'
+import { readPhotoDay } from './photo-date.ts'
 import type { Asset } from './types.ts'
 
 export const MAX_CLIENT_ASSETS = 10
@@ -56,6 +57,8 @@ export async function sanitizeImage(file: File): Promise<Asset> {
     throw new Error(`${file.name} is not a supported image file`)
   }
 
+  // The canvas re-encode below drops all metadata, so the capture day is read first. Only the day is kept.
+  const takenAt = await readPhotoDay(file)
   const decoded = await decodeImageFile(file)
 
   try {
@@ -80,6 +83,7 @@ export async function sanitizeImage(file: File): Promise<Asset> {
       dataUrl: canvas.toDataURL('image/jpeg', MOBILE_IMAGE_JPEG_QUALITY),
       width,
       height,
+      ...(takenAt ? { takenAt } : {}),
     }
   } finally {
     decoded.cleanup()

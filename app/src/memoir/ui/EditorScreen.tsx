@@ -1,5 +1,6 @@
 import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { dayColourVars } from '../day-colour.ts'
+import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
@@ -14,6 +15,8 @@ type EditorScreenProps = {
   hasUnsavedChanges: boolean
   showDebugUi: boolean
   onDone: () => void
+  /** Called only with a real day that is not after today. */
+  onDayChange: (day: string) => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
@@ -78,7 +81,7 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, onDone, onTitleChange,
+  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, onDone, onDayChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -86,6 +89,11 @@ export function EditorScreen({
   const [audioError, setAudioError] = useState('')
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const pendingSongUpdate = useRef<'cue' | 'attachment' | null>(null)
+  const dayId = useId()
+  const dayErrorId = useId()
+  // What is typed in the date field. Null shows the memoir's own day, so a half-typed date is never saved.
+  const [dayInput, setDayInput] = useState<string | null>(null)
+  const dayProblem = dayInput === null ? null : describeDayProblem(dayInput)
   const noteId = useId()
   const songId = useId()
   const audioErrorId = useId()
@@ -152,6 +160,26 @@ export function EditorScreen({
 
       <div className="editor-cover stack">
         <h1 className="sr-only">Edit memoir</h1>
+        <div className="field editor-date">
+          <label className="label" htmlFor={dayId}>Date</label>
+          <input
+            className="input"
+            id={dayId}
+            type="date"
+            value={dayInput ?? memoirDay(draft)}
+            min="1900-01-01"
+            max={latestDay()}
+            aria-invalid={dayProblem ? true : undefined}
+            aria-describedby={dayProblem ? dayErrorId : undefined}
+            onChange={(event) => {
+              const value = event.target.value
+              setDayInput(value)
+              if (!describeDayProblem(value)) onDayChange(value)
+            }}
+            onBlur={() => setDayInput(null)}
+          />
+          {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
+        </div>
         <label className="field">
           <span className="label">Title</span>
           <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />

@@ -1,4 +1,6 @@
+import { memoirDay } from './day-date.ts'
 import { createId } from './ids.ts'
+import { normalizeDay, normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 
 type CreateMemoirDraftInput = {
@@ -9,6 +11,8 @@ type CreateMemoirDraftInput = {
   musicCue: string
   accentColor?: string
   musicTrack?: MemoirMusicTrack | null
+  /** The day the memoir is about, YYYY-MM-DD. Left out, the memoir uses the local day it was created. */
+  dayDate?: string
   payload: GenerateMemoirPayload
 }
 
@@ -26,14 +30,17 @@ export function createMemoirDraft({
   musicCue,
   accentColor,
   musicTrack,
+  dayDate,
   payload,
 }: CreateMemoirDraftInput): Memoir {
   const timestamp = nowIso()
+  const day = normalizeDay(dayDate)
 
   return {
     id: createId(),
     createdAt: timestamp,
     updatedAt: timestamp,
+    ...(day ? { dayDate: day } : {}),
     title: payload.title,
     summary: payload.summary,
     quote: payload.quote,
@@ -55,6 +62,18 @@ export function updateMemoir(memoir: Memoir, patch: Partial<Memoir>): Memoir {
     ...patch,
     updatedAt: nowIso(),
   }
+}
+
+/**
+ * Moves a memoir to another day. The same memoir comes back when the day is not a real day, is
+ * later than latestDay(), or is the day it already has, so a rejected or repeated entry is not an edit.
+ */
+export function updateMemoirDay(memoir: Memoir, day: string, now: Date = new Date()): Memoir {
+  if (!normalizeStoredDay(day, now) || day === memoirDay(memoir)) {
+    return memoir
+  }
+
+  return updateMemoir(memoir, { dayDate: day })
 }
 
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {
@@ -109,6 +128,26 @@ export function resolveDraftAfterSave(liveDraft: Memoir | null, savedFrom: Memoi
  */
 export function isDraftUnsaved(draft: Memoir | null, archive: Memoir[]): boolean {
   return draft !== null && draft !== archive.find((memoir) => memoir.id === draft.id)
+}
+
+/**
+ * True while the New memoir screen holds work that would be lost by leaving it: photos, a note,
+ * a song, or a date the person typed. Once a story is written the draft is what counts instead.
+ */
+export function hasUnsavedComposeWork(input: {
+  draft: Memoir | null
+  assets: readonly Asset[]
+  notes: string
+  musicCue: string
+  musicTrack: MemoirMusicTrack | null
+  typedDay: string | null
+}): boolean {
+  return input.draft === null
+    && (input.assets.length > 0
+      || input.notes.trim().length > 0
+      || input.musicCue.trim().length > 0
+      || input.musicTrack !== null
+      || input.typedDay !== null)
 }
 
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {
