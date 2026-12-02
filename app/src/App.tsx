@@ -13,6 +13,7 @@ import {
   resolveDraftAfterSave,
   type SectionField,
   updateMemoir,
+  updateMemoirDay,
   updateMemoirSection,
   upsertMemoirInArchive,
 } from './memoir/document.ts'
@@ -32,6 +33,7 @@ import {
   startComposeGeneration,
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
+import { resolveComposeDay } from './memoir/day-date.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
@@ -133,6 +135,8 @@ function App() {
   const [notes, setNotes] = useState('')
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
+  // The date the person typed. While it is null the date follows the photos.
+  const [dayDateOverride, setDayDateOverride] = useState<string | null>(null)
   const [draft, setDraft] = useState<Memoir | null>(null)
   const [apiBase, setApiBase] = useState(() => readApiBase())
   // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
@@ -155,6 +159,10 @@ function App() {
   const health = currentHealth?.text ?? CHECKING_HEALTH
   const runtimeKind = currentHealth?.runtimeKind ?? ''
   const showDebugUi = useMemo(() => isDebugUiEnabled(), [])
+  const { day: composeDay, problem: composeDayError } = useMemo(
+    () => resolveComposeDay(dayDateOverride, assets),
+    [dayDateOverride, assets],
+  )
   const currentAssetMap = useMemo(
     () => new Map((draft?.assets || []).map((asset) => [asset.id, asset])),
     [draft],
@@ -377,6 +385,10 @@ function App() {
       setStage('Pick at least 3 photos to generate a memoir')
       return
     }
+    if (composeDayError) {
+      setStage(composeDayError)
+      return
+    }
 
     const payloadBytes = JSON.stringify({ assets, tone, notes, musicCue }).length
     if (payloadBytes > MAX_CLIENT_PAYLOAD_BYTES) {
@@ -427,6 +439,7 @@ function App() {
         notes,
         musicCue,
         musicTrack,
+        dayDate: composeDay,
         payload,
       })
 
@@ -576,6 +589,7 @@ function App() {
     setNotes('')
     setMusicCue('')
     setMusicTrack(null)
+    setDayDateOverride(null)
     setTone('romantic')
     setDraft(null)
     setGenerationProgress(createIdleGenerationProgress())
@@ -855,6 +869,8 @@ function App() {
             notes={notes}
             musicCue={musicCue}
             musicTrack={musicTrack}
+            dayDate={composeDay}
+            dayDateError={composeDayError}
             apiBase={apiBase}
             runtimeNote={healthState === 'warning' ? health : null}
             showAdvancedRuntimeSettings={showDebugUi}
@@ -870,6 +886,7 @@ function App() {
             onNotesChange={setNotes}
             onMusicCueChange={setMusicCue}
             onMusicTrackChange={setMusicTrack}
+            onDayDateChange={setDayDateOverride}
             onApiBaseChange={setApiBase}
             onGenerate={handleGenerate}
             onCancel={cancelGeneration}
@@ -886,6 +903,7 @@ function App() {
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
               onDone={() => setView('reader')}
+              onDayChange={(day) => setDraft(updateMemoirDay(draft, day))}
               onTitleChange={(title) => setDraft(updateMemoir(draft, { title }))}
               onSummaryChange={(summary) => setDraft(updateMemoir(draft, { summary }))}
               onQuoteChange={(quote) => setDraft(updateMemoir(draft, { quote }))}

@@ -32,6 +32,8 @@ export type Asset = {
   dataUrl: string
   width: number
   height: number
+  /** The day the photo was taken, as plain YYYY-MM-DD with no time zone. */
+  takenAt?: string
 }
 
 export type Section = {
@@ -59,6 +61,8 @@ export type Memoir = {
   id: string
   createdAt: string
   updatedAt: string
+  /** The day this memoir is about, as plain YYYY-MM-DD with no time zone. */
+  dayDate?: string
   title: string
   summary: string
   quote: string
@@ -166,6 +170,15 @@ export const nativeBridgeContracts: Record<string, string[]>
 export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: string; extension: string; storeUpload: boolean }>
 export const themes: Theme[]
 export const tones: Tone[]
+
+export function dayToDate(day: string): Date | null
+export function formatDayHeading(day: string): string
+export function isFutureDay(day: string, now?: Date): boolean
+export function localDayOf(timestamp: string): string
+export function memoirDay(memoir: { dayDate?: string; createdAt: string }): string
+export function normalizeDay(value: unknown): string | null
+export function normalizeStoredDay(value: unknown, now?: Date): string | null
+export function todayDay(now?: Date): string
 
 export function buildDiagnosticsFileName(title: string): string
 export function buildMemoirDiagnosticsExport(memoir: Memoir): MemoirDiagnosticsExportPayload

@@ -1,4 +1,6 @@
+import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
+import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 
 type CreateMemoirDraftInput = {
@@ -9,6 +11,8 @@ type CreateMemoirDraftInput = {
   musicCue: string
   accentColor?: string
   musicTrack?: MemoirMusicTrack | null
+  /** The day the memoir is about, YYYY-MM-DD. Left out, the memoir uses the local day it was created. */
+  dayDate?: string
   payload: GenerateMemoirPayload
 }
 
@@ -26,14 +30,17 @@ export function createMemoirDraft({
   musicCue,
   accentColor,
   musicTrack,
+  dayDate,
   payload,
 }: CreateMemoirDraftInput): Memoir {
   const timestamp = nowIso()
+  const day = normalizeDay(dayDate)
 
   return {
     id: createId(),
     createdAt: timestamp,
     updatedAt: timestamp,
+    ...(day ? { dayDate: day } : {}),
     title: payload.title,
     summary: payload.summary,
     quote: payload.quote,
@@ -55,6 +62,18 @@ export function updateMemoir(memoir: Memoir, patch: Partial<Memoir>): Memoir {
     ...patch,
     updatedAt: nowIso(),
   }
+}
+
+/**
+ * Moves a memoir to another day. The same memoir comes back when the day is not a real day, is
+ * after today, or is the day it already has, so a rejected or repeated entry is not an edit.
+ */
+export function updateMemoirDay(memoir: Memoir, day: string, today: string = todayDay()): Memoir {
+  if (!normalizeDay(day) || day > today || day === memoirDay(memoir)) {
+    return memoir
+  }
+
+  return updateMemoir(memoir, { dayDate: day })
 }
 
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {

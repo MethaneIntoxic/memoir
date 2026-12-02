@@ -1,3 +1,5 @@
+import { formatDayHeading, memoirDay } from './dates.mjs'
+
 function escapeHtml(text) {
   return String(text ?? '')
     .replaceAll('&', '&amp;')
@@ -56,16 +58,8 @@ function renderMemoirHtml(memoir, options = {}) {
     .map((swatch) => `<span style="background:${swatch}"></span>`)
     .join('')
   const assetMap = new Map(memoir.assets.map((asset) => [asset.id, asset]))
-  const createdAt = new Date(memoir.createdAt)
-  const dateText = Number.isNaN(createdAt.getTime())
-    ? ''
-    : escapeHtml(
-      createdAt.toLocaleDateString('en-GB', {
-        weekday: 'short',
-        day: 'numeric',
-        month: 'short',
-      }).replaceAll(',', ''),
-    )
+  const day = memoirDay(memoir)
+  const dateText = escapeHtml(formatDayHeading(day))
   const count = memoir.sections.length
   const voice = escapeHtml(memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1))
 
@@ -230,7 +224,7 @@ function renderMemoirHtml(memoir, options = {}) {
     <body>
       <main class="memoir-page">
         <header class="cover">
-          ${dateText ? `<p class="date"><time datetime="${escapeHtml(memoir.createdAt)}">${dateText}</time></p>` : ''}
+          ${dateText ? `<p class="date"><time datetime="${day}">${dateText}</time></p>` : ''}
           <h1>${escapeHtml(memoir.title)}</h1>
           <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}</p>
           <p class="summary">${escapeHtml(memoir.summary)}</p>

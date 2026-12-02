@@ -86,6 +86,7 @@ function stripAssetDataUrls(memoir, assetEntries) {
         name: asset.name,
         width: asset.width,
         height: asset.height,
+        ...(asset.takenAt ? { takenAt: asset.takenAt } : {}),
         dataPath: assetEntry?.path || '',
         mimeType: assetEntry?.mimeType || '',
       }
@@ -193,6 +194,7 @@ function parsePortableMemoirArchive(bytes) {
             name: asset.name,
             width: asset.width,
             height: asset.height,
+            ...(asset.takenAt === undefined ? {} : { takenAt: asset.takenAt }),
             dataUrl: `data:${metadata.mimeType};base64,${bytesToBase64(assetBytes)}`,
           }
         })
