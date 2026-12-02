@@ -66,9 +66,10 @@
 
 .library-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
-  gap: var(--space-4);
+  gap: var(--space-3) var(--space-4);
   margin-bottom: var(--space-5);
 }
 
@@ -87,9 +88,68 @@
   font-variant-numeric: tabular-nums;
 }
 
-.library-header > .btn {
+.library-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
   flex: none;
   margin-bottom: var(--space-1);
+}
+
+.library-view-switch {
+  display: inline-flex;
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius-md);
+}
+
+.library-view-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 33px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  line-height: 1.2;
+  white-space: nowrap;
+  transition: background-color var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+
+.library-view-btn + .library-view-btn {
+  border-left: 1.5px solid var(--ink);
+}
+
+.library-view-btn:hover:not([aria-pressed='true']) {
+  background: var(--hover);
+}
+
+.library-view-btn[aria-pressed='true'] {
+  background: var(--ink);
+  color: var(--paper);
+}
+
+.library-view-btn:focus-visible {
+  z-index: 1;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .library-controls .btn-sm {
+    --btn-h: 44px;
+  }
+
+  .library-view-btn {
+    min-width: 44px;
+    min-height: 41px;
+  }
 }
 
 .library-search {
@@ -109,6 +169,24 @@
   padding-block: var(--space-5);
   border-bottom: 1px solid var(--rule);
   color: var(--ink-2);
+}
+
+/* ---------- On this day ---------- */
+
+.on-this-day {
+  margin-bottom: var(--space-6);
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.on-this-day-heading {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  font-size: 1.125rem;
+  font-weight: 800;
+  font-stretch: 80%;
+  line-height: 1.08;
+  letter-spacing: -0.015em;
 }
 
 /* ---------- The day book: ruled rows ---------- */
@@ -184,6 +262,23 @@
   font-variant-numeric: tabular-nums;
   line-height: 0.82;
   letter-spacing: -0.02em;
+}
+
+.diary-date-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.diary-year {
+  display: block;
+  font-size: var(--text-lg);
+  font-weight: 800;
+  font-stretch: 75%;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  letter-spacing: -0.01em;
 }
 
 .diary-month-day {
