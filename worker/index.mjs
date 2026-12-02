@@ -1,6 +1,6 @@
-const VISION_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct'
-const PRIMARY_STORY_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct'
-const FALLBACK_STORY_MODEL = '@cf/google/gemma-4-26b-a4b-it'
+import { SCOUT_MODEL, GEMMA_MODEL, estimateRequest, identify, quotaClient, readCookie, trackAi } from './quota-client.mjs'
+
+export { AiBudget } from './ai-budget.mjs'
 
 const MAX_BODY_BYTES = 10 * 1024 * 1024
 const MAX_CLIENT_ASSETS = 10
@@ -32,13 +32,6 @@ function jsonResponse(payload, status = 200, extraHeaders = {}) {
       ...extraHeaders,
     },
   })
-}
-
-function getClientIp(request) {
-  const cfIp = request.headers.get('cf-connecting-ip')?.trim()
-  if (cfIp) return cfIp
-  const xff = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim()
-  return xff || 'unknown'
 }
 
 function isAllowedOrigin(origin, url) {
@@ -101,38 +94,28 @@ function checkLocalSlidingWindow(bucketKey, limit, windowMs) {
   return true
 }
 
-async function enforceRateLimit(request, env, kind) {
-  const ip = getClientIp(request)
+async function rateLimitRetryAfter(network, env, kind) {
   const spec = RATE_LIMIT_SPECS[kind] || RATE_LIMIT_SPECS.compose
   const binding = kind === 'rewrite' ? env.REWRITE_LIMITER : env.COMPOSE_LIMITER
+  const key = `${kind}:${network}`
 
   // 1. Per-IP edge rate limit (native Cloudflare binding + isolate fallback)
-  let ipAllowed = true
+  let ipAllowed
   if (binding && typeof binding.limit === 'function') {
     try {
-      const outcome = await binding.limit({ key: `${kind}:${ip}` })
+      const outcome = await binding.limit({ key })
       ipAllowed = outcome?.success !== false
     } catch {
-      ipAllowed = checkLocalSlidingWindow(`${kind}:${ip}`, spec.limit, spec.windowMs)
+      ipAllowed = checkLocalSlidingWindow(key, spec.limit, spec.windowMs)
     }
   } else {
-    ipAllowed = checkLocalSlidingWindow(`${kind}:${ip}`, spec.limit, spec.windowMs)
+    ipAllowed = checkLocalSlidingWindow(key, spec.limit, spec.windowMs)
   }
 
-  if (!ipAllowed) {
-    const message =
-      kind === 'rewrite'
-        ? 'You are polishing lines quickly — wait a moment before rewriting again.'
-        : 'Easy on the shutter — you can develop up to 4 memoirs per minute. Wait a moment and try again.'
-    return jsonResponse(
-      { error: { code: 'rate-limited', message }, retryAfterSeconds: 60 },
-      429,
-      { 'Retry-After': '60' },
-    )
-  }
+  if (!ipAllowed) return 60
 
   // 2. Global per-PoP burst circuit breaker (mitigates distributed botnet floods)
-  let globalAllowed = true
+  let globalAllowed
   if (env.GLOBAL_AI_LIMITER && typeof env.GLOBAL_AI_LIMITER.limit === 'function') {
     try {
       const outcome = await env.GLOBAL_AI_LIMITER.limit({ key: 'global-ai-burst' })
@@ -144,21 +127,7 @@ async function enforceRateLimit(request, env, kind) {
     globalAllowed = checkLocalSlidingWindow('global-ai-burst', RATE_LIMIT_SPECS.global.limit, RATE_LIMIT_SPECS.global.windowMs)
   }
 
-  if (!globalAllowed) {
-    return jsonResponse(
-      {
-        error: {
-          code: 'darkroom-busy',
-          message: 'The darkroom is packed right now. Wait a few seconds and tap develop again.',
-        },
-        retryAfterSeconds: 30,
-      },
-      429,
-      { 'Retry-After': '30' },
-    )
-  }
-
-  return null
+  return globalAllowed ? null : 30
 }
 
 function cleanText(value, maxLength) {
@@ -177,7 +146,11 @@ function sanitizeDataUrl(value) {
   if (!trimmed || trimmed.length > MAX_DATA_URL_LENGTH) return ''
   const match = trimmed.match(/^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i)
   if (!match) return ''
-  return `data:${match[1].toLowerCase()};base64,${match[2].replace(/\s+/g, '')}`
+  const encoded = match[2].replace(/\s+/g, '')
+  const unpadded = encoded.replace(/={1,2}$/, '')
+  if (!unpadded || unpadded.includes('=') || unpadded.length % 4 === 1) return ''
+  if (encoded !== unpadded && encoded.length % 4 !== 0) return ''
+  return `data:${match[1].toLowerCase()};base64,${encoded}`
 }
 
 function sanitizeAssets(input) {
@@ -247,146 +220,11 @@ function parseJsonObjectFromText(raw) {
   return null
 }
 
-function splitNoteBeats(notes, targetCount) {
-  const cleaned = cleanText(notes, MAX_NOTES_LENGTH)
-  if (!cleaned) return []
-  const rawParts = cleaned
-    .split(/(?:,\s*)?\b(?:and\s+then|then|after\s+that|after\s+which|next)\b\s+|[.;!?]+|,\s*/gi)
-    .map((segment) => segment.replace(/^and\s+/i, '').trim())
-    .filter((segment) => segment.length >= 4)
-
-  if (rawParts.length === 0) return [cleaned]
-  return rawParts.slice(0, targetCount)
-}
-
-function buildFallbackDraft(payload, reason) {
-  const beats = splitNoteBeats(payload.notes, payload.assets.length)
-  const toneTemplates = {
-    romantic: {
-      title: 'A Good Day Worth Keeping',
-      summary: 'A quick sequence of photos from today, put together while the little details are still fresh.',
-      quote: 'Glad we actually took a few photos today instead of just saying we should.',
-      captions: [
-        'Starting off the day right here',
-        'Had to stop and get a photo of this',
-        'Right around the best part of the afternoon',
-        'One of those little details I wanted to keep',
-        'Winding down before heading back',
-      ],
-      bodies: [
-        'First snapshot of the outing before we even knew how the rest of the day was going to go.',
-        'Still glad I pulled my phone out here—this ended up being one of my favorite frames from the roll.',
-        'By this point we had completely stopped checking the time and were just enjoying ourselves.',
-        'Not the most staged photo, which is probably why I like it so much.',
-        'Last photo of the roll before calling it a day. Definitely keeping this one.',
-      ],
-    },
-    playful: {
-      title: 'Zero Plan, Great Outing',
-      summary: 'A handful of candid stops and unplanned detours from today.',
-      quote: 'No real itinerary and somehow everything worked out anyway.',
-      captions: [
-        'How the whole outing started',
-        'Official proof that the detour was worth it',
-        'Right around when we went completely off-script',
-        'The stop that stole the whole day',
-        'Tired feet, zero regrets, roll done',
-      ],
-      bodies: [
-        'Started with a loose idea and immediately got distracted by the first good thing we saw.',
-        'One of those photos that instantly brings back whatever we were laughing about two seconds earlier.',
-        'Halfway through and this was already way better than anything we actually planned.',
-        'Every good day out needs one side quest that nobody wants to leave early.',
-        'Wrapping up the day on a high note—definitely saving this batch.',
-      ],
-    },
-    diary: {
-      title: 'Notes From Today',
-      summary: 'A few quick snapshots and notes from today before the week blurs together.',
-      quote: 'Writing these down while I still remember the small stuff.',
-      captions: [
-        'First frame from today',
-        'Paused here for a few minutes',
-        'The part of the day I actually needed',
-        'Small detail I want to remember later',
-        'Heading back with a clearer head',
-      ],
-      bodies: [
-        'Wanted to stick these together before they disappeared into my camera roll.',
-        'Sometimes a quick photo reminds me of a day better than a whole journal page.',
-        'Things finally slowed down right around here, and I was glad to just sit with it.',
-        'Not anything huge, just the kind of ordinary detail that makes a day feel real.',
-        'Closing out the roll before heading home—really glad I took these.',
-      ],
-    },
-    editorial: {
-      title: 'Day Notes · Roll 01',
-      summary: 'A short photo sequence tracing the stops and pacing of today.',
-      quote: 'Put the frames next to each other and the whole day comes right back.',
-      captions: [
-        'Opening frame of the day',
-        'Moving into the next stop',
-        'Middle of the outing',
-        'Late afternoon detail',
-        'Final frame before wrapping up',
-      ],
-      bodies: [
-        'Sets the starting point for the rest of the roll.',
-        'The outing picked up pace here as we moved from one spot to the next.',
-        'Right in the middle of the day, with the best light and color of the batch.',
-        'A smaller moment that ties the end of the roll back to where we started.',
-        'Last exposure to close out the sequence cleanly.',
-      ],
-    },
-  }
-
-  const bank = toneTemplates[payload.tone] || toneTemplates.romantic
-  const sections = payload.assets.map((asset, index) => {
-    const beat = beats[index]
-    const defaultCaption = bank.captions[index % bank.captions.length]
-    const defaultBody = bank.bodies[index % bank.bodies.length]
-    return {
-      id: `section-${index + 1}`,
-      assetId: asset.id,
-      caption: beat ? beat.charAt(0).toUpperCase() + beat.slice(1) : defaultCaption,
-      body: beat
-        ? `${defaultBody} (${beat.charAt(0).toUpperCase() + beat.slice(1)}.)`
-        : defaultBody,
-    }
-  })
-
-  return {
-    title: beats[0] && beats[0].length <= 42
-      ? beats[0].charAt(0).toUpperCase() + beats[0].slice(1)
-      : bank.title,
-    summary: payload.notes
-      ? `A ${payload.tone} scrapbook tracing ${payload.notes.slice(0, 110).replace(/[.!?]+$/, '')}.`
-      : bank.summary,
-    quote: payload.musicCue
-      ? `${bank.quote} Soundtrack for today: ${payload.musicCue}.`
-      : bank.quote,
-    sections,
-    diagnostics: {
-      backend: 'cloudflare-fallback',
-      runtime: 'cloudflare-workers-ai',
-      model: PRIMARY_STORY_MODEL,
-      reason,
-      stage: 'finalize',
-      generatedAt: new Date().toISOString(),
-      available: true,
-      modelInstalled: true,
-      assetCount: payload.assets.length,
-      ...(payload.inputWarnings.length ? { inputWarnings: payload.inputWarnings } : {}),
-    },
-  }
-}
-
-async function analyzePhotosWithVision(env, assets) {
-  if (!env.AI) return []
+async function analyzePhotosWithVision(ai, assets) {
   const visionAssets = assets.slice(0, MAX_VISION_ASSETS)
   const settled = await Promise.allSettled(
     visionAssets.map(async (asset, idx) => {
-      const response = await env.AI.run(VISION_MODEL, {
+      const response = await ai.run(SCOUT_MODEL, 'vision', {
         messages: [
           {
             role: 'user',
@@ -530,69 +368,47 @@ function normalizeModelDraft(rawObject, payload, modelName, visionCount) {
   }
 }
 
-async function generateComposeDraft(env, payload) {
-  if (!env.AI) {
-    return buildFallbackDraft(payload, 'workers-ai-binding-missing')
-  }
-
-  let visualNotes = []
-  try {
-    visualNotes = await analyzePhotosWithVision(env, payload.assets)
-  } catch {
-    visualNotes = []
-  }
-
+async function generateComposeDraft(ai, payload) {
+  const visualNotes = await analyzePhotosWithVision(ai, payload.assets)
   const messages = buildStoryMessages(payload, visualNotes)
 
-  for (const model of [PRIMARY_STORY_MODEL, FALLBACK_STORY_MODEL]) {
+  for (const model of [SCOUT_MODEL, GEMMA_MODEL]) {
     try {
-      const response = await env.AI.run(model, {
+      const response = await ai.run(model, 'story', {
         messages,
         max_tokens: 1400,
         temperature: 0.55,
-        ...(model === PRIMARY_STORY_MODEL ? { response_format: { type: 'json_object' } } : {}),
+        ...(model === SCOUT_MODEL ? { response_format: { type: 'json_object' } } : {}),
       })
       const parsed = parseJsonObjectFromText(extractModelText(response))
       const normalized = normalizeModelDraft(parsed, payload, model.split('/').pop(), visualNotes.length)
-      if (normalized) {
-        return normalized
-      }
+      if (normalized) return normalized
     } catch {
-      // Fall through to secondary model or grounded fallback
+      // Try the second model if the first one fails.
     }
   }
 
-  return buildFallbackDraft(payload, 'workers-ai-quota-or-fallback')
+  return null
 }
 
-async function handleRewrite(env, tone, text) {
-  if (env.AI) {
-    try {
-      const response = await env.AI.run(PRIMARY_STORY_MODEL, {
-        messages: [
-          {
-            role: 'system',
-            content:
-              'You polish short scrapbook captions so they sound like a real person writing naturally under a photo in a scrapbook. Keep the exact concrete details and meaning, avoid cheesy/abstract poetry clichés (no whispers/tapestry/echoes/serendipitous), match the requested tone, and reply ONLY with the rewritten text.',
-          },
-          {
-            role: 'user',
-            content: `Tone: ${tone}\nPassage: ${text}`,
-          },
-        ],
-        max_tokens: 180,
-        temperature: 0.65,
-      })
-      const rewritten = cleanText(extractModelText(response).replace(/^["“]|["”]$/g, ''), MAX_REWRITE_TEXT_LENGTH)
-      if (rewritten) {
-        return { text: rewritten, backend: 'cloudflare-workers-ai' }
-      }
-    } catch {
-      // Fall back cleanly below
-    }
-  }
-
-  return { text, backend: 'cloudflare-fallback' }
+async function handleRewrite(ai, tone, text) {
+  const response = await ai.run(SCOUT_MODEL, 'rewrite', {
+    messages: [
+      {
+        role: 'system',
+        content:
+          'You polish short scrapbook captions so they sound like a real person writing naturally under a photo in a scrapbook. Keep the exact concrete details and meaning, avoid cheesy/abstract poetry clichés (no whispers/tapestry/echoes/serendipitous), match the requested tone, and reply ONLY with the rewritten text.',
+      },
+      {
+        role: 'user',
+        content: `Tone: ${tone}\nPassage: ${text}`,
+      },
+    ],
+    max_tokens: 180,
+    temperature: 0.65,
+  })
+  const rewritten = cleanText(extractModelText(response).replace(/^["“]|["”]$/g, ''), MAX_REWRITE_TEXT_LENGTH)
+  return rewritten ? { text: rewritten, backend: 'cloudflare-workers-ai' } : null
 }
 
 async function readBoundedJson(request) {
@@ -675,8 +491,103 @@ async function readBoundedJson(request) {
   }
 }
 
+function writerUnavailable(headers = {}, usage) {
+  return jsonResponse({
+    error: { code: 'writer-unavailable', message: 'Writing is unavailable right now.' },
+    ...(usage ? { usage } : {}),
+  }, 503, headers)
+}
+
+async function withIdentity(quota, request, cookie, operation) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const person = await identify(quota, request, cookie)
+    const result = await operation(person.identity)
+    if (result !== null) return { ...person, result }
+  }
+  throw new Error('Quota day changed')
+}
+
+async function writeWithQuota(request, env, ctx, kind, photoCount, write) {
+  const estimate = estimateRequest(kind, photoCount)
+  let headers = {}
+  try {
+    const quota = quotaClient(env)
+    const person = await withIdentity(quota, request, readCookie(request), async (identity) => {
+      const retryAfterSeconds = await rateLimitRetryAfter(identity.network, env, kind)
+      if (retryAfterSeconds) {
+        const usage = await quota('usage', { identity }).catch(() => null)
+        return { code: 'rate-limited', retryAfterSeconds, usage }
+      }
+      return quota('reserve', { identity, kind, estimate })
+    })
+    if (person.cookieHeader) headers = { 'Set-Cookie': person.cookieHeader }
+
+    const reservation = person.result
+    if (reservation.code === 'rate-limited') {
+      const { retryAfterSeconds, usage } = reservation
+      return jsonResponse({
+        error: { code: 'rate-limited', message: 'Too many requests. Try again in a minute.' },
+        retryAfterSeconds,
+        ...(usage ? { usage } : {}),
+      }, 429, { ...headers, 'Retry-After': String(retryAfterSeconds) })
+    }
+    if (reservation.code) {
+      const message = reservation.code === 'site-limit'
+        ? 'Memoir is out of writing for today.'
+        : 'None left today.'
+      return jsonResponse({
+        error: { code: reservation.code, message },
+        resetsAt: reservation.usage.resetsAt,
+        usage: reservation.usage,
+      }, 429, headers)
+    }
+    if (typeof reservation.id !== 'string' || !Number.isFinite(reservation.expiresAt)
+      || !Number.isFinite(Date.parse(reservation.usage?.resetsAt))) {
+      return writerUnavailable(headers)
+    }
+
+    const ai = trackAi(env.AI, {
+      signal: request.signal,
+      expiresAt: reservation.expiresAt,
+      resetsAt: reservation.usage.resetsAt,
+      estimate,
+      photoCount,
+    })
+    const work = (async () => {
+      let draft = null
+      try {
+        if (typeof env.AI?.run === 'function') draft = await write(ai)
+      } catch {
+        // Release the writing slot and keep the cost of calls already attempted.
+      }
+      const success = Boolean(draft) && !request.signal.aborted
+      const finished = await quota(success ? 'settle' : 'release', {
+        identity: person.identity,
+        id: reservation.id,
+        cost: ai.cost(),
+      })
+      const usage = finished.usage ?? (await withIdentity(
+        quota, request, person.cookie, (identity) => quota('usage', { identity }),
+      )).result
+      if (!success || !finished.accepted) return writerUnavailable(headers, usage)
+      return jsonResponse({ ...draft, usage }, 200, headers)
+    })().catch(() => writerUnavailable(headers))
+
+    const onAbort = () => ctx?.waitUntil(work)
+    request.signal.addEventListener('abort', onAbort, { once: true })
+    if (request.signal.aborted) onAbort()
+    try {
+      return await work
+    } finally {
+      request.signal.removeEventListener('abort', onAbort)
+    }
+  } catch {
+    return writerUnavailable(headers)
+  }
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url)
 
     if (!url.pathname.startsWith('/api/')) {
@@ -713,6 +624,19 @@ export default {
       })
     }
 
+    if (url.pathname === '/api/usage' && request.method === 'GET') {
+      const originError = verifyApiRequestOrigin(request, url)
+      if (originError) return originError
+      try {
+        const quota = quotaClient(env)
+        const person = await withIdentity(quota, request, readCookie(request), (identity) => quota('usage', { identity }))
+        const headers = person.cookieHeader ? { 'Set-Cookie': person.cookieHeader } : {}
+        return jsonResponse(person.result, 200, headers)
+      } catch {
+        return writerUnavailable()
+      }
+    }
+
     if ((url.pathname === '/api/generation-jobs' || url.pathname === '/api/generate') && request.method === 'POST') {
       const originError = verifyApiRequestOrigin(request, url)
       if (originError) return originError
@@ -731,19 +655,12 @@ export default {
         if (url.pathname === '/api/generation-jobs') {
           return jsonResponse({ error: { code: 'invalid-request', message: 'Generation jobs only support compose requests.' } }, 400)
         }
-        const limitError = await enforceRateLimit(request, env, 'rewrite')
-        if (limitError) return limitError
-
         const text = cleanText(body.text, MAX_REWRITE_TEXT_LENGTH)
         if (!text) {
           return jsonResponse({ error: { code: 'invalid-request', message: 'Rewrite text is required.' } }, 400)
         }
-        const rewritten = await handleRewrite(env, tone, text)
-        return jsonResponse(rewritten)
+        return writeWithQuota(request, env, ctx, 'rewrite', 0, (ai) => handleRewrite(ai, tone, text))
       }
-
-      const limitError = await enforceRateLimit(request, env, 'compose')
-      if (limitError) return limitError
 
       const { assets, inputWarnings } = sanitizeAssets(body.assets)
       if (!assets.length) {
@@ -758,30 +675,27 @@ export default {
         inputWarnings,
       }
 
-      const draft = await generateComposeDraft(env, composePayload)
-      console.log(
-        JSON.stringify({
+      return writeWithQuota(request, env, ctx, 'compose', assets.length, async (ai) => {
+        const draft = await generateComposeDraft(ai, composePayload)
+        if (!draft) return null
+        console.log(JSON.stringify({
           event: 'memoir_generate',
           route: url.pathname,
           backend: draft.diagnostics.backend,
           model: draft.diagnostics.model,
           assetCount: assets.length,
           durationMs: Date.now() - startedAt,
-        }),
-      )
+        }))
 
-      if (url.pathname === '/api/generation-jobs') {
-        const jobId = crypto.randomUUID()
-        return jsonResponse({
-          jobId,
+        if (url.pathname !== '/api/generation-jobs') return draft
+        return {
+          jobId: crypto.randomUUID(),
           status: 'completed',
           stage: 'completed',
           progressPct: 100,
           result: draft,
-        })
-      }
-
-      return jsonResponse(draft)
+        }
+      })
     }
 
     if (url.pathname.startsWith('/api/generation-jobs/') && url.pathname.endsWith('/cancel') && request.method === 'POST') {
