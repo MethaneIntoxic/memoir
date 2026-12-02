@@ -171,9 +171,10 @@ export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: str
 export const themes: Theme[]
 export const tones: Tone[]
 
-export function dayToDate(day: string): Date | null
+export function dayOfMonth(day: string): number | null
+export function formatDay(day: string, locale: string | string[] | undefined, options?: Intl.DateTimeFormatOptions): string
 export function formatDayHeading(day: string): string
-export function isFutureDay(day: string, now?: Date): boolean
+export function latestDay(now?: Date): string
 export function localDayOf(timestamp: string): string
 export function memoirDay(memoir: { dayDate?: string; createdAt: string }): string
 export function normalizeDay(value: unknown): string | null

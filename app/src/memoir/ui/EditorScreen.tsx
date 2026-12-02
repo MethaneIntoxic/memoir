@@ -1,6 +1,6 @@
 import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { dayColourVars } from '../day-colour.ts'
-import { describeDayProblem, memoirDay, todayDay } from '../day-date.ts'
+import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
@@ -168,7 +168,7 @@ export function EditorScreen({
             type="date"
             value={dayInput ?? memoirDay(draft)}
             min="1900-01-01"
-            max={todayDay()}
+            max={latestDay()}
             aria-invalid={dayProblem ? true : undefined}
             aria-describedby={dayProblem ? dayErrorId : undefined}
             onChange={(event) => {

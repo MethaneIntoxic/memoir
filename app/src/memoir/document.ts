@@ -1,6 +1,6 @@
-import { memoirDay, todayDay } from './day-date.ts'
+import { memoirDay } from './day-date.ts'
 import { createId } from './ids.ts'
-import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
+import { normalizeDay, normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 
 type CreateMemoirDraftInput = {
@@ -66,10 +66,10 @@ export function updateMemoir(memoir: Memoir, patch: Partial<Memoir>): Memoir {
 
 /**
  * Moves a memoir to another day. The same memoir comes back when the day is not a real day, is
- * after today, or is the day it already has, so a rejected or repeated entry is not an edit.
+ * later than latestDay(), or is the day it already has, so a rejected or repeated entry is not an edit.
  */
-export function updateMemoirDay(memoir: Memoir, day: string, today: string = todayDay()): Memoir {
-  if (!normalizeDay(day) || day > today || day === memoirDay(memoir)) {
+export function updateMemoirDay(memoir: Memoir, day: string, now: Date = new Date()): Memoir {
+  if (!normalizeStoredDay(day, now) || day === memoirDay(memoir)) {
     return memoir
   }
 
@@ -128,6 +128,26 @@ export function resolveDraftAfterSave(liveDraft: Memoir | null, savedFrom: Memoi
  */
 export function isDraftUnsaved(draft: Memoir | null, archive: Memoir[]): boolean {
   return draft !== null && draft !== archive.find((memoir) => memoir.id === draft.id)
+}
+
+/**
+ * True while the New memoir screen holds work that would be lost by leaving it: photos, a note,
+ * a song, or a date the person typed. Once a story is written the draft is what counts instead.
+ */
+export function hasUnsavedComposeWork(input: {
+  draft: Memoir | null
+  assets: readonly Asset[]
+  notes: string
+  musicCue: string
+  musicTrack: MemoirMusicTrack | null
+  typedDay: string | null
+}): boolean {
+  return input.draft === null
+    && (input.assets.length > 0
+      || input.notes.trim().length > 0
+      || input.musicCue.trim().length > 0
+      || input.musicTrack !== null
+      || input.typedDay !== null)
 }
 
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {

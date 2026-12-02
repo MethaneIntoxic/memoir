@@ -352,6 +352,16 @@ test('a TIFF structure that points back at itself or out of bounds gives no date
   assert.equal(await day(jpeg(broken)), undefined)
 })
 
+test('a date value that is not wholly inside the block is not used', async () => {
+  const whole = tiff({ original: '2025:06:14 10:20:30' })
+  assert.equal(await day(jpeg(whole)), '2025-06-14')
+  // The value is declared 20 bytes long; cut it to 19, 12 and exactly the 10 bytes of the day.
+  for (const cut of [1, 8, 10]) {
+    assert.equal(await day(jpeg(whole.subarray(0, whole.length - cut))), undefined, `cut ${cut}`)
+    assert.equal(await day(heic(whole.subarray(0, whole.length - cut))), undefined, `heic cut ${cut}`)
+  }
+})
+
 test('hostile HEIC boxes end the search', async () => {
   const good = heic(tiff({ original: '2025:06:14 10:20:30' }))
   const ftyp = good.subarray(0, 24)

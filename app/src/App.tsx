@@ -8,6 +8,7 @@ import {
 } from './memoir/assets.ts'
 import {
   createMemoirDraft,
+  hasUnsavedComposeWork,
   isDraftUnsaved,
   moveMemoirSection,
   resolveDraftAfterSave,
@@ -33,7 +34,7 @@ import {
   startComposeGeneration,
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
-import { resolveComposeDay } from './memoir/day-date.ts'
+import { msUntilNextLocalDay, resolveComposeDay } from './memoir/day-date.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, readApiBase, readArchive, writeApiBase, writeArchive } from './memoir/storage.ts'
@@ -137,6 +138,8 @@ function App() {
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   // The date the person typed. While it is null the date follows the photos.
   const [dayDateOverride, setDayDateOverride] = useState<string | null>(null)
+  // Bumped at local midnight and when the tab comes back, so an automatic date is worked out again.
+  const [, setClockTick] = useState(0)
   const [draft, setDraft] = useState<Memoir | null>(null)
   const [apiBase, setApiBase] = useState(() => readApiBase())
   // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
@@ -159,18 +162,17 @@ function App() {
   const health = currentHealth?.text ?? CHECKING_HEALTH
   const runtimeKind = currentHealth?.runtimeKind ?? ''
   const showDebugUi = useMemo(() => isDebugUiEnabled(), [])
-  const { day: composeDay, problem: composeDayError } = useMemo(
-    () => resolveComposeDay(dayDateOverride, assets),
-    [dayDateOverride, assets],
-  )
+  // Cheap, and worked out on every render so that a re-render after midnight picks up the new day.
+  const { day: composeDay, problem: composeDayError } = resolveComposeDay(dayDateOverride, assets)
   const currentAssetMap = useMemo(
     () => new Map((draft?.assets || []).map((asset) => [asset.id, asset])),
     [draft],
   )
   // A draft is saved only while it is the very same object as its archive entry.
   const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
-  const hasUnsavedCompose = draft === null
-    && (assets.length > 0 || notes.trim().length > 0 || musicCue.trim().length > 0 || musicTrack !== null)
+  const hasUnsavedCompose = hasUnsavedComposeWork({
+    draft, assets, notes, musicCue, musicTrack, typedDay: dayDateOverride,
+  })
 
   // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
   const memoirsRef = useRef<Memoir[]>(memoirs)
@@ -205,6 +207,27 @@ function App() {
       }
     }
   }, [])
+
+  useEffect(() => {
+    if (view !== 'compose') return
+    const refresh = () => setClockTick((tick) => tick + 1)
+    let timer = 0
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        refresh()
+        arm()
+      }, msUntilNextLocalDay())
+    }
+    arm()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refresh()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [view])
 
   useEffect(() => {
     writeApiBase(resolvedApiBase)
@@ -385,8 +408,10 @@ function App() {
       setStage('Pick at least 3 photos to generate a memoir')
       return
     }
-    if (composeDayError) {
-      setStage(composeDayError)
+    // Worked out again now: a form left open past midnight must not keep yesterday's automatic date.
+    const { day: submittedDay, problem: dayProblem } = resolveComposeDay(dayDateOverride, assets)
+    if (dayProblem) {
+      setStage(dayProblem)
       return
     }
 
@@ -439,7 +464,7 @@ function App() {
         notes,
         musicCue,
         musicTrack,
-        dayDate: composeDay,
+        dayDate: submittedDay,
         payload,
       })
 

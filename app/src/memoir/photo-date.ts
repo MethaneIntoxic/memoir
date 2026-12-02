@@ -106,7 +106,9 @@ function readDateEntry(tiff: Uint8Array, entry: IfdEntry, little: boolean, now: 
   // A date is "YYYY:MM:DD HH:MM:SS" plus a NUL, so it never fits in the 4-byte inline value.
   if (entry.type !== TYPE_ASCII || entry.count < 10) return undefined
   const location = readU32(tiff, entry.valueAt, little)
-  return location < 8 ? undefined : parseExifDay(tiff, location, now)
+  // The whole declared value must be inside the block, not just the 10 bytes that are read.
+  if (location < 8 || location + entry.count > tiff.length) return undefined
+  return parseExifDay(tiff, location, now)
 }
 
 /** The capture day from a TIFF structure (the EXIF block without its "Exif" prefix). */

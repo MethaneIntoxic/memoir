@@ -1,7 +1,7 @@
 import { memo, useEffect, useId, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent } from 'react'
 import { MAX_CLIENT_ASSETS } from '../assets.ts'
 import { dayColourVars, type DayColour } from '../day-colour.ts'
-import { todayDay } from '../day-date.ts'
+import { latestDay } from '../day-date.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
@@ -304,7 +304,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
                     type="date"
                     value={dayDate}
                     min="1900-01-01"
-                    max={todayDay()}
+                    max={latestDay()}
                     disabled={isGenerating}
                     aria-invalid={dayDateError ? true : undefined}
                     aria-describedby={dayDateError ? dayErrorId : undefined}

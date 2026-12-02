@@ -2,13 +2,16 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   buildPortableMemoirArchive,
+  normalizeStoredDay,
   parsePortableMemoirArchive,
 } from '../../../packages/memoir-core/index.mjs'
-import { createMemoirDraft, isDraftUnsaved, updateMemoirDay } from './document.ts'
+import { createMemoirDraft, hasUnsavedComposeWork, isDraftUnsaved, updateMemoirDay } from './document.ts'
 import {
   compareMemoirsNewestFirst,
-  dayToDate,
+  dayOfMonth,
   formatDayDate,
+  formatFullDay,
+  formatMonthWeekday,
   memoirDay,
   resolveComposeDay,
   todayDay,
@@ -23,6 +26,8 @@ import { parseMemoir, parseMemoirList } from './validation.ts'
 const WEST = { zone: 'America/Los_Angeles', offsetMinutes: 420 }
 const EAST = { zone: 'Pacific/Kiritimati', offsetMinutes: -840 }
 const EAST_NZ = { zone: 'Pacific/Auckland', offsetMinutes: -720 }
+// Samoa skipped 30 December 2011 entirely: the zone jumped from 29 December to 31 December.
+const APIA = { zone: 'Pacific/Apia', offsetMinutes: -780 }
 
 function inZone<T>(zone: { zone: string; offsetMinutes: number }, run: () => T): T {
   const original = process.env.TZ
@@ -140,7 +145,8 @@ test('a new memoir stores a real day and drops anything else', () => {
 test('changing the day in the editor is an unsaved edit, and a bad or repeated day is not', () => {
   const saved = datedMemoir()
   const archive = [saved]
-  const today = '2026-01-01'
+  // Noon UTC on 1 January 2026; the latest day that counts is 2 January.
+  const today = new Date(Date.UTC(2026, 0, 1, 12))
 
   assert.equal(isDraftUnsaved(saved, archive), false)
   const moved = updateMemoirDay(saved, '2025-06-20', today)
@@ -151,16 +157,27 @@ test('changing the day in the editor is an unsaved edit, and a bad or repeated d
   assert.equal(updateMemoirDay(saved, '2025-06-14', today), saved)
   assert.equal(updateMemoirDay(saved, '2025-02-31', today), saved)
   assert.equal(updateMemoirDay(saved, '', today), saved)
-  assert.equal(updateMemoirDay(saved, '2026-01-02', today), saved)
-  assert.equal(updateMemoirDay(saved, '2026-01-01', today).dayDate, '2026-01-01')
+  assert.equal(updateMemoirDay(saved, '2026-01-03', today), saved)
+  assert.equal(updateMemoirDay(saved, '2026-01-02', today).dayDate, '2026-01-02')
+})
+
+test('a date typed by hand alone counts as unsaved work on New memoir', () => {
+  const empty = { draft: null, assets: [], notes: '  ', musicCue: '', musicTrack: null, typedDay: null }
+  assert.equal(hasUnsavedComposeWork(empty), false)
+  assert.equal(hasUnsavedComposeWork({ ...empty, typedDay: '2025-06-14' }), true)
+  // An empty field the person has not left yet is still typed work.
+  assert.equal(hasUnsavedComposeWork({ ...empty, typedDay: '' }), true)
+  assert.equal(hasUnsavedComposeWork({ ...empty, assets: createSampleAssets() }), true)
+  // Once a story is written, the draft is what counts.
+  assert.equal(hasUnsavedComposeWork({ ...empty, draft: createSampleMemoir(), typedDay: '2025-06-14' }), false)
 })
 
 test('a date typed by hand is not overwritten when photos are added', () => {
-  const today = '2026-01-01'
+  const today = new Date(Date.UTC(2026, 0, 1, 12))
   const photos = (...days: string[]) => days.map((takenAt) => ({ takenAt }))
 
   // Nothing typed: the date follows the photos.
-  assert.deepEqual(resolveComposeDay(null, [], today), { day: today, problem: null })
+  assert.deepEqual(resolveComposeDay(null, [], today), { day: todayDay(today), problem: null })
   assert.equal(resolveComposeDay(null, photos('2025-06-14'), today).day, '2025-06-14')
   assert.equal(resolveComposeDay(null, photos('2025-06-14', '2025-06-14', '2025-05-01'), today).day, '2025-06-14')
 
@@ -173,6 +190,7 @@ test('a date typed by hand is not overwritten when photos are added', () => {
   assert.equal(resolveComposeDay('', photos('2025-06-14'), today).day, '')
   assert.ok(resolveComposeDay('', photos('2025-06-14'), today).problem)
   assert.ok(resolveComposeDay('2026-02-01', [], today).problem)
+  assert.equal(resolveComposeDay('2026-01-02', [], today).problem, null)
   assert.equal(resolveComposeDay('2025-06-14', [], today).problem, null)
 })
 
@@ -184,15 +202,52 @@ test('a day never shifts with the time zone, east or west of UTC', () => {
     inZone(zone, () => {
       assert.equal(memoirDay(memoir), '2025-06-14', zone.zone)
       assert.equal(formatDayDate(memoirDay(memoir)), 'SAT 14 JUN', zone.zone)
-      assert.equal(dayToDate('2025-06-14')?.getDate(), 14, zone.zone)
-      assert.equal(dayToDate('2025-06-14')?.getMonth(), 5, zone.zone)
-      assert.equal(dayToDate('2025-01-01')?.getFullYear(), 2025, zone.zone)
-      assert.equal(dayToDate('2025-12-31')?.getDate(), 31, zone.zone)
+      assert.equal(dayOfMonth('2025-06-14'), 14, zone.zone)
+      assert.equal(dayOfMonth('2025-12-31'), 31, zone.zone)
+      assert.match(formatFullDay('2025-01-01'), /2025/, zone.zone)
       assert.match(renderMemoirHtml(memoir), /<time datetime="2025-06-14">Sat 14 Jun<\/time>/, zone.zone)
       assert.equal(parsePortableMemoirArchive(buildPortableMemoirArchive(memoir)).memoir.dayDate, '2025-06-14', zone.zone)
       assert.equal(parseMemoir(JSON.parse(JSON.stringify(memoir)))?.dayDate, '2025-06-14', zone.zone)
     })
   }
+})
+
+test('a day that a time zone skipped still shows as itself', () => {
+  const memoir = createSampleMemoir()
+  memoir.dayDate = '2011-12-30'
+
+  inZone(APIA, () => {
+    assert.equal(formatDayDate('2011-12-30'), 'FRI 30 DEC')
+    assert.equal(formatDayDate('2011-12-31'), 'SAT 31 DEC')
+    assert.equal(dayOfMonth('2011-12-30'), 30)
+    assert.match(formatMonthWeekday('2011-12-30'), /December/)
+    assert.match(formatMonthWeekday('2011-12-30'), /Friday/)
+    assert.match(formatFullDay('2011-12-30'), /30/)
+    assert.match(renderMemoirHtml(memoir), /<time datetime="2011-12-30">Fri 30 Dec<\/time>/)
+  })
+})
+
+test('one rule for how late a day can be: not later than tomorrow in UTC', () => {
+  // 20:00 on 14 June in Los Angeles is 03:00 UTC on 15 June.
+  const now = new Date(Date.UTC(2026, 5, 15, 3))
+  const photos = [{ takenAt: '2026-06-15' }, { takenAt: '2026-06-15' }, { takenAt: '2026-06-13' }]
+
+  inZone(WEST, () => {
+    assert.equal(todayDay(now), '2026-06-14')
+    // A photo from 15 June taken in Kiritimati is a real day, and is suggested.
+    assert.deepEqual(resolveComposeDay(null, photos, now), { day: '2026-06-15', problem: null })
+    // The same day typed by hand is accepted too.
+    assert.equal(resolveComposeDay('2026-06-15', [], now).problem, null)
+    assert.equal(resolveComposeDay('2026-06-16', [], now).problem, null)
+    assert.ok(resolveComposeDay('2026-06-17', [], now).problem)
+
+    const saved = datedMemoir()
+    assert.equal(updateMemoirDay(saved, '2026-06-15', now).dayDate, '2026-06-15')
+    assert.equal(updateMemoirDay(saved, '2026-06-17', now), saved)
+    // What a saved file may hold follows the same rule.
+    assert.equal(normalizeStoredDay('2026-06-16', now), '2026-06-16')
+    assert.equal(normalizeStoredDay('2026-06-17', now), null)
+  })
 })
 
 test('a missing dayDate follows the local day, so late and early hours land on the right side', () => {

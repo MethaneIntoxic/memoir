@@ -2,7 +2,7 @@ import { memo, useMemo, useState, type ChangeEvent, type CSSProperties, type Rea
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
 import {
   compareMemoirsNewestFirst,
-  dayToDate,
+  dayOfMonth,
   formatFullDay,
   formatMonthWeekday,
   formatMonthYear,
@@ -51,13 +51,12 @@ type DiaryRowProps = {
 /** One entry in the day book: [date block | text | photos | actions]. */
 function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
-  const date = dayToDate(day)
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
       <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
         <span className="diary-date">
-          <span className="diary-day">{date ? date.getDate() : '–'}</span>
+          <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
           <span className="diary-month-day">{formatMonthWeekday(day)}</span>
         </span>
         <span className="diary-text">

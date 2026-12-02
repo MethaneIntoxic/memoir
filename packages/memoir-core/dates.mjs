@@ -46,20 +46,19 @@ function todayDay(now = new Date()) {
   return formatDayParts(date.getFullYear(), date.getMonth() + 1, date.getDate())
 }
 
-/** True when the day is after today on this device's clock. */
-function isFutureDay(day, now = new Date()) {
-  return normalizeDay(day) !== null && day > todayDay(now)
+/**
+ * The latest day that counts as having happened: tomorrow in UTC. Every time zone is on today's
+ * or tomorrow's UTC date, so this never drops a real day. It is the one rule for photo dates,
+ * typed dates and saved files, so a day accepted in one place is accepted in all of them.
+ */
+function latestDay(now = new Date()) {
+  return new Date(validNow(now).getTime() + DAY_MS).toISOString().slice(0, 10)
 }
 
-/**
- * A day read from a saved file or archive. Real days only, and nothing later than tomorrow in
- * UTC (every time zone is on today or tomorrow's date there, so this never drops a real day).
- */
+/** A real day that is not later than latestDay(), or null. */
 function normalizeStoredDay(value, now = new Date()) {
   const day = normalizeDay(value)
-  if (!day) return null
-  const latest = new Date(validNow(now).getTime() + DAY_MS).toISOString().slice(0, 10)
-  return day <= latest ? day : null
+  return day && day <= latestDay(now) ? day : null
 }
 
 /** The device-local day of an ISO timestamp, or '' when it is not a usable timestamp. */
@@ -76,25 +75,35 @@ function memoirDay(memoir) {
   return normalizeDay(memoir?.dayDate) ?? localDayOf(memoir?.createdAt)
 }
 
-/** A local Date at noon on the day (noon never slips across a day edge), or null. */
-function dayToDate(day) {
+/**
+ * A day formatted with Intl options. The calendar parts are taken from UTC, never from the
+ * device's zone, so a day that a zone skipped (30 December 2011 in Samoa) or a zone far from UTC
+ * cannot change what is shown. '' when the day is not a real day.
+ */
+function formatDay(day, locale, options) {
   const parts = parseDayParts(day)
-  return parts ? new Date(parts.year, parts.month - 1, parts.day, 12) : null
+  if (!parts) return ''
+  return new Date(Date.UTC(parts.year, parts.month - 1, parts.day, 12)).toLocaleDateString(locale, {
+    ...options,
+    timeZone: 'UTC',
+  })
+}
+
+/** The day of the month (1 to 31), or null when the day is not a real day. */
+function dayOfMonth(day) {
+  return parseDayParts(day)?.day ?? null
 }
 
 /** "Sat 14 Jun", or '' when the day is not a real day. */
 function formatDayHeading(day) {
-  const date = dayToDate(day)
-  if (!date) return ''
-  return date
-    .toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })
-    .replaceAll(',', '')
+  return formatDay(day, 'en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replaceAll(',', '')
 }
 
 export {
+  dayOfMonth,
+  formatDay,
   formatDayHeading,
-  dayToDate,
-  isFutureDay,
+  latestDay,
   localDayOf,
   memoirDay,
   normalizeDay,
