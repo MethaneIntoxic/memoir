@@ -1,4 +1,5 @@
 import { PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
+import { createId } from './ids.ts'
 
 /*
  * Library backup: one stored (uncompressed) ZIP32 file.
@@ -22,17 +23,33 @@ export const LIBRARY_BACKUP_MIME = 'application/zip' as const
 /** ZIP32 holds at most 65,535 entries (the manifest is one) and files under 4 GiB. */
 export const ZIP32_MAX_ENTRIES = 0xffff
 export const ZIP32_MAX_BYTES = 0xfffffffe
-/** No single file inside a backup may be larger than this. */
-export const MAX_BACKUP_ENTRY_BYTES = 256 * 1024 * 1024
+/** No photo or audio file inside a backup may be larger than this. */
+export const MAX_BACKUP_ENTRY_BYTES = 128 * 1024 * 1024
+/** The manifest and each memoir's JSON are capped much lower, so parsing them stays cheap. */
+export const MAX_BACKUP_JSON_BYTES = 16 * 1024 * 1024
 
 export type LibraryBackupLimits = {
   /** Most entries in the archive, manifest included. Never more than ZIP32_MAX_ENTRIES. */
   maxEntries?: number
   /** Largest archive in bytes. Never more than ZIP32_MAX_BYTES. */
   maxBytes?: number
-  /** Most decoded characters reading may produce. Defaults to a multiple of the file's real size. */
+  /**
+   * Most data a restore may hold: the manifest, each memoir's JSON and every photo or audio data URL.
+   * Creating and reading use the same count. Defaults to a multiple of the file's real size.
+   */
   maxDecodedBytes?: number
 }
+
+/** A memoir left out of a backup, named by title, with the plain-words reason. */
+export type SkippedMemoir = { title: string; reason: string }
+
+export type LibraryBackupResult = {
+  blob: Blob
+  skipped: SkippedMemoir[]
+}
+
+/** A memoir that was added under a new id because its own id was already taken by a different memoir. */
+export type RenamedMemoir = { title: string; id: string; newId: string }
 
 export type LibraryBackupReadResult =
   | {
@@ -50,6 +67,7 @@ export type LibraryMergeResult = {
   added: number
   updated: number
   unchanged: number
+  renamed: RenamedMemoir[]
 }
 
 type ManifestFile = {
@@ -98,15 +116,18 @@ const MANIFEST_PATH = 'manifest.json'
 const MEMOIR_DIR = 'memoirs/'
 const BLOB_DIR = 'blobs/'
 
-const IMAGE_TYPES: Readonly<Record<string, string>> = {
+type MediaKind = 'image' | 'audio'
+
+const KNOWN_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': 'jpg',
   'image/png': 'png',
   'image/webp': 'webp',
   'image/gif': 'gif',
   'image/avif': 'avif',
-}
-
-const AUDIO_TYPES: Readonly<Record<string, string>> = {
+  'image/bmp': 'bmp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'image/tiff': 'tiff',
   'audio/mpeg': 'mp3',
   'audio/mp3': 'mp3',
   'audio/mp4': 'm4a',
@@ -119,6 +140,32 @@ const AUDIO_TYPES: Readonly<Record<string, string>> = {
   'audio/wave': 'wav',
   'audio/webm': 'webm',
   'audio/flac': 'flac',
+  'audio/x-aiff': 'aiff',
+  'audio/aiff': 'aiff',
+}
+
+// Lower-case type and subtype, no parameters. Only these are ever turned back into a data URL.
+const MEDIA_TYPE = /^(image|audio)\/[a-z0-9][a-z0-9.+-]{0,99}$/
+
+function isSvg(mimeType: string): boolean {
+  return mimeType === 'image/svg' || mimeType.startsWith('image/svg+') || mimeType.startsWith('image/svg-')
+}
+
+function isAllowedMediaType(kind: MediaKind, mimeType: string): boolean {
+  return MEDIA_TYPE.test(mimeType) && mimeType.startsWith(`${kind}/`) && !isSvg(mimeType)
+}
+
+function extensionFor(mimeType: string): string {
+  return Object.hasOwn(KNOWN_EXTENSIONS, mimeType) ? KNOWN_EXTENSIONS[mimeType] : 'bin'
+}
+
+function maxEntryBytes(path: string): number {
+  return path === MANIFEST_PATH || path.startsWith(MEMOIR_DIR) ? MAX_BACKUP_JSON_BYTES : MAX_BACKUP_ENTRY_BYTES
+}
+
+/** Length of the data URL a stored blob becomes when it is restored. */
+function dataUrlLength(mimeType: string, byteLength: number): number {
+  return 'data:'.length + mimeType.length + ';base64,'.length + 4 * Math.ceil(byteLength / 3)
 }
 
 const MSG_DAMAGED = "This backup file is damaged or isn't a valid Memoir library backup. Nothing was changed."
@@ -132,6 +179,12 @@ const textEncoder = new TextEncoder()
 const textDecoder = new TextDecoder('utf-8', { fatal: true })
 
 class BackupError extends Error {}
+
+/** The whole archive hit a ZIP32 limit, as opposed to one memoir being unfit. */
+class LimitError extends Error {}
+
+/** One memoir cannot be packaged; the rest of the library carries on. */
+class SkipError extends Error {}
 
 const crcTable = new Uint32Array(256)
 for (let n = 0; n < 256; n += 1) {
@@ -184,10 +237,6 @@ function isSafeArchivePath(path: string): boolean {
   return path.split('/').every((segment) => segment.length > 0 && segment !== '.' && segment !== '..')
 }
 
-function lookupType(types: Readonly<Record<string, string>>, mimeType: string): string | undefined {
-  return Object.hasOwn(types, mimeType) ? types[mimeType] : undefined
-}
-
 function omitKeys(record: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
   return Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)))
 }
@@ -223,27 +272,43 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 type PackagedBlob = { mimeType: string; extension: string; bytes: Uint8Array }
 
-function packageDataUrl(
-  dataUrl: unknown,
-  allowed: Readonly<Record<string, string>>,
-): PackagedBlob | null {
-  if (typeof dataUrl !== 'string') {
-    return null
+type PackageResult = { ok: true; packaged: PackagedBlob } | { ok: false; problem: string }
+
+function packageDataUrl(dataUrl: unknown, kind: MediaKind): PackageResult {
+  const noun = kind === 'image' ? 'picture' : 'audio'
+  if (typeof dataUrl !== 'string' || !dataUrl) {
+    return { ok: false, problem: `has no ${noun} data` }
+  }
+  if (!dataUrl.startsWith('data:')) {
+    return {
+      ok: false,
+      problem: /^(https?:)?\/\//i.test(dataUrl)
+        ? `is a web link, not ${kind === 'image' ? 'a picture' : 'audio'} saved in the memoir`
+        : `isn't ${kind === 'image' ? 'a picture' : 'audio'} saved in the memoir`,
+    }
   }
   const split = dataUrl.indexOf(';base64,')
-  if (!dataUrl.startsWith('data:') || split < 0) {
-    return null
+  if (split < 0) {
+    return { ok: false, problem: `isn't stored as base64 ${noun} data` }
   }
   const mimeType = dataUrl.slice(5, split).toLowerCase()
-  const extension = lookupType(allowed, mimeType)
-  if (!extension) {
-    return null
+  if (!MEDIA_TYPE.test(mimeType) || !mimeType.startsWith(`${kind}/`)) {
+    return { ok: false, problem: `is ${mimeType.slice(0, 60) || 'an unknown type'}, not ${kind === 'image' ? 'an image' : 'audio'}` }
+  }
+  if (isSvg(mimeType)) {
+    return { ok: false, problem: "is an SVG image, which can't be backed up safely" }
   }
   const bytes = base64ToBytes(dataUrl.slice(split + 8))
-  if (!bytes || bytes.byteLength === 0) {
-    return null
+  if (!bytes) {
+    return { ok: false, problem: `has damaged ${noun} data` }
   }
-  return { mimeType, extension, bytes }
+  if (bytes.byteLength === 0) {
+    return { ok: false, problem: 'is empty' }
+  }
+  if (bytes.byteLength > MAX_BACKUP_ENTRY_BYTES) {
+    return { ok: false, problem: `is larger than ${MAX_BACKUP_ENTRY_BYTES / 1024 / 1024} MiB` }
+  }
+  return { ok: true, packaged: { mimeType, extension: extensionFor(mimeType), bytes } }
 }
 
 /* ---------- writing ---------- */
@@ -258,11 +323,11 @@ type WriterState = {
 }
 
 function addEntry(state: WriterState, sink: Uint8Array[], path: string, content: Uint8Array, isManifest = false): void {
-  if (content.byteLength > MAX_BACKUP_ENTRY_BYTES) {
-    throw new Error('One photo or memoir is too large to include in a backup. Nothing was saved.')
+  if (content.byteLength > maxEntryBytes(path)) {
+    throw new LimitError(MSG_TOO_LARGE_TO_WRITE)
   }
   if (state.entryCount + 1 > state.maxEntries) {
-    throw new Error(MSG_TOO_MANY_TO_WRITE)
+    throw new LimitError(MSG_TOO_MANY_TO_WRITE)
   }
   const nameBytes = textEncoder.encode(path)
   const crc = crc32(content)
@@ -304,7 +369,7 @@ function addEntry(state: WriterState, sink: Uint8Array[], path: string, content:
     state.files.push({ path, size: content.byteLength, crc32: crc })
   }
   if (state.offset > state.maxBytes) {
-    throw new Error(MSG_TOO_LARGE_TO_WRITE)
+    throw new LimitError(MSG_TOO_LARGE_TO_WRITE)
   }
 }
 
@@ -330,11 +395,129 @@ export function buildLibraryBackupFileName(now: Date | string | number = new Dat
   return `memoir-library-${year}-${month}-${day}.zip`
 }
 
+function memoirTitle(raw: unknown, index: number): string {
+  if (isRecord(raw)) {
+    if (typeof raw.title === 'string' && raw.title.trim()) {
+      return raw.title.trim()
+    }
+    if (typeof raw.id === 'string' && raw.id) {
+      return raw.id
+    }
+  }
+  return `Memoir ${index + 1}`
+}
+
+function photoLabel(asset: unknown, index: number): string {
+  const name = isRecord(asset) && typeof asset.name === 'string' && asset.name.trim() ? asset.name.trim().slice(0, 60) : ''
+  return name ? `photo ${index + 1} (${name})` : `photo ${index + 1}`
+}
+
+function explainUnreadable(raw: unknown): string {
+  if (!isRecord(raw)) {
+    return "it isn't a complete memoir"
+  }
+  if (!Array.isArray(raw.assets) || raw.assets.length === 0) {
+    return 'it has no photos'
+  }
+  for (let index = 0; index < raw.assets.length; index += 1) {
+    const asset: unknown = raw.assets[index]
+    if (!isRecord(asset) || typeof asset.dataUrl !== 'string' || !asset.dataUrl) {
+      return `${photoLabel(asset, index)} has no picture data`
+    }
+    if (typeof asset.id !== 'string' || !asset.id || typeof asset.name !== 'string' || !asset.name) {
+      return `${photoLabel(asset, index)} is incomplete`
+    }
+  }
+  return 'it is missing information Memoir needs'
+}
+
+type PackagedMemoir = {
+  id: string
+  updatedAt: string
+  path: string
+  entries: Array<{ path: string; bytes: Uint8Array }>
+  cost: number
+}
+
+/** Packs one memoir, or throws SkipError saying why it can't be. Touches no shared state. */
+function packageMemoir(raw: unknown, number: string): PackagedMemoir {
+  const skip = (reason: string): never => {
+    throw new SkipError(reason)
+  }
+
+  const parsed = parseMemoir(raw)
+  if (!parsed) {
+    return skip(explainUnreadable(raw))
+  }
+  const rawTrack = isRecord(raw) ? raw.musicTrack : undefined
+  if (rawTrack !== undefined && rawTrack !== null && !parsed.musicTrack) {
+    return skip(
+      `its soundtrack${isRecord(rawTrack) && typeof rawTrack.name === 'string' && rawTrack.name ? ` ("${rawTrack.name.slice(0, 60)}")` : ''} isn't valid: a link needs an http or https address, and audio has to be saved inside the memoir`,
+    )
+  }
+
+  const blobs: Array<{ path: string; bytes: Uint8Array }> = []
+  let cost = 0
+
+  const assets = parsed.assets.map((asset, assetIndex) => {
+    const result = packageDataUrl(asset.dataUrl, 'image')
+    if (!result.ok) {
+      return skip(`${photoLabel(asset, assetIndex)} ${result.problem}`)
+    }
+    const { packaged } = result
+    const path = `${BLOB_DIR}${number}-photo-${pad(assetIndex + 1, 4)}.${packaged.extension}`
+    blobs.push({ path, bytes: packaged.bytes })
+    cost += dataUrlLength(packaged.mimeType, packaged.bytes.byteLength)
+    return { ...omitKeys(asset as unknown as Record<string, unknown>, ['dataUrl']), file: path, mimeType: packaged.mimeType }
+  })
+
+  const memoirJson: Record<string, unknown> = { ...parsed, assets }
+  if (parsed.musicTrack?.kind === 'audio') {
+    const result = packageDataUrl(parsed.musicTrack.dataUrl, 'audio')
+    if (!result.ok) {
+      return skip(`its audio ("${parsed.musicTrack.name.slice(0, 60)}") ${result.problem}`)
+    }
+    const { packaged } = result
+    const path = `${BLOB_DIR}${number}-audio.${packaged.extension}`
+    blobs.push({ path, bytes: packaged.bytes })
+    cost += dataUrlLength(packaged.mimeType, packaged.bytes.byteLength)
+    memoirJson.musicTrack = {
+      ...omitKeys(parsed.musicTrack as unknown as Record<string, unknown>, ['dataUrl']),
+      file: path,
+      mimeType: packaged.mimeType,
+    }
+  }
+
+  const memoirPath = `${MEMOIR_DIR}${number}.json`
+  const json = textEncoder.encode(`${JSON.stringify(memoirJson)}\n`)
+  if (json.byteLength > MAX_BACKUP_JSON_BYTES) {
+    return skip(`its text is larger than ${MAX_BACKUP_JSON_BYTES / 1024 / 1024} MiB`)
+  }
+  cost += json.byteLength
+
+  return {
+    id: parsed.id,
+    updatedAt: parsed.updatedAt,
+    path: memoirPath,
+    entries: [{ path: memoirPath, bytes: json }, ...blobs],
+    cost,
+  }
+}
+
+function defaultDecodedBudget(fileSize: number): number {
+  return Math.ceil(fileSize * 1.5) + 65_536
+}
+
+/**
+ * Packs the library into one ZIP Blob. A memoir that cannot be packed is left out and reported by
+ * title; the rest are still backed up. Throws if the library is empty of usable memoirs, or if the
+ * whole archive would break a ZIP32 limit.
+ */
 export async function createLibraryBackup(
   memoirs: readonly Memoir[],
   now: Date | string | number = new Date(),
   limits?: LibraryBackupLimits,
-): Promise<Blob> {
+): Promise<LibraryBackupResult> {
   const resolved = resolveLimits(limits)
   const backupDate = toValidDate(now)
   if (!backupDate) {
@@ -354,65 +537,51 @@ export async function createLibraryBackup(
   }
   const pieces: Blob[] = []
   const manifestMemoirs: ManifestMemoir[] = []
+  const skipped: SkippedMemoir[] = []
+  let decodedCost = 0
 
   for (let index = 0; index < memoirs.length; index += 1) {
-    const parsed = parseMemoir(memoirs[index])
-    if (!parsed) {
-      throw new Error("One of your memoirs is incomplete and couldn't be backed up. Nothing was saved.")
-    }
-    const label = parsed.title || parsed.id
-    if (isRecord(memoirs[index]) && memoirs[index].musicTrack != null && !parsed.musicTrack) {
-      throw new Error(`The soundtrack in "${label}" isn't valid, so it can't be backed up. Nothing was saved.`)
-    }
-    const number = pad(index + 1, 6)
-
-    const blobs: Array<{ path: string; bytes: Uint8Array }> = []
-    const assets = parsed.assets.map((asset, assetIndex) => {
-      const packaged = packageDataUrl(asset.dataUrl, IMAGE_TYPES)
-      if (!packaged) {
-        throw new Error(
-          `A photo in "${label}" isn't saved inside the memoir (or isn't a supported image), so it can't be backed up. Nothing was saved.`,
-        )
+    const raw: unknown = memoirs[index]
+    const title = memoirTitle(raw, index)
+    let packaged: PackagedMemoir
+    try {
+      packaged = packageMemoir(raw, pad(pieces.length + 1, 6))
+    } catch (error) {
+      if (error instanceof SkipError) {
+        skipped.push({ title, reason: `${error.message}.` })
+        continue
       }
-      const path = `${BLOB_DIR}${number}-photo-${pad(assetIndex + 1, 4)}.${packaged.extension}`
-      blobs.push({ path, bytes: packaged.bytes })
-      return { id: asset.id, name: asset.name, width: asset.width, height: asset.height, file: path, mimeType: packaged.mimeType }
-    })
-
-    let musicTrack: unknown = parsed.musicTrack
-    if (parsed.musicTrack?.kind === 'audio') {
-      const packaged = packageDataUrl(parsed.musicTrack.dataUrl, AUDIO_TYPES)
-      if (!packaged) {
-        throw new Error(
-          `The audio in "${label}" isn't saved inside the memoir (or isn't a supported type), so it can't be backed up. Nothing was saved.`,
-        )
-      }
-      const path = `${BLOB_DIR}${number}-audio.${packaged.extension}`
-      blobs.push({ path, bytes: packaged.bytes })
-      musicTrack = { kind: 'audio', name: parsed.musicTrack.name, file: path, mimeType: packaged.mimeType }
+      throw error
     }
-
-    const memoirPath = `${MEMOIR_DIR}${number}.json`
-    const memoirJson: Record<string, unknown> = { ...parsed, assets }
-    if (musicTrack !== undefined) {
-      memoirJson.musicTrack = musicTrack
+    if (resolved.maxDecodedBytes !== null && decodedCost + packaged.cost > resolved.maxDecodedBytes) {
+      skipped.push({ title, reason: "it is too large to restore within the size limit." })
+      continue
     }
 
     const sink: Uint8Array[] = []
-    addEntry(state, sink, memoirPath, textEncoder.encode(`${JSON.stringify(memoirJson)}\n`))
-    for (const blob of blobs) {
-      addEntry(state, sink, blob.path, blob.bytes)
+    try {
+      for (const entry of packaged.entries) {
+        addEntry(state, sink, entry.path, entry.bytes)
+      }
+    } catch (error) {
+      throw error instanceof LimitError ? new Error(`${error.message} The limit was reached at "${title}".`) : error
     }
+    decodedCost += packaged.cost
     // Hand the bytes to the Blob now so they can be released before the next memoir.
     pieces.push(new Blob(sink as BlobPart[]))
-
     manifestMemoirs.push({
-      id: parsed.id,
-      updatedAt: parsed.updatedAt,
-      path: memoirPath,
-      blobs: blobs.map((blob) => blob.path),
+      id: packaged.id,
+      updatedAt: packaged.updatedAt,
+      path: packaged.path,
+      blobs: packaged.entries.slice(1).map((entry) => entry.path),
     })
     await yieldToBrowser()
+  }
+
+  if (memoirs.length > 0 && manifestMemoirs.length === 0) {
+    const shown = skipped.slice(0, 3).map((item) => `"${item.title}": ${item.reason}`).join(' ')
+    const more = skipped.length > 3 ? ` And ${skipped.length - 3} more.` : ''
+    throw new Error(`None of your memoirs could be backed up. ${shown}${more}`)
   }
 
   const manifest: LibraryBackupManifest = {
@@ -423,15 +592,25 @@ export async function createLibraryBackup(
     memoirs: manifestMemoirs,
     files: state.files,
   }
+  const manifestBytes = textEncoder.encode(`${JSON.stringify(manifest)}\n`)
   const tail: Uint8Array[] = []
-  addEntry(state, tail, MANIFEST_PATH, textEncoder.encode(`${JSON.stringify(manifest)}\n`), true)
+  try {
+    addEntry(state, tail, MANIFEST_PATH, manifestBytes, true)
+  } catch (error) {
+    throw error instanceof LimitError ? new Error(error.message) : error
+  }
 
   const centralOffset = state.offset
   let centralSize = 0
   for (const part of state.central) {
     centralSize += part.byteLength
   }
-  if (centralOffset + centralSize + END_RECORD_BYTES > resolved.maxBytes) {
+  const totalSize = centralOffset + centralSize + END_RECORD_BYTES
+  if (totalSize > resolved.maxBytes) {
+    throw new Error(MSG_TOO_LARGE_TO_WRITE)
+  }
+  // The same count reading uses: manifest, memoir JSON and data URLs.
+  if (decodedCost + manifestBytes.byteLength > (resolved.maxDecodedBytes ?? defaultDecodedBudget(totalSize))) {
     throw new Error(MSG_TOO_LARGE_TO_WRITE)
   }
 
@@ -443,9 +622,10 @@ export async function createLibraryBackup(
   ev.setUint32(12, centralSize, true)
   ev.setUint32(16, centralOffset, true)
 
-  return new Blob([...pieces, ...(tail as BlobPart[]), ...(state.central as BlobPart[]), end as BlobPart], {
+  const blob = new Blob([...pieces, ...(tail as BlobPart[]), ...(state.central as BlobPart[]), end as BlobPart], {
     type: LIBRARY_BACKUP_MIME,
   })
+  return { blob, skipped }
 }
 
 /* ---------- reading ---------- */
@@ -516,7 +696,6 @@ function parseCentralDirectory(bytes: Uint8Array, count: number, centralOffset: 
       || nameLength === 0
       || nameLength > MAX_NAME_BYTES
       || position + CENTRAL_HEADER_BYTES + nameLength > bytes.byteLength
-      || size > MAX_BACKUP_ENTRY_BYTES
     ) {
       throw new BackupError(MSG_DAMAGED)
     }
@@ -527,7 +706,7 @@ function parseCentralDirectory(bytes: Uint8Array, count: number, centralOffset: 
     } catch {
       throw new BackupError(MSG_DAMAGED)
     }
-    if (!isSafeArchivePath(path) || names.has(path)) {
+    if (!isSafeArchivePath(path) || names.has(path) || size > maxEntryBytes(path)) {
       throw new BackupError(MSG_DAMAGED)
     }
     names.add(path)
@@ -647,8 +826,10 @@ function readManifest(value: unknown): LibraryBackupManifest {
   }
 }
 
-function describeMemoirBlobs(json: Record<string, unknown>): Array<{ target: Record<string, unknown>; types: Readonly<Record<string, string>> }> {
-  const targets: Array<{ target: Record<string, unknown>; types: Readonly<Record<string, string>> }> = []
+type BlobTarget = { target: Record<string, unknown>; kind: MediaKind }
+
+function describeMemoirBlobs(json: Record<string, unknown>): BlobTarget[] {
+  const targets: BlobTarget[] = []
   if (!Array.isArray(json.assets)) {
     throw new BackupError(MSG_DAMAGED)
   }
@@ -656,10 +837,10 @@ function describeMemoirBlobs(json: Record<string, unknown>): Array<{ target: Rec
     if (!isRecord(asset)) {
       throw new BackupError(MSG_DAMAGED)
     }
-    targets.push({ target: asset, types: IMAGE_TYPES })
+    targets.push({ target: asset, kind: 'image' })
   }
   if (isRecord(json.musicTrack) && json.musicTrack.kind === 'audio') {
-    targets.push({ target: json.musicTrack, types: AUDIO_TYPES })
+    targets.push({ target: json.musicTrack, kind: 'audio' })
   }
   return targets
 }
@@ -680,7 +861,7 @@ async function readLibraryBackupOrThrow(
     throw new BackupError(MSG_DAMAGED)
   }
 
-  let decodedLeft = resolved.maxDecodedBytes ?? Math.ceil(size * 1.5) + 65_536
+  let decodedLeft = resolved.maxDecodedBytes ?? defaultDecodedBudget(size)
   const spend = (amount: number): void => {
     decodedLeft -= amount
     if (decodedLeft < 0) {
@@ -700,8 +881,8 @@ async function readLibraryBackupOrThrow(
   if (!manifestEntry) {
     throw new BackupError("This file isn't a Memoir library backup.")
   }
+  spend(manifestEntry.size)
   const manifestBytes = await readEntry(file, manifestEntry)
-  spend(manifestBytes.byteLength)
   const manifest = readManifest(parseJson(manifestBytes))
   if (manifestEntry !== entries[entries.length - 1]) {
     throw new BackupError(MSG_DAMAGED)
@@ -740,8 +921,8 @@ async function readLibraryBackupOrThrow(
     if (!memoirEntry) {
       throw new BackupError(MSG_DAMAGED)
     }
+    spend(memoirEntry.size)
     const memoirBytes = await readEntry(file, memoirEntry)
-    spend(memoirBytes.byteLength)
     const raw = parseJson(memoirBytes)
     if (!isRecord(raw) || raw.id !== item.id || raw.updatedAt !== item.updatedAt) {
       throw new BackupError(MSG_DAMAGED)
@@ -755,13 +936,13 @@ async function readLibraryBackupOrThrow(
 
     // Photos and audio must be packaged bytes of an allowed type: no inline or remote URLs.
     const filled: Array<{ target: Record<string, unknown>; dataUrl: string }> = []
-    for (const { target, types } of targets) {
+    for (const { target, kind } of targets) {
       const path = target.file
       const mimeType = target.mimeType
       if (
         typeof path !== 'string'
         || typeof mimeType !== 'string'
-        || !lookupType(types, mimeType)
+        || !isAllowedMediaType(kind, mimeType)
         || 'dataUrl' in target
         || usedBlobs.has(path)
       ) {
@@ -772,10 +953,10 @@ async function readLibraryBackupOrThrow(
       if (!blobEntry || blobEntry.size === 0) {
         throw new BackupError(MSG_DAMAGED)
       }
+      // Charged before the bytes are read, and again as the data URL it becomes.
+      spend(dataUrlLength(mimeType, blobEntry.size))
       const blobBytes = await readEntry(file, blobEntry)
-      const dataUrl = `data:${mimeType};base64,${bytesToBase64(blobBytes)}`
-      spend(dataUrl.length)
-      filled.push({ target, dataUrl })
+      filled.push({ target, dataUrl: `data:${mimeType};base64,${bytesToBase64(blobBytes)}` })
     }
 
     const filledByTarget = new Map(filled.map(({ target, dataUrl }) => [target, dataUrl]))
@@ -791,11 +972,20 @@ async function readLibraryBackupOrThrow(
     }
 
     const parsed = parseMemoir(candidate)
+    if (!parsed || parsed.id !== item.id || parsed.assets.length !== assets.length) {
+      throw new BackupError(MSG_DAMAGED)
+    }
+    // A soundtrack that was in the file must still be there after parsing, never silently dropped.
+    if (raw.musicTrack !== undefined && raw.musicTrack !== null) {
+      const rawKind = isRecord(raw.musicTrack) ? raw.musicTrack.kind : undefined
+      if (!parsed.musicTrack || parsed.musicTrack.kind !== rawKind) {
+        throw new BackupError(`The soundtrack of "${parsed.title || parsed.id}" couldn't be read, so nothing was restored.`)
+      }
+    }
+    // Bytes only ever become an image or audio data URL.
     if (
-      !parsed
-      || parsed.id !== item.id
-      || parsed.assets.length !== assets.length
-      || (filledByTarget.size > assets.length && parsed.musicTrack?.kind !== 'audio')
+      !parsed.assets.every((asset) => asset.dataUrl.startsWith('data:image/'))
+      || (parsed.musicTrack?.kind === 'audio' && !parsed.musicTrack.dataUrl.startsWith('data:audio/'))
     ) {
       throw new BackupError(MSG_DAMAGED)
     }
@@ -828,29 +1018,55 @@ function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): 
   return incomingMs > existingMs
 }
 
+function sameContent(a: unknown, b: unknown): boolean {
+  if (a === b) {
+    return true
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, index) => sameContent(item, b[index]))
+  }
+  if (isRecord(a) && isRecord(b)) {
+    const keys = Object.keys(a)
+    return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameContent(a[key], b[key]))
+  }
+  return false
+}
+
+export type MergeOptions = {
+  /** Makes the new id for a memoir whose own id is taken. Defaults to createId. */
+  createId?: () => string
+}
+
 /**
- * Adds backup memoirs to the library. Never removes anything: every existing record is kept as the
- * same object, even when two share an id. A newer incoming copy replaces an existing one only when
- * exactly one existing record has that id. Throws before returning if the backup is invalid.
+ * Adds backup memoirs to the library. Never removes or overwrites anything it can't tell apart:
+ * every existing record is kept as the same object, even when two share an id.
+ *
+ * - The same id with a newer updatedAt replaces the one existing copy (updated); older or equal is unchanged.
+ * - Identical content is unchanged.
+ * - A memoir whose id belongs to a different memoir (ids that repeat in the library, or a second
+ *   different memoir with the same id in the backup) is added under a new id and listed in `renamed`.
+ *
+ * Throws before returning if an incoming memoir is invalid.
  */
-export function mergeLibrary(existing: readonly Memoir[], incoming: readonly Memoir[]): LibraryMergeResult {
+export function mergeLibrary(
+  existing: readonly Memoir[],
+  incoming: readonly Memoir[],
+  options?: MergeOptions,
+): LibraryMergeResult {
   const validatedIncoming: Memoir[] = []
-  const incomingIds = new Set<string>()
   for (const rawItem of incoming) {
     const parsed = parseMemoir(rawItem)
     if (!parsed) {
       throw new Error("One of the memoirs in this backup couldn't be read. Nothing was changed.")
     }
-    if (incomingIds.has(parsed.id)) {
-      throw new Error('This backup has two memoirs with the same id, so it was not restored. Nothing was changed.')
-    }
-    incomingIds.add(parsed.id)
     validatedIncoming.push(parsed)
   }
 
   const merged = [...existing]
   const indexesById = new Map<string, number[]>()
+  const usedIds = new Set<string>()
   merged.forEach((item, index) => {
+    usedIds.add(item.id)
     const indexes = indexesById.get(item.id)
     if (indexes) {
       indexes.push(index)
@@ -858,22 +1074,66 @@ export function mergeLibrary(existing: readonly Memoir[], incoming: readonly Mem
       indexesById.set(item.id, [index])
     }
   })
+  for (const candidate of validatedIncoming) {
+    usedIds.add(candidate.id)
+  }
+
+  const makeId = options?.createId ?? createId
+  const freshId = (): string => {
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const id = makeId()
+      if (id && !usedIds.has(id)) {
+        usedIds.add(id)
+        return id
+      }
+    }
+    throw new Error("Couldn't make a new id for a restored memoir. Nothing was changed.")
+  }
 
   let added = 0
   let updated = 0
   let unchanged = 0
+  const renamed: RenamedMemoir[] = []
+  const seenIncoming = new Map<string, Memoir[]>()
+
+  const addUnderNewId = (candidate: Memoir): void => {
+    const newId = freshId()
+    merged.push({ ...candidate, id: newId })
+    renamed.push({ title: candidate.title, id: candidate.id, newId })
+    added += 1
+  }
+
   for (const candidate of validatedIncoming) {
+    const earlier = seenIncoming.get(candidate.id)
+    if (earlier) {
+      if (earlier.some((item) => sameContent(item, candidate))) {
+        unchanged += 1
+      } else {
+        earlier.push(candidate)
+        addUnderNewId(candidate)
+      }
+      continue
+    }
+    seenIncoming.set(candidate.id, [candidate])
+
     const indexes = indexesById.get(candidate.id)
     if (!indexes) {
+      indexesById.set(candidate.id, [merged.length])
       merged.push(candidate)
       added += 1
-    } else if (indexes.length === 1 && isIncomingNewer(merged[indexes[0]].updatedAt, candidate.updatedAt)) {
-      merged[indexes[0]] = candidate
-      updated += 1
-    } else {
+    } else if (indexes.some((index) => sameContent(merged[index], candidate))) {
       unchanged += 1
+    } else if (indexes.length === 1) {
+      if (isIncomingNewer(merged[indexes[0]].updatedAt, candidate.updatedAt)) {
+        merged[indexes[0]] = candidate
+        updated += 1
+      } else {
+        unchanged += 1
+      }
+    } else {
+      addUnderNewId(candidate)
     }
   }
 
-  return { memoirs: merged, added, updated, unchanged }
+  return { memoirs: merged, added, updated, unchanged, renamed }
 }
