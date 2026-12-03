@@ -533,7 +533,7 @@ async function withIdentity(quota, request, person, operation) {
   throw new Error('Quota day changed')
 }
 
-// Finishing a hold is replayable by its id, so one lost response can be retried safely.
+// Handoffs and finishes are replayable, so one lost response can be retried safely.
 async function retried(operation) {
   try {
     return await operation()
@@ -543,19 +543,42 @@ async function retried(operation) {
 }
 
 async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind, photoCount, write) {
-  try {
+  const id = crypto.randomUUID()
+  let reservationIdentity
+  let cancelled
+  const cancel = () => {
+    if (reservationIdentity) {
+      cancelled ??= retried(() => quota('release', { identity: reservationIdentity, id })).catch(() => null)
+    }
+  }
+  request.signal.addEventListener('abort', cancel, { once: true })
+
+  const work = (async () => {
     const reserved = await withIdentity(quota, request, opened, async (identity) => {
+      request.signal.throwIfAborted()
       const retryAfterSeconds = await rateLimitRetryAfter(identity.network, env, kind)
       if (retryAfterSeconds) {
         const usage = await quota('usage', { identity }).catch(() => null)
         return { code: 'rate-limited', retryAfterSeconds, usage }
       }
-      return quota('reserve', {
-        identity,
-        kind,
-        estimate: firstStageEstimate(kind, photoCount),
-        admit: requestEstimate(kind, photoCount),
-      })
+      request.signal.throwIfAborted()
+      try {
+        const result = await quota('reserve', {
+          identity,
+          id,
+          kind,
+          estimate: firstStageEstimate(kind, photoCount),
+          admit: requestEstimate(kind, photoCount),
+        })
+        if (result !== null && !result?.code && (result?.id !== id || !Number.isFinite(result.expiresAt))) {
+          throw new Error('Quota unavailable')
+        }
+        return result
+      } catch (error) {
+        // The reservation may have committed even if its reply was lost.
+        await retried(() => quota('release', { identity, id, accounting: { stage: 0, cost: 0 } })).catch(() => null)
+        throw error
+      }
     })
     const { identity } = reserved.person
     const reservation = reserved.result
@@ -568,67 +591,45 @@ async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind
       }, 429, { 'Retry-After': String(retryAfterSeconds) })
     }
     if (reservation.code) return limitResponse(reservation.code, reservation.usage)
-    if (typeof reservation.id !== 'string' || !Number.isFinite(reservation.expiresAt)) {
-      return writerUnavailable()
-    }
-
-    const { id } = reservation
+    reservationIdentity = identity
     const ai = trackAi(env.AI, {
       signal: request.signal,
       expiresAt: reservation.expiresAt,
       photoCount,
-      advance: (cost, next) => quota('advance', { id, cost, next }),
+      advance: (stage, cost, next) => retried(() => quota('advance', { id, stage, cost, next })),
     })
 
-    // Cancelling gives the turn back at once. The held neurons stay until the model call ends and
-    // reports its real cost.
-    let cancelled = null
-    const cancel = () => {
-      cancelled ??= retried(() => quota('release', { identity, id, cost: null })).catch(() => null)
-      return cancelled
-    }
-
-    const work = (async () => {
-      let draft = null
-      let refusal = null
-      try {
-        if (typeof env.AI?.run === 'function') draft = await write(ai)
-      } catch (error) {
-        // Give the turn back and keep the cost of the calls already attempted.
-        if (error instanceof StageRefused) refusal = error.code
-      }
-      const cost = ai.cost()
-
-      if (request.signal.aborted) {
-        await cancel()
-        await retried(() => quota('reconcile', { id, cost })).catch(() => null)
-        return writerUnavailable()
-      }
-
-      const success = Boolean(draft)
-      const finished = await retried(() => quota(success ? 'settle' : 'release', { identity, id, cost }))
-      const usage = finished.usage ?? (await withIdentity(
-        quota, request, reserved.person, (current) => quota('usage', { identity: current }),
-      )).result
-      if (success && finished.accepted) return jsonResponse({ ...draft, usage }, 200)
-      if (refusal === 'site-limit') return limitResponse(refusal, usage)
-      return writerUnavailable({}, usage)
-    })().catch(() => writerUnavailable())
-
-    const onAbort = () => {
-      cancel()
-      ctx?.waitUntil(work)
-    }
-    request.signal.addEventListener('abort', onAbort, { once: true })
-    if (request.signal.aborted) onAbort()
+    let draft = null
+    let refusal = null
     try {
-      return await work
-    } finally {
-      request.signal.removeEventListener('abort', onAbort)
+      if (!request.signal.aborted && typeof env.AI?.run === 'function') draft = await write(ai)
+    } catch (error) {
+      if (error instanceof StageRefused) refusal = error.code
     }
-  } catch {
-    return writerUnavailable()
-  }
+    const accounting = ai.accounting()
+
+    if (request.signal.aborted) {
+      await cancelled
+      await retried(() => quota('release', { identity, id, accounting })).catch(() => null)
+      return writerUnavailable()
+    }
+
+    const success = Boolean(draft)
+    const finished = await retried(() => quota(success ? 'settle' : 'release', { identity, id, accounting }))
+    const usage = finished.usage ?? (await withIdentity(
+      quota, request, reserved.person, (current) => quota('usage', { identity: current }),
+    )).result
+    if (success && finished.accepted) return jsonResponse({ ...draft, usage }, 200)
+    if (refusal === 'site-limit') return limitResponse(refusal, usage)
+    return writerUnavailable({}, usage)
+  })().catch(() => writerUnavailable()).finally(async () => {
+    request.signal.removeEventListener('abort', cancel)
+    await cancelled
+  })
+
+  // Keep the reservation reply and any release alive even if the client disconnects first.
+  ctx?.waitUntil(work)
+  return work
 }
 
 function limitResponse(code, usage) {

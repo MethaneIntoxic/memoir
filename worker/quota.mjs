@@ -36,7 +36,7 @@ function positiveNeurons(value) {
   return value
 }
 
-export function createBudget(store, { limits, now, randomId, randomSecret }) {
+export function createBudget(store, { limits, now, randomSecret }) {
   const transact = (operation) => store.atomic(() => {
     const time = now()
     const day = Math.floor(time / DAY_MS) * DAY_MS
@@ -83,15 +83,23 @@ export function createBudget(store, { limits, now, randomId, randomSecret }) {
     if (hold.outstanding > 0 && amount !== null) {
       store.addNeurons(hold.billingDay, amount - hold.outstanding)
       store.setOutstanding(id, hold.billingDay, 0)
+      store.discardPastTotal(hold.billingDay)
     }
   }
 
-  function finish(identity, id, success, cost) {
+  function reconcileReport(id, hold, accounting) {
+    if (!accounting) return
+    const { stage, cost, unusedNext } = accounting
+    if (hold.stage === stage) reconcile(id, hold, cost)
+    if (unusedNext && hold.stage === stage + 1) reconcile(id, hold, 0)
+  }
+
+  function finish(identity, id, success, accounting) {
     return transact((day, time) => {
       const hold = store.getHold(id)
       let accepted = false
       if (hold) {
-        reconcile(id, hold, cost)
+        reconcileReport(id, hold, accounting)
         if (hold.state === OPEN) {
           accepted = success && time < hold.expiresAt
           store.setState(id, accepted ? SETTLED : RELEASED)
@@ -120,9 +128,8 @@ export function createBudget(store, { limits, now, randomId, randomSecret }) {
       return transact((day, time) => usageFor(identity, day, time))
     },
 
-    // Takes the turn and holds `estimate` neurons for the first stage. `admit` is what the whole
-    // request could cost; it must still fit in the site budget, but only the first stage is held.
-    reserve(identity, kind, estimate, admit = estimate) {
+    // Takes the turn and holds the first stage. Admission also checks the first story for compose.
+    reserve(identity, id, kind, estimate, admit = estimate) {
       positiveNeurons(estimate)
       return transact((day, time) => {
         const usage = usageFor(identity, day, time)
@@ -132,7 +139,6 @@ export function createBudget(store, { limits, now, randomId, randomSecret }) {
         if (store.neurons(day) + Math.max(admit, estimate) > limits.neurons) {
           return { code: 'site-limit', usage }
         }
-        const id = randomId()
         const expiresAt = time + HOLD_MS
         store.addHold({
           id, day, kind, person: identity.person, network: identity.network, expiresAt, billingDay: day,
@@ -146,37 +152,42 @@ export function createBudget(store, { limits, now, randomId, randomSecret }) {
     // Closes the stage that just ran at its real cost, then holds `next` neurons for the following
     // stage if it still fits today's site budget. A stage that starts after midnight is held against
     // the new day.
-    advance(id, cost, next) {
+    advance(id, stage, cost, next) {
       positiveNeurons(next)
       return transact((day, time) => {
         const hold = store.getHold(id)
         if (!hold) return { code: 'ended' }
+        const advances = JSON.parse(hold.advances)
+        if (Object.hasOwn(advances, stage)) return advances[stage]
+        if (stage !== hold.stage) return { code: 'ended' }
+
+        // Prune before changing the receipt's billing day so an old stage can settle independently.
+        if (hold.state === OPEN && time < hold.expiresAt) ensureDay(day, time)
         reconcile(id, hold, cost)
-        if (hold.state !== OPEN || time >= hold.expiresAt) return { code: 'ended' }
-        ensureDay(day, time)
-        if (store.neurons(day) + next > limits.neurons) return { code: 'site-limit' }
-        store.addNeurons(day, next)
-        store.setOutstanding(id, day, next)
-        return { ok: true }
+        let result
+        if (hold.state !== OPEN || time >= hold.expiresAt) {
+          result = { code: 'ended' }
+        } else if (store.neurons(day) + next > limits.neurons) {
+          store.setState(id, RELEASED)
+          result = { code: 'site-limit' }
+        } else {
+          store.addNeurons(day, next)
+          store.setOutstanding(id, day, next)
+          result = { ok: true }
+        }
+        advances[stage] = result
+        store.saveAdvance(id, result.ok ? stage + 1 : stage, advances)
+        return result
       })
     },
 
-    // Records the real cost of the last stage of a hold that was already given back.
-    reconcile(id, cost) {
-      return transact(() => {
-        const hold = store.getHold(id)
-        if (hold) reconcile(id, hold, cost)
-        return { ok: true }
-      })
+    settle(identity, id, accounting) {
+      return finish(identity, id, true, accounting)
     },
 
-    settle(identity, id, cost) {
-      return finish(identity, id, true, cost)
-    },
-
-    // A null cost gives the turn back at once and leaves the held estimate until it is reconciled.
-    release(identity, id, cost) {
-      return finish(identity, id, false, cost)
+    // A release without accounting gives the turn back while the model is still running.
+    release(identity, id, accounting) {
+      return finish(identity, id, false, accounting)
     },
 
     cleanup() {

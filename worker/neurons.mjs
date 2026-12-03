@@ -32,14 +32,10 @@ export function firstStageEstimate(kind, photoCount) {
     : stageEstimate('vision', SCOUT_MODEL, photoCount)
 }
 
-// What must still fit in the site budget before a request is accepted: every stage that could run.
+// Admission checks the photo batch and first story. The second story is checked if needed.
 export function requestEstimate(kind, photoCount) {
-  if (kind === 'rewrite') return Math.ceil(estimateCall(SCOUT_MODEL, 'rewrite', 0))
-  return Math.ceil(
-    photoCount * estimateCall(SCOUT_MODEL, 'vision', photoCount)
-    + estimateCall(SCOUT_MODEL, 'story', photoCount)
-    + estimateCall(GEMMA_MODEL, 'story', photoCount),
-  )
+  const first = firstStageEstimate(kind, photoCount)
+  return kind === 'rewrite' ? first : first + stageEstimate('story', SCOUT_MODEL, photoCount)
 }
 
 // Cost of one attempted call. Usage that is missing, malformed or zero/zero is not trusted, so that
