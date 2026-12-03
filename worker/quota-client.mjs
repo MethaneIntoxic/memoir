@@ -17,15 +17,22 @@ async function sign(key, value) {
 }
 
 export function quotaClient(env) {
-  const stub = env.AI_BUDGET.getByName('daily')
+  let stub
 
   return async (operation, data) => {
-    const response = await stub.fetch(`https://budget.internal/${operation}`, {
-      method: 'POST',
-      ...(data ? { body: JSON.stringify(data) } : {}),
-    })
-    if (!response.ok) throw new Error('Quota unavailable')
-    return response.json()
+    let response
+    try {
+      stub ??= env.AI_BUDGET.getByName('daily')
+      response = await stub.fetch(`https://budget.internal/${operation}`, {
+        method: 'POST',
+        ...(data ? { body: JSON.stringify(data) } : {}),
+      })
+      if (response.ok) return await response.json()
+    } catch (error) {
+      stub = undefined
+      throw error
+    }
+    throw new Error('Quota unavailable')
   }
 }
 
@@ -131,8 +138,9 @@ export class StageRefused extends Error {
 // its real cost (or its own estimate when usage is unusable) to the open stage; `nextStage` closes
 // that stage at its real cost and asks the counter for the next one, which can be refused.
 export function trackAi(ai, { signal, expiresAt, photoCount, advance }) {
+  let stageIndex = 0
   let stageCost = 0
-  let unsure = false
+  let unusedNext = false
 
   function account(model, stage, usage) {
     stageCost += callCost(model, stage, photoCount, usage)
@@ -158,20 +166,17 @@ export function trackAi(ai, { signal, expiresAt, photoCount, advance }) {
     },
     async nextStage(estimate) {
       assertRunning()
-      let result
-      try {
-        result = await advance(Math.ceil(stageCost), estimate)
-      } catch (error) {
-        // Whether the counter closed the stage is unknown, so leave what it holds alone.
-        unsure = true
-        throw error
-      }
-      stageCost = 0
+      // If neither reply arrives, finishing can still settle this stage or refund the unused next one.
+      unusedNext = true
+      const result = await advance(stageIndex, Math.ceil(stageCost), estimate)
       if (result.code) throw new StageRefused(result.code)
+      if (result.ok !== true) throw new Error('Quota unavailable')
+      stageIndex += 1
+      stageCost = 0
+      unusedNext = false
     },
-    // Neurons spent by the open stage, or null when the counter's state is unknown.
-    cost() {
-      return unsure ? null : Math.ceil(stageCost)
+    accounting() {
+      return { stage: stageIndex, cost: Math.ceil(stageCost), unusedNext }
     },
   }
 }

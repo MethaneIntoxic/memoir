@@ -5,13 +5,14 @@ export function sqliteBudgetStore(storage) {
   const row = (query, ...bindings) => exec(query, ...bindings).toArray()[0]
 
   exec('CREATE TABLE IF NOT EXISTS cookie_key (id INTEGER PRIMARY KEY CHECK (id = 1), secret TEXT NOT NULL)')
-  exec('CREATE TABLE IF NOT EXISTS day_budget (day INTEGER PRIMARY KEY, salt TEXT NOT NULL, neurons INTEGER NOT NULL DEFAULT 0)')
+  exec('CREATE TABLE IF NOT EXISTS day_budget (day INTEGER PRIMARY KEY, salt TEXT, neurons INTEGER NOT NULL DEFAULT 0)')
   // person and network are day-scoped hashes. After midnight they are cleared, leaving an anonymous
   // receipt (state, billing day, held neurons, expiry) until the hold would have expired anyway.
   exec(`CREATE TABLE IF NOT EXISTS writing_hold (
     id TEXT PRIMARY KEY, day INTEGER NOT NULL, kind TEXT, person TEXT, network TEXT,
     expiresAt INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0,
-    billingDay INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 0
+    billingDay INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 0,
+    stage INTEGER NOT NULL DEFAULT 0, advances TEXT NOT NULL DEFAULT '[]'
   )`)
   exec('CREATE INDEX IF NOT EXISTS hold_person ON writing_hold (day, person, kind)')
   exec('CREATE INDEX IF NOT EXISTS hold_network ON writing_hold (day, network, kind)')
@@ -26,6 +27,10 @@ export function sqliteBudgetStore(storage) {
     ).toArray().map((entry) => [entry.kind, entry]),
   )
 
+  const hasOutstanding = `EXISTS (
+    SELECT 1 FROM writing_hold WHERE billingDay = day_budget.day AND outstanding > 0
+  )`
+
   return {
     atomic: (operation) => storage.transactionSync(operation),
     salt: (day) => row('SELECT salt FROM day_budget WHERE day = ?', day)?.salt,
@@ -33,8 +38,8 @@ export function sqliteBudgetStore(storage) {
     cookieKey: () => row('SELECT secret FROM cookie_key WHERE id = 1')?.secret,
     saveCookieKey: (secret) => exec('INSERT INTO cookie_key VALUES (1, ?)', secret),
     neurons: (day) => row('SELECT neurons FROM day_budget WHERE day = ?', day)?.neurons ?? 0,
-    // A day that was already deleted has nothing left to adjust.
     addNeurons: (day, delta) => exec('UPDATE day_budget SET neurons = MAX(0, neurons + ?) WHERE day = ?', delta, day),
+    discardPastTotal: (day) => exec(`DELETE FROM day_budget WHERE day = ? AND salt IS NULL AND NOT ${hasOutstanding}`, day),
     counts(day, time, person, network) {
       const people = count('person', day, time, person)
       const networks = count('network', day, time, network)
@@ -53,16 +58,20 @@ export function sqliteBudgetStore(storage) {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       id, day, kind, person, network, expiresAt, billingDay, outstanding,
     ),
-    getHold: (id) => row('SELECT state, expiresAt, billingDay, outstanding FROM writing_hold WHERE id = ?', id),
+    getHold: (id) => row('SELECT state, expiresAt, billingDay, outstanding, stage, advances FROM writing_hold WHERE id = ?', id),
     setState: (id, state) => exec('UPDATE writing_hold SET state = ? WHERE id = ?', state, id),
     setOutstanding: (id, billingDay, outstanding) => exec(
       'UPDATE writing_hold SET billingDay = ?, outstanding = ? WHERE id = ?', billingDay, outstanding, id,
     ),
+    saveAdvance: (id, stage, advances) => exec(
+      'UPDATE writing_hold SET stage = ?, advances = ? WHERE id = ?', stage, JSON.stringify(advances), id,
+    ),
     prune(day, time) {
-      exec('DELETE FROM day_budget WHERE day < ?', day)
       exec('DELETE FROM writing_hold WHERE day < ? AND expiresAt <= ?', day, time)
       // Only an unexpired, anonymous receipt can survive midnight.
       exec('UPDATE writing_hold SET kind = NULL, person = NULL, network = NULL WHERE day < ?', day)
+      exec(`DELETE FROM day_budget WHERE day < ? AND NOT ${hasOutstanding}`, day)
+      exec('UPDATE day_budget SET salt = NULL WHERE day < ?', day)
     },
     nextReceiptExpiry: () => row('SELECT MIN(expiresAt) AS expiry FROM writing_hold WHERE kind IS NULL').expiry,
   }
@@ -78,7 +87,6 @@ export class AiBudget {
     this.budget = createBudget(sqliteBudgetStore(ctx.storage), {
       limits: budgetLimits(env),
       now: () => Date.now(),
-      randomId: () => crypto.randomUUID(),
       randomSecret,
     })
   }
@@ -104,23 +112,21 @@ export class AiBudget {
       return Response.json(keys)
     }
 
-    const { identity, id, cost, kind, estimate, admit, next } = await request.json()
+    const { identity, id, cost, kind, estimate, admit, next, stage, accounting } = await request.json()
     switch (operation) {
       case 'usage':
         return Response.json(this.budget.usage(identity))
       case 'reserve':
-        return Response.json(this.budget.reserve(identity, kind, estimate, admit))
+        return Response.json(this.budget.reserve(identity, id, kind, estimate, admit))
       case 'advance': {
-        const result = this.budget.advance(id, cost, next)
+        const result = this.budget.advance(id, stage, cost, next)
         await this.scheduleCleanup()
         return Response.json(result)
       }
-      case 'reconcile':
-        return Response.json(this.budget.reconcile(id, cost))
       case 'settle':
-        return Response.json(this.budget.settle(identity, id, cost))
+        return Response.json(this.budget.settle(identity, id, accounting))
       case 'release':
-        return Response.json(this.budget.release(identity, id, cost))
+        return Response.json(this.budget.release(identity, id, accounting))
       default:
         return new Response(null, { status: 404 })
     }

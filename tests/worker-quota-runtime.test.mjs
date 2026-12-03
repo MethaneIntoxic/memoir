@@ -95,7 +95,7 @@ export class AiBudget extends RealAiBudget {
     const sql = this.ctx.storage.sql
     const all = (query) => sql.exec(query).toArray()
     return Response.json({
-      days: all('SELECT day, neurons FROM day_budget'),
+      days: all('SELECT day, salt IS NULL AS anonymous, neurons FROM day_budget'),
       holds: all('SELECT id, kind, person, network, state, billingDay, outstanding FROM writing_hold ORDER BY rowid'),
     })
   }
@@ -150,7 +150,23 @@ export default {
         return { response, usage: { prompt_tokens: 100, completion_tokens: 10 } }
       },
     }
-    return worker.fetch(request, { ...env, AI: ai }, ctx)
+    let dropAdvance = request.headers.has('x-test-drop-advance')
+    const budget = {
+      getByName(name) {
+        const stub = env.AI_BUDGET.getByName(name)
+        return {
+          async fetch(url, init) {
+            const response = await stub.fetch(url, init)
+            if (dropAdvance && new URL(url).pathname === '/advance') {
+              dropAdvance = false
+              throw new Error('Advance reply lost')
+            }
+            return response
+          },
+        }
+      },
+    }
+    return worker.fetch(request, { ...env, AI: ai, AI_BUDGET: budget }, ctx)
   },
 }
 `
@@ -232,10 +248,13 @@ function client(server) {
       const { response } = await this.usage()
       return response.headers.get('set-cookie').split(';')[0]
     },
-    write(body, { cookie, delay = 0 } = {}) {
+    write(body, { cookie, delay = 0, dropAdvance = false } = {}) {
       return fetch(`${server.url}/api/generate`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json', cookie, 'x-test-ai-delay': String(delay) },
+        headers: {
+          'content-type': 'application/json', cookie, 'x-test-ai-delay': String(delay),
+          ...(dropAdvance ? { 'x-test-drop-advance': 'true' } : {}),
+        },
         body: JSON.stringify(body),
       })
     },
@@ -278,9 +297,9 @@ test('the real AiBudget in workerd', { timeout: 600_000 }, async (t) => {
   let app = client(server)
   const cookies = {}
 
-  await t.test('a memoir reserves, advances, settles and reconciles in the real counter', async () => {
+  await t.test('a memoir survives a lost advance reply and settles exactly its real cost', async () => {
     cookies.memoir = await app.cookie()
-    const response = await app.write(COMPOSE, { cookie: cookies.memoir })
+    const response = await app.write(COMPOSE, { cookie: cookies.memoir, dropAdvance: true })
     assert.equal(response.status, 200)
     assert.equal((await response.json()).usage.memoirs.used, 1)
     const { days, holds } = await app.debug()
@@ -339,16 +358,26 @@ test('the real AiBudget in workerd', { timeout: 600_000 }, async (t) => {
     assert.equal(before.days.length, 1)
     assert.match(before.holds[0].person, /^[0-9a-f]{64}$/)
     assert.match(before.holds[0].network, /^[0-9a-f]{64}$/)
+    const pending = app.write(REWRITE, { cookie, delay: 12_000 })
+    await until('the second rewrite to reserve', async () => (await app.debug()).holds[1]?.outstanding === 40)
 
     // Nothing else calls the counter: only the alarm can do this.
     const after = await until('the alarm to clear yesterday', async () => {
       const state = await app.debug()
-      return state.days.length === 0 && state.holds[0]?.person === null ? state : null
+      return state.days[0]?.anonymous && state.holds[1]?.person === null ? state : null
     })
+    assert.deepEqual(after.days, [{ day: midnight - DAY_MS, anonymous: 1, neurons: 44 }])
     assert.equal(after.holds[0].network, null)
     assert.equal(after.holds[0].kind, null)
     assert.equal(after.holds[0].state, 1)
     assert.equal(after.holds[0].billingDay, midnight - DAY_MS)
+    assert.equal(after.holds[1].network, null)
+    assert.equal(after.holds[1].outstanding, 40)
+
+    assert.equal((await pending).status, 200)
+    const settled = await app.debug()
+    assert.deepEqual(settled.days, [{ day: midnight, anonymous: 0, neurons: 0 }])
+    assert.equal(settled.holds[1].outstanding, 0)
 
     const { body } = await app.usage(cookie)
     assert.deepEqual(body.rewrites, { limit: 2, used: 0, remaining: 2 })

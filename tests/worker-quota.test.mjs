@@ -148,7 +148,6 @@ function fixture(t, limits = {}) {
     budget: () => createBudget(sqliteBudgetStore(storage), {
       limits: budgetLimits(limits),
       now: Date.now,
-      randomId: () => crypto.randomUUID(),
       randomSecret: () => 'test-secret',
     }),
   }
@@ -308,6 +307,23 @@ test('the site budget is checked again before the story call', async (t) => {
   assert.equal(app.neurons(), 369)
 })
 
+test('admission needs only the photos and first story, and checks the second story at handoff', async (t) => {
+  const app = fixture(t, { SITE_DAILY_NEURONS: STORY + VISION + 2 * CALL })
+  assert.equal((await app.write()).status, 200)
+  assert.equal(app.calls.length, 2)
+  const calls = []
+  app.env.AI.run = (model, options) => {
+    calls.push(model)
+    if (options.max_tokens === 90) return aiResponse(options)
+    return { response: 'Invalid draft', usage: { prompt_tokens: 11_000, completion_tokens: 0 } }
+  }
+  const error = await assertError(await app.write(), 429, 'site-limit')
+  assert.deepEqual(error.usage.memoirs, { limit: 3, used: 1, remaining: 2 })
+  assert.equal(calls.length, 2)
+  assert.equal(calls[0], calls[1])
+  assert.equal(app.neurons(), 3 * CALL + 270)
+})
+
 for (const [name, usage] of [
   ['missing', undefined],
   ['zero', { prompt_tokens: 0, completion_tokens: 0 }],
@@ -363,17 +379,17 @@ test('an unsettled hold expires after five minutes and keeps its estimated cost'
   const app = fixture(t, { PERSON_DAILY_MEMOIRS: 1 })
   const budget = app.budget()
   const identity = { day: budget.keys().day, person: 'person', network: 'network' }
-  const hold = budget.reserve(identity, 'compose', 100, 100)
+  const hold = budget.reserve(identity, 'expiring', 'compose', 100)
   app.setTime(hold.expiresAt - 1)
   assert.equal(budget.usage(identity).memoirs.remaining, 0)
   app.setTime(hold.expiresAt)
   assert.equal(budget.usage(identity).memoirs.remaining, 1)
   assert.equal(app.neurons(), 100)
-  const late = budget.settle(identity, hold.id, 130)
+  const late = budget.settle(identity, hold.id, { stage: 0, cost: 130 })
   assert.equal(late.accepted, false)
   assert.equal(late.usage.memoirs.used, 0)
   assert.equal(app.neurons(), 130)
-  assert.equal(budget.settle(identity, hold.id, 500).accepted, false)
+  assert.equal(budget.settle(identity, hold.id, { stage: 0, cost: 500 }).accepted, false)
   assert.equal(app.neurons(), 130)
 })
 
@@ -382,24 +398,41 @@ test('finishing is idempotent by reservation id and the first outcome wins', (t)
   const budget = app.budget()
   const identity = { day: budget.keys().day, person: 'person', network: 'network' }
 
-  const settled = budget.reserve(identity, 'compose', 100, 100)
-  assert.equal(budget.settle(identity, settled.id, 60).accepted, true)
-  assert.equal(budget.settle(identity, settled.id, 200).usage.memoirs.used, 1)
-  assert.equal(budget.settle(identity, settled.id, 200).accepted, true)
-  const afterSettle = budget.release(identity, settled.id, 0)
+  const settled = budget.reserve(identity, 'settled', 'compose', 100)
+  assert.equal(budget.settle(identity, settled.id, { stage: 0, cost: 60 }).accepted, true)
+  assert.equal(budget.settle(identity, settled.id, { stage: 0, cost: 200 }).usage.memoirs.used, 1)
+  assert.equal(budget.settle(identity, settled.id, { stage: 0, cost: 200 }).accepted, true)
+  const afterSettle = budget.release(identity, settled.id, { stage: 0, cost: 0 })
   assert.equal(afterSettle.accepted, true)
   assert.equal(afterSettle.usage.memoirs.used, 1)
   assert.equal(app.neurons(), 60)
 
-  const released = budget.reserve(identity, 'compose', 100, 100)
-  assert.equal(budget.release(identity, released.id, 10).accepted, false)
-  assert.equal(budget.release(identity, released.id, 90).accepted, false)
-  const afterRelease = budget.settle(identity, released.id, 90)
+  const released = budget.reserve(identity, 'released', 'compose', 100)
+  assert.equal(budget.release(identity, released.id, { stage: 0, cost: 10 }).accepted, false)
+  assert.equal(budget.release(identity, released.id, { stage: 0, cost: 90 }).accepted, false)
+  const afterRelease = budget.settle(identity, released.id, { stage: 0, cost: 90 })
   assert.equal(afterRelease.accepted, false)
   assert.equal(afterRelease.usage.memoirs.used, 1)
   assert.equal(app.neurons(), 70)
 
-  assert.deepEqual(budget.settle(identity, 'unknown', 5), { accepted: false, usage: budget.usage(identity) })
+  assert.deepEqual(budget.settle(identity, 'unknown', { stage: 0, cost: 5 }), { accepted: false, usage: budget.usage(identity) })
+})
+
+test('handoff replays keep their first outcome after later stages or freed capacity', (t) => {
+  const app = fixture(t, { SITE_DAILY_NEURONS: 100 })
+  const budget = app.budget()
+  const identity = { day: budget.keys().day, person: 'person', network: 'network' }
+  const memoir = budget.reserve(identity, 'memoir', 'compose', 30)
+  const rewrite = budget.reserve(identity, 'rewrite', 'rewrite', 40)
+
+  assert.deepEqual(budget.advance(memoir.id, 0, 10, 30), { ok: true })
+  assert.deepEqual(budget.advance(memoir.id, 1, 20, 40), { code: 'site-limit' })
+  assert.equal(budget.usage(identity).memoirs.remaining, 3)
+  budget.release(identity, rewrite.id, { stage: 0, cost: 0 })
+
+  assert.deepEqual(budget.advance(memoir.id, 0, 99, 99), { ok: true })
+  assert.deepEqual(budget.advance(memoir.id, 1, 99, 40), { code: 'site-limit' })
+  assert.equal(app.neurons(), 30)
 })
 
 test('a lost settle response is retried and still counts the memoir once', async (t) => {
@@ -428,6 +461,35 @@ test('a lost settle response is retried and still counts the memoir once', async
   assert.equal(lost, true)
 })
 
+test('a transport failure during settlement retries with a fresh stub', async (t) => {
+  const app = fixture(t)
+  const cookie = await app.signIn()
+  const binding = app.env.AI_BUDGET
+  let lost = false
+  app.env.AI_BUDGET = {
+    getByName(name) {
+      const stub = binding.getByName(name)
+      let broken = false
+      return {
+        async fetch(url, init) {
+          if (broken) throw new Error('Stub is broken')
+          const response = await stub.fetch(url, init)
+          if (new URL(url).pathname === '/settle' && !lost) {
+            lost = true
+            broken = true
+            throw new Error('Connection lost')
+          }
+          return response
+        },
+      }
+    },
+  }
+  const response = await app.write(REWRITE, { cookie })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).usage.rewrites.used, 1)
+  assert.equal(app.neurons(), CALL)
+})
+
 test('a write already in flight at UTC midnight keeps an anonymous receipt and finishes on its billing day', async (t) => {
   const app = fixture(t, { PERSON_DAILY_REWRITES: '2' })
   const cookie = await app.signIn()
@@ -445,7 +507,10 @@ test('a write already in flight at UTC midnight keeps an anonymous receipt and f
   try {
     app.setTime(MIDNIGHT)
     await app.fireAlarm()
-    assert.deepEqual(app.db.prepare('SELECT * FROM day_budget').all(), [])
+    const totals = app.db.prepare('SELECT day, salt, neurons FROM day_budget').all()
+    assert.deepEqual(totals.map((row) => ({ ...row })), [
+      { day: MIDNIGHT - 86_400_000, salt: null, neurons: CALL + REWRITE_ESTIMATE },
+    ])
     const receipts = app.db.prepare(
       'SELECT kind, person, network, billingDay, outstanding FROM writing_hold WHERE state = 0',
     ).all()
@@ -462,8 +527,29 @@ test('a write already in flight at UTC midnight keeps an anonymous receipt and f
   assert.deepEqual(usage.rewrites, { limit: 2, used: 0, remaining: 2 })
   assert.equal(usage.resetsAt, '2026-12-04T00:00:00.000Z')
   assert.equal(app.neurons(), 0)
+  assert.equal(app.db.prepare('SELECT COUNT(*) AS count FROM day_budget WHERE day < ?').get(MIDNIGHT).count, 0)
   assert.deepEqual(app.holds().map((hold) => hold.outstanding), [0])
   assert.notEqual(app.db.prepare('SELECT salt FROM day_budget').get().salt, priorDay.salt)
+})
+
+test('a late call adjusts the anonymous total until the last prior-day receipt expires', async (t) => {
+  const app = fixture(t)
+  const budget = app.budget()
+  app.setTime(MIDNIGHT - 1)
+  const identity = { day: budget.keys().day, person: 'person', network: 'network' }
+  const first = budget.reserve(identity, 'first', 'rewrite', 40)
+  const last = budget.reserve(identity, 'last', 'rewrite', 40)
+  app.setTime(MIDNIGHT)
+  budget.cleanup()
+  const total = () => app.db.prepare('SELECT salt, neurons FROM day_budget WHERE day = ?').get(identity.day)
+  assert.equal(total()?.salt, null)
+  assert.equal(total()?.neurons, 80)
+  budget.settle(identity, first.id, { stage: 0, cost: 75 })
+  assert.equal(total()?.neurons, 115)
+  app.setTime(last.expiresAt)
+  budget.cleanup()
+  assert.equal(total(), undefined)
+  assert.deepEqual(app.holds(), [])
 })
 
 test('a memoir in progress at midnight finishes, with later stages reserved against the new day', async (t) => {
@@ -590,8 +676,8 @@ test('siteOpen means a three-photo memoir can still be reserved, and rewriteOpen
     const usage = await (await app.usage()).json()
     return [usage.siteOpen, usage.rewriteOpen]
   }
-  assert.deepEqual(await open({ SITE_DAILY_NEURONS: 728 }), [true, true])
-  assert.deepEqual(await open({ SITE_DAILY_NEURONS: 727 }), [false, true])
+  assert.deepEqual(await open({ SITE_DAILY_NEURONS: 661 }), [true, true])
+  assert.deepEqual(await open({ SITE_DAILY_NEURONS: 660 }), [false, true])
   assert.deepEqual(await open({ SITE_DAILY_NEURONS: 40 }), [false, true])
   assert.deepEqual(await open({ SITE_DAILY_NEURONS: 39 }), [false, false])
 
@@ -682,8 +768,45 @@ test('a counter that fails between stages stops the memoir before the next model
   const error = await assertError(await app.write(COMPOSE, { cookie }), 503, 'writer-unavailable')
   assert.equal(app.calls.length, 1)
   assert.equal(error.usage.memoirs.used, 0)
-  assert.equal(app.neurons(), VISION)
+  assert.equal(error.usage.memoirs.remaining, 3)
+  assert.equal(app.neurons(), CALL)
 })
+
+for (const lostReplies of [1, 2]) {
+  test(`a stage handoff accounts for exactly the calls that ran after ${lostReplies} lost replies`, async (t) => {
+    const app = fixture(t)
+    const binding = app.env.AI_BUDGET
+    const cookie = await app.signIn()
+    let lost = 0
+    app.env.AI_BUDGET = {
+      getByName(name) {
+        const stub = binding.getByName(name)
+        return {
+          async fetch(url, init) {
+            const response = await stub.fetch(url, init)
+            if (new URL(url).pathname === '/advance' && lost < lostReplies) {
+              lost += 1
+              throw new Error('Reply lost')
+            }
+            return response
+          },
+        }
+      },
+    }
+    const response = await app.write(COMPOSE, { cookie })
+    if (lostReplies === 1) {
+      assert.equal(response.status, 200)
+      assert.equal(app.calls.length, 2)
+      assert.equal(app.neurons(), 2 * CALL)
+    } else {
+      const error = await assertError(response, 503, 'writer-unavailable')
+      assert.equal(error.usage.memoirs.remaining, 3)
+      assert.equal(app.calls.length, 1)
+      assert.equal(app.neurons(), CALL)
+    }
+    assert.equal(lost, lostReplies)
+  })
+}
 
 test('rewrites have their own limit and failed rewrites leave no used slot', async (t) => {
   const app = fixture(t, { PERSON_DAILY_REWRITES: 1 })
@@ -791,13 +914,55 @@ test('cancelling frees the turn at once and reconciles neurons when the call end
   assert.deepEqual(app.holds().map((hold) => hold.outstanding), [0])
 })
 
+test('a disconnect while the reservation reply is pending keeps its release alive', async (t) => {
+  const app = fixture(t)
+  const cookie = await app.signIn()
+  const binding = app.env.AI_BUDGET
+  const committed = deferred()
+  const reply = deferred()
+  const controller = new AbortController()
+  const background = []
+  app.env.AI_BUDGET = {
+    getByName(name) {
+      const stub = binding.getByName(name)
+      return {
+        async fetch(url, init) {
+          const response = await stub.fetch(url, init)
+          if (new URL(url).pathname === '/reserve') {
+            committed.resolve()
+            await reply.promise
+            throw new Error('Reservation reply lost')
+          }
+          return response
+        },
+      }
+    },
+  }
+  const pending = app.write(REWRITE, {
+    cookie,
+    signal: controller.signal,
+    ctx: { waitUntil: (work) => background.push(work) },
+  })
+  await committed.promise
+  assert.equal(app.neurons(), REWRITE_ESTIMATE)
+  controller.abort()
+  const keptAlive = background.length
+  reply.resolve()
+  await assertError(await pending, 503, 'writer-unavailable')
+  await Promise.all(background)
+  assert.equal(keptAlive, 1)
+  assert.equal((await (await app.usage({ cookie })).json()).rewrites.remaining, 20)
+  assert.equal(app.neurons(), 0)
+  assert.deepEqual(app.calls, [])
+})
+
 test('a turn that settled before the cancel arrived still counts', (t) => {
   const app = fixture(t)
   const budget = app.budget()
   const identity = { day: budget.keys().day, person: 'person', network: 'network' }
-  const hold = budget.reserve(identity, 'rewrite', 40, 40)
-  assert.equal(budget.settle(identity, hold.id, 4).accepted, true)
-  const cancel = budget.release(identity, hold.id, null)
+  const hold = budget.reserve(identity, 'settled', 'rewrite', 40)
+  assert.equal(budget.settle(identity, hold.id, { stage: 0, cost: 4 }).accepted, true)
+  const cancel = budget.release(identity, hold.id)
   assert.equal(cancel.accepted, true)
   assert.equal(cancel.usage.rewrites.used, 1)
 })
@@ -806,12 +971,12 @@ test('cancelling keeps the estimate until a late reconcile, which counts only on
   const app = fixture(t)
   const budget = app.budget()
   const identity = { day: budget.keys().day, person: 'person', network: 'network' }
-  const hold = budget.reserve(identity, 'rewrite', 40, 40)
-  const cancel = budget.release(identity, hold.id, null)
+  const hold = budget.reserve(identity, 'released', 'rewrite', 40)
+  const cancel = budget.release(identity, hold.id)
   assert.equal(cancel.accepted, false)
   assert.equal(cancel.usage.rewrites.remaining, 20)
   assert.equal(app.neurons(), 40)
-  budget.reconcile(hold.id, 4)
-  budget.reconcile(hold.id, 400)
+  budget.release(identity, hold.id, { stage: 0, cost: 4 })
+  budget.release(identity, hold.id, { stage: 0, cost: 400 })
   assert.equal(app.neurons(), 4)
 })
