@@ -6,6 +6,8 @@ import {
   adjacentYears,
   buildYear,
   entriesOnThisDay,
+  formatYearDay,
+  formatYearHeading,
   LIBRARY_VIEW_STORAGE_KEY,
   readLibraryViewMode,
   resolveActiveYear,
@@ -168,6 +170,45 @@ test('buildYear builds all twelve months with exact day counts for common and le
   assert.deepEqual(buildYear([], 10000), [])
   assert.deepEqual(buildYear([], 2025.5), [])
   assert.deepEqual(buildYear([], Number.NaN), [])
+})
+
+test('buildYear offsets day one according to the locale’s first weekday', () => {
+  // January 1, 2025 was a Wednesday. June 1 was a Sunday.
+  const monday = buildYear([], 2025, 'en-GB')
+  assert.equal(monday[0]?.weekdayOffset, 2)
+  assert.equal(monday[5]?.weekdayOffset, 6)
+
+  const us = new Intl.Locale('en-US')
+  const hasWeekInfo = 'getWeekInfo' in us || 'weekInfo' in us
+  const sunday = buildYear([], 2025, 'en-US')
+  assert.equal(sunday[0]?.weekdayOffset, hasWeekInfo ? 3 : 2)
+  assert.equal(sunday[5]?.weekdayOffset, hasWeekInfo ? 0 : 6)
+})
+
+test('buildYear falls back to Monday when locale week data is unavailable', (t) => {
+  const prototype = Intl.Locale.prototype
+  if ('getWeekInfo' in prototype) t.mock.method(prototype, 'getWeekInfo', () => undefined)
+  if ('weekInfo' in prototype) t.mock.getter(prototype, 'weekInfo', () => undefined)
+
+  assert.equal(buildYear([], 2025, 'en-US')[5]?.weekdayOffset, 6)
+})
+
+test('buildYear keeps March aligned after Gregorian leap and common Februaries', () => {
+  const leap = buildYear([], 2024, 'en-GB')
+  const common = buildYear([], 2025, 'en-GB')
+
+  assert.equal(leap[1]?.days.at(-1)?.day, '2024-02-29')
+  assert.equal(leap[2]?.weekdayOffset, 4) // Friday
+  assert.equal(common[1]?.days.at(-1)?.day, '2025-02-28')
+  assert.equal(common[2]?.weekdayOffset, 5) // Saturday
+})
+
+test('year headings, month names and day labels use Gregorian dates in the requested language', () => {
+  assert.equal(formatYearHeading(2025, 'fa-IR'), '۲۰۲۵')
+  assert.equal(buildYear([], 2025, 'fa-IR')[0]?.name, 'ژانویه')
+  assert.equal(formatYearDay('2025-01-01', 'fa-IR'), '۱ ژانویه ۲۰۲۵')
+  assert.equal(buildYear([], 2024, 'fr-FR')[1]?.name, 'février')
+  assert.equal(formatYearDay('2024-02-29', 'fr-FR'), '29 févr. 2024')
 })
 
 test('buildYear groups memoirs onto their day, sorts ties newest first, and leaves out other years and undated entries', () => {

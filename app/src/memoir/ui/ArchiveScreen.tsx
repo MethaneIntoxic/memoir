@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type Ref } from 'react'
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
 import {
   compareMemoirsNewestFirst,
@@ -29,7 +29,7 @@ type ArchiveScreenProps = {
   privacyNote: string
   memoirs: Memoir[]
   onCreate: () => void
-  onOpen: (memoir: Memoir) => void
+  onOpen: (memoir: Memoir) => boolean | void
   onPlayCinema: (memoir: Memoir) => void
   onOpenSampleRoll: () => void
   onDeleteMemoir: (memoirId: string) => void
@@ -137,11 +137,14 @@ const MemoirRow = memo(function MemoirRow({
 
 function EmptyArchive({
   archiveReady,
+  headingRef,
   privacyNote,
   onCreate,
   onOpenSampleRoll,
   onImport,
-}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'>) {
+}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'> & {
+  headingRef: Ref<HTMLHeadingElement>
+}) {
   // Static preview data: no ids are generated while rendering (crypto.randomUUID is
   // missing on plain-HTTP origins). The real example is only built when it is opened.
   const [sample] = useState(getSampleFilmRollPreview)
@@ -151,7 +154,7 @@ function EmptyArchive({
   return (
     <div className="library-empty">
       <div className="library-hero">
-        <h1>Your days, written down.</h1>
+        <h1 ref={headingRef} tabIndex={-1}>Your days, written down.</h1>
         <p className="library-lead" aria-live="polite">
           {archiveReady
             ? 'Pick 3 to 10 photos from one day. Memoir writes the story that goes with them.'
@@ -215,6 +218,10 @@ export function ArchiveScreen({
   const [viewMode, setViewMode] = useState<LibraryViewMode>(readLibraryViewMode)
   const [today, setToday] = useState(todayDay)
   const onThisDayHeadingId = useId()
+  const listButtonRef = useRef<HTMLButtonElement>(null)
+  const emptyHeadingRef = useRef<HTMLHeadingElement>(null)
+  const yearViewWasVisible = useRef(false)
+  const hasMemoirs = archiveReady && memoirs.length > 0
 
   useEffect(() => {
     const syncToday = () => {
@@ -239,7 +246,13 @@ export function ArchiveScreen({
     }
   }, [])
 
+  useLayoutEffect(() => {
+    if (yearViewWasVisible.current && !hasMemoirs) emptyHeadingRef.current?.focus()
+    yearViewWasVisible.current = hasMemoirs && viewMode === 'year'
+  }, [hasMemoirs, viewMode])
+
   const searchAvailable = memoirs.length >= 6
+  if (!searchAvailable && query !== '') setQuery('')
   const activeQuery = searchAvailable ? query.trim() : ''
   const isSearching = activeQuery.length > 0
   const colours = useDayColours(viewMode === 'list' ? memoirs : EMPTY_MEMOIRS)
@@ -263,10 +276,10 @@ export function ArchiveScreen({
     writeLibraryViewMode(next)
   }
 
-  if (!archiveReady || memoirs.length === 0) {
+  if (!hasMemoirs) {
     return (
       <section className="screen library-screen">
-        <EmptyArchive archiveReady={archiveReady} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
+        <EmptyArchive archiveReady={archiveReady} headingRef={emptyHeadingRef} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
       </section>
     )
   }
@@ -281,6 +294,7 @@ export function ArchiveScreen({
         <div className="library-controls">
           <div className="library-view-switch" role="group" aria-label="Library view">
             <button
+              ref={listButtonRef}
               type="button"
               className="library-view-btn"
               aria-pressed={viewMode === 'list'}
@@ -305,7 +319,15 @@ export function ArchiveScreen({
       </header>
 
       {viewMode === 'year' ? (
-        <YearView memoirs={memoirs} today={today} onOpen={onOpen} />
+        <YearView
+          memoirs={memoirs}
+          today={today}
+          onOpen={onOpen}
+          onShowList={() => {
+            selectViewMode('list')
+            listButtonRef.current?.focus()
+          }}
+        />
       ) : (
         <>
           {searchAvailable ? (
