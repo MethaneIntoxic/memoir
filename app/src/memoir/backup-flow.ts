@@ -10,7 +10,7 @@ import {
 } from './library-backup.ts'
 import { createId } from './ids.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
-import type { ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
+import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
 import type { Memoir } from './types.ts'
 
 /*
@@ -20,6 +20,10 @@ import type { Memoir } from './types.ts'
  */
 
 export const SHARE_SHEET_FILE_NOTE = "Choose where to keep the file. Memoir can't tell if it was saved."
+
+export function describeFileExport(shareSheet: boolean, completed: string): string {
+  return shareSheet ? SHARE_SHEET_FILE_NOTE : completed
+}
 
 export type BackupSkipped = SkippedMemoir
 
@@ -38,12 +42,11 @@ export type BackupOutcome =
   | { ok: false; error: string }
 
 export type BackupInput = {
-  memoirs: readonly Memoir[]
   now?: Date
+  /** Reads the authoritative library. Defaults to a strict read of device storage. */
+  readArchive?: () => Promise<ArchiveReport>
   /** Defaults to the real backup writer. */
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
-  /** Lists the stored records that cannot be read. When it fails the backup goes on without that list. */
-  listUnreadable?: () => Promise<UnreadableArchiveRecord[]>
   /** Hands the file to a download or opens the phone share sheet. */
   deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
   /** Remembers the time of a download. */
@@ -58,19 +61,16 @@ export function describeBackupError(error: unknown): string {
   return "Couldn't save the backup file. Your memoirs weren't changed."
 }
 
-async function listUnreadableSafely(
-  list: (() => Promise<UnreadableArchiveRecord[]>) | undefined,
-): Promise<UnreadableArchiveRecord[]> {
-  try {
-    return (await list?.()) ?? []
-  } catch {
-    return []
-  }
-}
-
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
   const now = input.now ?? new Date()
-  if (input.memoirs.length === 0) {
+  let archive: ArchiveReport
+  try {
+    const readArchive = input.readArchive ?? (() => readArchiveWithReport({ strict: true }))
+    archive = await readArchive()
+  } catch {
+    return { ok: false, error: "Couldn't read your library. Try again." }
+  }
+  if (archive.memoirs.length === 0) {
     return { ok: false, error: 'There is nothing to back up yet.' }
   }
 
@@ -78,13 +78,11 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   let content: Uint8Array
   try {
     const create = input.create ?? ((memoirs, at) => createLibraryBackup(memoirs, at))
-    created = await create(input.memoirs, now)
+    created = await create(archive.memoirs, now)
     content = new Uint8Array(await created.blob.arrayBuffer())
   } catch (error) {
     return { ok: false, error: describeBackupError(error) }
   }
-
-  const unreadable = await listUnreadableSafely(input.listUnreadable)
 
   const fileName = buildLibraryBackupFileName(now)
   let shareSheet: boolean
@@ -99,9 +97,9 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   return {
     ok: true,
     fileName,
-    savedCount: Math.max(0, input.memoirs.length - created.skipped.length),
+    savedCount: Math.max(0, archive.memoirs.length - created.skipped.length),
     skipped: created.skipped,
-    unreadable,
+    unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
   }
@@ -109,6 +107,15 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
 
 function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many
+}
+
+export function describeClearArchive(readable: number, damaged: number, archiveCountUnknown = false): string {
+  if (archiveCountUnknown) return 'This removes every memoir from this device.'
+  const memoirCount = (count: number) => `${count} ${plural(count, 'memoir', 'memoirs')}`
+  const count = damaged === 0 ? memoirCount(readable)
+    : readable === 0 ? `${memoirCount(damaged)} that couldn't be read`
+      : `${memoirCount(readable)} and ${damaged} that couldn't be read`
+  return `This removes ${count} from this device.`
 }
 
 export type BackupMessage = {
@@ -163,6 +170,7 @@ export type RestoreOutcome =
 
 export type RestoreInput = {
   file: Blob
+  signal?: AbortSignal
   /** Merges with the current library and commits in the same transaction. */
   update: (transform: ArchiveTransform) => Promise<Memoir[]>
   read?: typeof readLibraryBackup
@@ -173,21 +181,23 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   const read = input.read ?? readLibraryBackup
   const merge = input.merge ?? mergeLibrary
 
-  const backup = await read(input.file)
-  if (!backup.ok) {
-    return { ok: false, error: backup.error }
-  }
-
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
   try {
+    const backup = await read(input.file)
+    input.signal?.throwIfAborted()
+    if (!backup.ok) return { ok: false, error: backup.error }
+
     memoirs = await input.update((live) => {
+      input.signal?.throwIfAborted()
       let suffix = 0
       merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : live
     })
-  } catch {
+  } catch (error) {
+    const failure = input.signal?.aborted ? input.signal.reason : error
+    if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
   if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
@@ -200,6 +210,39 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     unchanged: merged.unchanged,
     renamed: merged.renamed ?? [],
     wrote: merged.added + merged.updated > 0,
+  }
+}
+
+export class RestoreCancelled extends Error {
+  private readonly deleted: Promise<boolean>
+
+  constructor(deletion: Promise<boolean>) {
+    super('Delete all cancelled the archive operation')
+    this.deleted = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 10_000)
+      const settle = (success: boolean) => {
+        clearTimeout(timer)
+        resolve(success)
+      }
+      void deletion.then(settle, () => settle(false))
+    })
+  }
+
+  async describe(action: 'restored' | 'imported'): Promise<string> {
+    const reason = await this.deleted ? 'the library was deleted' : 'Delete all was started'
+    return 'Nothing was ' + action + ' because ' + reason + '.'
+  }
+}
+
+export function createRestoreGuard() {
+  let controller = new AbortController()
+  return {
+    start: () => controller.signal,
+    invalidate(deletion: Promise<boolean>) {
+      const previous = controller
+      controller = new AbortController()
+      previous.abort(new RestoreCancelled(deletion))
+    },
   }
 }
 

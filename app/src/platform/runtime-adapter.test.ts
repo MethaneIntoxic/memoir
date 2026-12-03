@@ -135,3 +135,62 @@ test('a rewrite over the daily limit is a clear refusal and updates the usage', 
     /Section rewrite failed \(500\)/,
   )
 })
+
+test('a hosted rewrite explains the 60-second timeout', async (t) => {
+  const timeout = new AbortController()
+  const createTimeout = t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
+  const pending = rewriteWithRuntime({
+    apiBase: '/api',
+    tone: 'diary',
+    text: 'Original passage',
+    fetchImpl: async (_input, init) => {
+      assert.ok(init?.signal)
+      const signal = init.signal
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    },
+  })
+  const rejected = assert.rejects(pending, { message: 'Rewriting took too long. Try again.' })
+  timeout.abort(new DOMException('Timed out', 'TimeoutError'))
+  await rejected
+  assert.deepEqual(createTimeout.mock.calls.map(({ arguments: args }) => args), [[60_000]])
+})
+
+test('caller cancellation still wins if the hosted rewrite timeout fires before the rejection is handled', async (t) => {
+  const timeout = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
+  const controller = new AbortController()
+  const pending = rewriteWithRuntime({
+    apiBase: '/api',
+    tone: 'diary',
+    text: 'Original passage',
+    signal: controller.signal,
+    fetchImpl: async (_input, init) => {
+      assert.ok(init?.signal)
+      const signal = init.signal
+      return new Promise<Response>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    },
+  })
+  const rejected = assert.rejects(pending, { name: 'AbortError' })
+  controller.abort()
+  timeout.abort(new DOMException('Timed out', 'TimeoutError'))
+  await rejected
+})
+
+test('a local HTTP rewrite has no hosted timeout', async (t) => {
+  const createTimeout = t.mock.method(AbortSignal, 'timeout')
+  const result = await rewriteWithRuntime({
+    apiBase: 'http://localhost:8787/api',
+    tone: 'diary',
+    text: 'Original passage',
+    fetchImpl: async (_input, init) => {
+      assert.equal(init?.signal, undefined)
+      return jsonResponse({ text: 'Better passage' })
+    },
+  })
+  assert.deepEqual(result, { text: 'Better passage' })
+  assert.equal(createTimeout.mock.callCount(), 0)
+})

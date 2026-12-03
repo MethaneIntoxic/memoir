@@ -10,6 +10,7 @@ import {
   makeHistoryState,
   parseHash,
   planNavigation,
+  shouldSyncRefusedPop,
   readHistoryState,
   type HistoryRouter,
   type NavContext,
@@ -105,7 +106,7 @@ function createWorld(options: Partial<NavContext> & { hash?: string; answers?: b
       draftUnsaved: false,
       composeUnsaved: false,
       isGenerating: false,
-      memoirCount: 2,
+      memoirCount: 2, canClearArchive: true,
       ...options,
     },
     confirms: [],
@@ -113,11 +114,15 @@ function createWorld(options: Partial<NavContext> & { hash?: string; answers?: b
     draftId: options.draftId ?? null,
     plans: [],
   }
-  browser.onPop = (state, hash) => {
-    const result = applyPop(router, state, hash, world.context, (message) => {
+  browser.onPop = () => {
+    const result = applyPop(router, world.context, (message) => {
       world.confirms.push(message)
       return world.answers.shift() ?? false
     })
+    if (shouldSyncRefusedPop(result, false)) {
+      world.shown = { ...router.current.location, overlay: router.current.overlay }
+      return
+    }
     if (result.kind !== 'show') return
     world.plans.push(result.plan)
     world.shown = { view: result.plan.location.view, memoirId: result.plan.location.memoirId, overlay: result.plan.overlay }
@@ -339,7 +344,7 @@ test('going back to New memoir with an unsaved story asks, and keeps the story w
 test('New memoir keeps its photos when you come back to it', () => {
   const plan = planNavigation(
     { location: { view: 'compose', memoirId: null }, overlay: null },
-    { archiveReady: true, archiveIds: [], draftId: null, draftUnsaved: false, composeUnsaved: true, isGenerating: false, memoirCount: 0 },
+    { archiveReady: true, archiveIds: [], draftId: null, draftUnsaved: false, composeUnsaved: true, isGenerating: false, memoirCount: 0, canClearArchive: false },
   )
   assert.equal(plan.kind, 'show')
   assert.equal(plan.kind === 'show' && plan.confirm, null)
@@ -408,7 +413,7 @@ test('when history cannot be written the app still works, only without Back', ()
 test('plans: nothing unsaved is dropped without a question', () => {
   const base: NavContext = {
     archiveReady: true, archiveIds: ['a', 'b'], draftId: null, draftUnsaved: false,
-    composeUnsaved: false, isGenerating: false, memoirCount: 2,
+    composeUnsaved: false, isGenerating: false, memoirCount: 2, canClearArchive: true,
   }
   const target = (location: NavLocation) => ({ location, overlay: null })
 
@@ -431,7 +436,7 @@ test('plans: nothing unsaved is dropped without a question', () => {
   assert.equal((planNavigation(target({ view: 'reader', memoirId: null }), base) as ShowPlan).redirected, true)
   assert.equal((planNavigation(target(reader('zzz')), base) as ShowPlan).location.view, 'archive')
   // The clear dialog needs memoirs to clear; the slideshow needs the open memoir.
-  assert.equal((planNavigation({ location: { view: 'settings', memoirId: null }, overlay: 'clear' }, { ...base, memoirCount: 0 }) as ShowPlan).overlay, null)
+  assert.equal((planNavigation({ location: { view: 'settings', memoirId: null }, overlay: 'clear' }, { ...base, memoirCount: 0, canClearArchive: false }) as ShowPlan).overlay, null)
   assert.equal((planNavigation({ location: reader('a'), overlay: 'cinema' }, { ...base, draftId: 'a' }) as ShowPlan).overlay, 'cinema')
   assert.equal((planNavigation({ location: reader('a'), overlay: 'cinema' }, base) as ShowPlan).overlay, null)
   assert.equal((planNavigation({ location: { view: 'editor', memoirId: 'a' }, overlay: 'share' }, { ...base, draftId: 'a' }) as ShowPlan).overlay, null)
@@ -469,6 +474,40 @@ test('a late clear cannot close a newer Share dialog', () => {
   assert.equal(world.shown.view, 'reader')
 })
 
+for (const { name, moves, destination, refused } of [
+  { name: 'double Back', moves: [-1], destination: 'compose' },
+  { name: 'Back then Forward', moves: [1], destination: 'reader' },
+  { name: 'a jump of several entries', moves: [-2], destination: 'archive' },
+  { name: 'a refused pop', moves: [-1], destination: 'reader', refused: true },
+]) {
+  test(`${name} during a pending close leaves the router usable`, () => {
+    const world = createWorld({ draftId: 'a', draftUnsaved: !!refused })
+    const { browser, router } = world
+    go(world, { view: 'compose', memoirId: null })
+    go(world, reader('a'))
+    router.openOverlay('share')
+    router.closeOverlay()
+    go(world, { view: 'settings', memoirId: null })
+    for (const move of moves) browser.go(move)
+    browser.settle()
+
+    assert.equal(router.current.location.view, destination)
+    assert.equal(router.current.overlay, name === 'Back then Forward' ? 'share' : null)
+    assert.deepEqual(world.shown, { ...router.current.location, overlay: router.current.overlay })
+    assert.deepEqual(parseHash(browser.hash), router.current.location)
+    assert.equal(browser.position, router.current.index)
+    assert.deepEqual(world.confirms, refused ? [CONFIRM_START_NEW_MEMOIR] : [])
+
+    go(world, reader('a'))
+    router.openOverlay('share')
+    assert.equal(router.closeOverlay(), true)
+    browser.settle()
+    assert.deepEqual(router.current.location, reader('a'))
+    assert.equal(router.current.overlay, null)
+    assert.equal(browser.hash, '#/m/a')
+  })
+}
+
 test('Back closes the Year chooser and Forward reopens the same day', () => {
   const world = createWorld()
   go(world, { view: 'settings', memoirId: null })
@@ -480,4 +519,49 @@ test('Back closes the Year chooser and Forward reopens the same day', () => {
   world.browser.forward()
   world.browser.settle()
   assert.equal(world.shown.overlay, 'year:2026-06-16')
+})
+
+test('a refused pop during a reload leaves the library view ready to open the remembered memoir', () => {
+  for (const delta of [-1, 1]) {
+    const browser = new FakeBrowser('#/m/b', makeHistoryState({ index: 0, overlay: null }))
+    browser.pushState(makeHistoryState({ index: 1, overlay: null }), '', '#/m/a')
+    browser.pushState(makeHistoryState({ index: 2, overlay: null }), '', '#/m/b')
+    browser.position = 1
+    const router = createHistoryRouter(browser, () => browser.hash)
+    const context = createWorld({ archiveReady: false, archiveIds: [] }).context
+    browser.go(delta)
+    const result = applyPop(router, context, () => assert.fail('a wait needs no confirmation'))
+    assert.equal(result.kind, 'refused')
+    assert.equal(shouldSyncRefusedPop(result, true), false)
+    assert.equal(browser.hash, '#/m/a')
+    assert.deepEqual(router.current.location, { view: 'reader', memoirId: 'a' })
+    const ready = planNavigation(router.current, { ...context, archiveReady: true, archiveIds: ['a', 'b'] })
+    assert.equal(ready.kind === 'show' && ready.openMemoirId, 'a')
+  }
+})
+
+test('only an interrupted overlay close needs view sync after a refused pop', () => {
+  const world = createWorld({ draftId: 'a', draftUnsaved: true })
+  go(world, { view: 'reader', memoirId: 'b' })
+  go(world, { view: 'reader', memoirId: 'a' })
+  world.browser.back()
+  const refused = applyPop(world.router, world.context, () => false)
+  assert.equal(shouldSyncRefusedPop(refused, false), false)
+
+  world.router.openOverlay('share')
+  assert.equal(world.router.closeOverlay(), true)
+  world.browser.back()
+  const interrupted = applyPop(world.router, world.context, () => false)
+  assert.equal(interrupted.kind, 'refused')
+  assert.equal(shouldSyncRefusedPop(interrupted, false), true)
+  assert.equal(shouldSyncRefusedPop(interrupted, true), false)
+  assert.deepEqual(world.router.current.location, { view: 'reader', memoirId: 'a' })
+  assert.equal(world.router.current.overlay, null)
+})
+
+test('history can reopen the clear dialog when the stored count is unknown', () => {
+  const target = { location: { view: 'settings', memoirId: null }, overlay: 'clear' } as const
+  const { context } = createWorld({ memoirCount: 0, canClearArchive: true })
+  const plan = planNavigation(target, context)
+  assert.equal(plan.kind === 'show' && plan.overlay, 'clear')
 })

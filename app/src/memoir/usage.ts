@@ -51,12 +51,12 @@ export function parseUsage(value: unknown): Usage | null {
 }
 
 const MAX_USAGE_AGE_MS = 24 * 60 * 60 * 1000
-const usageExpiry = new WeakMap<Usage, { deadline: number; now: () => number }>()
+const usageExpiry = new WeakMap<Usage, () => number>()
 
 function msUntilReset(usage: Usage, now?: Date): number {
   const expiry = usageExpiry.get(usage)
   return expiry && !now
-    ? expiry.deadline - expiry.now()
+    ? expiry()
     : Date.parse(usage.resetsAt) - (now?.getTime() ?? Date.now())
 }
 
@@ -250,7 +250,11 @@ export function createUsageStore(options: { fetchImpl?: typeof fetch; monotonicN
   let usage: Usage | null = null
   let version = 0
   const now = options.monotonicNow ?? (() => performance.now())
-  let clockSample: { serverTime: number; receivedAt: number } | null = null
+  type ClockReading = { monotonic: number; wall: number }
+  const readClock = (): ClockReading => ({ monotonic: now(), wall: Date.now() })
+  const elapsed = (start: ClockReading, end: ClockReading) =>
+    Math.max(end.monotonic - start.monotonic, end.wall - start.wall)
+  let clockSample: { serverTime: number; receivedAt: ClockReading } | null = null
   const listeners = new Set<() => void>()
   const inFlight = new Map<string, Promise<Usage | null>>()
 
@@ -259,12 +263,11 @@ export function createUsageStore(options: { fetchImpl?: typeof fetch; monotonicN
   function update(raw: unknown, serverTime?: number): Usage | null {
     const next = parseUsage(raw)
     if (!next) return null
-    const receivedAt = now()
+    const receivedAt = readClock()
     if (serverTime !== undefined && Number.isFinite(serverTime)) clockSample = { serverTime, receivedAt }
-    clockSample ??= { serverTime: Date.now(), receivedAt }
-    const currentTime = clockSample.serverTime + receivedAt - clockSample.receivedAt
+    clockSample ??= { serverTime: receivedAt.wall, receivedAt }
+    const currentTime = clockSample.serverTime + elapsed(clockSample.receivedAt, receivedAt)
     const remaining = Math.min(MAX_USAGE_AGE_MS, Date.parse(next.resetsAt) - currentTime)
-    usageExpiry.set(next, { deadline: receivedAt + remaining, now })
     version += 1
     const previous = usage
     if (remaining <= 0) {
@@ -274,6 +277,13 @@ export function createUsageStore(options: { fetchImpl?: typeof fetch; monotonicN
       }
       return null
     }
+    let expired = false
+    usageExpiry.set(next, () => {
+      if (expired) return 0
+      const wait = remaining - elapsed(receivedAt, readClock())
+      expired = wait <= 0
+      return wait
+    })
     usage = next
     emit()
     return next
@@ -345,47 +355,88 @@ export const usageStore: UsageStore = createUsageStore()
 
 const FIRST_RETRY_MS = 1000
 const MAX_RETRY_MS = 60_000
+type UsagePage = Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>
+
+function hasEmptyCount(usage: Usage | null): boolean {
+  return usage?.memoirs.remaining === 0 || usage?.rewrites.remaining === 0
+}
+
+export function refreshEmptyUsageOnEntry(usage: Usage | null, view: string, refresh: () => void) {
+  if ((view === 'compose' || view === 'editor') && hasEmptyCount(usage)) refresh()
+}
+
+export function watchUsageRefresh(
+  page: UsagePage,
+  stored: Usage | null,
+  fetchUsage: () => Promise<Usage | null>,
+  tick: () => void,
+): () => void {
+  let stopped = false
+  let running = false
+  let retry = FIRST_RETRY_MS
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  function schedule(retryBeforeReset = false) {
+    if (stopped || page.visibilityState !== 'visible') return
+    const current = currentUsage(stored)
+    if (current && !retryBeforeReset) {
+      const untilReset = Math.max(0, Math.ceil(msUntilReset(current)))
+      const delay = hasEmptyCount(current) ? Math.min(untilReset, MAX_RETRY_MS) : untilReset
+      timer = setTimeout(() => refresh(false), delay)
+    } else {
+      timer = setTimeout(refresh, retry)
+      retry = Math.min(MAX_RETRY_MS, retry * 2)
+    }
+  }
+
+  function refresh(retryBeforeReset = true) {
+    if (stopped || page.visibilityState !== 'visible') return
+    tick()
+    if (running) return
+    clearTimeout(timer)
+    running = true
+    void fetchUsage().then((answer) => {
+      running = false
+      // A fresh snapshot installs its own timer.
+      if (!answer || !currentUsage(answer)) schedule(retryBeforeReset)
+    })
+  }
+
+  function onVisibilityChange() {
+    clearTimeout(timer)
+    if (page.visibilityState === 'visible') refresh()
+  }
+
+  if (page.visibilityState === 'visible') {
+    if (currentUsage(stored)) schedule()
+    else timer = setTimeout(refresh, 0)
+  }
+  page.addEventListener('visibilitychange', onVisibilityChange)
+  return () => {
+    stopped = true
+    clearTimeout(timer)
+    page.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+}
 
 /** Fetches hosted usage on entry, on visibility, at reset, and after a failed refresh. */
-export function useUsage(enabled: boolean, apiBase: string, store: UsageStore = usageStore): Usage | null {
+export function useUsage(enabled: boolean, apiBase: string, view: string, store: UsageStore = usageStore): Usage | null {
   const stored = useSyncExternalStore(store.subscribe, store.get, store.get)
   const [, tick] = useReducer((count: number) => count + 1, 0)
 
   useEffect(() => {
-    if (!enabled) return
-    void store.refresh(apiBase)
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        tick()
-        void store.refresh(apiBase)
-      }
+    if (enabled && document.visibilityState === 'visible') {
+      refreshEmptyUsageOnEntry(currentUsage(store.get()), view, () => { void store.refresh(apiBase) })
     }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [enabled, apiBase, view, store])
+
+  useEffect(() => {
+    if (enabled && document.visibilityState === 'visible') void store.refresh(apiBase)
   }, [enabled, apiBase, store])
 
   useEffect(() => {
     if (!enabled) return
-    let stopped = false
-    let retry = FIRST_RETRY_MS
-    const wait = stored ? Math.max(0, Math.ceil(msUntilReset(stored))) : 0
-    let timer = window.setTimeout(refresh, wait)
-
-    function refresh() {
-      tick()
-      void store.refresh(apiBase).then((answer) => {
-        // A new snapshot installs its own timer. If it is already expired (for example,
-        // the server response has no Date header and the clock is ahead), back off here.
-        if (stopped || (answer && currentUsage(answer))) return
-        timer = window.setTimeout(refresh, retry)
-        retry = Math.min(MAX_RETRY_MS, retry * 2)
-      })
-    }
-
-    return () => {
-      stopped = true
-      window.clearTimeout(timer)
-    }
+    return watchUsageRefresh(document, stored, () => store.refresh(apiBase), tick)
   }, [enabled, apiBase, store, stored])
 
   return enabled ? currentUsage(stored) : null

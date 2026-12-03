@@ -117,9 +117,9 @@ export type HistoryRouter = {
   /** Closes the dialog the person closed themselves, by stepping back over its entry. */
   closeOverlay(expected?: NavEntry): boolean
   /** Finishes an app-initiated close when its browser traversal actually lands. */
-  finishOverlayClose(landed: NavEntry): boolean
-  /** Describes the entry the browser just moved to. Changes nothing. */
-  resolvePop(state: unknown, hash: string): NavEntry
+  finishOverlayClose(landed: NavEntry): 'none' | 'finished' | 'interrupted'
+  /** Describes the browser's active entry. Changes nothing. */
+  resolvePop(): NavEntry
   /** The app accepted the entry the browser moved to. `redirected` rewrites its address to the one shown. */
   accept(entry: NavEntry, redirected?: boolean): void
   /** The app refused the entry the browser moved to: go back to where the person was. */
@@ -221,19 +221,23 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
       return true
     },
     finishOverlayClose(landed) {
-      if (!closing || landed.index !== closing.index - 1) return false
+      if (!closing) return 'none'
+      // The overlay is already closed on screen. A refused traversal must return to its base.
+      const base = { index: closing.index - 1, location: closing.location, overlay: null }
       closing = null
-      current = landed
-      overlayInHistory = landed.overlay !== null
-      for (const move of queued.splice(0)) move()
-      return true
+      current = base
+      overlayInHistory = false
+      const moves = queued.splice(0)
+      if (!sameEntry(landed, base)) return 'interrupted'
+      for (const move of moves) move()
+      return 'finished'
     },
-    resolvePop(state, hash) {
-      const remembered = readHistoryState(state)
+    resolvePop() {
+      const remembered = readHistoryState(history.state)
       return {
         // An entry made by something else (a hand-edited address) counts as the one after this.
         index: remembered?.index ?? current.index + 1,
-        location: parseHash(hash),
+        location: parseHash(getHash()),
         overlay: remembered?.overlay ?? null,
       }
     },
@@ -245,7 +249,10 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
     },
     revert(landed) {
       const delta = current.index - landed.index
-      if (delta === 0) return
+      if (delta === 0) {
+        write('replace', current)
+        return
+      }
       try {
         history.go(delta)
       } catch {
@@ -268,6 +275,7 @@ export type NavContext = {
   composeUnsaved: boolean
   isGenerating: boolean
   memoirCount: number
+  canClearArchive: boolean
 }
 
 export type NavPlan =
@@ -316,7 +324,7 @@ export function planNavigation(target: Pick<NavEntry, 'location' | 'overlay'>, c
     case 'archive':
       return show(LIBRARY, { overlay: yearChooserDay(overlay) && context.memoirCount > 1 ? overlay : null })
     case 'settings':
-      return show(location, { overlay: overlay === 'clear' && context.memoirCount > 0 ? 'clear' : null })
+      return show(location, { overlay: overlay === 'clear' && context.canClearArchive ? 'clear' : null })
     case 'compose':
       // New memoir keeps its photos and note. An open memoir is closed, so a story that was not saved is asked about.
       return context.draftId === null
@@ -346,9 +354,13 @@ export type PopResult =
   /** Nothing to do: the browser landed on the entry already shown (such as after a refused move was undone). */
   | { kind: 'ignore' }
   /** The move was refused. The history has been stepped back to where the person was. */
-  | { kind: 'refused' }
+  | { kind: 'refused'; interruptedOverlayClose: boolean }
   /** The move was accepted. Show this. */
   | { kind: 'show'; plan: ShowPlan }
+
+export function shouldSyncRefusedPop(result: PopResult, waitingForRememberedRoute: boolean): boolean {
+  return result.kind === 'refused' && result.interruptedOverlayClose && !waitingForRememberedRoute
+}
 
 /**
  * Handles one popstate (Back, Forward, or a hand-edited address). Asks before anything unsaved would be
@@ -356,22 +368,22 @@ export type PopResult =
  */
 export function applyPop(
   router: HistoryRouter,
-  state: unknown,
-  hash: string,
   context: NavContext,
   confirm: (message: string) => boolean,
 ): PopResult {
-  const landed = router.resolvePop(state, hash)
-  if (router.finishOverlayClose(landed) || sameEntry(landed, router.current)) return { kind: 'ignore' }
+  // Another traversal may have changed the active entry since the event was queued.
+  const landed = router.resolvePop()
+  const overlayClose = router.finishOverlayClose(landed)
+  if (overlayClose === 'finished' || sameEntry(landed, router.current)) return { kind: 'ignore' }
 
   const plan = planNavigation(landed, context)
   if (plan.kind === 'wait') {
     router.revert(landed)
-    return { kind: 'refused' }
+    return { kind: 'refused', interruptedOverlayClose: overlayClose === 'interrupted' }
   }
   if (plan.confirm && !confirm(plan.confirm)) {
     router.revert(landed)
-    return { kind: 'refused' }
+    return { kind: 'refused', interruptedOverlayClose: overlayClose === 'interrupted' }
   }
   router.accept({ index: landed.index, location: plan.location, overlay: plan.overlay }, plan.redirected)
   return { kind: 'show', plan }

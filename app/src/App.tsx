@@ -11,6 +11,7 @@ import {
   createMemoirDraft,
   hasUnsavedComposeWork,
   isDraftUnsaved,
+  mergeDraftForSave,
   moveMemoirSection,
   resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
@@ -40,12 +41,14 @@ import {
   type ComposeGenerationProgress,
 } from './memoir/generation.ts'
 import {
+  createRestoreGuard,
   createSerialQueue,
   describeBackupOutcome,
+  describeFileExport,
   describeRestoreOutcome,
   runLibraryBackup,
   runLibraryRestore,
-  SHARE_SHEET_FILE_NOTE,
+  RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
 import { resolveComposeDay } from './memoir/day-date.ts'
@@ -55,6 +58,7 @@ import {
   LIBRARY,
   parseHash,
   planNavigation,
+  shouldSyncRefusedPop,
   yearChooserDay,
   type HistoryRouter,
   type NavEntry,
@@ -64,7 +68,7 @@ import {
 } from './memoir/navigation.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
-import { readApiBase, readArchive, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import {
   formatLastBackup,
   readLastBackupAt,
@@ -174,6 +178,9 @@ function readInitialView(): MemoirView {
 function App() {
   const [view, setView] = useState<MemoirView>(() => readInitialView())
   const [memoirs, setMemoirs] = useState<Memoir[]>([])
+  const [damagedCount, setDamagedCount] = useState(0)
+  const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
+  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
@@ -186,8 +193,10 @@ function App() {
   const [, setClockTick] = useState(0)
   const [draft, renderDraft] = useState<Memoir | null>(null)
   const draftRef = useRef<Memoir | null>(null)
-  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null)) => {
+  const draftSessionRef = useRef<{ base: Memoir | null }>({ base: null })
+  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null), base: Memoir | null = null) => {
     draftRef.current = typeof next === 'function' ? next(draftRef.current) : next
+    if (typeof next !== 'function' || !draftRef.current) draftSessionRef.current = { base }
     renderDraft(draftRef.current)
   }, [])
   const [apiBase, setApiBase] = useState(() => readApiBase())
@@ -197,6 +206,7 @@ function App() {
   const [stage, setStage] = useState('Idle')
   const [generationProgress, setGenerationProgress] = useState<ComposeGenerationProgress>(() => createIdleGenerationProgress())
   const [busyRewrite, setBusyRewrite] = useState<SectionRewrite | null>(null)
+  const rewritePending = useRef(false)
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
@@ -213,6 +223,7 @@ function App() {
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
+  const [restoreGuard] = useState(createRestoreGuard)
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
   const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
@@ -239,16 +250,16 @@ function App() {
   const memoirsRef = useRef<Memoir[]>([])
   const archiveWrittenRef = useRef(false)
   const draftId = draft?.id ?? null
-  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady })
+  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, canClearArchive })
   useLayoutEffect(() => {
-    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady }
+    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, canClearArchive }
   })
 
   // Back and forward. The router and the saved memoir that the address asked for are set up once, on mount.
   const routerRef = useRef<HistoryRouter | null>(null)
   const pendingRouteRef = useRef<NavLocation | null>(null)
   const archiveLoadFailedRef = useRef(false)
-  const handlePopRef = useRef<(event: PopStateEvent) => void>(() => {})
+  const handlePopRef = useRef<() => void>(() => {})
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
@@ -264,7 +275,7 @@ function App() {
     apiBase: resolvedApiBase,
     pageOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
   })
-  const usage = useUsage(hostedUsage, resolvedApiBase)
+  const usage = useUsage(hostedUsage, resolvedApiBase, view)
   const memoirLimitNote = describeBlock(usage, 'memoirs')
   const rewriteLimitNote = describeBlock(usage, 'rewrites')
   const rewriteUsage = usage ? describeUsage(usage, 'rewrites') : null
@@ -335,8 +346,8 @@ function App() {
   useEffect(() => {
     let cancelled = false
 
-    void readArchive()
-      .then((storedMemoirs) => {
+    void readArchiveWithReport({ migrateLegacy: true })
+      .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
         if (cancelled) {
           return
         }
@@ -344,6 +355,8 @@ function App() {
         if (!archiveWrittenRef.current) {
           memoirsRef.current = storedMemoirs
           setMemoirs(storedMemoirs)
+          setDamagedCount(unreadable.length)
+          setArchiveCountUnknown(indexedDbUnavailable === true)
         }
         setArchiveReady(true)
         openRememberedMemoirRef.current(memoirsRef.current)
@@ -370,7 +383,7 @@ function App() {
     routerRef.current = router
     const asked = router.current.location
     pendingRouteRef.current = asked.view === 'reader' || asked.view === 'editor' ? asked : null
-    const onPop = (event: PopStateEvent) => handlePopRef.current(event)
+    const onPop = () => handlePopRef.current()
     window.addEventListener('popstate', onPop)
     return () => {
       window.removeEventListener('popstate', onPop)
@@ -614,15 +627,19 @@ function App() {
     setStage('Generation cancelled')
   }
 
-  async function commitArchive(transform: ArchiveTransform): Promise<Memoir[]> {
-    const stored = await updateArchive(transform)
+  async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
     archiveLoadFailedRef.current = false
     setMemoirs(stored)
+    setDamagedCount(unreadable.length)
+    setArchiveCountUnknown(false)
     setArchiveReady(true)
-    setDraft((live) => resolveDraftAfterArchiveUpdate(live, before, stored))
+    const live = draftRef.current
+    const next = resolveDraftAfterArchiveUpdate(live, before, stored)
+    if (next !== live) setDraft(next, next)
     return stored
   }
 
@@ -642,12 +659,22 @@ function App() {
     // so the live draft is only replaced if it is still the one that was saved.
     const savedFrom = draft
     const nextSavedDraft = updateMemoir(savedFrom, {})
+    const session = draftSessionRef.current
 
     try {
       await queueArchive(async () => {
-        const stored = await commitArchive((current) => upsertMemoirInArchive(current, nextSavedDraft))
+        const stored = await commitArchive((current) => {
+          const live = current.find(({ id }) => id === nextSavedDraft.id)
+          return upsertMemoirInArchive(current, mergeDraftForSave(nextSavedDraft, session.base, live))
+        })
         const saved = stored.find(({ id }) => id === nextSavedDraft.id)
-        if (saved) setDraft((liveDraft) => resolveDraftAfterSave(liveDraft, savedFrom, saved))
+        if (saved) {
+          // A later edit still shows the pre-merge text. Use that snapshot as its base.
+          session.base = savedFrom
+          const live = draftRef.current
+          const next = resolveDraftAfterSave(live, savedFrom, saved)
+          if (next !== live) setDraft(next, saved)
+        }
       })
       setStage('Saved to your library')
       showToast('Saved to your library')
@@ -673,7 +700,7 @@ function App() {
       cancelGeneration()
     }
 
-    setDraft(memoir)
+    setDraft(memoir, memoirsRef.current.includes(memoir) ? memoir : null)
     navigateTo('reader', memoir.id)
     setGenerationProgress(createIdleGenerationProgress())
     setStage(`Opened ${memoir.title}`)
@@ -710,12 +737,12 @@ function App() {
 
     try {
       const stored = await queueArchive(async () => {
+        const before = memoirsRef.current
         const next = await commitArchive((current) =>
           current.filter((entry) => entry.id !== memoirId || entry.updatedAt !== target.updatedAt),
         )
         if (!next.some(({ id }) => id === memoirId)) {
-          setDraft((live) => resolveDraftAfterDelete(live, target))
-          if (!draftRef.current && ['reader', 'editor'].includes(liveStateRef.current.view)) navigateTo('archive')
+          closeDeletedDraft(before, target)
         }
         return next
       })
@@ -786,7 +813,7 @@ function App() {
   }, [modal])
 
   function requestClearArchive() {
-    if (memoirs.length > 0) {
+    if (canClearArchive) {
       rememberModalOpener('.settings-screen button.btn-danger')
       routerRef.current?.openOverlay('clear')
       setOverlay('clear')
@@ -799,32 +826,43 @@ function App() {
 
   const closeCurrentOverlay = useCallback(() => closeOverlay(), [closeOverlay])
 
+  function closeDeletedDraft(before: Memoir[], deleted?: Memoir) {
+    const live = draftRef.current
+    if (!live || resolveDraftAfterDelete(live, before, deleted)) return
+    setDraft(null)
+    const { view } = liveStateRef.current
+    if (view === 'reader' || view === 'editor') navigateTo('archive')
+  }
+
   async function confirmClearArchive() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
+    const deletion = queueArchive(async () => {
+      await clearArchiveStorage()
+      const before = memoirsRef.current
+      memoirsRef.current = []
+      archiveWrittenRef.current = true
+      archiveLoadFailedRef.current = false
+      setMemoirs(memoirsRef.current)
+      setDamagedCount(0)
+      setArchiveCountUnknown(false)
+      setArchiveReady(true)
+      closeOverlay(entry)
+      closeDeletedDraft(before)
+    })
+    restoreGuard.invalidate(deletion.then(() => true, () => false))
     try {
-      await queueArchive(async () => {
-        const { clearArchiveStorage } = await import('./memoir/storage.ts')
-        await clearArchiveStorage()
-        const before = memoirsRef.current
-        memoirsRef.current = []
-        archiveWrittenRef.current = true
-        archiveLoadFailedRef.current = false
-        setMemoirs(memoirsRef.current)
-        setArchiveReady(true)
-        if (routerRef.current?.closeOverlay(entry)) {
-          setOverlay(null)
-          setDraft((live) => live && before.includes(live) ? null : live)
-        }
-      })
+      await deletion
       const message = 'All memoirs deleted'
       setStage(message)
       showToast(message)
-    } catch {
+    } catch (error) {
       closeOverlay(entry)
       setStage('Delete failed')
-      showToast("Couldn't delete your memoirs. Try again.", true)
+      showToast(error instanceof PartialArchiveClearError
+        ? "Couldn't finish deleting your memoirs. Some may remain. Try again."
+        : "Couldn't delete your memoirs. Try again.", true)
     } finally {
       setClearing(false)
     }
@@ -836,46 +874,66 @@ function App() {
     if (!file) {
       return
     }
+    const signal = restoreGuard.start()
 
-    let importedMemoir: Memoir
     try {
-      importedMemoir = await importPortableMemoirFile(file)
+      const importedMemoir = await importPortableMemoirFile(file)
+      signal.throwIfAborted()
+      await queueArchive(async () => {
+        signal.throwIfAborted()
+        const live = liveStateRef.current
+        const previousDraft = draftRef.current
+        if ((live.hasUnsavedCompose || live.hasUnsavedDraft)
+          && !window.confirm('Discard unsaved changes and open this memoir?')) return
+        if (live.isGenerating) cancelGeneration()
+
+        let saved = false
+        try {
+          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
+          saved = true
+        } catch (error) {
+          if (error instanceof RestoreCancelled) throw error
+          signal.throwIfAborted()
+        }
+
+        // Opening the import must not replace a draft edited during the write.
+        const currentDraft = draftRef.current
+        const followedStoredCopy = !live.hasUnsavedDraft && currentDraft?.id === previousDraft?.id
+          && !isDraftUnsaved(currentDraft, memoirsRef.current)
+        const canOpen = liveStateRef.current.view === live.view && (currentDraft === previousDraft || followedStoredCopy)
+          && (live.hasUnsavedCompose || !liveStateRef.current.hasUnsavedCompose)
+        if (canOpen) {
+          setDraft(importedMemoir, saved ? importedMemoir : null)
+          setGenerationProgress(createIdleGenerationProgress())
+          navigateTo('reader', importedMemoir.id)
+        }
+        if (saved) {
+          setStage('Memoir imported')
+          showToast(`Imported “${importedMemoir.title}”`)
+          askForPersistentStorage()
+        } else if (canOpen) {
+          setStage('Memoir opened, not saved')
+          showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
+        } else {
+          setStage('Import failed')
+          showToast("Couldn't save this memoir. Try importing it again.", true)
+        }
+      })
     } catch (error) {
+      const failure = signal.aborted ? signal.reason : error
+      if (failure instanceof RestoreCancelled) {
+        const message = await failure.describe('imported')
+        setStage(message)
+        showToast(message, true)
+        return
+      }
       setStage(error instanceof Error ? error.message : 'Import failed')
       showToast("That file couldn't be opened. Make sure it's a .memoir file exported from Memoir.", true)
-      return
-    }
-
-    // Importing opens the memoir, so it needs the same guard as openMemoir. The file took a
-    // while to read, so this checks the state as it is now, then opens the memoir with no
-    // wait in between.
-    const live = liveStateRef.current
-    if ((live.hasUnsavedCompose || live.hasUnsavedDraft)
-      && !window.confirm('Discard unsaved changes and open this memoir?')) {
-      return
-    }
-    if (live.isGenerating) {
-      cancelGeneration()
-    }
-
-    setDraft(importedMemoir)
-    setGenerationProgress(createIdleGenerationProgress())
-    navigateTo('reader', importedMemoir.id)
-
-    try {
-      // The same object goes into the archive, so the imported memoir reads as saved.
-      await queueArchive(() => commitArchive((current) => upsertMemoirInArchive(current, importedMemoir)))
-      setStage('Memoir imported')
-      showToast(`Imported “${importedMemoir.title}”`)
-      askForPersistentStorage()
-    } catch {
-      setStage('Memoir opened, not saved')
-      showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
     }
   }
 
   async function rewriteSection(sectionId: string, field: SectionField) {
-    if (!draft) {
+    if (!draft || rewritePending.current) {
       return
     }
 
@@ -885,6 +943,7 @@ function App() {
     }
 
     const request: SectionRewrite = { memoirId: draft.id, sectionId, field, original: target[field] }
+    rewritePending.current = true
     setBusyRewrite(request)
     try {
       if (hostedUsage) await usageStore.refresh(resolvedApiBase)
@@ -894,6 +953,7 @@ function App() {
           apiBase: resolvedApiBase,
           tone: draft.tone,
           text: request.original,
+          hosted: runtimeKind ? runtimeKind === 'cloudflare-workers-ai' : undefined,
           onUsage: usageStore.update,
           refreshUsage: () => usageStore.refresh(resolvedApiBase),
         }),
@@ -909,7 +969,7 @@ function App() {
         showToast(message)
         return
       }
-      setDraft(rewritten)
+      setDraft(() => rewritten)
       setStage('Rewritten')
       showToast(field === 'caption' ? 'Caption rewritten' : 'Text rewritten')
     } catch (error) {
@@ -917,7 +977,8 @@ function App() {
       setStage(message)
       showToast(message, true)
     } finally {
-      setBusyRewrite((busy) => busy === request ? null : busy)
+      rewritePending.current = false
+      setBusyRewrite(null)
     }
   }
 
@@ -940,14 +1001,14 @@ function App() {
   async function exportHtml() {
     if (draft) {
       await exportMemoirHtml(draft, { includeStamp: includeExportStamp })
-      setStage('Web page saved')
+      setStage(describeFileExport(isNativeMobile(), 'Web page saved'))
     }
   }
 
   async function exportPortable() {
     if (draft) {
       await exportPortableMemoir(draft)
-      setStage(isNativeMobile() ? SHARE_SHEET_FILE_NOTE : 'Backup file saved')
+      setStage(describeFileExport(isNativeMobile(), 'Backup file saved'))
     }
   }
 
@@ -958,7 +1019,7 @@ function App() {
 
     try {
       await exportInstagramSlides(draft, { includeStamp: includeExportStamp })
-      setStage('Images saved')
+      setStage(describeFileExport(isNativeMobile(), 'Images saved'))
     } catch (error) {
       setStage(error instanceof Error ? error.message : 'Instagram slide export failed')
       throw error
@@ -995,7 +1056,7 @@ function App() {
   async function printPdf() {
     if (draft) {
       const opened = await openMemoirPrintPreview(draft, { includeStamp: includeExportStamp })
-      setStage(opened ? 'Print preview opened' : 'Print preview was blocked')
+      setStage(opened ? describeFileExport(isNativeMobile(), 'Print preview opened') : 'Print preview was blocked')
       if (!opened) {
         throw new Error('print-preview-blocked')
       }
@@ -1040,7 +1101,7 @@ function App() {
     if (plan.openMemoirId) {
       const memoir = memoirsRef.current.find((entry) => entry.id === plan.openMemoirId)
       if (memoir) {
-        setDraft(memoir)
+        setDraft(memoir, memoir)
         setGenerationProgress(createIdleGenerationProgress())
         setStage(`Opened ${memoir.title}`)
       }
@@ -1053,23 +1114,27 @@ function App() {
     setOverlay(plan.overlay)
   }
 
-  function handlePop(event: PopStateEvent) {
+  function handlePop() {
     const router = routerRef.current
     if (!router) return
     const live = liveStateRef.current
     const archived = memoirsRef.current
-    const result = applyPop(router, event.state, window.location.hash, {
+    const result = applyPop(router, {
       archiveReady: live.archiveReady,
       archiveIds: archived.map((entry) => entry.id),
-      draftId: live.draftId,
-      draftUnsaved: live.hasUnsavedDraft,
+      draftId: draftRef.current?.id ?? null,
+      draftUnsaved: isDraftUnsaved(draftRef.current, archived),
       composeUnsaved: live.hasUnsavedCompose,
       isGenerating: live.isGenerating,
       memoirCount: archived.length,
+      canClearArchive: live.canClearArchive,
     }, (message) => window.confirm(message))
     if (result.kind === 'show') {
       if (result.plan.overlay === 'share' || result.plan.overlay === 'clear') modalOpenerRef.current = null
       showPlan(result.plan)
+    } else if (shouldSyncRefusedPop(result, pendingRouteRef.current !== null)) {
+      setView(router.current.location.view)
+      setOverlay(router.current.overlay)
     }
   }
 
@@ -1094,6 +1159,7 @@ function App() {
       composeUnsaved: false,
       isGenerating: false,
       memoirCount: stored.length,
+      canClearArchive: live.canClearArchive,
     })
     const memoir = plan.kind === 'show' && !plan.redirected && plan.openMemoirId
       ? stored.find((entry) => entry.id === plan.openMemoirId)
@@ -1102,7 +1168,7 @@ function App() {
       router.replace(LIBRARY)
       return
     }
-    setDraft(memoir)
+    setDraft(memoir, memoir)
     setView(plan.location.view)
     setStage(`Opened ${memoir.title}`)
   }
@@ -1121,11 +1187,8 @@ function App() {
     setIsBackingUp(true)
     setBackupNotice(null)
     try {
-      const archive = await readArchiveWithReport().catch(() => null)
       const outcome = await runLibraryBackup({
-        memoirs: archive?.memoirs ?? memoirsRef.current,
         deliver: deliverBinaryFile,
-        listUnreadable: async () => archive?.unreadable ?? [],
         recordBackup: (at) => writeLastBackupAt(at),
       })
       if (outcome.ok && outcome.recordedAt) {
@@ -1149,10 +1212,12 @@ function App() {
     }
     setIsRestoringBackup(true)
     setBackupNotice(null)
+    const signal = restoreGuard.start()
     try {
       const outcome = await runLibraryRestore({
         file,
-        update: (transform) => queueArchive(() => commitArchive(transform)),
+        signal,
+        update: (transform) => queueArchive(() => commitArchive(transform, signal)),
       })
       const message = describeRestoreOutcome(outcome)
       setBackupNotice(message)
@@ -1270,7 +1335,7 @@ function App() {
               draft={draft}
               currentAssetMap={currentAssetMap}
               key={draft.id}
-              busySection={busyRewrite?.memoirId === draft.id ? busyRewrite.sectionId : ''}
+              busyRewrite={busyRewrite}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
               rewriteBlockedNote={rewriteLimitNote}
@@ -1318,6 +1383,7 @@ function App() {
               isEdgeAi={isEdgeAi}
               privacyNote={privacyNote}
               memoirCount={memoirs.length}
+              canClearArchive={canClearArchive}
               showDebugUi={showDebugUi}
               hasDraft={draft !== null}
               usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
@@ -1359,6 +1425,8 @@ function App() {
         <Suspense fallback={null}>
           <ConfirmClearDialog
             memoirCount={memoirs.length}
+            damagedCount={damagedCount}
+            archiveCountUnknown={archiveCountUnknown}
             isDeleting={clearing}
             onCancel={closeCurrentOverlay}
             onConfirm={() => void confirmClearArchive()}

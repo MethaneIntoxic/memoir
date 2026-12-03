@@ -2,10 +2,15 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   createSerialQueue,
+  createRestoreGuard,
+  describeClearArchive,
   describeBackupOutcome,
+  describeFileExport,
   describeRestoreOutcome,
   runLibraryBackup,
   runLibraryRestore,
+  RestoreCancelled,
+  SHARE_SHEET_FILE_NOTE,
   type BackupOutcome,
 } from './backup-flow.ts'
 import { isDraftUnsaved, resolveDraftAfterArchiveUpdate } from './document.ts'
@@ -23,10 +28,48 @@ function fakeBackup(skipped: LibraryBackupResult['skipped'] = []): () => Promise
 
 const NOW = new Date('2026-12-02T09:30:00.000Z')
 
+test('file exports on phones prompt for a destination and other platforms report completion', () => {
+  for (const status of ['Web page saved', 'Images saved', 'Print preview opened', 'Backup file saved']) {
+    assert.equal(describeFileExport(true, status), SHARE_SHEET_FILE_NOTE)
+    assert.equal(describeFileExport(false, status), status)
+  }
+})
+
+test('confirmation cancels restores and imports that have not written yet, and later restores work', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    signal,
+    update: async (transform) => {
+      guard.invalidate(Promise.resolve(true))
+      return transform([])
+    },
+  })
+  assert.deepEqual(outcome, { ok: false, error: 'Nothing was restored because the library was deleted.' })
+  assert.equal(signal.aborted, true)
+  assert.equal(await signal.reason.describe('imported'), 'Nothing was imported because the library was deleted.')
+  const later = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    signal: guard.start(),
+    update: async (transform) => transform([]),
+  })
+  assert.ok(later.ok && later.wrote)
+})
+
+test('Delete all describes readable and damaged entries with the right counts', () => {
+  assert.equal(describeClearArchive(1, 1), "This removes 1 memoir and 1 that couldn't be read from this device.")
+  assert.equal(describeClearArchive(0, 2), "This removes 2 memoirs that couldn't be read from this device.")
+  assert.equal(describeClearArchive(2, 0), 'This removes 2 memoirs from this device.')
+  assert.equal(describeClearArchive(0, 0, true), 'This removes every memoir from this device.')
+})
+
 test('the backup time is recorded only after the file was handed over', async () => {
   const steps: string[] = []
   const outcome = await runLibraryBackup({
-    memoirs: [memoir('a'), memoir('b')],
+    readArchive: async () => ({ memoirs: [memoir('a'), memoir('b')], unreadable: [] }),
     now: NOW,
     create: fakeBackup(),
     deliver: async (name, content, mimeType) => {
@@ -48,7 +91,7 @@ test('the backup time is recorded only after the file was handed over', async ()
 test('a file that was not handed over is not recorded', async () => {
   let recorded = 0
   const outcome = await runLibraryBackup({
-    memoirs: [memoir('a')],
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
     now: NOW,
     create: fakeBackup(),
     deliver: async () => { throw new Error('native-export-share-unavailable') },
@@ -60,7 +103,7 @@ test('a file that was not handed over is not recorded', async () => {
   assert.equal(describeBackupOutcome(outcome).isError, true)
 
   const tooLarge = await runLibraryBackup({
-    memoirs: [memoir('a')],
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
     create: fakeBackup(),
     deliver: async () => { throw new Error('native-export-file-too-large') },
     recordBackup: () => { recorded += 1; return null },
@@ -71,7 +114,7 @@ test('a file that was not handed over is not recorded', async () => {
   // Nothing is delivered when the backup could not even be made.
   let delivered = 0
   const broken = await runLibraryBackup({
-    memoirs: [memoir('a')],
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
     create: async () => { throw new Error('boom') },
     deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => { recorded += 1; return null },
@@ -81,7 +124,7 @@ test('a file that was not handed over is not recorded', async () => {
   assert.equal(recorded, 0)
 
   const empty = await runLibraryBackup({
-    memoirs: [],
+    readArchive: async () => ({ memoirs: [], unreadable: [] }),
     deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => null,
   })
@@ -93,10 +136,12 @@ test('memoirs left out and stored memoirs that could not be read are named, and 
   let delivered = 0
   let recorded = 0
   const outcome = await runLibraryBackup({
-    memoirs: [memoir('a'), memoir('b'), memoir('c')],
+    readArchive: async () => ({
+      memoirs: [memoir('a'), memoir('b'), memoir('c')],
+      unreadable: [{ id: 'x', title: 'Old trip' }, { id: null, title: null }],
+    }),
     now: NOW,
     create: fakeBackup([{ title: 'Too big', reason: 'It is over the size limit.' }]),
-    listUnreadable: async () => [{ id: 'x', title: 'Old trip' }, { id: null, title: null }],
     deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => { recorded += 1; return NOW.toISOString() },
   })
@@ -118,17 +163,6 @@ test('memoirs left out and stored memoirs that could not be read are named, and 
   assert.deepEqual(single.details, [{ text: "1 stored memoir couldn't be read and wasn't included.", items: [] }])
 })
 
-test('a failed check for unreadable records does not stop the backup', async () => {
-  const outcome = await runLibraryBackup({
-    memoirs: [memoir('a')],
-    create: fakeBackup(),
-    listUnreadable: async () => { throw new Error('storage busy') },
-    deliver: async () => 'download',
-    recordBackup: () => NOW.toISOString(),
-  })
-  assert.equal(outcome.ok && outcome.unreadable.length, 0)
-})
-
 test('a time that could not be saved is said, not hidden', () => {
   const outcome: BackupOutcome = { ok: true, fileName: 'f.zip', savedCount: 1, skipped: [], unreadable: [], recordedAt: null }
   assert.match(describeBackupOutcome(outcome).message, /couldn't be saved on this device/)
@@ -138,7 +172,7 @@ test('a real backup restores into an empty library with every memoir', async () 
   const library = [memoir('a', 'First'), memoir('b', 'Second')]
   let file: Blob | null = null
   const outcome = await runLibraryBackup({
-    memoirs: library,
+    readArchive: async () => ({ memoirs: library, unreadable: [] }),
     now: NOW,
     deliver: async (_name, content, mimeType) => { file = new Blob([content as BlobPart], { type: mimeType }); return 'download' },
     recordBackup: () => NOW.toISOString(),
@@ -199,6 +233,25 @@ test('a restore that cannot be written changes nothing and says so', async () =>
   assert.match(describeRestoreOutcome(outcome).message, /Nothing was changed/)
   assert.equal(describeRestoreOutcome(outcome).isError, true)
   assert.deepEqual(live.map((entry) => entry.id), ['a'])
+})
+
+test('a restore already committed succeeds even if Delete all starts before it returns', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  const incoming = memoir('restored')
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [incoming] }),
+    signal,
+    update: async (transform) => {
+      const committed = transform([])
+      guard.invalidate(Promise.resolve(true))
+      return committed
+    },
+  })
+  assert.ok(signal.aborted)
+  assert.ok(outcome.ok && outcome.wrote)
+  assert.deepEqual(outcome.memoirs, [incoming])
 })
 
 test('a restore with nothing new writes nothing', async () => {
@@ -312,11 +365,45 @@ test('library writes run one at a time, in order, even after a failure', async (
 test('opening then cancelling the phone share sheet never records a backup time', async () => {
   let recorded = false
   const outcome = await runLibraryBackup({
-    memoirs: [memoir('a')],
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
     create: fakeBackup(),
     deliver: async () => 'share-sheet' as const,
     recordBackup: () => { recorded = true; return NOW.toISOString() },
   })
   assert.equal(recorded, false)
   assert.equal(describeBackupOutcome(outcome).message, "Choose where to keep the file. Memoir can't tell if it was saved.")
+})
+
+test('a refused restore and import wait for the same failed delete before explaining the cancellation', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  let finishDelete!: (success: boolean) => void
+  const deletion = new Promise<boolean>((resolve) => { finishDelete = resolve })
+  guard.invalidate(deletion)
+  const restore = runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    signal,
+    update: async () => assert.fail('the cancelled restore cannot write'),
+  })
+  const cancellation: unknown = signal.reason
+  assert.ok(cancellation instanceof RestoreCancelled)
+  let importMessage: string | undefined
+  const imported = cancellation.describe('imported').then((message) => { importMessage = message })
+  await Promise.resolve()
+  assert.equal(importMessage, undefined)
+  finishDelete(false)
+  assert.deepEqual(await restore, { ok: false, error: 'Nothing was restored because Delete all was started.' })
+  await imported
+  assert.equal(importMessage, 'Nothing was imported because Delete all was started.')
+})
+
+test('a cancellation message is bounded when Delete all never settles', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  guard.invalidate(new Promise(() => {}))
+  const message = signal.reason.describe('imported')
+  t.mock.timers.tick(10_000)
+  assert.equal(await message, 'Nothing was imported because Delete all was started.')
 })
