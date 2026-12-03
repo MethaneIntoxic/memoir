@@ -195,6 +195,8 @@ export async function rewriteWithRuntime(input: {
   text: string
   bridge?: NativeRuntimeBridge
   fetchImpl?: typeof fetch
+  hosted?: boolean
+  signal?: AbortSignal
   /** Called with the `usage` of every response that carries one. */
   onUsage?: (usage: unknown) => void
   /** Called when the server asks for the daily-count cookie (428); the request is then sent once more. */
@@ -214,8 +216,12 @@ export async function rewriteWithRuntime(input: {
     throw new Error('native-ai-plugin-unavailable')
   }
 
+  const hosted = input.hosted ?? (getRuntimePlatform() === 'web' && /^\/(?!\/)/.test(input.apiBase))
+  const timeout = hosted ? AbortSignal.timeout(60_000) : undefined
+  const signal = timeout && input.signal ? AbortSignal.any([input.signal, timeout]) : timeout ?? input.signal
   const response = await fetchWithCookieRetry(input.fetchImpl ?? fetch, `${input.apiBase}/generate`, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       mode: 'rewrite-block',
@@ -225,6 +231,7 @@ export async function rewriteWithRuntime(input: {
   }, input.refreshUsage)
 
   const payload: unknown = await response.json().catch(() => null)
+  signal?.throwIfAborted()
   if (!response.ok) {
     const refusal = parseHostedWriteError(response.status, payload)
     if (refusal) {

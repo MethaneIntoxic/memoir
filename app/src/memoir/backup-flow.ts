@@ -109,7 +109,8 @@ function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many
 }
 
-export function describeClearArchive(readable: number, damaged: number): string {
+export function describeClearArchive(readable: number, damaged: number, archiveCountUnknown = false): string {
+  if (archiveCountUnknown) return 'This removes every memoir from this device.'
   const memoirCount = (count: number) => `${count} ${plural(count, 'memoir', 'memoirs')}`
   const count = damaged === 0 ? memoirCount(readable)
     : readable === 0 ? `${memoirCount(damaged)} that couldn't be read`
@@ -196,7 +197,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     })
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
-    if (failure instanceof RestoreCancelled) return { ok: false, error: failure.message }
+    if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
   if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
@@ -213,8 +214,23 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
 }
 
 export class RestoreCancelled extends Error {
-  constructor() {
-    super('Nothing was restored because the library was deleted.')
+  private readonly deleted: Promise<boolean>
+
+  constructor(deletion: Promise<boolean>) {
+    super('Delete all cancelled the archive operation')
+    this.deleted = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), 10_000)
+      const settle = (success: boolean) => {
+        clearTimeout(timer)
+        resolve(success)
+      }
+      void deletion.then(settle, () => settle(false))
+    })
+  }
+
+  async describe(action: 'restored' | 'imported'): Promise<string> {
+    const reason = await this.deleted ? 'the library was deleted' : 'Delete all was started'
+    return 'Nothing was ' + action + ' because ' + reason + '.'
   }
 }
 
@@ -222,10 +238,10 @@ export function createRestoreGuard() {
   let controller = new AbortController()
   return {
     start: () => controller.signal,
-    invalidate() {
+    invalidate(deletion: Promise<boolean>) {
       const previous = controller
       controller = new AbortController()
-      previous.abort(new RestoreCancelled())
+      previous.abort(new RestoreCancelled(deletion))
     },
   }
 }

@@ -365,28 +365,6 @@ export function refreshEmptyUsageOnEntry(usage: Usage | null, view: string, refr
   if ((view === 'compose' || view === 'editor') && hasEmptyCount(usage)) refresh()
 }
 
-export function watchEmptyUsage(
-  page: UsagePage,
-  getUsage: () => Usage | null,
-  refresh: () => void,
-): () => void {
-  let timer: ReturnType<typeof setInterval> | undefined
-  const updateTimer = () => {
-    clearInterval(timer)
-    if (page.visibilityState === 'visible' && hasEmptyCount(getUsage())) {
-      timer = setInterval(() => {
-        if (page.visibilityState === 'visible' && hasEmptyCount(getUsage())) refresh()
-      }, 60_000)
-    }
-  }
-  updateTimer()
-  page.addEventListener('visibilitychange', updateTimer)
-  return () => {
-    clearInterval(timer)
-    page.removeEventListener('visibilitychange', updateTimer)
-  }
-}
-
 export function watchUsageRefresh(
   page: UsagePage,
   stored: Usage | null,
@@ -396,32 +374,48 @@ export function watchUsageRefresh(
   let stopped = false
   let running = false
   let retry = FIRST_RETRY_MS
-  const wait = stored ? Math.max(0, Math.ceil(msUntilReset(stored))) : 0
-  let timer = setTimeout(refresh, wait)
+  let timer: ReturnType<typeof setTimeout> | undefined
 
-  function refresh() {
+  function schedule(retryBeforeReset = false) {
+    if (stopped || page.visibilityState !== 'visible') return
+    const current = currentUsage(stored)
+    if (current && !retryBeforeReset) {
+      const untilReset = Math.max(0, Math.ceil(msUntilReset(current)))
+      const delay = hasEmptyCount(current) ? Math.min(untilReset, MAX_RETRY_MS) : untilReset
+      timer = setTimeout(() => refresh(false), delay)
+    } else {
+      timer = setTimeout(refresh, retry)
+      retry = Math.min(MAX_RETRY_MS, retry * 2)
+    }
+  }
+
+  function refresh(retryBeforeReset = true) {
+    if (stopped || page.visibilityState !== 'visible') return
     tick()
     if (running) return
     clearTimeout(timer)
     running = true
     void fetchUsage().then((answer) => {
       running = false
-      // A fresh snapshot installs its own timer. Failed or expired answers back off.
-      if (stopped || (answer && currentUsage(answer))) return
-      timer = setTimeout(refresh, retry)
-      retry = Math.min(MAX_RETRY_MS, retry * 2)
+      // A fresh snapshot installs its own timer.
+      if (!answer || !currentUsage(answer)) schedule(retryBeforeReset)
     })
   }
 
-  function onVisible() {
+  function onVisibilityChange() {
+    clearTimeout(timer)
     if (page.visibilityState === 'visible') refresh()
   }
 
-  page.addEventListener('visibilitychange', onVisible)
+  if (page.visibilityState === 'visible') {
+    if (currentUsage(stored)) schedule()
+    else timer = setTimeout(refresh, 0)
+  }
+  page.addEventListener('visibilitychange', onVisibilityChange)
   return () => {
     stopped = true
     clearTimeout(timer)
-    page.removeEventListener('visibilitychange', onVisible)
+    page.removeEventListener('visibilitychange', onVisibilityChange)
   }
 }
 
@@ -429,23 +423,15 @@ export function watchUsageRefresh(
 export function useUsage(enabled: boolean, apiBase: string, view: string, store: UsageStore = usageStore): Usage | null {
   const stored = useSyncExternalStore(store.subscribe, store.get, store.get)
   const [, tick] = useReducer((count: number) => count + 1, 0)
-  const empty = hasEmptyCount(currentUsage(stored))
 
   useEffect(() => {
-    if (enabled) refreshEmptyUsageOnEntry(currentUsage(store.get()), view, () => { void store.refresh(apiBase) })
+    if (enabled && document.visibilityState === 'visible') {
+      refreshEmptyUsageOnEntry(currentUsage(store.get()), view, () => { void store.refresh(apiBase) })
+    }
   }, [enabled, apiBase, view, store])
 
   useEffect(() => {
-    if (!enabled || !empty) return
-    return watchEmptyUsage(document, store.get, () => {
-      tick()
-      void store.refresh(apiBase)
-    })
-  }, [enabled, empty, apiBase, store])
-
-  useEffect(() => {
-    if (!enabled) return
-    void store.refresh(apiBase)
+    if (enabled && document.visibilityState === 'visible') void store.refresh(apiBase)
   }, [enabled, apiBase, store])
 
   useEffect(() => {

@@ -13,7 +13,6 @@ import {
   parseHostedWriteError,
   parseUsage,
   refreshEmptyUsageOnEntry,
-  watchEmptyUsage,
   watchUsageRefresh,
   usesHostedUsage,
   type Usage,
@@ -35,33 +34,33 @@ function json(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
-test('empty counts refresh on writing screen entry and every minute the tab is visible', (t) => {
-  t.mock.timers.enable({ apis: ['setInterval'] })
+test('empty counts refresh on writing screen entry and every minute the tab is visible', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2030-06-14T22:00:00.000Z') })
   const page = new class extends EventTarget {
     visibilityState: DocumentVisibilityState = 'visible'
   }()
-  let snapshot = usage({ rewritesLeft: 0 })
+  const snapshot = usage({ rewritesLeft: 0 })
   let refreshes = 0
   const refresh = () => { refreshes += 1 }
   refreshEmptyUsageOnEntry(snapshot, 'archive', refresh)
   refreshEmptyUsageOnEntry(snapshot, 'compose', refresh)
   refreshEmptyUsageOnEntry(snapshot, 'editor', refresh)
   assert.equal(refreshes, 2)
-  const stop = watchEmptyUsage(page, () => snapshot, refresh)
+  const stop = watchUsageRefresh(page, snapshot, async () => { refresh(); return null }, () => {})
   t.mock.timers.tick(59_999)
   assert.equal(refreshes, 2)
   t.mock.timers.tick(1)
   assert.equal(refreshes, 3)
+  await Promise.resolve()
   page.visibilityState = 'hidden'
   page.dispatchEvent(new Event('visibilitychange'))
   t.mock.timers.tick(120_000)
   assert.equal(refreshes, 3)
   page.visibilityState = 'visible'
   page.dispatchEvent(new Event('visibilitychange'))
-  snapshot = usage()
-  t.mock.timers.tick(60_000)
-  refreshEmptyUsageOnEntry(snapshot, 'editor', refresh)
-  assert.equal(refreshes, 3)
+  assert.equal(refreshes, 4)
+  refreshEmptyUsageOnEntry(usage(), 'editor', refresh)
+  assert.equal(refreshes, 4)
   stop()
 })
 
@@ -357,9 +356,37 @@ test('visibility retries a failed refresh immediately and keeps the growing retr
   const stop = watchUsageRefresh(page, null, async () => { calls += 1; return null }, () => {})
   t.mock.timers.tick(0)
   await Promise.resolve()
-  assert.equal(calls, 1)
+  assert.equal(calls, 0)
   page.visibilityState = 'visible'
   page.dispatchEvent(new Event('visibilitychange'))
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  t.mock.timers.tick(999)
+  assert.equal(calls, 1)
+  t.mock.timers.tick(1)
+  await Promise.resolve()
+  assert.equal(calls, 2)
+  t.mock.timers.tick(1999)
+  assert.equal(calls, 2)
+  t.mock.timers.tick(1)
+  assert.equal(calls, 3)
+  stop()
+})
+
+test('a minute tick that finds expired usage starts the growing retry after sleep', async (t) => {
+  const now = Date.parse('2030-06-14T22:00:00.000Z')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now })
+  const page = new class extends EventTarget {
+    visibilityState: DocumentVisibilityState = 'visible'
+  }()
+  const stored = usage({ memoirsLeft: 0 })
+  let calls = 0
+  const stop = watchUsageRefresh(page, stored, async () => { calls += 1; return null }, () => {})
+  t.mock.timers.setTime(Date.parse(stored.resetsAt))
+  t.mock.timers.tick(60_000)
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  t.mock.timers.tick(1000)
   await Promise.resolve()
   assert.equal(calls, 2)
   t.mock.timers.tick(1999)
@@ -367,9 +394,30 @@ test('visibility retries a failed refresh immediately and keeps the growing retr
   t.mock.timers.tick(1)
   await Promise.resolve()
   assert.equal(calls, 3)
-  t.mock.timers.tick(3999)
+  page.visibilityState = 'hidden'
+  page.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(600_000)
   assert.equal(calls, 3)
-  t.mock.timers.tick(1)
-  assert.equal(calls, 4)
+  stop()
+  page.visibilityState = 'visible'
+  page.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(600_000)
+  assert.equal(calls, 3)
+})
+
+test('a failed visibility refresh still retries while the previous count is current', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.parse('2030-06-14T22:00:00.000Z') })
+  const page = new class extends EventTarget {
+    visibilityState: DocumentVisibilityState = 'hidden'
+  }()
+  let calls = 0
+  const stop = watchUsageRefresh(page, usage(), async () => { calls += 1; return null }, () => {})
+  page.visibilityState = 'visible'
+  page.dispatchEvent(new Event('visibilitychange'))
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  t.mock.timers.tick(1000)
+  await Promise.resolve()
+  assert.equal(calls, 2)
   stop()
 })

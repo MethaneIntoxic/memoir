@@ -9,6 +9,7 @@ import {
   describeRestoreOutcome,
   runLibraryBackup,
   runLibraryRestore,
+  RestoreCancelled,
   SHARE_SHEET_FILE_NOTE,
   type BackupOutcome,
 } from './backup-flow.ts'
@@ -42,12 +43,13 @@ test('confirmation cancels restores and imports that have not written yet, and l
     read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
     signal,
     update: async (transform) => {
-      guard.invalidate()
+      guard.invalidate(Promise.resolve(true))
       return transform([])
     },
   })
   assert.deepEqual(outcome, { ok: false, error: 'Nothing was restored because the library was deleted.' })
-  assert.throws(() => signal.throwIfAborted(), /Nothing was restored because the library was deleted/)
+  assert.equal(signal.aborted, true)
+  assert.equal(await signal.reason.describe('imported'), 'Nothing was imported because the library was deleted.')
   const later = await runLibraryRestore({
     file: new Blob(),
     read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
@@ -61,6 +63,7 @@ test('Delete all describes readable and damaged entries with the right counts', 
   assert.equal(describeClearArchive(1, 1), "This removes 1 memoir and 1 that couldn't be read from this device.")
   assert.equal(describeClearArchive(0, 2), "This removes 2 memoirs that couldn't be read from this device.")
   assert.equal(describeClearArchive(2, 0), 'This removes 2 memoirs from this device.')
+  assert.equal(describeClearArchive(0, 0, true), 'This removes every memoir from this device.')
 })
 
 test('the backup time is recorded only after the file was handed over', async () => {
@@ -350,4 +353,38 @@ test('opening then cancelling the phone share sheet never records a backup time'
   })
   assert.equal(recorded, false)
   assert.equal(describeBackupOutcome(outcome).message, "Choose where to keep the file. Memoir can't tell if it was saved.")
+})
+
+test('a refused restore and import wait for the same failed delete before explaining the cancellation', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  let finishDelete!: (success: boolean) => void
+  const deletion = new Promise<boolean>((resolve) => { finishDelete = resolve })
+  guard.invalidate(deletion)
+  const restore = runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    signal,
+    update: async () => assert.fail('the cancelled restore cannot write'),
+  })
+  const cancellation: unknown = signal.reason
+  assert.ok(cancellation instanceof RestoreCancelled)
+  let importMessage: string | undefined
+  const imported = cancellation.describe('imported').then((message) => { importMessage = message })
+  await Promise.resolve()
+  assert.equal(importMessage, undefined)
+  finishDelete(false)
+  assert.deepEqual(await restore, { ok: false, error: 'Nothing was restored because Delete all was started.' })
+  await imported
+  assert.equal(importMessage, 'Nothing was imported because Delete all was started.')
+})
+
+test('a cancellation message is bounded when Delete all never settles', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  guard.invalidate(new Promise(() => {}))
+  const message = signal.reason.describe('imported')
+  t.mock.timers.tick(10_000)
+  assert.equal(await message, 'Nothing was imported because Delete all was started.')
 })

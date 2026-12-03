@@ -15,7 +15,7 @@ export type SettingsScreenProps = {
   isEdgeAi?: boolean
   privacyNote: string
   memoirCount: number
-  damagedCount: number
+  canClearArchive: boolean
   showDebugUi: boolean
   hasDraft: boolean
   onRefreshHealth: () => void
@@ -72,7 +72,7 @@ export function SettingsScreen({
   isEdgeAi = false,
   privacyNote,
   memoirCount,
-  damagedCount,
+  canClearArchive,
   showDebugUi,
   hasDraft,
   onRefreshHealth,
@@ -151,7 +151,7 @@ export function SettingsScreen({
 
       <section className="settings-section settings-danger-zone" aria-labelledby="settings-delete-title">
         <h2 id="settings-delete-title">Delete everything</h2>
-        <button type="button" className="btn btn-danger" onClick={onRequestClearArchive} disabled={memoirCount + damagedCount === 0}>Delete all memoirs</button>
+        <button type="button" className="btn btn-danger" onClick={onRequestClearArchive} disabled={!canClearArchive}>Delete all memoirs</button>
       </section>
     </section>
   )

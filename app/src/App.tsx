@@ -58,7 +58,7 @@ import {
   LIBRARY,
   parseHash,
   planNavigation,
-  readHistoryState,
+  shouldSyncRefusedPop,
   yearChooserDay,
   type HistoryRouter,
   type NavEntry,
@@ -68,7 +68,7 @@ import {
 } from './memoir/navigation.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
-import { clearArchiveStorage, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import {
   formatLastBackup,
   readLastBackupAt,
@@ -179,6 +179,8 @@ function App() {
   const [view, setView] = useState<MemoirView>(() => readInitialView())
   const [memoirs, setMemoirs] = useState<Memoir[]>([])
   const [damagedCount, setDamagedCount] = useState(0)
+  const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
+  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
@@ -248,9 +250,9 @@ function App() {
   const memoirsRef = useRef<Memoir[]>([])
   const archiveWrittenRef = useRef(false)
   const draftId = draft?.id ?? null
-  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, damagedCount })
+  const liveStateRef = useRef({ hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, canClearArchive })
   useLayoutEffect(() => {
-    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, damagedCount }
+    liveStateRef.current = { hasUnsavedDraft, hasUnsavedCompose, isGenerating, draftId, view, archiveReady, canClearArchive }
   })
 
   // Back and forward. The router and the saved memoir that the address asked for are set up once, on mount.
@@ -343,10 +345,9 @@ function App() {
 
   useEffect(() => {
     let cancelled = false
-    const beforeClear = restoreGuard.start()
 
     void readArchiveWithReport({ migrateLegacy: true })
-      .then(({ memoirs: storedMemoirs, unreadable }) => {
+      .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
         if (cancelled) {
           return
         }
@@ -354,8 +355,9 @@ function App() {
         if (!archiveWrittenRef.current) {
           memoirsRef.current = storedMemoirs
           setMemoirs(storedMemoirs)
+          setDamagedCount(unreadable.length)
+          setArchiveCountUnknown(indexedDbUnavailable === true)
         }
-        if (!beforeClear.aborted) setDamagedCount(unreadable.length)
         setArchiveReady(true)
         openRememberedMemoirRef.current(memoirsRef.current)
       })
@@ -373,7 +375,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [restoreGuard])
+  }, [])
 
   // The router follows the browser's own history: one entry per screen, open memoir, dialog or slideshow.
   useEffect(() => {
@@ -636,6 +638,11 @@ function App() {
     const live = draftRef.current
     const next = resolveDraftAfterArchiveUpdate(live, before, stored)
     if (next !== live) setDraft(next, next)
+    const report = await readArchiveWithReport().catch(() => null)
+    if (report) {
+      setDamagedCount(report.unreadable.length)
+      setArchiveCountUnknown(report.indexedDbUnavailable === true)
+    }
     return stored
   }
 
@@ -809,7 +816,7 @@ function App() {
   }, [modal])
 
   function requestClearArchive() {
-    if (memoirs.length + damagedCount > 0) {
+    if (canClearArchive) {
       rememberModalOpener('.settings-screen button.btn-danger')
       routerRef.current?.openOverlay('clear')
       setOverlay('clear')
@@ -833,28 +840,32 @@ function App() {
   async function confirmClearArchive() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
-    restoreGuard.invalidate()
     setClearing(true)
+    const deletion = queueArchive(async () => {
+      await clearArchiveStorage()
+      const before = memoirsRef.current
+      memoirsRef.current = []
+      archiveWrittenRef.current = true
+      archiveLoadFailedRef.current = false
+      setMemoirs(memoirsRef.current)
+      setDamagedCount(0)
+      setArchiveCountUnknown(false)
+      setArchiveReady(true)
+      closeOverlay(entry)
+      closeDeletedDraft(before)
+    })
+    restoreGuard.invalidate(deletion.then(() => true, () => false))
     try {
-      await queueArchive(async () => {
-        await clearArchiveStorage()
-        const before = memoirsRef.current
-        memoirsRef.current = []
-        archiveWrittenRef.current = true
-        archiveLoadFailedRef.current = false
-        setMemoirs(memoirsRef.current)
-        setDamagedCount(0)
-        setArchiveReady(true)
-        closeOverlay(entry)
-        closeDeletedDraft(before)
-      })
+      await deletion
       const message = 'All memoirs deleted'
       setStage(message)
       showToast(message)
-    } catch {
+    } catch (error) {
       closeOverlay(entry)
       setStage('Delete failed')
-      showToast("Couldn't delete your memoirs. Try again.", true)
+      showToast(error instanceof PartialArchiveClearError
+        ? "Couldn't finish deleting your memoirs. Some may remain. Try again."
+        : "Couldn't delete your memoirs. Try again.", true)
     } finally {
       setClearing(false)
     }
@@ -913,9 +924,9 @@ function App() {
     } catch (error) {
       const failure = signal.aborted ? signal.reason : error
       if (failure instanceof RestoreCancelled) {
-        await queueArchive(async () => undefined)
-        setStage(failure.message)
-        showToast(failure.message, true)
+        const message = await failure.describe('imported')
+        setStage(message)
+        showToast(message, true)
         return
       }
       setStage(error instanceof Error ? error.message : 'Import failed')
@@ -944,6 +955,7 @@ function App() {
           apiBase: resolvedApiBase,
           tone: draft.tone,
           text: request.original,
+          hosted: runtimeKind ? runtimeKind === 'cloudflare-workers-ai' : undefined,
           onUsage: usageStore.update,
           refreshUsage: () => usageStore.refresh(resolvedApiBase),
         }),
@@ -1116,12 +1128,13 @@ function App() {
       draftUnsaved: isDraftUnsaved(draftRef.current, archived),
       composeUnsaved: live.hasUnsavedCompose,
       isGenerating: live.isGenerating,
-      memoirCount: archived.length + (readHistoryState(window.history.state)?.overlay === 'clear' ? live.damagedCount : 0),
+      memoirCount: archived.length,
+      canClearArchive: live.canClearArchive,
     }, (message) => window.confirm(message))
     if (result.kind === 'show') {
       if (result.plan.overlay === 'share' || result.plan.overlay === 'clear') modalOpenerRef.current = null
       showPlan(result.plan)
-    } else if (result.kind === 'refused') {
+    } else if (shouldSyncRefusedPop(result, pendingRouteRef.current !== null)) {
       setView(router.current.location.view)
       setOverlay(router.current.overlay)
     }
@@ -1148,6 +1161,7 @@ function App() {
       composeUnsaved: false,
       isGenerating: false,
       memoirCount: stored.length,
+      canClearArchive: live.canClearArchive,
     })
     const memoir = plan.kind === 'show' && !plan.redirected && plan.openMemoirId
       ? stored.find((entry) => entry.id === plan.openMemoirId)
@@ -1371,7 +1385,7 @@ function App() {
               isEdgeAi={isEdgeAi}
               privacyNote={privacyNote}
               memoirCount={memoirs.length}
-              damagedCount={damagedCount}
+              canClearArchive={canClearArchive}
               showDebugUi={showDebugUi}
               hasDraft={draft !== null}
               usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
@@ -1414,6 +1428,7 @@ function App() {
           <ConfirmClearDialog
             memoirCount={memoirs.length}
             damagedCount={damagedCount}
+            archiveCountUnknown={archiveCountUnknown}
             isDeleting={clearing}
             onCancel={closeCurrentOverlay}
             onConfirm={() => void confirmClearArchive()}

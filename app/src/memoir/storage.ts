@@ -78,6 +78,8 @@ export type UnreadableArchiveRecord = { id: string | null; title: string | null 
 export type ArchiveReport = {
   memoirs: Memoir[]
   unreadable: UnreadableArchiveRecord[]
+  /** IndexedDB exists, but only the local fallback could be read. */
+  indexedDbUnavailable?: true
 }
 
 function storedRecords(value: unknown): unknown[] | null {
@@ -457,7 +459,7 @@ async function loadArchive(migrateLegacy: boolean, strict: boolean): Promise<Arc
     }
   } catch (error) {
     if (strict) throw error
-    return readLocalArchiveReport(getLocalStorage())
+    return { ...readLocalArchiveReport(getLocalStorage()), indexedDbUnavailable: true }
   }
 }
 
@@ -506,6 +508,13 @@ export async function writeArchive(memoirs: Memoir[]): Promise<void> {
   await updateArchive(() => memoirs)
 }
 
+export class PartialArchiveClearError extends Error {
+  constructor(cause: unknown) {
+    super('The archive could only be partly cleared', { cause })
+    this.name = 'PartialArchiveClearError'
+  }
+}
+
 export async function clearArchiveStorage(): Promise<void> {
   await withArchiveLock(clearArchive)
 }
@@ -539,10 +548,33 @@ async function clearArchive(): Promise<void> {
     }
   }
 
-  storage?.removeItem(archiveKey)
-  storage?.removeItem(legacyArchiveKey)
-  storage?.removeItem(corruptArchiveKey)
-  if (deferred) storage?.setItem(pendingClearKey, `v1:${createId()}`)
+  if (!storage) return
+
+  let changed = database !== null
+  const marker = deferred ? 'v1:' + createId() : null
+  let markerWritten = false
+  try {
+    if (marker) {
+      try {
+        storage.setItem(pendingClearKey, marker)
+        markerWritten = true
+        changed = true
+      } catch (error) {
+        // If storage is full, deleting local copies first can make room for the marker.
+        if (!(error instanceof DOMException && error.name === 'QuotaExceededError')) throw error
+      }
+    }
+
+    for (const key of [archiveKey, legacyArchiveKey, corruptArchiveKey]) {
+      const existed = storage.getItem(key) !== null
+      storage.removeItem(key)
+      changed ||= existed
+    }
+    if (marker && !markerWritten) storage.setItem(pendingClearKey, marker)
+  } catch (error) {
+    if (changed) throw new PartialArchiveClearError(error)
+    throw error
+  }
 }
 
 export function readApiBase(): string {

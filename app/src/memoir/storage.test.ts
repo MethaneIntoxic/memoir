@@ -16,6 +16,7 @@ test('a backup fails when IndexedDB cannot open, even when the library screen ha
     env.failOpen = true
     installLocalStorage({ [archiveKey]: JSON.stringify(fallback) }, indexedDB)
     const visible = await readArchiveWithReport()
+    assert.equal(visible.indexedDbUnavailable, true)
     assert.deepEqual(visible.memoirs.map(({ id }) => id), fallback.map(({ id }) => id))
     const effects: string[] = []
     const outcome = await runLibraryBackup({
@@ -163,7 +164,7 @@ test('Delete all defers an unavailable IndexedDB clear, and the next read finish
   assert.equal(local.data.has(archiveKey), false)
   assert.equal(local.data.has(legacyKey), false)
   assert.equal(local.data.has(corruptKey), false)
-  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [], indexedDbUnavailable: true })
   env.failOpen = false
   const saved = { ...good, id: 'saved-after-delete' }
   const [, firstRead, secondRead] = await Promise.all([writeArchive([saved]), readArchiveWithReport(), readArchive()])
@@ -500,4 +501,48 @@ test('a newer fallback written by the previous app version survives reload', asy
 
   assert.deepEqual(await readArchive(), [fallback])
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [fallback], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('an unavailable IndexedDB leaves the local archive untouched when setting the marker is forbidden', async () => {
+  const { env, indexedDB } = memoryIndexedDb()
+  env.failOpen = true
+  const initial = { [archiveKey]: '[]', [legacyKey]: '[]', [corruptKey]: 'broken' }
+  const { data, writes } = installLocalStorage(initial, indexedDB)
+  window.localStorage.setItem = () => { throw new DOMException('Denied', 'SecurityError') }
+  await assert.rejects(clearArchiveStorage(), { name: 'SecurityError' })
+  assert.deepEqual(Object.fromEntries(data), initial)
+  assert.deepEqual(writes, [])
+})
+
+test('a full fallback can make room for the deferred marker by removing archive keys', async () => {
+  const { env, indexedDB } = memoryIndexedDb([createSampleMemoir()])
+  env.failOpen = true
+  const { data } = installLocalStorage({ [archiveKey]: '[]' }, indexedDB)
+  const set = window.localStorage.setItem
+  window.localStorage.setItem = (key, value) => {
+    if (data.has(archiveKey)) throw new DOMException('Full', 'QuotaExceededError')
+    set(key, value)
+  }
+  await clearArchiveStorage()
+  assert.equal(data.has(archiveKey), false)
+  env.failOpen = false
+  assert.deepEqual(await readArchive(), [])
+})
+
+test('a deferred clear that removes records and still cannot set its marker reports a partial clear', async () => {
+  const { env, indexedDB } = memoryIndexedDb()
+  env.failOpen = true
+  const { data } = installLocalStorage({ [archiveKey]: '[]' }, indexedDB)
+  window.localStorage.setItem = () => { throw new DOMException('Full', 'QuotaExceededError') }
+  await assert.rejects(clearArchiveStorage(), { name: 'PartialArchiveClearError' })
+  assert.equal(data.has(archiveKey), false)
+})
+
+test('a committed IndexedDB clear followed by failed local cleanup reports a partial clear', async () => {
+  const { env, indexedDB } = memoryIndexedDb([createSampleMemoir()])
+  const { data } = installLocalStorage({ [archiveKey]: '[]' }, indexedDB)
+  window.localStorage.removeItem = () => { throw new DOMException('Denied', 'SecurityError') }
+  await assert.rejects(clearArchiveStorage(), { name: 'PartialArchiveClearError' })
+  assert.equal(env.read().has(recordKey), false)
+  assert.equal(data.has(archiveKey), true)
 })
