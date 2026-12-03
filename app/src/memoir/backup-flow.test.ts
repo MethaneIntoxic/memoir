@@ -235,6 +235,25 @@ test('a restore that cannot be written changes nothing and says so', async () =>
   assert.deepEqual(live.map((entry) => entry.id), ['a'])
 })
 
+test('a restore already committed succeeds even if Delete all starts before it returns', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  const incoming = memoir('restored')
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [incoming] }),
+    signal,
+    update: async (transform) => {
+      const committed = transform([])
+      guard.invalidate(Promise.resolve(true))
+      return committed
+    },
+  })
+  assert.ok(signal.aborted)
+  assert.ok(outcome.ok && outcome.wrote)
+  assert.deepEqual(outcome.memoirs, [incoming])
+})
+
 test('a restore with nothing new writes nothing', async () => {
   let writes = 0
   const outcome = await runLibraryRestore({

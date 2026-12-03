@@ -136,7 +136,7 @@ test('a rewrite over the daily limit is a clear refusal and updates the usage', 
   )
 })
 
-test('a hosted rewrite aborts with the 60-second timeout', async (t) => {
+test('a hosted rewrite explains the 60-second timeout', async (t) => {
   const timeout = new AbortController()
   const createTimeout = t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
   const pending = rewriteWithRuntime({
@@ -151,13 +151,15 @@ test('a hosted rewrite aborts with the 60-second timeout', async (t) => {
       })
     },
   })
-  const rejected = assert.rejects(pending, { name: 'TimeoutError' })
+  const rejected = assert.rejects(pending, { message: 'Rewriting took too long. Try again.' })
   timeout.abort(new DOMException('Timed out', 'TimeoutError'))
   await rejected
   assert.deepEqual(createTimeout.mock.calls.map(({ arguments: args }) => args), [[60_000]])
 })
 
-test('a hosted rewrite also honours cancellation from its caller', async () => {
+test('caller cancellation still wins if the hosted rewrite timeout fires before the rejection is handled', async (t) => {
+  const timeout = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => timeout.signal)
   const controller = new AbortController()
   const pending = rewriteWithRuntime({
     apiBase: '/api',
@@ -174,6 +176,7 @@ test('a hosted rewrite also honours cancellation from its caller', async () => {
   })
   const rejected = assert.rejects(pending, { name: 'AbortError' })
   controller.abort()
+  timeout.abort(new DOMException('Timed out', 'TimeoutError'))
   await rejected
 })
 

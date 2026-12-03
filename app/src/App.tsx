@@ -628,21 +628,18 @@ function App() {
   }
 
   async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
-    const stored = await updateArchive(transform, signal)
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
     archiveLoadFailedRef.current = false
     setMemoirs(stored)
+    setDamagedCount(unreadable.length)
+    setArchiveCountUnknown(false)
     setArchiveReady(true)
     const live = draftRef.current
     const next = resolveDraftAfterArchiveUpdate(live, before, stored)
     if (next !== live) setDraft(next, next)
-    const report = await readArchiveWithReport().catch(() => null)
-    if (report) {
-      setDamagedCount(report.unreadable.length)
-      setArchiveCountUnknown(report.indexedDbUnavailable === true)
-    }
     return stored
   }
 
@@ -881,6 +878,7 @@ function App() {
 
     try {
       const importedMemoir = await importPortableMemoirFile(file)
+      signal.throwIfAborted()
       await queueArchive(async () => {
         signal.throwIfAborted()
         const live = liveStateRef.current

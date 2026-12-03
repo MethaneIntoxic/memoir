@@ -105,21 +105,26 @@ function describeUnreadable(record: unknown): UnreadableArchiveRecord {
   }
 }
 
-/** Same memoirs as parseArchiveMemoirs, plus the stored records that were left out. */
-export function parseArchiveReport(value: unknown): ArchiveReport {
+function splitArchiveRecords(records: unknown[]) {
   const memoirs: Memoir[] = []
-  const unreadable: UnreadableArchiveRecord[] = []
+  const unreadable: unknown[] = []
 
-  for (const record of storedRecords(value) ?? []) {
+  for (const record of records) {
     const memoir = parseMemoir(record)
     if (memoir) {
       memoirs.push(memoir)
     } else {
-      unreadable.push(describeUnreadable(record))
+      unreadable.push(record)
     }
   }
 
   return { memoirs, unreadable }
+}
+
+/** Same memoirs as parseArchiveMemoirs, plus the stored records that were left out. */
+export function parseArchiveReport(value: unknown): ArchiveReport {
+  const { memoirs, unreadable } = splitArchiveRecords(storedRecords(value) ?? [])
+  return { memoirs, unreadable: unreadable.map(describeUnreadable) }
 }
 
 export function parseArchiveMemoirs(value: unknown): Memoir[] {
@@ -181,39 +186,68 @@ function readLocalCorruptArchives(storage: Storage | null): string[] {
 }
 
 function removeLocalArchives(storage: Storage | null, archives: LocalArchives) {
-  for (const { key, raw } of archives) {
+  const removed = new Set<LocalArchives[number]>()
+  for (const archive of archives) {
+    const { key, raw } = archive
     // Cleanup follows a committed migration. A cleanup failure cannot undo that write.
     try {
       if (storage?.getItem(key) === raw) storage.removeItem(key)
+      removed.add(archive)
     } catch {
       // A migrated fallback revision is remembered by IndexedDB.
     }
   }
+  return removed
 }
 
-function updateLocalArchive(storage: Storage, transform: ArchiveTransform): Memoir[] {
+function describeLocalDamage(archives: LocalArchives, savedCorrupt: string[]): UnreadableArchiveRecord[] {
+  const corrupt = new Set([...savedCorrupt, ...localCorruptValues(archives)])
+  return [...localUnreadableRecords(archives).map(describeUnreadable), ...[...corrupt].map(() => describeUnreadable(null))]
+}
+
+function describeNewDamage(memoirs: Memoir[], current: Memoir[]): UnreadableArchiveRecord[] {
+  if (memoirs === current) return []
+  const alreadyRead = new Set(current)
+  return unreadableRecords(memoirs.filter((memoir) => !alreadyRead.has(memoir))).map(describeUnreadable)
+}
+
+function updateLocalArchive(storage: Storage, transform: ArchiveTransform): ArchiveReport {
   const archives = readLocalArchives(storage)
-  const current = archives.find(({ key }) => key === archiveKey)
-  const sources = current?.records ? [current] : archives
-  const currentMemoirs = parseArchiveMemoirs(primaryLocalArchive(archives)?.records)
+  const primary = primaryLocalArchive(archives)
+  const savedCorrupt = readLocalCorruptArchives(storage)
+  const { memoirs: currentMemoirs, unreadable } = splitArchiveRecords(primary?.records ?? [])
   const memoirs = transform(currentMemoirs)
-  if (memoirs === currentMemoirs) return memoirs
-  const corrupt = localCorruptValues(sources)
-  if (corrupt.length) {
-    const saved = readLocalCorruptArchives(storage)
-    storage.setItem(corruptArchiveKey, JSON.stringify([...new Set([...saved, ...corrupt])]))
+  if (memoirs === currentMemoirs) {
+    return {
+      memoirs,
+      unreadable: [...unreadable.map(describeUnreadable), ...describeLocalDamage(archives.filter((archive) => archive !== primary), savedCorrupt)],
+    }
   }
 
+  const current = archives.find(({ key }) => key === archiveKey)
+  const sources = current?.records ? [current] : archives
+  const corrupt = localCorruptValues(sources)
+  const keptCorrupt = [...new Set([...savedCorrupt, ...corrupt])]
+  if (corrupt.length) {
+    storage.setItem(corruptArchiveKey, JSON.stringify(keptCorrupt))
+  }
+
+  const keptUnreadable = [...unreadable, ...localUnreadableRecords(sources.filter((archive) => archive !== primary))]
   const payload = {
     version: 2,
     fallbackRevision: createId(),
     updatedAt: new Date().toISOString(),
-    memoirs: [...memoirs, ...localUnreadableRecords(sources)],
+    memoirs: [...memoirs, ...keptUnreadable],
   } satisfies ArchiveStoreV2
 
+  const newDamage = describeNewDamage(memoirs, currentMemoirs)
   storage.setItem(archiveKey, JSON.stringify(payload))
-  removeLocalArchives(storage, sources.filter(({ key }) => key === legacyArchiveKey))
-  return memoirs
+  const removed = removeLocalArchives(storage, sources.filter(({ key }) => key === legacyArchiveKey))
+  const remaining = archives.filter((archive) => archive.key !== archiveKey && !removed.has(archive))
+  return {
+    memoirs,
+    unreadable: [...newDamage, ...keptUnreadable.map(describeUnreadable), ...describeLocalDamage(remaining, keptCorrupt)],
+  }
 }
 
 function openArchiveDatabase(): Promise<IDBDatabase> {
@@ -325,16 +359,19 @@ async function readArchiveFromIndexedDb(): Promise<{ value: unknown; corrupt: un
 
 export type ArchiveTransform = (memoirs: Memoir[]) => Memoir[]
 
-async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
+async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTransform, signal?: AbortSignal): Promise<ArchiveReport> {
   const storage = getLocalStorage()
+  let local: LocalArchives = []
   let archives: LocalArchives = []
+  let savedLocalCorrupt: string[] = []
+  let indexedDamage: UnreadableArchiveRecord[] = []
 
   try {
     signal?.throwIfAborted()
-    const migrated = await new Promise<Memoir[]>((resolve, reject) => {
+    const migrated = await new Promise<ArchiveReport>((resolve, reject) => {
       const transaction = database.transaction(archiveObjectStoreName, 'readwrite', { durability: 'strict' })
       const store = transaction.objectStore(archiveObjectStoreName)
-      let readable: Memoir[] = []
+      let result: ArchiveReport = { memoirs: [], unreadable: [] }
       let writeError: unknown
       let pendingClear: string | null = null
       const abort = () => {
@@ -348,7 +385,7 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
       transaction.oncomplete = () => {
         signal?.removeEventListener('abort', abort)
         removePendingClear(storage, pendingClear)
-        resolve(readable)
+        resolve(result)
       }
       transaction.onabort = () => {
         signal?.removeEventListener('abort', abort)
@@ -365,41 +402,40 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
         pendingClear = marker
         const records = storedRecords(value)
         const appliedRevision = isArchiveStoreV3(value) ? value.fallbackRevision : undefined
-        const local = readLocalArchives(storage)
+        local = readLocalArchives(storage)
+        savedLocalCorrupt = readLocalCorruptArchives(storage)
         const primary = primaryLocalArchive(local)
         const fallbackRevision = localFallbackRevision(primary, value)
 
-        if (records && (!fallbackRevision || fallbackRevision === appliedRevision)) {
-          const current = parseArchiveMemoirs(records)
-          readable = transform ? transform(current) : current
-          if (readable !== current) write([...readable, ...unreadableRecords(records)], appliedRevision)
-          if (fallbackRevision && primary) archives = [primary]
-          return
-        }
-
-        archives = records && primary ? [primary] : local
-        const source = primary?.records ?? []
-        const current = parseArchiveMemoirs(source)
-        readable = transform ? transform(current) : current
-        if (!archives.length && readable === current) return
-
-        const next = [
-          ...(readable === current ? source : [...readable, ...unreadableRecords(source)]),
+        const indexedIsCurrent = records !== null && (!fallbackRevision || fallbackRevision === appliedRevision)
+        const source = indexedIsCurrent ? records : primary?.records ?? []
+        const { memoirs: current, unreadable } = splitArchiveRecords(source)
+        const memoirs = transform ? transform(current) : current
+        if (!indexedIsCurrent || fallbackRevision) archives = records && primary ? [primary] : local
+        const additional = indexedIsCurrent ? [] : [
           ...localUnreadableRecords(archives.filter((archive) => archive !== primary)),
           ...unreadableRecords(records ?? []),
         ]
-        const corrupt = localCorruptValues(archives)
-        const preserved: unknown[] = records || value === undefined ? corrupt : [value, ...corrupt]
-        if (!preserved.length) {
-          write(next, fallbackRevision)
-          return
+        result = {
+          memoirs,
+          unreadable: [...describeNewDamage(memoirs, current), ...unreadable.map(describeUnreadable), ...additional.map(describeUnreadable)],
         }
+        const needsWrite = memoirs !== current || (!indexedIsCurrent && archives.length > 0)
+        const malformed = !records && value !== undefined
+        const preserved: unknown[] = needsWrite && !indexedIsCurrent ? localCorruptValues(archives) : []
+        if (needsWrite && malformed) preserved.unshift(value)
 
         const saved = store.get(corruptArchiveKey)
         saved.onsuccess = () => {
           try {
-            store.put([...indexedCorruptArchives(saved.result), ...preserved], corruptArchiveKey)
-            write(next, fallbackRevision)
+            const corrupt = [...indexedCorruptArchives(saved.result), ...preserved]
+            indexedDamage = corrupt.map(() => describeUnreadable(null))
+            if (malformed && !needsWrite) indexedDamage.push(describeUnreadable(null))
+            if (preserved.length) store.put(corrupt, corruptArchiveKey)
+            if (needsWrite) {
+              const next = memoirs === current ? source : [...memoirs, ...unreadable]
+              write([...next, ...additional], fallbackRevision ?? appliedRevision)
+            }
           } catch (error) {
             writeError = error
             abort()
@@ -410,8 +446,12 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
         abort()
       })
     })
-    removeLocalArchives(storage, archives)
-    return migrated
+    const removed = removeLocalArchives(storage, archives)
+    const remaining = local.filter((archive) => !removed.has(archive))
+    return {
+      memoirs: migrated.memoirs,
+      unreadable: [...migrated.unreadable, ...describeLocalDamage(remaining, savedLocalCorrupt), ...indexedDamage],
+    }
   } finally {
     database.close()
   }
@@ -421,9 +461,7 @@ function readLocalArchiveReport(storage: Storage | null): ArchiveReport {
   const archives = readLocalArchives(storage)
   const primary = primaryLocalArchive(archives)
   const report = parseArchiveReport(primary?.records)
-  const corrupt = new Set([...readLocalCorruptArchives(storage), ...localCorruptValues(archives)])
-  report.unreadable.push(...localUnreadableRecords(archives.filter((archive) => archive !== primary)).map(describeUnreadable))
-  report.unreadable.push(...[...corrupt].map(() => describeUnreadable(null)))
+  report.unreadable.push(...describeLocalDamage(archives.filter((archive) => archive !== primary), readLocalCorruptArchives(storage)))
   return report
 }
 
@@ -442,8 +480,7 @@ async function loadArchive(migrateLegacy: boolean, strict: boolean): Promise<Arc
       && (!isArchiveStoreV3(value) || value.fallbackRevision !== fallbackRevision)
     if (migrateLegacy && ((!records && archives.length) || preferFallback)) {
       const database = await openArchiveDatabase()
-      const memoirs = await updateIndexedArchive(database)
-      return { ...await loadArchive(false, strict), memoirs }
+      return await updateIndexedArchive(database)
     }
 
     const local = readLocalArchiveReport(storage)
@@ -475,16 +512,17 @@ export async function readArchiveWithReport({ migrateLegacy = false, strict = fa
   return withArchiveLock(() => loadArchive(migrateLegacy, strict))
 }
 
-function withArchiveLock<T>(run: () => Promise<T> | T): Promise<T> | T {
+function withArchiveLock<T>(run: () => Promise<T> | T, signal?: AbortSignal): Promise<T> | T {
   // A deferred clear uses localStorage when it can't take an IndexedDB lock.
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
-  return locks ? locks.request(archiveRecordKey, run) : run()
+  return locks ? locks.request(archiveRecordKey, { signal }, run) : run()
 }
 
 /** Reads and changes the current archive under one IndexedDB write lock.
+ * The result includes unreadable records preserved by the transaction.
  * The transform runs synchronously. Return the input unchanged to skip writing.
  */
-export async function updateArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
+export async function updateArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<ArchiveReport> {
   signal?.throwIfAborted()
   return withArchiveLock(async () => {
     signal?.throwIfAborted()
@@ -501,7 +539,7 @@ export async function updateArchive(transform: ArchiveTransform, signal?: AbortS
       signal?.throwIfAborted()
       return next
     })
-  })
+  }, signal)
 }
 
 export async function writeArchive(memoirs: Memoir[]): Promise<void> {

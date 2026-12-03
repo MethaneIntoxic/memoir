@@ -54,6 +54,7 @@ function memoryIndexedDb(initial?: unknown) {
   let queued = Promise.resolve()
   const env = {
     read: () => data,
+    transactions: 0,
     failOpen: false,
     failNextWrite: false,
     abortNextWrite: false,
@@ -62,6 +63,7 @@ function memoryIndexedDb(initial?: unknown) {
   const database = {
     close() {},
     transaction(_store: string, mode: IDBTransactionMode) {
+      env.transactions += 1
       const operations: Array<() => void> = []
       const transaction = { error: null as Error | null, oncomplete() {}, onabort() {}, onerror() {}, abort, objectStore }
       let pending: Map<string, unknown>
@@ -460,10 +462,86 @@ test('two tabs transform the same archive without losing either save', async () 
 
   const first = updateArchive((stored) => [a, ...stored])
   const second = updateArchive((stored) => [b, ...stored])
-  assert.deepEqual((await first).map(({ id }) => id), [a.id, good.id])
-  assert.deepEqual((await second).map(({ id }) => id), [b.id, a.id, good.id])
+  const firstResult = await first
+  const secondResult = await second
+  assert.deepEqual(firstResult.memoirs.map(({ id }) => id), [a.id, good.id])
+  assert.deepEqual(secondResult.memoirs.map(({ id }) => id), [b.id, a.id, good.id])
+  assert.deepEqual(firstResult.unreadable, parseArchiveReport(records).unreadable)
+  assert.deepEqual(secondResult.unreadable, firstResult.unreadable)
   await updateArchive(() => [])
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('an update reports damage in IndexedDB and local storage using one transaction', async () => {
+  const { good, records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb({ version: 99 })
+  installLocalStorage({
+    [archiveKey]: JSON.stringify(records),
+    [legacyKey]: '{"broken"',
+    [corruptKey]: '["older damage"]',
+  }, indexedDB)
+
+  assert.deepEqual(await updateArchive(() => [good]), {
+    memoirs: [good],
+    unreadable: [...parseArchiveReport(records).unreadable, unreadableValue, unreadableValue, unreadableValue],
+  })
+  assert.equal(env.transactions, 1)
+  assert.deepEqual((await updateArchive((memoirs) => memoirs)).unreadable, (await readArchiveWithReport()).unreadable)
+})
+
+test('a local update includes existing damage and counts a migrated corrupt value once', async () => {
+  const { good, records } = brokenRecords()
+  const malformed = '{"broken"'
+  installLocalStorage({
+    [archiveKey]: malformed,
+    [legacyKey]: JSON.stringify(records),
+    [corruptKey]: JSON.stringify([malformed]),
+  })
+
+  assert.deepEqual(await updateArchive(() => [good]), {
+    memoirs: [good],
+    unreadable: [...parseArchiveReport(records).unreadable, unreadableValue],
+  })
+})
+
+test('cancelling a pending archive lock rejects before the lock is released', async (t) => {
+  const controller = new AbortController()
+  const reason = new Error('Library deleted')
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  const navigator = {
+    locks: {
+      async request(_name: string, options: LockOptions | (() => Promise<unknown>), callback?: () => Promise<unknown>) {
+        if (typeof options === 'function') {
+          await held
+          return options()
+        }
+        await new Promise<void>((resolve, reject) => {
+          const signal = options.signal
+          const abort = () => reject(signal?.reason)
+          signal?.addEventListener('abort', abort, { once: true })
+          void held.then(() => {
+            signal?.removeEventListener('abort', abort)
+            resolve()
+          })
+        })
+        return callback?.()
+      },
+    },
+  }
+  t.mock.getter(globalThis, 'navigator', () => navigator as unknown as Navigator)
+  installLocalStorage({})
+  try {
+    const pending = updateArchive(() => assert.fail('cancelled operation must not run'), controller.signal)
+    controller.abort(reason)
+    const outcome = await Promise.race([
+      pending.catch((error: unknown) => error),
+      new Promise((resolve) => setImmediate(resolve, 'still waiting')),
+    ])
+    assert.equal(outcome, reason)
+  } finally {
+    release()
+  }
 })
 
 test('cancelling a restore before the IndexedDB transaction commits leaves the archive unchanged', async () => {
