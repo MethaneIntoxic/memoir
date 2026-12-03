@@ -10,7 +10,7 @@ import {
 } from './library-backup.ts'
 import { createId } from './ids.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
-import type { ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
+import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
 import type { Memoir } from './types.ts'
 
 /*
@@ -20,6 +20,10 @@ import type { Memoir } from './types.ts'
  */
 
 export const SHARE_SHEET_FILE_NOTE = "Choose where to keep the file. Memoir can't tell if it was saved."
+
+export function describeFileExport(shareSheet: boolean, completed: string): string {
+  return shareSheet ? SHARE_SHEET_FILE_NOTE : completed
+}
 
 export type BackupSkipped = SkippedMemoir
 
@@ -38,12 +42,11 @@ export type BackupOutcome =
   | { ok: false; error: string }
 
 export type BackupInput = {
-  memoirs: readonly Memoir[]
   now?: Date
+  /** Reads the authoritative library. Defaults to a strict read of device storage. */
+  readArchive?: () => Promise<ArchiveReport>
   /** Defaults to the real backup writer. */
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
-  /** Lists the stored records that cannot be read. When it fails the backup goes on without that list. */
-  listUnreadable?: () => Promise<UnreadableArchiveRecord[]>
   /** Hands the file to a download or opens the phone share sheet. */
   deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
   /** Remembers the time of a download. */
@@ -58,19 +61,16 @@ export function describeBackupError(error: unknown): string {
   return "Couldn't save the backup file. Your memoirs weren't changed."
 }
 
-async function listUnreadableSafely(
-  list: (() => Promise<UnreadableArchiveRecord[]>) | undefined,
-): Promise<UnreadableArchiveRecord[]> {
-  try {
-    return (await list?.()) ?? []
-  } catch {
-    return []
-  }
-}
-
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
   const now = input.now ?? new Date()
-  if (input.memoirs.length === 0) {
+  let archive: ArchiveReport
+  try {
+    const readArchive = input.readArchive ?? (() => readArchiveWithReport({ strict: true }))
+    archive = await readArchive()
+  } catch {
+    return { ok: false, error: "Couldn't read your library. Try again." }
+  }
+  if (archive.memoirs.length === 0) {
     return { ok: false, error: 'There is nothing to back up yet.' }
   }
 
@@ -78,13 +78,11 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   let content: Uint8Array
   try {
     const create = input.create ?? ((memoirs, at) => createLibraryBackup(memoirs, at))
-    created = await create(input.memoirs, now)
+    created = await create(archive.memoirs, now)
     content = new Uint8Array(await created.blob.arrayBuffer())
   } catch (error) {
     return { ok: false, error: describeBackupError(error) }
   }
-
-  const unreadable = await listUnreadableSafely(input.listUnreadable)
 
   const fileName = buildLibraryBackupFileName(now)
   let shareSheet: boolean
@@ -99,9 +97,9 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   return {
     ok: true,
     fileName,
-    savedCount: Math.max(0, input.memoirs.length - created.skipped.length),
+    savedCount: Math.max(0, archive.memoirs.length - created.skipped.length),
     skipped: created.skipped,
-    unreadable,
+    unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
   }

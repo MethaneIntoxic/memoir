@@ -44,11 +44,11 @@ import {
   createRestoreGuard,
   createSerialQueue,
   describeBackupOutcome,
+  describeFileExport,
   describeRestoreOutcome,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
-  SHARE_SHEET_FILE_NOTE,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
 import { resolveComposeDay } from './memoir/day-date.ts'
@@ -204,6 +204,7 @@ function App() {
   const [stage, setStage] = useState('Idle')
   const [generationProgress, setGenerationProgress] = useState<ComposeGenerationProgress>(() => createIdleGenerationProgress())
   const [busyRewrite, setBusyRewrite] = useState<SectionRewrite | null>(null)
+  const rewritePending = useRef(false)
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
@@ -256,7 +257,7 @@ function App() {
   const routerRef = useRef<HistoryRouter | null>(null)
   const pendingRouteRef = useRef<NavLocation | null>(null)
   const archiveLoadFailedRef = useRef(false)
-  const handlePopRef = useRef<(event: PopStateEvent) => void>(() => {})
+  const handlePopRef = useRef<() => void>(() => {})
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
@@ -380,7 +381,7 @@ function App() {
     routerRef.current = router
     const asked = router.current.location
     pendingRouteRef.current = asked.view === 'reader' || asked.view === 'editor' ? asked : null
-    const onPop = (event: PopStateEvent) => handlePopRef.current(event)
+    const onPop = () => handlePopRef.current()
     window.addEventListener('popstate', onPop)
     return () => {
       window.removeEventListener('popstate', onPop)
@@ -732,12 +733,12 @@ function App() {
 
     try {
       const stored = await queueArchive(async () => {
+        const before = memoirsRef.current
         const next = await commitArchive((current) =>
           current.filter((entry) => entry.id !== memoirId || entry.updatedAt !== target.updatedAt),
         )
         if (!next.some(({ id }) => id === memoirId)) {
-          setDraft((live) => resolveDraftAfterDelete(live, target))
-          if (!draftRef.current && ['reader', 'editor'].includes(liveStateRef.current.view)) navigateTo('archive')
+          closeDeletedDraft(before, target)
         }
         return next
       })
@@ -821,6 +822,14 @@ function App() {
 
   const closeCurrentOverlay = useCallback(() => closeOverlay(), [closeOverlay])
 
+  function closeDeletedDraft(before: Memoir[], deleted?: Memoir) {
+    const live = draftRef.current
+    if (!live || resolveDraftAfterDelete(live, before, deleted)) return
+    setDraft(null)
+    const { view } = liveStateRef.current
+    if (view === 'reader' || view === 'editor') navigateTo('archive')
+  }
+
   async function confirmClearArchive() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
@@ -836,10 +845,8 @@ function App() {
         setMemoirs(memoirsRef.current)
         setDamagedCount(0)
         setArchiveReady(true)
-        if (routerRef.current?.closeOverlay(entry)) {
-          setOverlay(null)
-          setDraft((live) => live && before.includes(live) ? null : live)
-        }
+        closeOverlay(entry)
+        closeDeletedDraft(before)
       })
       const message = 'All memoirs deleted'
       setStage(message)
@@ -917,7 +924,7 @@ function App() {
   }
 
   async function rewriteSection(sectionId: string, field: SectionField) {
-    if (!draft) {
+    if (!draft || rewritePending.current) {
       return
     }
 
@@ -927,6 +934,7 @@ function App() {
     }
 
     const request: SectionRewrite = { memoirId: draft.id, sectionId, field, original: target[field] }
+    rewritePending.current = true
     setBusyRewrite(request)
     try {
       if (hostedUsage) await usageStore.refresh(resolvedApiBase)
@@ -959,7 +967,8 @@ function App() {
       setStage(message)
       showToast(message, true)
     } finally {
-      setBusyRewrite((busy) => busy === request ? null : busy)
+      rewritePending.current = false
+      setBusyRewrite(null)
     }
   }
 
@@ -982,14 +991,14 @@ function App() {
   async function exportHtml() {
     if (draft) {
       await exportMemoirHtml(draft, { includeStamp: includeExportStamp })
-      setStage('Web page saved')
+      setStage(describeFileExport(isNativeMobile(), 'Web page saved'))
     }
   }
 
   async function exportPortable() {
     if (draft) {
       await exportPortableMemoir(draft)
-      setStage(isNativeMobile() ? SHARE_SHEET_FILE_NOTE : 'Backup file saved')
+      setStage(describeFileExport(isNativeMobile(), 'Backup file saved'))
     }
   }
 
@@ -1000,7 +1009,7 @@ function App() {
 
     try {
       await exportInstagramSlides(draft, { includeStamp: includeExportStamp })
-      setStage('Images saved')
+      setStage(describeFileExport(isNativeMobile(), 'Images saved'))
     } catch (error) {
       setStage(error instanceof Error ? error.message : 'Instagram slide export failed')
       throw error
@@ -1037,7 +1046,7 @@ function App() {
   async function printPdf() {
     if (draft) {
       const opened = await openMemoirPrintPreview(draft, { includeStamp: includeExportStamp })
-      setStage(opened ? 'Print preview opened' : 'Print preview was blocked')
+      setStage(opened ? describeFileExport(isNativeMobile(), 'Print preview opened') : 'Print preview was blocked')
       if (!opened) {
         throw new Error('print-preview-blocked')
       }
@@ -1095,23 +1104,26 @@ function App() {
     setOverlay(plan.overlay)
   }
 
-  function handlePop(event: PopStateEvent) {
+  function handlePop() {
     const router = routerRef.current
     if (!router) return
     const live = liveStateRef.current
     const archived = memoirsRef.current
-    const result = applyPop(router, event.state, window.location.hash, {
+    const result = applyPop(router, {
       archiveReady: live.archiveReady,
       archiveIds: archived.map((entry) => entry.id),
-      draftId: live.draftId,
-      draftUnsaved: live.hasUnsavedDraft,
+      draftId: draftRef.current?.id ?? null,
+      draftUnsaved: isDraftUnsaved(draftRef.current, archived),
       composeUnsaved: live.hasUnsavedCompose,
       isGenerating: live.isGenerating,
-      memoirCount: archived.length + (readHistoryState(event.state)?.overlay === 'clear' ? live.damagedCount : 0),
+      memoirCount: archived.length + (readHistoryState(window.history.state)?.overlay === 'clear' ? live.damagedCount : 0),
     }, (message) => window.confirm(message))
     if (result.kind === 'show') {
       if (result.plan.overlay === 'share' || result.plan.overlay === 'clear') modalOpenerRef.current = null
       showPlan(result.plan)
+    } else if (result.kind === 'refused') {
+      setView(router.current.location.view)
+      setOverlay(router.current.overlay)
     }
   }
 
@@ -1163,11 +1175,8 @@ function App() {
     setIsBackingUp(true)
     setBackupNotice(null)
     try {
-      const archive = await readArchiveWithReport().catch(() => null)
       const outcome = await runLibraryBackup({
-        memoirs: archive?.memoirs ?? memoirsRef.current,
         deliver: deliverBinaryFile,
-        listUnreadable: async () => archive?.unreadable ?? [],
         recordBackup: (at) => writeLastBackupAt(at),
       })
       if (outcome.ok && outcome.recordedAt) {
@@ -1314,7 +1323,7 @@ function App() {
               draft={draft}
               currentAssetMap={currentAssetMap}
               key={draft.id}
-              busySection={busyRewrite?.memoirId === draft.id ? busyRewrite.sectionId : ''}
+              busyRewrite={busyRewrite}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
               rewriteBlockedNote={rewriteLimitNote}

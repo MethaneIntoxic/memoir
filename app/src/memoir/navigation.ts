@@ -118,8 +118,8 @@ export type HistoryRouter = {
   closeOverlay(expected?: NavEntry): boolean
   /** Finishes an app-initiated close when its browser traversal actually lands. */
   finishOverlayClose(landed: NavEntry): boolean
-  /** Describes the entry the browser just moved to. Changes nothing. */
-  resolvePop(state: unknown, hash: string): NavEntry
+  /** Describes the browser's active entry. Changes nothing. */
+  resolvePop(): NavEntry
   /** The app accepted the entry the browser moved to. `redirected` rewrites its address to the one shown. */
   accept(entry: NavEntry, redirected?: boolean): void
   /** The app refused the entry the browser moved to: go back to where the person was. */
@@ -221,19 +221,23 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
       return true
     },
     finishOverlayClose(landed) {
-      if (!closing || landed.index !== closing.index - 1) return false
+      if (!closing) return false
+      // The overlay is already closed on screen. A refused traversal must return to its base.
+      const base = { index: closing.index - 1, location: closing.location, overlay: null }
       closing = null
-      current = landed
-      overlayInHistory = landed.overlay !== null
-      for (const move of queued.splice(0)) move()
+      current = base
+      overlayInHistory = false
+      const moves = queued.splice(0)
+      if (!sameEntry(landed, base)) return false
+      for (const move of moves) move()
       return true
     },
-    resolvePop(state, hash) {
-      const remembered = readHistoryState(state)
+    resolvePop() {
+      const remembered = readHistoryState(history.state)
       return {
         // An entry made by something else (a hand-edited address) counts as the one after this.
         index: remembered?.index ?? current.index + 1,
-        location: parseHash(hash),
+        location: parseHash(getHash()),
         overlay: remembered?.overlay ?? null,
       }
     },
@@ -245,7 +249,10 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
     },
     revert(landed) {
       const delta = current.index - landed.index
-      if (delta === 0) return
+      if (delta === 0) {
+        write('replace', current)
+        return
+      }
       try {
         history.go(delta)
       } catch {
@@ -356,12 +363,11 @@ export type PopResult =
  */
 export function applyPop(
   router: HistoryRouter,
-  state: unknown,
-  hash: string,
   context: NavContext,
   confirm: (message: string) => boolean,
 ): PopResult {
-  const landed = router.resolvePop(state, hash)
+  // Another traversal may have changed the active entry since the event was queued.
+  const landed = router.resolvePop()
   if (router.finishOverlayClose(landed) || sameEntry(landed, router.current)) return { kind: 'ignore' }
 
   const plan = planNavigation(landed, context)

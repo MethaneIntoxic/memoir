@@ -90,8 +90,15 @@ export function updateMemoirSection(memoir: Memoir, sectionId: string, field: Se
   })
 }
 
-export function resolveDraftAfterDelete(liveDraft: Memoir | null, deleted: Memoir): Memoir | null {
-  return liveDraft === deleted ? null : liveDraft
+export function resolveDraftAfterDelete(
+  liveDraft: Memoir | null,
+  before: Memoir[],
+  deleted?: Pick<Memoir, 'id' | 'updatedAt'>,
+): Memoir | null {
+  // Keep local edits, even if they were made in the same millisecond as a saved revision.
+  if (!liveDraft || isDraftUnsaved(liveDraft, before)) return liveDraft
+  if (deleted && (liveDraft.id !== deleted.id || liveDraft.updatedAt !== deleted.updatedAt)) return liveDraft
+  return null
 }
 
 /** A clean draft follows the stored revision. A draft with edits keeps its own text. */
@@ -105,6 +112,18 @@ export function resolveDraftAfterArchiveUpdate(
 }
 
 export type SectionRewrite = { memoirId: string; sectionId: string; field: SectionField; original: string }
+
+export function rewriteButtonState(
+  memoirId: string,
+  sectionId: string,
+  pending: SectionRewrite | null,
+  limitReached: boolean,
+) {
+  return {
+    busy: pending?.memoirId === memoirId && pending.sectionId === sectionId,
+    disabled: pending !== null || limitReached,
+  }
+}
 
 export function applySectionRewrite(draft: Memoir | null, request: SectionRewrite, text: string): Memoir | null {
   if (draft?.id !== request.memoirId) return null

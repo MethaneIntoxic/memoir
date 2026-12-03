@@ -113,11 +113,15 @@ function createWorld(options: Partial<NavContext> & { hash?: string; answers?: b
     draftId: options.draftId ?? null,
     plans: [],
   }
-  browser.onPop = (state, hash) => {
-    const result = applyPop(router, state, hash, world.context, (message) => {
+  browser.onPop = () => {
+    const result = applyPop(router, world.context, (message) => {
       world.confirms.push(message)
       return world.answers.shift() ?? false
     })
+    if (result.kind === 'refused') {
+      world.shown = { ...router.current.location, overlay: router.current.overlay }
+      return
+    }
     if (result.kind !== 'show') return
     world.plans.push(result.plan)
     world.shown = { view: result.plan.location.view, memoirId: result.plan.location.memoirId, overlay: result.plan.overlay }
@@ -468,6 +472,40 @@ test('a late clear cannot close a newer Share dialog', () => {
   assert.equal(world.shown.overlay, null)
   assert.equal(world.shown.view, 'reader')
 })
+
+for (const { name, moves, destination, refused } of [
+  { name: 'double Back', moves: [-1], destination: 'compose' },
+  { name: 'Back then Forward', moves: [1], destination: 'reader' },
+  { name: 'a jump of several entries', moves: [-2], destination: 'archive' },
+  { name: 'a refused pop', moves: [-1], destination: 'reader', refused: true },
+]) {
+  test(`${name} during a pending close leaves the router usable`, () => {
+    const world = createWorld({ draftId: 'a', draftUnsaved: !!refused })
+    const { browser, router } = world
+    go(world, { view: 'compose', memoirId: null })
+    go(world, reader('a'))
+    router.openOverlay('share')
+    router.closeOverlay()
+    go(world, { view: 'settings', memoirId: null })
+    for (const move of moves) browser.go(move)
+    browser.settle()
+
+    assert.equal(router.current.location.view, destination)
+    assert.equal(router.current.overlay, name === 'Back then Forward' ? 'share' : null)
+    assert.deepEqual(world.shown, { ...router.current.location, overlay: router.current.overlay })
+    assert.deepEqual(parseHash(browser.hash), router.current.location)
+    assert.equal(browser.position, router.current.index)
+    assert.deepEqual(world.confirms, refused ? [CONFIRM_START_NEW_MEMOIR] : [])
+
+    go(world, reader('a'))
+    router.openOverlay('share')
+    assert.equal(router.closeOverlay(), true)
+    browser.settle()
+    assert.deepEqual(router.current.location, reader('a'))
+    assert.equal(router.current.overlay, null)
+    assert.equal(browser.hash, '#/m/a')
+  })
+}
 
 test('Back closes the Year chooser and Forward reopens the same day', () => {
   const world = createWorld()

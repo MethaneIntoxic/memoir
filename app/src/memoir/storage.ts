@@ -425,7 +425,7 @@ function readLocalArchiveReport(storage: Storage | null): ArchiveReport {
   return report
 }
 
-async function loadArchive(migrateLegacy: boolean): Promise<ArchiveReport> {
+async function loadArchive(migrateLegacy: boolean, strict: boolean): Promise<ArchiveReport> {
   if (!getIndexedDb()) {
     return readLocalArchiveReport(getLocalStorage())
   }
@@ -441,7 +441,7 @@ async function loadArchive(migrateLegacy: boolean): Promise<ArchiveReport> {
     if (migrateLegacy && ((!records && archives.length) || preferFallback)) {
       const database = await openArchiveDatabase()
       const memoirs = await updateIndexedArchive(database)
-      return { ...await loadArchive(false), memoirs }
+      return { ...await loadArchive(false, strict), memoirs }
     }
 
     const local = readLocalArchiveReport(storage)
@@ -455,7 +455,8 @@ async function loadArchive(migrateLegacy: boolean): Promise<ArchiveReport> {
         ...(!records && value !== undefined ? [describeUnreadable(null)] : []),
       ],
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error
     return readLocalArchiveReport(getLocalStorage())
   }
 }
@@ -466,10 +467,10 @@ export async function readArchive(): Promise<Memoir[]> {
 
 /**
  * Like readArchive, but also lists the stored records that were left out because they could not be
- * read as memoirs. Legacy migration is opt-in.
+ * read as memoirs. Legacy migration is opt-in. A strict read propagates storage failures.
  */
-export async function readArchiveWithReport({ migrateLegacy = false } = {}): Promise<ArchiveReport> {
-  return withArchiveLock(() => loadArchive(migrateLegacy))
+export async function readArchiveWithReport({ migrateLegacy = false, strict = false } = {}): Promise<ArchiveReport> {
+  return withArchiveLock(() => loadArchive(migrateLegacy, strict))
 }
 
 function withArchiveLock<T>(run: () => Promise<T> | T): Promise<T> | T {

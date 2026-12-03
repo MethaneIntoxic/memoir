@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
+import { runLibraryBackup } from './backup-flow.ts'
 import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 
@@ -8,6 +9,23 @@ const legacyKey = 'memoir.archive.v1'
 const corruptKey = 'memoir.archive.corrupt'
 const recordKey = 'memoir.archive'
 const unreadableValue = { id: null, title: null }
+
+test('a backup fails when IndexedDB cannot open, even when the library screen has a fallback', async () => {
+  for (const fallback of [[], [createSampleMemoir()]]) {
+    const { indexedDB, env } = memoryIndexedDb()
+    env.failOpen = true
+    installLocalStorage({ [archiveKey]: JSON.stringify(fallback) }, indexedDB)
+    const visible = await readArchiveWithReport()
+    assert.deepEqual(visible.memoirs.map(({ id }) => id), fallback.map(({ id }) => id))
+    const effects: string[] = []
+    const outcome = await runLibraryBackup({
+      deliver: async () => { effects.push('file'); return 'download' },
+      recordBackup: () => { effects.push('time'); return null },
+    })
+    assert.deepEqual(outcome, { ok: false, error: "Couldn't read your library. Try again." })
+    assert.deepEqual(effects, [])
+  }
+})
 
 type FakeWindow = { localStorage: Storage; indexedDB?: IDBFactory }
 

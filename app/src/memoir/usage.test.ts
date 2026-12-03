@@ -14,6 +14,7 @@ import {
   parseUsage,
   refreshEmptyUsageOnEntry,
   watchEmptyUsage,
+  watchUsageRefresh,
   usesHostedUsage,
   type Usage,
 } from './usage.ts'
@@ -329,4 +330,46 @@ test('server-relative usage expires after a clock setback and a failed refresh',
   assert.equal(await store.refresh('/api'), null)
   assert.equal(describeBlock(store.get(), 'memoirs'), null)
   assert.equal((await store.refresh('/api'))?.memoirs.remaining, 3)
+})
+
+test('sleep expires the daily block even when the monotonic clock barely moves', async (t) => {
+  const received = new Date('2030-06-14T23:59:55Z')
+  t.mock.timers.enable({ apis: ['Date'], now: received })
+  let elapsed = 0
+  const store = createUsageStore({ monotonicNow: () => elapsed, fetchImpl: async () =>
+    new Response(JSON.stringify(usage({ memoirsLeft: 0 })), { headers: { Date: received.toUTCString() } }),
+  })
+  await store.refresh('/api')
+  assert.ok(describeBlock(store.get(), 'memoirs'))
+  elapsed = 10
+  t.mock.timers.setTime(received.getTime() + 6000)
+  assert.equal(describeBlock(store.get(), 'memoirs'), null)
+  t.mock.timers.setTime(received.getTime() - 1000)
+  assert.equal(describeBlock(store.get(), 'memoirs'), null)
+})
+
+test('visibility retries a failed refresh immediately and keeps the growing retry gaps', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const page = new class extends EventTarget {
+    visibilityState: DocumentVisibilityState = 'hidden'
+  }()
+  let calls = 0
+  const stop = watchUsageRefresh(page, null, async () => { calls += 1; return null }, () => {})
+  t.mock.timers.tick(0)
+  await Promise.resolve()
+  assert.equal(calls, 1)
+  page.visibilityState = 'visible'
+  page.dispatchEvent(new Event('visibilitychange'))
+  await Promise.resolve()
+  assert.equal(calls, 2)
+  t.mock.timers.tick(1999)
+  assert.equal(calls, 2)
+  t.mock.timers.tick(1)
+  await Promise.resolve()
+  assert.equal(calls, 3)
+  t.mock.timers.tick(3999)
+  assert.equal(calls, 3)
+  t.mock.timers.tick(1)
+  assert.equal(calls, 4)
+  stop()
 })

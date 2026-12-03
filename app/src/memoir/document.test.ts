@@ -1,19 +1,23 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createSerialQueue } from './backup-flow.ts'
 import {
   applySectionRewrite,
   createMemoirDraft,
   isDraftUnsaved,
   mergeDraftForSave,
   moveMemoirSection,
+  resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
   resolveDraftAfterSave,
+  rewriteButtonState,
   updateMemoirDay,
   updateMemoirSection,
 } from './document.ts'
 import { pendingEditorDay } from './day-clock.ts'
 import { parseMemoir } from './validation.ts'
 import { createSampleAssets, createSampleGeneratePayload, createSampleMemoir } from './test-fixtures.ts'
+import type { Memoir } from './types.ts'
 
 test('saving an open edit keeps unrelated restored fields and wins conflicts', () => {
   const base = { ...createSampleMemoir(), dayDate: '2026-04-24' }
@@ -138,11 +142,48 @@ test('a late delete clears only the exact deleted draft revision', async () => {
   const edited = { ...deleted, title: 'Edited during delete' }
   const other = { ...edited, id: 'other' }
   let open = deleted
-  const finishDelete = Promise.resolve().then(() => resolveDraftAfterDelete(open, deleted))
+  const finishDelete = Promise.resolve().then(() => resolveDraftAfterDelete(open, [deleted], deleted))
   open = other
   assert.equal(await finishDelete, other)
-  assert.equal(resolveDraftAfterDelete(edited, deleted), edited)
-  assert.equal(resolveDraftAfterDelete(deleted, deleted), null)
+  assert.equal(resolveDraftAfterDelete(edited, [deleted], deleted), edited)
+  assert.equal(resolveDraftAfterDelete(deleted, [deleted], deleted), null)
+})
+
+test('delete all clears the open saved draft and keeps an edited draft', () => {
+  const saved = createSampleMemoir()
+  const edited = { ...saved, title: 'Edited while deleting' }
+  assert.equal(resolveDraftAfterDelete(saved, [saved]), null)
+  assert.equal(resolveDraftAfterDelete(edited, [saved]), edited)
+})
+
+test('a single delete clears the saved revision after a queued write replaced its object', async () => {
+  const requested = createSampleMemoir()
+  let archive = [requested]
+  let draft: Memoir | null = requested
+  const queue = createSerialQueue()
+  const write = queue(async () => {
+    const stored = structuredClone(archive)
+    draft = resolveDraftAfterArchiveUpdate(draft, archive, stored)
+    archive = stored
+  })
+  const deleteDraft = queue(async () => resolveDraftAfterDelete(draft, archive, requested))
+  await write
+  const [live] = archive
+  assert.notEqual(live, requested)
+  assert.equal(await deleteDraft, null)
+  const edit = { ...live, title: 'Edited in the same millisecond' }
+  assert.equal(resolveDraftAfterDelete(edit, [live], requested), edit)
+  assert.equal(resolveDraftAfterDelete(live, [live], { ...requested, updatedAt: '2026-01-01T00:00:00Z' }), live)
+})
+
+test('while one chapter is rewriting, all rewrite buttons are disabled', () => {
+  const { id, sections: [first, second] } = createSampleMemoir()
+  const pending = { memoirId: id, sectionId: first.id, field: 'body' as const, original: first.body }
+  assert.deepEqual(rewriteButtonState(id, first.id, pending, false), { busy: true, disabled: true })
+  assert.deepEqual(rewriteButtonState(id, second.id, pending, false), { busy: false, disabled: true })
+  assert.deepEqual(rewriteButtonState('other', first.id, pending, false), { busy: false, disabled: true })
+  assert.deepEqual(rewriteButtonState(id, second.id, null, true), { busy: false, disabled: true })
+  assert.deepEqual(rewriteButtonState(id, second.id, null, false), { busy: false, disabled: false })
 })
 
 test('a late rewrite only replaces its original field in the same memoir', async () => {
