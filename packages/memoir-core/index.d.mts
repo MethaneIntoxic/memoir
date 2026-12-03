@@ -32,6 +32,8 @@ export type Asset = {
   dataUrl: string
   width: number
   height: number
+  /** The day the photo was taken, as YYYY-MM-DD. */
+  takenAt?: string
 }
 
 export type Section = {
@@ -59,6 +61,8 @@ export type Memoir = {
   id: string
   createdAt: string
   updatedAt: string
+  /** The day this memoir is about, as YYYY-MM-DD. */
+  dayDate?: string
   title: string
   summary: string
   quote: string

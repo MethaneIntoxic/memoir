@@ -1,0 +1,55 @@
+# Two-step web deploy
+
+## What each step does
+
+- Step 1 keeps the live app and creates the Durable Object for the AI counter. Web requests leave it idle. Step 1 can save memoirs made by step 2 without losing their dates.
+- Step 2 ships the diary update and starts using the counter. Step 1 is the rollback target.
+
+## Before you start
+
+Close all old Memoir tabs before each deploy or rollback. Run each command block from the root of the named branch's checkout in Windows PowerShell.
+
+## Step 1 commands
+
+```powershell
+if ((git branch --show-current) -ne 'deploy/step-1') { throw 'Open the deploy/step-1 checkout.' }
+npm run deploy:web
+```
+
+## How to check step 1
+
+In Cloudflare, open the Memoir Worker's Deployments page and record the active version ID. Check that the Worker has the `AI_BUDGET` binding. Open the live site in a fresh tab, then generate, edit and save a test memoir. Reload and check that the edit is still there.
+
+## Step 2 commands
+
+Run these after step 1 is active and checked.
+
+```powershell
+if ((git branch --show-current) -ne 'true-diary') { throw 'Open the true-diary checkout.' }
+npm run deploy:web
+```
+
+## How to check step 2
+
+Check that the step 2 version is active in Cloudflare. Open the live site in a fresh tab. Check that the step 1 memoir opens. Generate and save a new dated memoir, check that the daily counter goes down, then reload and check the saved date.
+
+## How to undo step 2
+
+From either release checkout, enter the version ID you saved after step 1, then confirm the rollback.
+
+```powershell
+if ((git branch --show-current) -notin @('deploy/step-1', 'true-diary')) { throw 'Open a Memoir release checkout.' }
+$step1Version = Read-Host 'Step 1 version ID'
+if ([string]::IsNullOrWhiteSpace($step1Version)) { throw 'Enter the recorded step 1 version ID.' }
+npx wrangler@4.170.0 rollback $step1Version
+```
+
+Cloudflare's docs do not spell out every rollback case. The real proof is Cloudflare accepting this rollback. Check that the step 1 version is active, then open the live site again and check that the step 2 memoir opens. [Cloudflare rollback docs](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)
+
+## What cannot be undone
+
+Step 1 itself creates the Durable Object class. Cloudflare blocks rollback to a version from before that migration.
+
+## What a rollback does not change
+
+Memoirs stay in the browser. The counter keeps its stored data.

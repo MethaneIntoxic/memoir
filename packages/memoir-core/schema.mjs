@@ -1,7 +1,14 @@
+import { normalizeStoredDay } from './dates.mjs'
+
 const tones = ['romantic', 'playful', 'diary', 'editorial']
 const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
 const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
 const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
+// Link text is checked before and after URL normalisation, which can turn one character into nine
+// ("é" becomes "%C3%A9" and a three-byte character becomes nine characters). The same limit on both
+// sides means a link that loads once loads again, and every link of 600 characters or fewer that was
+// accepted before is still accepted.
+const MAX_LINK_LENGTH = 600 * 9
 
 function isRecord(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -40,11 +47,12 @@ function parseHexColor(value) {
 function parseSafeHttpUrl(value) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
-  if (!trimmed || trimmed.length > 600) return null
+  if (!trimmed || trimmed.length > MAX_LINK_LENGTH) return null
   try {
     const parsed = new URL(trimmed)
     if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-      return parsed.toString()
+      const normalized = parsed.toString()
+      return normalized.length > MAX_LINK_LENGTH ? null : normalized
     }
   } catch {
     return null
@@ -96,7 +104,10 @@ function parseAsset(value) {
     return null
   }
 
-  return { id, name, dataUrl, width, height }
+  // An unusable capture date is dropped; the photo itself stays.
+  const takenAt = normalizeStoredDay(value.takenAt)
+
+  return { id, name, dataUrl, width, height, ...(takenAt ? { takenAt } : {}) }
 }
 
 function parseSection(value) {
@@ -198,6 +209,8 @@ function parseMemoir(value) {
   const sections = parseSectionList(value.sections)
   const accentColor = parseHexColor(value.accentColor)
   const musicTrack = parseMusicTrack(value.musicTrack)
+  // An unusable day is dropped; the memoir falls back to the local day it was created.
+  const dayDate = normalizeStoredDay(value.dayDate)
 
   if (
     !id ||
@@ -236,6 +249,7 @@ function parseMemoir(value) {
     id,
     createdAt,
     updatedAt,
+    ...(dayDate ? { dayDate } : {}),
     title,
     summary,
     quote,
