@@ -19,10 +19,10 @@ Rules, enforced only on the server (the browser just displays them):
   stage, not once per request: the photo batch, the story call, and the second-model call if the first
   story fails. Before each stage the counter checks that it still fits, then holds an estimate; after it,
   the stage is settled to the real cost from the model's `usage`. Usage that is missing, malformed or
-  zero/zero keeps the estimate for that attempted call only. A call that never ran costs nothing. A
-  request is accepted only if every stage it could run still fits, so a memoir is not started that
-  cannot finish; if the site runs out between stages, the memoir stops with `429 site-limit` and the
-  turn is given back.
+  zero/zero keeps the estimate for that attempted call only. A call that never ran costs nothing. To
+  start a memoir, the photo batch and the first story call must fit; the second model is checked when
+  needed, and if it does not fit (or the site runs out between stages), the memoir stops with
+  `429 site-limit` and the turn is returned.
 - Reserve before any AI call, in one atomic step, so parallel requests cannot pass the limit.
 - Count a memoir only when the AI really wrote it. Failure or cancel gives the count back, but neurons
   already spent stay spent. A reservation that never settles expires after 5 minutes and keeps its

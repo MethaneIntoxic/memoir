@@ -426,12 +426,18 @@ test('handoff replays keep their first outcome after later stages or freed capac
   const rewrite = budget.reserve(identity, 'rewrite', 'rewrite', 40)
 
   assert.deepEqual(budget.advance(memoir.id, 0, 10, 30), { ok: true })
-  assert.deepEqual(budget.advance(memoir.id, 1, 20, 40), { code: 'site-limit' })
+  assert.deepEqual(budget.advance(memoir.id, 1, 20, 40), {
+    code: 'site-limit',
+    resetsAt: new Date(MIDNIGHT).toISOString(),
+  })
   assert.equal(budget.usage(identity).memoirs.remaining, 3)
   budget.release(identity, rewrite.id, { stage: 0, cost: 0 })
 
   assert.deepEqual(budget.advance(memoir.id, 0, 99, 99), { ok: true })
-  assert.deepEqual(budget.advance(memoir.id, 1, 99, 40), { code: 'site-limit' })
+  assert.deepEqual(budget.advance(memoir.id, 1, 99, 40), {
+    code: 'site-limit',
+    resetsAt: new Date(MIDNIGHT).toISOString(),
+  })
   assert.equal(app.neurons(), 30)
 })
 
@@ -577,6 +583,277 @@ test('a memoir in progress at midnight finishes, with later stages reserved agai
   // The photo call is billed to yesterday; the story call is reserved and billed to today.
   assert.deepEqual(seen, [VISION, STORY])
   assert.equal(app.neurons(), CALL)
+})
+
+function dropRepliesAfter(app, triggerPath, failPath, failCount, mode = 'throw') {
+  const binding = app.env.AI_BUDGET
+  let armed = false
+  let triggered = false
+  let lost = 0
+  const paths = []
+  app.env.AI_BUDGET = {
+    getByName(name) {
+      const stub = binding.getByName(name)
+      let broken = false
+      return {
+        async fetch(url, init) {
+          if (broken) throw new Error('Stub is broken')
+          const pathname = new URL(url).pathname
+          if (triggered) {
+            paths.push(pathname)
+            const response = await stub.fetch(url, init)
+            if (pathname === failPath && lost < failCount) {
+              lost += 1
+              broken = true
+              if (mode === '503') return new Response(null, { status: 503 })
+              throw new Error('Reply lost')
+            }
+            return response
+          }
+          const response = await stub.fetch(url, init)
+          if (armed && pathname === triggerPath) triggered = true
+          return response
+        },
+      }
+    },
+  }
+  return {
+    arm() { armed = true },
+    paths,
+    lost: () => lost,
+  }
+}
+
+for (const [failPath, mode] of [['/keys', 'throw'], ['/usage', '503']]) {
+  for (const [label, failCount] of [['once', 1], ['every time', Infinity]]) {
+    test(`a memoir settled after midnight handles ${failPath} lost ${label}`, async (t) => {
+      const app = fixture(t)
+      const cookie = await app.signIn()
+      const drop = dropRepliesAfter(app, '/settle', failPath, failCount, mode)
+      const started = deferred()
+      const finish = deferred()
+      app.env.AI.run = (_model, options) => {
+        if (options.max_tokens === 90) return aiResponse(options)
+        started.resolve()
+        return finish.promise
+      }
+
+      app.setTime(MIDNIGHT - 1)
+      const pending = app.write(COMPOSE, { cookie })
+      await started.promise
+      try {
+        app.setTime(MIDNIGHT)
+        await app.fireAlarm()
+        drop.arm()
+      } finally {
+        finish.resolve({ response: JSON.stringify(MEMOIR), usage: TOKENS })
+      }
+
+      const response = await pending
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.has('set-cookie'), false)
+      const payload = await response.json()
+      assert.equal(payload.title, MEMOIR.title)
+      assert.deepEqual(payload.sections.map((section) => section.assetId), ['test-photo'])
+      assert.equal(drop.paths[0], '/keys')
+
+      if (failCount === 1) {
+        assert.deepEqual(drop.paths, failPath === '/keys' ? ['/keys', '/keys', '/usage'] : ['/keys', '/usage', '/usage'])
+        assert.deepEqual(payload.usage.memoirs, { limit: 3, used: 0, remaining: 3 })
+        assert.equal(payload.usage.resetsAt, '2026-12-04T00:00:00.000Z')
+        assert.equal(drop.lost(), 1)
+      } else {
+        assert.deepEqual(drop.paths, failPath === '/keys' ? ['/keys', '/keys'] : ['/keys', '/usage', '/usage'])
+        assert.equal('usage' in payload, false)
+        assert.equal(drop.lost(), 2)
+      }
+      assert.equal(app.neurons(), 0)
+      assert.deepEqual(app.holds().map((hold) => ({ state: hold.state, outstanding: hold.outstanding })), [
+        { state: 1, outstanding: 0 },
+      ])
+    })
+
+    test(`a 429 site-limit after midnight handles ${failPath} lost ${label}`, async (t) => {
+      const app = fixture(t, { SITE_DAILY_NEURONS: VISION + STORY })
+      const cookie = await app.signIn()
+      const drop = dropRepliesAfter(app, '/release', failPath, failCount, mode)
+      const started = deferred()
+      const finish = deferred()
+      let composeCalls = 0
+      app.env.AI.run = (_model, options) => {
+        if (options.max_tokens === 180) {
+          return { response: 'We stopped here.', usage: { prompt_tokens: 8_000, completion_tokens: 0 } }
+        }
+        composeCalls += 1
+        if (options.max_tokens === 90) {
+          started.resolve()
+          return finish.promise
+        }
+        assert.fail('Story call must not run after site-limit refusal')
+      }
+
+      app.setTime(MIDNIGHT - 1)
+      const pending = app.write(COMPOSE, { cookie })
+      await started.promise
+      try {
+        app.setTime(MIDNIGHT)
+        await app.fireAlarm()
+        // Spend enough of the new day's site budget so the memoir's story stage no longer fits.
+        assert.equal((await app.write(REWRITE, { cookie: cookieFrom(await app.usage()) })).status, 200)
+        assert.equal(app.neurons(), 197)
+        drop.arm()
+      } finally {
+        finish.resolve({ response: 'A table by a window.', usage: TOKENS })
+      }
+
+      const error = await assertError(await pending, 429, 'site-limit')
+      assert.equal(composeCalls, 1)
+      assert.equal(error.resetsAt, '2026-12-04T00:00:00.000Z')
+      assert.equal(drop.paths[0], '/keys')
+
+      if (failCount === 1) {
+        assert.deepEqual(drop.paths, failPath === '/keys' ? ['/keys', '/keys', '/usage'] : ['/keys', '/usage', '/usage'])
+        assert.deepEqual(error.usage.memoirs, { limit: 3, used: 0, remaining: 3 })
+        assert.equal(error.usage.siteOpen, false)
+        assert.equal(error.usage.resetsAt, '2026-12-04T00:00:00.000Z')
+        assert.equal(drop.lost(), 1)
+      } else {
+        assert.deepEqual(drop.paths, failPath === '/keys' ? ['/keys', '/keys'] : ['/keys', '/usage', '/usage'])
+        assert.equal('usage' in error, false)
+        assert.equal(drop.lost(), 2)
+      }
+      assert.equal(app.neurons(), 197)
+      const receipt = app.holds().find((hold) => hold.kind === null)
+      assert.equal(receipt.state, 2)
+      assert.equal(receipt.outstanding, 0)
+    })
+  }
+}
+
+for (const [label, usageAvailable] of [['with usage available', true], ['without usage', false]]) {
+  test(`a stage refused before midnight keeps that billing day's resetsAt when release crosses midnight (${label})`, async (t) => {
+    const app = fixture(t, { SITE_DAILY_NEURONS: 700 })
+    const cookie = await app.signIn()
+    let crossed = false
+    const binding = app.env.AI_BUDGET
+    app.env.AI_BUDGET = {
+      getByName(name) {
+        const stub = binding.getByName(name)
+        return {
+          async fetch(url, init) {
+            const pathname = new URL(url).pathname
+            if (pathname === '/release' && !crossed) {
+              crossed = true
+              app.setTime(MIDNIGHT)
+              await app.fireAlarm()
+            }
+            return stub.fetch(url, init)
+          },
+        }
+      },
+    }
+    const drop = usageAvailable ? null : dropRepliesAfter(app, '/release', '/usage', Infinity, '503')
+    if (drop) drop.arm()
+
+    let calls = 0
+    app.env.AI.run = (_model, options) => {
+      calls += 1
+      if (options.max_tokens === 90) {
+        return { response: 'A table by a window.', usage: { prompt_tokens: 25_000, completion_tokens: 0 } }
+      }
+      assert.fail('Story call must not run after site-limit refusal')
+    }
+
+    app.setTime(MIDNIGHT - 1)
+    const error = await assertError(await app.write(COMPOSE, { cookie }), 429, 'site-limit')
+    assert.equal(calls, 1)
+    assert.equal(crossed, true)
+    assert.equal(error.resetsAt, '2026-12-03T00:00:00.000Z')
+    if (usageAvailable) {
+      assert.equal(error.usage.resetsAt, '2026-12-04T00:00:00.000Z')
+      assert.deepEqual(error.usage.memoirs, { limit: 3, used: 0, remaining: 3 })
+      assert.equal(error.usage.siteOpen, true)
+    } else {
+      assert.equal('usage' in error, false)
+      assert.deepEqual(drop.paths, ['/keys', '/usage', '/usage'])
+    }
+    assert.equal(app.neurons(), 0)
+  })
+}
+
+test('an expired hold settled after midnight stays 503 when the usage lookup fails', async (t) => {
+  const app = fixture(t)
+  const cookie = await app.signIn()
+  const drop = dropRepliesAfter(app, '/settle', '/keys', Infinity, 'throw')
+  const started = deferred()
+  const finish = deferred()
+  app.env.AI.run = () => {
+    started.resolve()
+    return finish.promise
+  }
+
+  app.setTime(MIDNIGHT - 1)
+  const pending = app.write(REWRITE, { cookie })
+  await started.promise
+  try {
+    app.setTime(MIDNIGHT)
+    await app.fireAlarm()
+    app.setTime(MIDNIGHT + 5 * 60_000)
+    drop.arm()
+  } finally {
+    finish.resolve({ response: 'We stopped here.', usage: TOKENS })
+  }
+
+  const error = await assertError(await pending, 503, 'writer-unavailable')
+  assert.equal('usage' in error, false)
+  assert.deepEqual(drop.paths, ['/keys', '/keys'])
+  assert.deepEqual(app.holds(), [])
+})
+
+test('an AI failure released after midnight stays 503 when the usage lookup fails', async (t) => {
+  const app = fixture(t)
+  const cookie = await app.signIn()
+  const drop = dropRepliesAfter(app, '/release', '/usage', Infinity, '503')
+  const started = deferred()
+  const finish = deferred()
+  app.env.AI.run = () => {
+    started.resolve()
+    return finish.promise
+  }
+
+  app.setTime(MIDNIGHT - 1)
+  const pending = app.write(REWRITE, { cookie })
+  await started.promise
+  try {
+    app.setTime(MIDNIGHT)
+    await app.fireAlarm()
+    drop.arm()
+  } finally {
+    finish.resolve({ response: '', usage: TOKENS })
+  }
+
+  const error = await assertError(await pending, 503, 'writer-unavailable')
+  assert.equal('usage' in error, false)
+  assert.deepEqual(drop.paths, ['/keys', '/usage', '/usage'])
+})
+
+test('a write whose settle fails every time returns 503 instead of an unconfirmed memoir', async (t) => {
+  const app = fixture(t)
+  const cookie = await app.signIn()
+  const binding = app.env.AI_BUDGET
+  app.env.AI_BUDGET = {
+    getByName(name) {
+      const stub = binding.getByName(name)
+      return {
+        fetch(url, init) {
+          if (new URL(url).pathname === '/settle') return new Response(null, { status: 503 })
+          return stub.fetch(url, init)
+        },
+      }
+    },
+  }
+  const error = await assertError(await app.write(REWRITE, { cookie }), 503, 'writer-unavailable')
+  assert.equal('usage' in error, false)
 })
 
 test('stored person ids are scoped to the day, so the same browser cannot be linked across days', async (t) => {
