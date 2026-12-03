@@ -14,6 +14,8 @@ type EditorScreenProps = {
   busySection: string
   hasUnsavedChanges: boolean
   showDebugUi: boolean
+  /** Why rewriting is not possible now (the daily rewrite limit), or null. Unknown usage is null. */
+  rewriteBlockedNote?: string | null
   onDone: () => void
   /** Called only with a real day that is not after today. */
   onDayChange: (day: string) => void
@@ -31,8 +33,9 @@ type EditorScreenProps = {
 }
 
 const ChapterFields = memo(function ChapterFields({
-  sectionCount, asset, section, index, busySection, onSectionChange, onRewriteSection, onMoveSection,
+  sectionCount, asset, section, index, busySection, rewriteBlocked, onSectionChange, onRewriteSection, onMoveSection,
 }: Pick<EditorScreenProps, 'busySection' | 'onSectionChange' | 'onRewriteSection' | 'onMoveSection'> & {
+  rewriteBlocked: boolean
   sectionCount: number
   asset: Asset | undefined
   section: Memoir['sections'][number]
@@ -58,10 +61,10 @@ const ChapterFields = memo(function ChapterFields({
         </label>
         <div className="editor-chapter-actions">
           <div className="editor-rewrite-actions">
-            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'caption')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy || rewriteBlocked} onClick={() => onRewriteSection(section.id, 'caption')}>
               {isBusy ? 'Rewriting…' : 'Rewrite caption'}
             </button>
-            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'body')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy || rewriteBlocked} onClick={() => onRewriteSection(section.id, 'body')}>
               {isBusy ? 'Rewriting…' : 'Rewrite text'}
             </button>
           </div>
@@ -81,7 +84,7 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, onDone, onDayChange, onTitleChange,
+  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, onDone, onDayChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -196,10 +199,11 @@ export function EditorScreen({
 
       <section className="editor-chapters">
         <h2 className="screen-title">Chapters</h2>
+        {rewriteBlockedNote ? <p className="editor-rewrite-note" role="status">{rewriteBlockedNote}</p> : null}
         <ol className="editor-chapter-list" role="list">
           {draft.sections.map((section, index) => (
             <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
-              section={section} index={index} busySection={busySection} onSectionChange={onSectionChange}
+              section={section} index={index} busySection={busySection} rewriteBlocked={rewriteBlockedNote !== null} onSectionChange={onSectionChange}
               onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} />
           ))}
         </ol>

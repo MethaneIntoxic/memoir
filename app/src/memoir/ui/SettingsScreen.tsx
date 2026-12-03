@@ -1,6 +1,14 @@
 import type { ChangeEvent, ReactNode } from 'react'
 import type { HealthState } from './health.ts'
 
+/** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
+export type BackupNotice = {
+  message: string
+  isError: boolean
+  /** Lists of titles that belong with the message, such as memoirs left out of a backup. */
+  details?: Array<{ text: string; items: string[] }>
+}
+
 export type SettingsScreenProps = {
   health: string
   healthState: HealthState
@@ -18,6 +26,7 @@ export type SettingsScreenProps = {
   lastBackupLabel?: string
   isBackingUp?: boolean
   isRestoringBackup?: boolean
+  backupNotice?: BackupNotice | null
   onBackupLibrary?: () => void
   onRestoreBackup?: (event: ChangeEvent<HTMLInputElement>) => void
 }
@@ -73,6 +82,7 @@ export function SettingsScreen({
   lastBackupLabel = 'Not backed up',
   isBackingUp = false,
   isRestoringBackup = false,
+  backupNotice = null,
   onBackupLibrary,
   onRestoreBackup,
 }: SettingsScreenProps) {
@@ -117,6 +127,21 @@ export function SettingsScreen({
           <ImportButton onImport={onImport} />
           <button type="button" className="btn btn-secondary" onClick={onOpenSampleRoll}>Open the example</button>
         </div>
+        {backupNotice ? (
+          <div className={backupNotice.isError ? 'settings-backup-notice is-error' : 'settings-backup-notice'} role={backupNotice.isError ? 'alert' : 'status'}>
+            <p>{backupNotice.message}</p>
+            {backupNotice.details?.map((detail, groupIndex) => (
+              <div key={`${detail.text}-${groupIndex}`}>
+                <p>{detail.text}</p>
+                {detail.items.length ? (
+                  <ul>
+                    {detail.items.map((item, index) => <li key={`${item}-${index}`}>{item}</li>)}
+                  </ul>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
         {showDebugUi ? (
           <button type="button" className="btn btn-secondary" onClick={onExportDiagnostics} disabled={!hasDraft}>Export diagnostics</button>
         ) : null}
