@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
-import { parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
+import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 
 const archiveKey = 'memoir.archive.v2'
 const legacyKey = 'memoir.archive.v1'
+const corruptKey = 'memoir.archive.corrupt'
 const recordKey = 'memoir.archive'
 const unreadableValue = { id: null, title: null }
 
@@ -127,6 +128,59 @@ function brokenRecords() {
   }
   return { good, missingPhoto, records: [good, missingPhoto, 'junk', { title: 'No id' }, null] }
 }
+
+test('Delete all clears the local archive when IndexedDB cannot open', async () => {
+  const { records } = brokenRecords()
+  const indexedDB = {
+    open() {
+      const request = { error: new Error('Open failed'), onerror() {} }
+      queueMicrotask(() => request.onerror())
+      return request
+    },
+  } as unknown as IDBFactory
+  const local = installLocalStorage({
+    [archiveKey]: JSON.stringify(records),
+    [legacyKey]: JSON.stringify(records),
+    [corruptKey]: '{broken',
+  }, indexedDB)
+
+  await clearArchiveStorage()
+
+  assert.equal(local.data.size, 0)
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+})
+
+test('Delete all removes readable, unreadable and kept-aside records from both stores', async () => {
+  const { good, records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb({ version: 99, archive: records })
+  const local = installLocalStorage({ [legacyKey]: JSON.stringify(records) }, indexedDB)
+  await writeArchive([good])
+  assert.ok(env.read().has(corruptKey))
+  local.data.set(archiveKey, JSON.stringify(records))
+  local.data.set(legacyKey, JSON.stringify(records))
+  local.data.set(corruptKey, '{broken')
+  local.data.set('memoir.api-base.v1', '/api')
+
+  await clearArchiveStorage()
+
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+  assert.equal(env.read().size, 0)
+  assert.deepEqual([...local.data], [['memoir.api-base.v1', '/api']])
+})
+
+test('Delete all reports a failed IndexedDB clear and leaves the fallback intact', async () => {
+  const { records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb(records)
+  const raw = JSON.stringify(records)
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+  env.failNextWrite = true
+
+  await assert.rejects(clearArchiveStorage(), /Write failed/)
+
+  assert.deepEqual(env.read().get(recordKey), records)
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(local.writes, [])
+})
 
 test('parseArchiveReport lists stored records that could not be read, without changing what loads', () => {
   const { good, records } = brokenRecords()

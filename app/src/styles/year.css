@@ -84,7 +84,7 @@
   gap: 3px;
 }
 
-@media (width < 720px) {
+@media (max-width: 519px), (pointer: coarse) and (max-width: 719px) {
   .year-month-grid.is-empty {
     display: none;
   }
@@ -242,6 +242,18 @@
 .year-day-dialog::backdrop {
   background: rgb(20 18 16 / 45%);
   animation: fade-in var(--dur) var(--ease);
+}
+
+@media (prefers-color-scheme: dark) {
+  .year-day-dialog::backdrop {
+    background: rgb(0 0 0 / 72%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .year-day-dialog::backdrop {
+    animation: none;
+  }
 }
 
 .year-day-dialog .dialog-header {

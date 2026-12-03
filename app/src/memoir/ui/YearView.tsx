@@ -8,35 +8,25 @@ import { useDayColours } from './useDayColour.ts'
 type YearViewProps = {
   memoirs: Memoir[]
   today: string
+  initialYear: number | null
+  rememberYear: (year: number, day?: string) => void
+  takeReturnDay: () => string | null
   chooserDay?: string | null
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
   onShowList: () => void
 }
 
-let rememberedYear: number | null = null
-let returnDay: string | null = null
 const dayNumber = new Intl.NumberFormat(undefined, { useGrouping: false })
-
-function rememberYear(year: number, day: string | null = null) {
-  rememberedYear = year
-  returnDay = day
-}
-
-function takeReturnDay(): string | null {
-  const day = returnDay
-  returnDay = null
-  return day
-}
 
 function formatVoice(tone: string): string {
   const words = tone.replace(/[-_]+/g, ' ').trim()
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, onShowList }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList }: YearViewProps) {
   const colours = useDayColours(memoirs)
-  const [selectedYear, setSelectedYear] = useState(() => rememberedYear)
+  const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
   const chosenDay = chooserDay === undefined ? localChooserDay : chooserDay
   const changeChooser = onChooserChange ?? setLocalChooserDay
@@ -76,7 +66,6 @@ export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, 
   }, [chosenDay, chosenDayKey, changeChooser])
 
   useEffect(() => {
-    if (!returnDay) return
     // The app resets scroll when the library opens.
     const frame = window.requestAnimationFrame(() => {
       const day = takeReturnDay()
@@ -86,7 +75,7 @@ export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, 
       focusTarget?.focus()
     })
     return () => window.cancelAnimationFrame(frame)
-  }, [])
+  }, [takeReturnDay])
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current
@@ -94,6 +83,8 @@ export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, 
       if (!dialog.open) {
         openerRef.current ??= viewRef.current?.querySelector<HTMLButtonElement>(`button[data-day="${chosenDayKey}"]`) ?? null
         dialog.showModal()
+        firstChoiceRef.current?.focus()
+      } else if (!dialog.contains(document.activeElement)) {
         firstChoiceRef.current?.focus()
       }
       return
@@ -104,7 +95,7 @@ export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, 
     openerRef.current = null
     const focusTarget = opener.isConnected ? opener : headingRef.current
     focusTarget?.focus()
-  }, [chosenDayKey])
+  }, [chosenDayKey, chosenDayEntry])
 
   function handleSelectYear(year: number | null) {
     if (year === null) return
@@ -234,6 +225,9 @@ export function YearView({ memoirs, today, chooserDay, onChooserChange, onOpen, 
         onCancel={(event) => {
           event.preventDefault()
           changeChooser(null)
+        }}
+        onClose={(event) => {
+          if (chosenDayKey && !event.currentTarget.open) changeChooser(null)
         }}
         onClick={(event) => {
           if (event.target !== event.currentTarget) return

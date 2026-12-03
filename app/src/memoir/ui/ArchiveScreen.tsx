@@ -42,6 +42,21 @@ const MAX_THUMBS = 4
 const SAMPLE_TONE = 'romantic'
 const EMPTY_MEMOIRS: Memoir[] = []
 
+let rememberedViewMode: LibraryViewMode | undefined
+let rememberedYear: number | null = null
+let returnDay: string | null = null
+
+function rememberYear(year: number, day: string | null = null) {
+  rememberedYear = year
+  returnDay = day
+}
+
+function takeReturnDay(): string | null {
+  const day = returnDay
+  returnDay = null
+  return day
+}
+
 function formatVoice(tone: string) {
   const words = tone.replace(/[-_]+/g, ' ').trim()
   return words.charAt(0).toUpperCase() + words.slice(1)
@@ -219,7 +234,7 @@ export function ArchiveScreen({
   onImport,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
-  const [preferredViewMode, setViewMode] = useState<LibraryViewMode>(readLibraryViewMode)
+  const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
   const viewMode = chooserDay ? 'year' : preferredViewMode
   const [today, setToday] = useState(todayDay)
   const onThisDayHeadingId = useId()
@@ -252,9 +267,12 @@ export function ArchiveScreen({
   }, [])
 
   useLayoutEffect(() => {
+    rememberedViewMode = preferredViewMode
     if (yearViewWasVisible.current && !hasMemoirs) emptyHeadingRef.current?.focus()
+    if (!hasMemoirs || viewMode === 'list') returnDay = null
+    if (!hasMemoirs) rememberedYear = null
     yearViewWasVisible.current = hasMemoirs && viewMode === 'year'
-  }, [hasMemoirs, viewMode])
+  }, [hasMemoirs, preferredViewMode, viewMode])
 
   useEffect(() => {
     if (chooserDay && !hasMemoirs) onChooserChange?.(null)
@@ -331,6 +349,9 @@ export function ArchiveScreen({
         <YearView
           memoirs={memoirs}
           today={today}
+          initialYear={rememberedYear}
+          rememberYear={rememberYear}
+          takeReturnDay={takeReturnDay}
           chooserDay={chooserDay}
           onChooserChange={onChooserChange}
           onOpen={onOpen}
