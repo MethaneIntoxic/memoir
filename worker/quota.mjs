@@ -169,7 +169,7 @@ export function createBudget(store, { limits, now, randomSecret }) {
           result = { code: 'ended' }
         } else if (store.neurons(day) + next > limits.neurons) {
           store.setState(id, RELEASED)
-          result = { code: 'site-limit' }
+          result = { code: 'site-limit', resetsAt: new Date(day + DAY_MS).toISOString() }
         } else {
           store.addNeurons(day, next)
           store.setOutstanding(id, day, next)

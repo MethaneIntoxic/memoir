@@ -20,19 +20,19 @@ export function quotaClient(env) {
   let stub
 
   return async (operation, data) => {
-    let response
     try {
       stub ??= env.AI_BUDGET.getByName('daily')
-      response = await stub.fetch(`https://budget.internal/${operation}`, {
+      const response = await stub.fetch(`https://budget.internal/${operation}`, {
         method: 'POST',
         ...(data ? { body: JSON.stringify(data) } : {}),
       })
       if (response.ok) return await response.json()
+      await response.body?.cancel?.().catch?.(() => null)
+      throw new Error('Quota unavailable')
     } catch (error) {
       stub = undefined
       throw error
     }
-    throw new Error('Quota unavailable')
   }
 }
 

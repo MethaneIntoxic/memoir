@@ -542,6 +542,22 @@ async function retried(operation) {
   }
 }
 
+// After UTC midnight, the reservation's identity belongs to yesterday, so start from identify
+// and retry each read once, matching settle and release. Returns null if the lookup still fails.
+async function freshUsage(quota, request, cookie) {
+  try {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const fresh = await retried(() => identify(quota, request, cookie))
+      if (!fresh.valid) return null
+      const usage = await retried(() => quota('usage', { identity: fresh.identity }))
+      if (usage !== null) return usage
+    }
+  } catch {
+    // A settled write or site-limit refusal can still be answered without usage.
+  }
+  return null
+}
+
 async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind, photoCount, write) {
   const id = crypto.randomUUID()
   let reservationIdentity
@@ -592,11 +608,17 @@ async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind
     }
     if (reservation.code) return limitResponse(reservation.code, reservation.usage)
     reservationIdentity = identity
+    let stageRefusal = null
     const ai = trackAi(env.AI, {
       signal: request.signal,
       expiresAt: reservation.expiresAt,
       photoCount,
-      advance: (stage, cost, next) => retried(() => quota('advance', { id, stage, cost, next })),
+      advance: async (stage, cost, next) => {
+        stageRefusal = null
+        const result = await retried(() => quota('advance', { id, stage, cost, next }))
+        if (result?.code) stageRefusal = result
+        return result
+      },
     })
 
     let draft = null
@@ -604,7 +626,12 @@ async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind
     try {
       if (!request.signal.aborted && typeof env.AI?.run === 'function') draft = await write(ai)
     } catch (error) {
-      if (error instanceof StageRefused) refusal = error.code
+      if (error instanceof StageRefused) {
+        refusal = {
+          code: error.code,
+          resetsAt: stageRefusal?.code === error.code ? stageRefusal.resetsAt : undefined,
+        }
+      }
     }
     const accounting = ai.accounting()
 
@@ -616,11 +643,9 @@ async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind
 
     const success = Boolean(draft)
     const finished = await retried(() => quota(success ? 'settle' : 'release', { identity, id, accounting }))
-    const usage = finished.usage ?? (await withIdentity(
-      quota, request, reserved.person, (current) => quota('usage', { identity: current }),
-    )).result
-    if (success && finished.accepted) return jsonResponse({ ...draft, usage }, 200)
-    if (refusal === 'site-limit') return limitResponse(refusal, usage)
+    const usage = finished.usage ?? await freshUsage(quota, request, reserved.person.cookie)
+    if (success && finished.accepted) return jsonResponse({ ...draft, ...(usage ? { usage } : {}) }, 200)
+    if (refusal?.code === 'site-limit') return limitResponse(refusal.code, usage, refusal.resetsAt)
     return writerUnavailable({}, usage)
   })().catch(() => writerUnavailable()).finally(async () => {
     request.signal.removeEventListener('abort', cancel)
@@ -632,12 +657,12 @@ async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind
   return work
 }
 
-function limitResponse(code, usage) {
+function limitResponse(code, usage, resetsAt = usage?.resetsAt) {
   const message = code === 'site-limit' ? 'Memoir is out of writing for today.' : 'None left today.'
   return jsonResponse({
     error: { code, message },
-    resetsAt: usage.resetsAt,
-    usage,
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(usage ? { usage } : {}),
   }, 429)
 }
 
