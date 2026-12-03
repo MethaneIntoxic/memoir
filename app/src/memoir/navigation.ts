@@ -11,7 +11,7 @@
  */
 
 export type NavView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
-export type NavOverlay = 'share' | 'clear' | 'cinema'
+export type NavOverlay = 'share' | 'clear' | 'cinema' | `year:${string}`
 
 export type NavLocation = { view: NavView; memoirId: string | null }
 
@@ -25,6 +25,10 @@ export const CONFIRM_START_NEW_MEMOIR = 'Discard unsaved changes and start a new
 
 const OVERLAYS: readonly string[] = ['share', 'clear', 'cinema']
 const MAX_ID_LENGTH = 200
+
+export function yearChooserDay(overlay: NavOverlay | null): string | null {
+  return overlay?.startsWith('year:') ? overlay.slice(5) : null
+}
 
 /* ---------- addresses ---------- */
 
@@ -86,7 +90,7 @@ export function readHistoryState(state: unknown): { index: number; overlay: NavO
   if (record.memoirNav !== 1 || typeof record.index !== 'number' || !Number.isInteger(record.index) || record.index < 0) {
     return null
   }
-  const overlay = typeof record.overlay === 'string' && OVERLAYS.includes(record.overlay)
+  const overlay = typeof record.overlay === 'string' && (OVERLAYS.includes(record.overlay) || /^year:\d{4}-\d{2}-\d{2}$/.test(record.overlay))
     ? (record.overlay as NavOverlay)
     : null
   return { index: record.index, overlay }
@@ -111,7 +115,9 @@ export type HistoryRouter = {
   /** Opens a dialog or slideshow on top of the current screen as its own entry. */
   openOverlay(overlay: NavOverlay): void
   /** Closes the dialog the person closed themselves, by stepping back over its entry. */
-  closeOverlay(): void
+  closeOverlay(expected?: NavEntry): boolean
+  /** Finishes an app-initiated close when its browser traversal actually lands. */
+  finishOverlayClose(landed: NavEntry): boolean
   /** Describes the entry the browser just moved to. Changes nothing. */
   resolvePop(state: unknown, hash: string): NavEntry
   /** The app accepted the entry the browser moved to. `redirected` rewrites its address to the one shown. */
@@ -128,13 +134,19 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
   const remembered = readHistoryState(history.state)
   let current: NavEntry = { index: remembered?.index ?? 0, location: parseHash(getHash()), overlay: null }
 
+  let closing: NavEntry | null = null
+  let overlayInHistory = false
+  const queued: Array<() => void> = []
+
   function write(mode: 'push' | 'replace', entry: NavEntry) {
     try {
       const state = makeHistoryState(entry)
       if (mode === 'push') history.pushState(state, '', formatHash(entry.location))
       else history.replaceState(state, '', formatHash(entry.location))
+      return true
     } catch {
       // History is unavailable here. The entry is still tracked in memory.
+      return false
     }
   }
 
@@ -149,11 +161,15 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
   // A reload keeps the entry's number. A dialog that was open on it did not survive, so its entry shows its screen.
   writeStateOnly(current)
 
-  return {
+  const router: HistoryRouter = {
     get current() {
       return current
     },
     push(location) {
+      if (closing) {
+        queued.push(() => router.push(location))
+        return
+      }
       if (current.overlay) {
         current = { index: current.index, location, overlay: null }
         write('replace', current)
@@ -164,26 +180,53 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
       write('push', current)
     },
     replace(location) {
+      if (closing) {
+        queued.push(() => router.replace(location))
+        return
+      }
       current = { index: current.index, location, overlay: null }
       write('replace', current)
     },
     openOverlay(overlay) {
+      if (closing) {
+        queued.push(() => router.openOverlay(overlay))
+        return
+      }
       if (current.overlay) {
         current = { ...current, overlay }
         writeStateOnly(current)
         return
       }
       current = { index: current.index + 1, location: current.location, overlay }
-      write('push', current)
+      overlayInHistory = write('push', current)
     },
-    closeOverlay() {
-      if (!current.overlay) return
-      current = { index: current.index - 1, location: current.location, overlay: null }
-      try {
-        history.go(-1)
-      } catch {
-        // See write().
+    closeOverlay(expected) {
+      if (closing) {
+        if (expected || !queued.length) return false
+        queued.push(() => router.closeOverlay())
+        return true
       }
+      if ((expected && current !== expected) || !current.overlay) return false
+      if (overlayInHistory) {
+        closing = current
+        try {
+          history.go(-1)
+          return true
+        } catch {
+          closing = null
+        }
+      }
+      current = { ...current, overlay: null }
+      writeStateOnly(current)
+      return true
+    },
+    finishOverlayClose(landed) {
+      if (!closing || landed.index !== closing.index - 1) return false
+      closing = null
+      current = landed
+      overlayInHistory = landed.overlay !== null
+      for (const move of queued.splice(0)) move()
+      return true
     },
     resolvePop(state, hash) {
       const remembered = readHistoryState(state)
@@ -196,6 +239,7 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
     },
     accept(entry, redirected = false) {
       current = entry
+      overlayInHistory = entry.overlay !== null
       if (redirected) write('replace', entry)
       else writeStateOnly(entry)
     },
@@ -209,6 +253,7 @@ export function createHistoryRouter(history: HistoryLike, getHash: () => string)
       }
     },
   }
+  return router
 }
 
 /* ---------- deciding what a move does ---------- */
@@ -269,7 +314,7 @@ export function planNavigation(target: Pick<NavEntry, 'location' | 'overlay'>, c
 
   switch (location.view) {
     case 'archive':
-      return show(LIBRARY)
+      return show(LIBRARY, { overlay: yearChooserDay(overlay) && context.memoirCount > 1 ? overlay : null })
     case 'settings':
       return show(location, { overlay: overlay === 'clear' && context.memoirCount > 0 ? 'clear' : null })
     case 'compose':
@@ -317,7 +362,7 @@ export function applyPop(
   confirm: (message: string) => boolean,
 ): PopResult {
   const landed = router.resolvePop(state, hash)
-  if (sameEntry(landed, router.current)) return { kind: 'ignore' }
+  if (router.finishOverlayClose(landed) || sameEntry(landed, router.current)) return { kind: 'ignore' }
 
   const plan = planNavigation(landed, context)
   if (plan.kind === 'wait') {

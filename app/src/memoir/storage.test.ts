@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
-import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, writeArchive } from './storage.ts'
+import { parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 
 const archiveKey = 'memoir.archive.v2'
@@ -251,7 +251,7 @@ test('local-only saves preserve raw unreadable records and respect readable dele
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
 })
 
-test('corrupt IndexedDB archives are reported, saved separately on replacement, and cleared on request', async () => {
+test('corrupt IndexedDB archives are reported, saved separately on replacement, and kept when all readable memoirs are deleted', async () => {
   const { good, records } = brokenRecords()
   const corrupt = { version: 99, future: [1, 2, 3] }
   const { env, indexedDB } = memoryIndexedDb(corrupt)
@@ -268,13 +268,11 @@ test('corrupt IndexedDB archives are reported, saved separately on replacement, 
   assert.ok(kept.some(([, value]) => JSON.stringify(value).includes(JSON.stringify(corrupt))))
   assert.deepEqual((await readArchiveWithReport()).unreadable, report.unreadable)
 
-  await clearArchiveStorage()
-  assert.equal(env.read().size, 0)
-  assert.equal(local.data.size, 0)
-  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+  await updateArchive(() => [])
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: report.unreadable })
 })
 
-test('a malformed local archive is saved separately verbatim and cleared on request', async () => {
+test('a malformed local archive is saved separately verbatim and kept when all readable memoirs are deleted', async () => {
   const { good } = brokenRecords()
   const malformed = ' {"unfinished": '
   const local = installLocalStorage({ [archiveKey]: malformed })
@@ -287,8 +285,8 @@ test('a malformed local archive is saved separately verbatim and cleared on requ
   assert.ok(kept.some(([, value]) => value === malformed || JSON.stringify(JSON.parse(value)).includes(JSON.stringify(malformed))))
   assert.deepEqual((await readArchiveWithReport()).unreadable, [unreadableValue])
 
-  await clearArchiveStorage()
-  assert.equal(local.data.size, 0)
+  await updateArchive(() => [])
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [unreadableValue] })
 })
 
 test('a malformed current local archive does not hide or destroy an older readable archive during migration', async () => {
@@ -303,17 +301,55 @@ test('a malformed current local archive does not hide or destroy an older readab
   assert.deepEqual((await readArchiveWithReport()).unreadable, [...parseArchiveReport(records).unreadable, unreadableValue])
 })
 
-test('a save leaves an independent legacy copy intact and clear removes both stores', async () => {
+test('a save leaves an independent legacy copy intact and deleting all readable memoirs preserves the independent legacy copy', async () => {
   const { good, records } = brokenRecords()
   const raw = JSON.stringify(records)
-  const { env, indexedDB } = memoryIndexedDb([good])
+  const { indexedDB } = memoryIndexedDb([good])
   const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
 
   await writeArchive([])
   assert.equal(local.data.get(legacyKey), raw)
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
 
-  await clearArchiveStorage()
-  assert.equal(env.read().size, 0)
-  assert.equal(local.data.size, 0)
+  await updateArchive(() => [])
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('two tabs transform the same archive without losing either save', async () => {
+  const { good, records } = brokenRecords()
+  const a = { ...good, id: 'tab-a' }
+  const b = { ...good, id: 'tab-b' }
+  const { indexedDB } = memoryIndexedDb(records)
+  installLocalStorage({}, indexedDB)
+
+  const first = updateArchive((stored) => [a, ...stored])
+  const second = updateArchive((stored) => [b, ...stored])
+  assert.deepEqual((await first).map(({ id }) => id), [a.id, good.id])
+  assert.deepEqual((await second).map(({ id }) => id), [b.id, a.id, good.id])
+  await updateArchive(() => [])
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('a fallback write is authoritative when IndexedDB returns', async () => {
+  const { good } = brokenRecords()
+  const { indexedDB } = memoryIndexedDb([good])
+  const local = installLocalStorage({})
+  await updateArchive(() => [{ ...good, title: 'Fallback edit' }])
+
+  installLocalStorage(Object.fromEntries(local.data), indexedDB)
+  assert.equal((await readArchive())[0].title, 'Fallback edit')
+  assert.equal((await readArchive())[0].title, 'Fallback edit')
+})
+
+test('a newer fallback written by the previous app version survives reload', async () => {
+  const { good, records } = brokenRecords()
+  const { indexedDB } = memoryIndexedDb({ version: 3, updatedAt: '2026-06-14T10:00:00Z', memoirs: records })
+  const fallback = { ...good, title: 'Edit from the previous app version' }
+  installLocalStorage({
+    [archiveKey]: JSON.stringify({ version: 2, updatedAt: '2026-06-14T11:00:00Z', memoirs: [fallback] }),
+  }, indexedDB)
+
+  assert.deepEqual(await readArchive(), [fallback])
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [fallback], unreadable: parseArchiveReport(records).unreadable })
 })

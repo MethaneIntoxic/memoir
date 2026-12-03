@@ -14,6 +14,7 @@ export type Usage = {
   /** ISO time when the counts start again. */
   resetsAt: string
   siteOpen: boolean
+  rewriteOpen?: boolean
 }
 
 export type UsageKind = 'memoirs' | 'rewrites'
@@ -43,13 +44,25 @@ export function parseUsage(value: unknown): Usage | null {
   const resetsAt = value.resetsAt
   if (!memoirs || !rewrites || typeof resetsAt !== 'string' || typeof value.siteOpen !== 'boolean') return null
   if (Number.isNaN(Date.parse(resetsAt))) return null
-  return { memoirs, rewrites, resetsAt, siteOpen: value.siteOpen }
+  if (value.rewriteOpen !== undefined && typeof value.rewriteOpen !== 'boolean') return null
+  return { memoirs, rewrites, resetsAt, siteOpen: value.siteOpen,
+    ...(value.rewriteOpen === undefined ? {} : { rewriteOpen: value.rewriteOpen }),
+  }
 }
 
-/** Usage that has passed its reset time is out of date: it reads as unknown until it is fetched again. */
-export function currentUsage(usage: Usage | null, now: Date = new Date()): Usage | null {
-  if (!usage) return null
-  return now.getTime() >= Date.parse(usage.resetsAt) ? null : usage
+const MAX_USAGE_AGE_MS = 24 * 60 * 60 * 1000
+const usageExpiry = new WeakMap<Usage, { deadline: number; now: () => number }>()
+
+function msUntilReset(usage: Usage, now?: Date): number {
+  const expiry = usageExpiry.get(usage)
+  return expiry && !now
+    ? expiry.deadline - expiry.now()
+    : Date.parse(usage.resetsAt) - (now?.getTime() ?? Date.now())
+}
+
+/** Usage that has passed its reset time reads as unknown until it is fetched again. */
+export function currentUsage(usage: Usage | null, now?: Date): Usage | null {
+  return usage && msUntilReset(usage, now) > 0 ? usage : null
 }
 
 /** True only on the hosted site, in a browser: never in an app, never against a local model server. */
@@ -94,7 +107,7 @@ export type UsageDescription = {
 export function describeUsage(usage: Usage, kind: UsageKind = 'memoirs', options: TimeOptions = {}): UsageDescription {
   const counter = usage[kind]
   const more = describeResetTime(usage.resetsAt, options)
-  if (!usage.siteOpen) {
+  if (counter.remaining > 0 && !(kind === 'memoirs' ? usage.siteOpen : (usage.rewriteOpen ?? usage.siteOpen))) {
     return {
       state: 'site-closed',
       limit: counter.limit,
@@ -122,10 +135,8 @@ export function describeUsage(usage: Usage, kind: UsageKind = 'memoirs', options
 
 /** Why a write is blocked right now, in words, or null. Unknown or out-of-date usage blocks nothing. */
 export function describeBlock(usage: Usage | null, kind: UsageKind, options: TimeOptions = {}): string | null {
-  const live = currentUsage(usage, options.now ?? new Date())
-  if (!live) return null
-  const description = describeUsage(live, kind, options)
-  return description.state === 'open' ? null : description.text
+  const live = currentUsage(usage, options.now)
+  return live && live[kind].remaining === 0 ? describeUsage(live, kind, options).text : null
 }
 
 /* ---------- what the server says when it refuses ---------- */
@@ -235,18 +246,34 @@ export type UsageStore = {
   clear: () => void
 }
 
-export function createUsageStore(options: { fetchImpl?: typeof fetch } = {}): UsageStore {
+export function createUsageStore(options: { fetchImpl?: typeof fetch; monotonicNow?: () => number } = {}): UsageStore {
   let usage: Usage | null = null
   let version = 0
+  const now = options.monotonicNow ?? (() => performance.now())
+  let clockSample: { serverTime: number; receivedAt: number } | null = null
   const listeners = new Set<() => void>()
   const inFlight = new Map<string, Promise<Usage | null>>()
 
   const emit = () => listeners.forEach((listener) => listener())
 
-  function update(raw: unknown): Usage | null {
+  function update(raw: unknown, serverTime?: number): Usage | null {
     const next = parseUsage(raw)
     if (!next) return null
+    const receivedAt = now()
+    if (serverTime !== undefined && Number.isFinite(serverTime)) clockSample = { serverTime, receivedAt }
+    clockSample ??= { serverTime: Date.now(), receivedAt }
+    const currentTime = clockSample.serverTime + receivedAt - clockSample.receivedAt
+    const remaining = Math.min(MAX_USAGE_AGE_MS, Date.parse(next.resetsAt) - currentTime)
+    usageExpiry.set(next, { deadline: receivedAt + remaining, now })
     version += 1
+    const previous = usage
+    if (remaining <= 0) {
+      if (previous && !currentUsage(previous)) {
+        usage = null
+        emit()
+      }
+      return null
+    }
     usage = next
     emit()
     return next
@@ -256,27 +283,38 @@ export function createUsageStore(options: { fetchImpl?: typeof fetch } = {}): Us
     const running = inFlight.get(apiBase)
     if (running) return running
     const startedAt = version
-    const request = (async () => {
-      try {
-        // Never finish before the request is registered below, even if fetch throws at once.
-        await Promise.resolve()
-        const fetchImpl = options.fetchImpl ?? fetch
-        const response = await fetchImpl(`${apiBase}/usage`, {
-          method: 'GET',
-          headers: { Accept: 'application/json' },
-          credentials: 'same-origin',
-        })
-        if (!response.ok) return usage
-        const next = parseUsage(await response.json().catch(() => null))
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        resolve(null)
+      }, 6000)
+    })
+    const read = async () => {
+      const fetchImpl = options.fetchImpl ?? fetch
+      const response = await fetchImpl(`${apiBase}/usage`, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        credentials: 'same-origin',
+        signal: controller.signal,
+      })
+      if (!response.ok) return null
+      const raw: unknown = await response.json()
+      return { raw, serverTime: Date.parse(response.headers.get('Date') ?? '') }
+    }
+    const request = Promise.race([Promise.resolve().then(read), timeout])
+      .then((result) => {
+        if (!result) return null
         // A write that finished while this was running already told us something newer.
-        if (!next || version !== startedAt) return usage
-        return update(next)
-      } catch {
-        return usage
-      } finally {
+        if (version !== startedAt) return currentUsage(usage)
+        return update(result.raw, result.serverTime)
+      })
+      .catch(() => null)
+      .finally(() => {
+        clearTimeout(timer)
         inFlight.delete(apiBase)
-      }
-    })()
+      })
     inFlight.set(apiBase, request)
     return request
   }
@@ -292,8 +330,9 @@ export function createUsageStore(options: { fetchImpl?: typeof fetch } = {}): Us
     update,
     refresh,
     clear() {
-      if (usage === null) return
       version += 1
+      clockSample = null
+      if (usage === null) return
       usage = null
       emit()
     },
@@ -304,17 +343,13 @@ export const usageStore: UsageStore = createUsageStore()
 
 /* ---------- React ---------- */
 
-const MAX_TIMER_MS = 2 ** 31 - 1
+const FIRST_RETRY_MS = 1000
+const MAX_RETRY_MS = 60_000
 
-/**
- * The live usage for the hosted site. While `enabled` it is fetched once up front (so the cookie exists
- * before any write), again after the reset time, and again when the tab becomes visible.
- * While not enabled it is null and nothing is requested.
- */
+/** Fetches hosted usage on entry, on visibility, at reset, and after a failed refresh. */
 export function useUsage(enabled: boolean, apiBase: string, store: UsageStore = usageStore): Usage | null {
   const stored = useSyncExternalStore(store.subscribe, store.get, store.get)
   const [, tick] = useReducer((count: number) => count + 1, 0)
-  const resetsAt = enabled ? stored?.resetsAt ?? null : null
 
   useEffect(() => {
     if (!enabled) return
@@ -330,14 +365,28 @@ export function useUsage(enabled: boolean, apiBase: string, store: UsageStore = 
   }, [enabled, apiBase, store])
 
   useEffect(() => {
-    if (!resetsAt) return
-    const wait = Math.min(MAX_TIMER_MS, Math.max(1000, Date.parse(resetsAt) - Date.now() + 1000))
-    const timer = window.setTimeout(() => {
+    if (!enabled) return
+    let stopped = false
+    let retry = FIRST_RETRY_MS
+    const wait = stored ? Math.max(0, Math.ceil(msUntilReset(stored))) : 0
+    let timer = window.setTimeout(refresh, wait)
+
+    function refresh() {
       tick()
-      void store.refresh(apiBase)
-    }, wait)
-    return () => window.clearTimeout(timer)
-  }, [resetsAt, apiBase, store])
+      void store.refresh(apiBase).then((answer) => {
+        // A new snapshot installs its own timer. If it is already expired (for example,
+        // the server response has no Date header and the clock is ahead), back off here.
+        if (stopped || (answer && currentUsage(answer))) return
+        timer = window.setTimeout(refresh, retry)
+        retry = Math.min(MAX_RETRY_MS, retry * 2)
+      })
+    }
+
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+    }
+  }, [enabled, apiBase, store, stored])
 
   return enabled ? currentUsage(stored) : null
 }

@@ -8,7 +8,7 @@ import {
   runLibraryRestore,
   type BackupOutcome,
 } from './backup-flow.ts'
-import { isDraftUnsaved } from './document.ts'
+import { isDraftUnsaved, resolveDraftAfterArchiveUpdate } from './document.ts'
 import { mergeLibrary, type LibraryBackupResult } from './library-backup.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -31,6 +31,7 @@ test('the backup time is recorded only after the file was handed over', async ()
     create: fakeBackup(),
     deliver: async (name, content, mimeType) => {
       steps.push(`deliver ${name} ${content.byteLength} ${mimeType}`)
+      return 'download'
     },
     recordBackup: (at) => {
       steps.push('record')
@@ -72,7 +73,7 @@ test('a file that was not handed over is not recorded', async () => {
   const broken = await runLibraryBackup({
     memoirs: [memoir('a')],
     create: async () => { throw new Error('boom') },
-    deliver: async () => { delivered += 1 },
+    deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => { recorded += 1; return null },
   })
   assert.equal(broken.ok, false)
@@ -81,7 +82,7 @@ test('a file that was not handed over is not recorded', async () => {
 
   const empty = await runLibraryBackup({
     memoirs: [],
-    deliver: async () => { delivered += 1 },
+    deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => null,
   })
   assert.equal(empty.ok, false)
@@ -96,7 +97,7 @@ test('memoirs left out and stored memoirs that could not be read are named, and 
     now: NOW,
     create: fakeBackup([{ title: 'Too big', reason: 'It is over the size limit.' }]),
     listUnreadable: async () => [{ id: 'x', title: 'Old trip' }, { id: null, title: null }],
-    deliver: async () => { delivered += 1 },
+    deliver: async () => { delivered += 1; return 'download' },
     recordBackup: () => { recorded += 1; return NOW.toISOString() },
   })
   assert.equal(delivered, 1)
@@ -122,7 +123,7 @@ test('a failed check for unreadable records does not stop the backup', async () 
     memoirs: [memoir('a')],
     create: fakeBackup(),
     listUnreadable: async () => { throw new Error('storage busy') },
-    deliver: async () => {},
+    deliver: async () => 'download',
     recordBackup: () => NOW.toISOString(),
   })
   assert.equal(outcome.ok && outcome.unreadable.length, 0)
@@ -139,7 +140,7 @@ test('a real backup restores into an empty library with every memoir', async () 
   const outcome = await runLibraryBackup({
     memoirs: library,
     now: NOW,
-    deliver: async (_name, content, mimeType) => { file = new Blob([content as BlobPart], { type: mimeType }) },
+    deliver: async (_name, content, mimeType) => { file = new Blob([content as BlobPart], { type: mimeType }); return 'download' },
     recordBackup: () => NOW.toISOString(),
   })
   assert.equal(outcome.ok, true, outcome.ok ? '' : outcome.error)
@@ -148,8 +149,7 @@ test('a real backup restores into an empty library with every memoir', async () 
   let written: Memoir[] | null = null
   const restored = await runLibraryRestore({
     file: file!,
-    getLiveArchive: () => [],
-    write: async (memoirs) => { written = memoirs },
+    update: async (transform) => (written = transform([])),
   })
   assert.equal(restored.ok, true, restored.ok ? '' : restored.error)
   assert.deepEqual((written as Memoir[] | null)?.map((entry) => entry.id).sort(), ['a', 'b'])
@@ -170,13 +170,12 @@ test('restore reads the live library after the file, merges once, and writes onc
       live = [...live, memoir('saved-meanwhile')]
       return { ok: true, createdAt: NOW.toISOString(), memoirs: incoming }
     },
-    getLiveArchive: () => {
+    update: async (transform) => {
       order.push('live')
-      return live
-    },
-    write: async (memoirs) => {
+      const stored = transform(live)
       order.push('write')
-      writes.push(memoirs)
+      writes.push(stored)
+      return stored
     },
   })
 
@@ -194,8 +193,7 @@ test('a restore that cannot be written changes nothing and says so', async () =>
   const outcome = await runLibraryRestore({
     file: new Blob(['x']),
     read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
-    getLiveArchive: () => live,
-    write: async () => { throw new Error('quota') },
+    update: async (transform) => { transform(live); throw new Error('quota') },
   })
   assert.equal(outcome.ok, false)
   assert.match(describeRestoreOutcome(outcome).message, /Nothing was changed/)
@@ -208,8 +206,12 @@ test('a restore with nothing new writes nothing', async () => {
   const outcome = await runLibraryRestore({
     file: new Blob(['x']),
     read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
-    getLiveArchive: () => [memoir('a')],
-    write: async () => { writes += 1 },
+    update: async (transform) => {
+      const current = [memoir('a')]
+      const stored = transform(current)
+      if (stored !== current) writes += 1
+      return stored
+    },
   })
   assert.ok(outcome.ok)
   assert.equal(writes, 0)
@@ -221,8 +223,7 @@ test('a damaged backup is refused before the library is even read', async () => 
   let asked = 0
   const outcome = await runLibraryRestore({
     file: new Blob(['not a zip']),
-    getLiveArchive: () => { asked += 1; return [] },
-    write: async () => { throw new Error('must not write') },
+    update: async (transform) => { asked += 1; return transform([]) },
   })
   assert.equal(outcome.ok, false)
   assert.equal(asked, 0)
@@ -232,8 +233,7 @@ test('an invalid memoir in a backup stops the whole restore', async () => {
   const outcome = await runLibraryRestore({
     file: new Blob(['x']),
     read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [{ id: 'broken' } as unknown as Memoir] }),
-    getLiveArchive: () => [memoir('a')],
-    write: async () => { throw new Error('must not write') },
+    update: async (transform) => transform([memoir('a')]),
   })
   assert.equal(outcome.ok, false)
 })
@@ -243,21 +243,21 @@ test('a restore keeps an open unsaved draft open', async () => {
   const draft: Memoir = { ...saved, title: 'Edited, not saved yet' }
   const unsavedNew = memoir('new-story', 'A story not saved yet')
 
-  // An older copy of a memoir that is already there is left alone.
-  const different = memoir('a', 'Someone else', '2020-01-01T00:00:00.000Z')
+  const restored = memoir('a', 'Restored copy', '2026-05-01T00:00:00.000Z')
   const outcome = await runLibraryRestore({
     file: new Blob(['x']),
-    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [different, memoir('c')] }),
-    getLiveArchive: () => [saved],
-    write: async () => {},
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [restored, memoir('c')] }),
+    update: async (transform) => transform([saved]),
   })
   assert.ok(outcome.ok)
   const archive = outcome.ok ? outcome.memoirs : []
-  // The restore never touches the drafts: they are separate from the library and still read as unsaved.
+  const clean = resolveDraftAfterArchiveUpdate(saved, [saved], archive)
+  assert.equal(clean, archive[0])
+  assert.equal(clean?.title, 'Restored copy')
+  assert.equal(isDraftUnsaved(clean, archive), false)
+  assert.equal(resolveDraftAfterArchiveUpdate(draft, [saved], archive), draft)
   assert.equal(isDraftUnsaved(draft, archive), true)
-  assert.equal(isDraftUnsaved(unsavedNew, archive), true)
-  // Everything that was in the library is still there, as the same objects.
-  assert.ok(archive.includes(saved))
+  assert.equal(resolveDraftAfterArchiveUpdate(unsavedNew, [saved], archive), unsavedNew)
   assert.equal(archive.length, 2)
 })
 
@@ -307,4 +307,16 @@ test('library writes run one at a time, in order, even after a failure', async (
   await assert.rejects(second, /second failed/)
   assert.equal(await third, 3)
   assert.deepEqual(log, ['first start', 'first end', 'second', 'third'])
+})
+
+test('opening then cancelling the phone share sheet never records a backup time', async () => {
+  let recorded = false
+  const outcome = await runLibraryBackup({
+    memoirs: [memoir('a')],
+    create: fakeBackup(),
+    deliver: async () => 'share-sheet' as const,
+    recordBackup: () => { recorded = true; return NOW.toISOString() },
+  })
+  assert.equal(recorded, false)
+  assert.equal(describeBackupOutcome(outcome).message, "Choose where to keep the file. Memoir can't tell if it was saved.")
 })

@@ -1,4 +1,4 @@
-import { msUntilNextLocalDay } from './day-date.ts'
+import { describeDayProblem, msUntilNextLocalDay } from './day-date.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -14,4 +14,9 @@ export function msUntilNextUtcDay(now: Date = new Date()): number {
  */
 export function msUntilNextDayBoundary(now: Date = new Date()): number {
   return Math.min(msUntilNextLocalDay(now), msUntilNextUtcDay(now))
+}
+
+/** The editor applies a pending date once the clock makes it valid. */
+export function pendingEditorDay(typed: string | null, stored: string, now = new Date()): string | null {
+  return typed !== null && typed !== stored && !describeDayProblem(typed, now) ? typed : null
 }

@@ -8,7 +8,9 @@ import {
   type RenamedMemoir,
   type SkippedMemoir,
 } from './library-backup.ts'
-import type { UnreadableArchiveRecord } from './storage.ts'
+import { createId } from './ids.ts'
+import type { FileDelivery } from '../platform/export-adapter.ts'
+import type { ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
 import type { Memoir } from './types.ts'
 
 /*
@@ -16,6 +18,8 @@ import type { Memoir } from './types.ts'
  * so the order of things can be tested: a backup is only recorded after the file was handed over, and
  * a restore reads the live library, writes once, and changes nothing if that write fails.
  */
+
+export const SHARE_SHEET_FILE_NOTE = "Choose where to keep the file. Memoir can't tell if it was saved."
 
 export type BackupSkipped = SkippedMemoir
 
@@ -29,6 +33,7 @@ export type BackupOutcome =
       /** Stored records that could not be read as memoirs, so they are not in the backup at all. */
       unreadable: UnreadableArchiveRecord[]
       recordedAt: string | null
+      shareSheet?: boolean
     }
   | { ok: false; error: string }
 
@@ -39,9 +44,9 @@ export type BackupInput = {
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
   /** Lists the stored records that cannot be read. When it fails the backup goes on without that list. */
   listUnreadable?: () => Promise<UnreadableArchiveRecord[]>
-  /** Hands the file to the person (a download, or the share sheet on a phone). Resolves only once that happened. */
-  deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<void>
-  /** Remembers when the last backup was made. Called only after `deliver` resolved. Returns the stored time, or null. */
+  /** Hands the file to a download or opens the phone share sheet. */
+  deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
+  /** Remembers the time of a download. */
   recordBackup: (at: Date) => string | null
 }
 
@@ -82,14 +87,15 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   const unreadable = await listUnreadableSafely(input.listUnreadable)
 
   const fileName = buildLibraryBackupFileName(now)
+  let shareSheet: boolean
   try {
-    await input.deliver(fileName, content, LIBRARY_BACKUP_MIME)
+    shareSheet = await input.deliver(fileName, content, LIBRARY_BACKUP_MIME) === 'share-sheet'
   } catch (error) {
     // The file never left, so the last backup time stays as it was.
     return { ok: false, error: describeBackupError(error) }
   }
 
-  const recordedAt = input.recordBackup(now)
+  const recordedAt = shareSheet ? null : input.recordBackup(now)
   return {
     ok: true,
     fileName,
@@ -97,6 +103,7 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     skipped: created.skipped,
     unreadable,
     recordedAt,
+    ...(shareSheet ? { shareSheet } : {}),
   }
 }
 
@@ -133,7 +140,7 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
     })
   }
   return {
-    message: `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`,
+    message: outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`,
     isError: false,
     ...(details.length ? { details } : {}),
   }
@@ -156,10 +163,8 @@ export type RestoreOutcome =
 
 export type RestoreInput = {
   file: Blob
-  /** The library as it is right now. Asked for after the file has been read, just before merging. */
-  getLiveArchive: () => readonly Memoir[]
-  /** Writes the whole merged library. When it throws, nothing is reported as restored. */
-  write: (memoirs: Memoir[]) => Promise<void>
+  /** Merges with the current library and commits in the same transaction. */
+  update: (transform: ArchiveTransform) => Promise<Memoir[]>
   read?: typeof readLibraryBackup
   merge?: typeof mergeLibrary
 }
@@ -173,32 +178,28 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     return { ok: false, error: backup.error }
   }
 
-  // Read the library only now: saving or deleting while the file was being read must be part of what gets merged.
-  const live = input.getLiveArchive()
-  let merged: ReturnType<typeof mergeLibrary>
+  const restoreId = createId()
+  let merged: ReturnType<typeof mergeLibrary> | undefined
+  let memoirs: Memoir[]
   try {
-    merged = merge(live, backup.memoirs)
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "That backup couldn't be restored. Nothing was changed." }
+    memoirs = await input.update((live) => {
+      let suffix = 0
+      merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
+      return merged.added + merged.updated > 0 ? merged.memoirs : live
+    })
+  } catch {
+    return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
-
-  const changed = merged.added + merged.updated > 0
-  if (changed) {
-    try {
-      await input.write(merged.memoirs)
-    } catch {
-      return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
-    }
-  }
+  if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
 
   return {
     ok: true,
-    memoirs: changed ? merged.memoirs : [...live],
+    memoirs,
     added: merged.added,
     updated: merged.updated,
     unchanged: merged.unchanged,
     renamed: merged.renamed ?? [],
-    wrote: changed,
+    wrote: merged.added + merged.updated > 0,
   }
 }
 
@@ -224,8 +225,7 @@ export function describeRestoreOutcome(outcome: RestoreOutcome): BackupMessage {
 /* ---------- one write at a time ---------- */
 
 /**
- * Runs tasks one after another. Saving, deleting, importing and restoring all rewrite the whole library, so two
- * at once could each start from the same old copy and one would erase the other's change.
+ * Runs archive operations and their screen updates in the same order within this tab.
  */
 export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
   let tail: Promise<unknown> = Promise.resolve()

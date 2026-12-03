@@ -96,16 +96,19 @@ export async function deliverTextFile(name: string, content: string, mimeType: s
   await deliverBinaryFile(name, new TextEncoder().encode(content), mimeType)
 }
 
-export async function deliverBinaryFile(name: string, content: Uint8Array, mimeType: string): Promise<void> {
+export type FileDelivery = 'download' | 'share-sheet'
+
+export async function deliverBinaryFile(name: string, content: Uint8Array, mimeType: string): Promise<FileDelivery> {
   if (isNativeMobile()) {
     if (!Capacitor.isPluginAvailable('MemoirFiles')) {
       throw new Error('native-export-plugin-unavailable')
     }
     await MemoirFiles.shareFile({ name, mimeType, base64Data: bytesToBase64(content) })
-    return
+    return 'share-sheet'
   }
 
   downloadBlob(name, new Blob([toArrayBuffer(content)], { type: mimeType }))
+  return 'download'
 }
 
 export async function deliverBinaryFiles(files: BinaryShareFile[]): Promise<void> {
