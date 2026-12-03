@@ -89,6 +89,29 @@ export function updateMemoirSection(memoir: Memoir, sectionId: string, field: Se
   })
 }
 
+export function resolveDraftAfterDelete(liveDraft: Memoir | null, deleted: Memoir): Memoir | null {
+  return liveDraft === deleted ? null : liveDraft
+}
+
+/** A clean draft follows the stored revision. A draft with edits keeps its own text. */
+export function resolveDraftAfterArchiveUpdate(
+  draft: Memoir | null,
+  before: Memoir[],
+  stored: Memoir[],
+): Memoir | null {
+  if (!draft || isDraftUnsaved(draft, before)) return draft
+  return stored.find((memoir) => memoir.id === draft.id) ?? draft
+}
+
+export type SectionRewrite = { memoirId: string; sectionId: string; field: SectionField; original: string }
+
+export function applySectionRewrite(draft: Memoir | null, request: SectionRewrite, text: string): Memoir | null {
+  if (draft?.id !== request.memoirId) return null
+  const section = draft.sections.find(({ id }) => id === request.sectionId)
+  if (!section || section[request.field] !== request.original) return null
+  return updateMemoirSection(draft, request.sectionId, request.field, text)
+}
+
 export function moveMemoirSection(memoir: Memoir, sectionId: string, direction: -1 | 1): Memoir {
   const index = memoir.sections.findIndex((section) => section.id === sectionId)
   const nextIndex = index + direction

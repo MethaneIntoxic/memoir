@@ -1,4 +1,5 @@
-import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
@@ -16,6 +17,7 @@ type EditorScreenProps = {
   showDebugUi: boolean
   /** Why rewriting is not possible now (the daily rewrite limit), or null. Unknown usage is null. */
   rewriteBlockedNote?: string | null
+  rewriteSiteNote?: string | null
   onDone: () => void
   /** Called only with a real day that is not after today. */
   onDayChange: (day: string) => void
@@ -84,7 +86,7 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, onDone, onDayChange, onTitleChange,
+  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null, onDone, onDayChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -96,7 +98,14 @@ export function EditorScreen({
   const dayErrorId = useId()
   // What is typed in the date field. Null shows the memoir's own day, so a half-typed date is never saved.
   const [dayInput, setDayInput] = useState<string | null>(null)
+  const storedDay = memoirDay(draft)
   const dayProblem = dayInput === null ? null : describeDayProblem(dayInput)
+  const pendingDay = pendingEditorDay(dayInput, storedDay)
+  if (dayInput === storedDay) setDayInput(null)
+
+  useLayoutEffect(() => {
+    if (pendingDay !== null) onDayChange(pendingDay)
+  }, [pendingDay, onDayChange])
   const noteId = useId()
   const songId = useId()
   const audioErrorId = useId()
@@ -169,17 +178,22 @@ export function EditorScreen({
             className="input"
             id={dayId}
             type="date"
-            value={dayInput ?? memoirDay(draft)}
+            value={dayInput ?? storedDay}
             min="1900-01-01"
             max={latestDay()}
             aria-invalid={dayProblem ? true : undefined}
             aria-describedby={dayProblem ? dayErrorId : undefined}
             onChange={(event) => {
               const value = event.target.value
-              setDayInput(value)
-              if (!describeDayProblem(value)) onDayChange(value)
+              const problem = describeDayProblem(value)
+              setDayInput(problem ? value : null)
+              if (!problem) onDayChange(value)
             }}
-            onBlur={() => setDayInput(null)}
+            onBlur={() => {
+              const day = pendingEditorDay(dayInput, storedDay)
+              if (day !== null) onDayChange(day)
+              setDayInput(null)
+            }}
           />
           {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
         </div>
@@ -199,7 +213,9 @@ export function EditorScreen({
 
       <section className="editor-chapters">
         <h2 className="screen-title">Chapters</h2>
-        {rewriteBlockedNote ? <p className="editor-rewrite-note" role="status">{rewriteBlockedNote}</p> : null}
+        {rewriteBlockedNote || rewriteSiteNote ? (
+          <p className="editor-rewrite-note" role="status">{rewriteBlockedNote ?? rewriteSiteNote}</p>
+        ) : null}
         <ol className="editor-chapter-list" role="list">
           {draft.sections.map((section, index) => (
             <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}

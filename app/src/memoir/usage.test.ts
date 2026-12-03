@@ -23,6 +23,7 @@ function usage(overrides: Partial<Usage> & { memoirsLeft?: number; rewritesLeft?
     rewrites: { limit: 20, used: 20 - rewritesLeft, remaining: rewritesLeft },
     resetsAt: '2030-06-15T00:00:00.000Z',
     siteOpen: true,
+    rewriteOpen: true,
     ...rest,
   }
 }
@@ -40,6 +41,8 @@ test('parseUsage accepts the contract and rejects anything else', () => {
   assert.equal(parseUsage({}), null)
   assert.equal(parseUsage({ ...usage(), resetsAt: 'tomorrow' }), null)
   assert.equal(parseUsage({ ...usage(), siteOpen: 'yes' }), null)
+  assert.equal(parseUsage({ ...usage(), rewriteOpen: 'yes' }), null)
+  assert.equal(parseUsage(usage({ siteOpen: false }))?.rewriteOpen, true)
   assert.equal(parseUsage({ ...usage(), memoirs: { limit: 3, used: 0, remaining: 4 } }), null)
   assert.equal(parseUsage({ ...usage(), memoirs: { limit: 3, used: -1, remaining: 1 } }), null)
   assert.equal(parseUsage({ ...usage(), rewrites: { limit: 2.5, used: 0, remaining: 1 } }), null)
@@ -80,8 +83,11 @@ test('unknown or out-of-date usage blocks nothing', () => {
   assert.equal(describeBlock(usage({ memoirsLeft: 0 }), 'rewrites', { ...SINGAPORE, now }), null)
   assert.match(describeBlock(usage({ memoirsLeft: 0 }), 'memoirs', { ...SINGAPORE, now }) ?? '', /None left today/)
   assert.match(describeBlock(usage({ rewritesLeft: 0 }), 'rewrites', { ...SINGAPORE, now }) ?? '', /No rewrites left/)
-  // A site that is out blocks writes and rewrites alike.
-  assert.ok(describeBlock(usage({ siteOpen: false }), 'rewrites', { ...SINGAPORE, now }))
+  // Site capacity is shown per action. Only an empty counter disables its action.
+  const siteClosed = usage({ siteOpen: false })
+  assert.equal(describeBlock(siteClosed, 'memoirs', { ...SINGAPORE, now }), null)
+  assert.equal(describeUsage(siteClosed, 'rewrites').state, 'open')
+  assert.equal(describeUsage(usage({ rewriteOpen: false }), 'rewrites').state, 'site-closed')
 
   // Past its reset time the counts are old: they read as unknown until they are fetched again.
   const stale = usage({ memoirsLeft: 0 })
@@ -196,7 +202,8 @@ test('a failed or invalid usage request leaves what was known and never throws',
   const store = createUsageStore({ fetchImpl: async () => { throw new TypeError('Failed to fetch') } })
   assert.equal(await store.refresh('/api'), null)
   store.update(usage())
-  assert.deepEqual(await store.refresh('/api'), usage())
+  assert.equal(await store.refresh('/api'), null)
+  assert.deepEqual(store.get(), usage())
 
   const bad = createUsageStore({ fetchImpl: async () => json({ memoirs: 1 }) })
   assert.equal(await bad.refresh('/api'), null)
@@ -246,4 +253,48 @@ test('a 428 needs-cookie refreshes usage and sends the same request once more', 
   )
   assert.equal(failed.status, 429)
   assert.equal(other, 1)
+})
+
+test('a hanging usage request is aborted at six seconds and releases its slot', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let calls = 0
+  let signal: AbortSignal | null | undefined
+  const store = createUsageStore({ fetchImpl: async (_url, init) => {
+    calls += 1
+    signal = init?.signal
+    if (calls === 1) return new Promise<Response>(() => {})
+    return json(usage())
+  } })
+  const pending = store.refresh('/api')
+  await Promise.resolve()
+  t.mock.timers.tick(5999)
+  assert.equal(signal?.aborted, false)
+  t.mock.timers.tick(1)
+  assert.equal(await pending, null)
+  assert.equal(signal?.aborted, true)
+  assert.ok(await store.refresh('/api'))
+  assert.equal(calls, 2)
+})
+
+test('server-relative usage expires after a clock setback and a failed refresh', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2030-06-14T23:59:55Z') })
+  let elapsed = 0
+  let calls = 0
+  const store = createUsageStore({
+    monotonicNow: () => elapsed,
+    fetchImpl: async () => {
+      calls += 1
+      if (calls === 2) throw new TypeError('offline')
+      return new Response(JSON.stringify(usage({ memoirsLeft: calls === 1 ? 0 : 3, ...(calls === 3 ? { resetsAt: '2030-06-16T00:00:00Z' } : {}) })),
+        { headers: { Date: calls === 1 ? 'Fri, 14 Jun 2030 23:59:55 GMT' : 'Sat, 15 Jun 2030 00:00:01 GMT' } })
+    },
+  })
+  assert.equal((await store.refresh('/api'))?.memoirs.remaining, 0)
+  t.mock.timers.setTime(new Date('2030-06-10T00:00:00Z').getTime())
+  elapsed = 4999
+  assert.ok(describeBlock(store.get(), 'memoirs'))
+  elapsed = 5000
+  assert.equal(await store.refresh('/api'), null)
+  assert.equal(describeBlock(store.get(), 'memoirs'), null)
+  assert.equal((await store.refresh('/api'))?.memoirs.remaining, 3)
 })

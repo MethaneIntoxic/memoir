@@ -25,6 +25,8 @@ import { YearView } from './YearView.tsx'
 
 type ArchiveScreenProps = {
   archiveReady: boolean
+  chooserDay?: string | null
+  onChooserChange?: (day: string | null) => void
   isEdgeAi?: boolean
   privacyNote: string
   memoirs: Memoir[]
@@ -205,6 +207,8 @@ function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
 
 export function ArchiveScreen({
   archiveReady,
+  chooserDay,
+  onChooserChange,
   privacyNote,
   memoirs,
   onCreate,
@@ -215,7 +219,8 @@ export function ArchiveScreen({
   onImport,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
-  const [viewMode, setViewMode] = useState<LibraryViewMode>(readLibraryViewMode)
+  const [preferredViewMode, setViewMode] = useState<LibraryViewMode>(readLibraryViewMode)
+  const viewMode = chooserDay ? 'year' : preferredViewMode
   const [today, setToday] = useState(todayDay)
   const onThisDayHeadingId = useId()
   const listButtonRef = useRef<HTMLButtonElement>(null)
@@ -250,6 +255,10 @@ export function ArchiveScreen({
     if (yearViewWasVisible.current && !hasMemoirs) emptyHeadingRef.current?.focus()
     yearViewWasVisible.current = hasMemoirs && viewMode === 'year'
   }, [hasMemoirs, viewMode])
+
+  useEffect(() => {
+    if (chooserDay && !hasMemoirs) onChooserChange?.(null)
+  }, [chooserDay, hasMemoirs, onChooserChange])
 
   const searchAvailable = memoirs.length >= 6
   if (!searchAvailable && query !== '') setQuery('')
@@ -322,6 +331,8 @@ export function ArchiveScreen({
         <YearView
           memoirs={memoirs}
           today={today}
+          chooserDay={chooserDay}
+          onChooserChange={onChooserChange}
           onOpen={onOpen}
           onShowList={() => {
             selectViewMode('list')

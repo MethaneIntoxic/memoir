@@ -3,11 +3,12 @@ import { XIcon } from './icons.tsx'
 
 type ConfirmClearDialogProps = {
   memoirCount: number
+  isDeleting: boolean
   onCancel: () => void
   onConfirm: () => void
 }
 
-export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: ConfirmClearDialogProps) {
+export function ConfirmClearDialog({ memoirCount, isDeleting, onCancel, onConfirm }: ConfirmClearDialogProps) {
   const cancelButton = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -33,7 +34,7 @@ export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: Confirm
         </p>
         <footer className="dialog-footer">
           <button ref={cancelButton} type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
-          <button type="button" className="btn btn-danger-solid" onClick={onConfirm}>Delete all</button>
+          <button type="button" className="btn btn-danger-solid" onClick={onConfirm} disabled={isDeleting}>Delete all</button>
         </footer>
       </section>
     </div>

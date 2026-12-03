@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  applySectionRewrite,
   createMemoirDraft,
   isDraftUnsaved,
   moveMemoirSection,
+  resolveDraftAfterDelete,
   resolveDraftAfterSave,
+  updateMemoirDay,
   updateMemoirSection,
 } from './document.ts'
-import { createSampleAssets, createSampleGeneratePayload } from './test-fixtures.ts'
+import { pendingEditorDay } from './day-clock.ts'
+import { createSampleAssets, createSampleGeneratePayload, createSampleMemoir } from './test-fixtures.ts'
 
 test('createMemoirDraft keeps payload diagnostics and selected inputs together', () => {
   const draft = createMemoirDraft({
@@ -91,4 +95,43 @@ test('isDraftUnsaved compares the open draft to its archive entry by identity', 
   assert.equal(isDraftUnsaved({ ...entry, title: 'Edited' }, archive), true)
   // Not in the archive at all.
   assert.equal(isDraftUnsaved(entry, []), true)
+})
+
+test('a late delete clears only the exact deleted draft revision', async () => {
+  const deleted = createSampleMemoir()
+  const edited = { ...deleted, title: 'Edited during delete' }
+  const other = { ...edited, id: 'other' }
+  let open = deleted
+  const finishDelete = Promise.resolve().then(() => resolveDraftAfterDelete(open, deleted))
+  open = other
+  assert.equal(await finishDelete, other)
+  assert.equal(resolveDraftAfterDelete(edited, deleted), edited)
+  assert.equal(resolveDraftAfterDelete(deleted, deleted), null)
+})
+
+test('a late rewrite only replaces its original field in the same memoir', async () => {
+  const draft = createSampleMemoir()
+  const section = draft.sections[0]
+  const request = { memoirId: draft.id, sectionId: section.id, field: 'body' as const, original: section.body }
+  const typed = updateMemoirSection(draft, section.id, 'body', 'New typing')
+  const other = { ...draft, id: 'other' }
+  let open = draft
+  const rewrite = Promise.resolve('AI result').then((text) => applySectionRewrite(open, request, text))
+  open = typed
+  assert.equal(await rewrite, null)
+  assert.equal(open.sections[0].body, 'New typing')
+  assert.equal(applySectionRewrite(other, request, 'AI result'), null)
+  assert.equal(applySectionRewrite({ ...draft, sections: [] }, request, 'AI result'), null)
+  assert.equal(applySectionRewrite(draft, request, 'AI result')?.sections[0].body, 'AI result')
+})
+
+test('a pending edit date is applied when it becomes valid at UTC midnight', () => {
+  const draft = createSampleMemoir()
+  const typed = '2026-06-16'
+  const before = new Date('2026-06-14T23:59:59Z')
+  const after = new Date('2026-06-15T00:00:00Z')
+  assert.equal(pendingEditorDay(typed, draft.dayDate ?? '', before), null)
+  const accepted = pendingEditorDay(typed, draft.dayDate ?? '', after)
+  assert.equal(accepted, typed)
+  assert.equal(updateMemoirDay(draft, accepted!, after).dayDate, typed)
 })
