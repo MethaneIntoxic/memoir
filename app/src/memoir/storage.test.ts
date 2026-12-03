@@ -56,6 +56,7 @@ function memoryIndexedDb(initial?: unknown) {
     read: () => data,
     transactions: 0,
     failOpen: false,
+    failReadKey: null as string | null,
     failNextWrite: false,
     abortNextWrite: false,
   }
@@ -73,15 +74,30 @@ function memoryIndexedDb(initial?: unknown) {
         aborted = true
       }
 
-      function request(run: () => unknown, writes = false) {
-        const result = { result: undefined as unknown, error: null as Error | null, onsuccess() {}, onerror() {} }
+      function request(run: () => unknown, writes = false, readKey?: string) {
+        const result: {
+          result: unknown
+          error: Error | null
+          onsuccess: () => void
+          onerror: (event: Event) => void
+        } = { result: undefined, error: null, onsuccess() {}, onerror() {} }
         operations.push(() => {
+          let error: Error | undefined
           if (writes && env.failNextWrite) {
             env.failNextWrite = false
-            result.error = transaction.error = new Error('Write failed')
-            result.onerror()
-            transaction.onerror()
-            abort()
+            error = new Error('Write failed')
+          } else if (readKey === env.failReadKey) {
+            error = new Error(`Read failed: ${readKey}`)
+          }
+          if (error) {
+            result.error = error
+            const event = new Event('error', { cancelable: true, bubbles: true })
+            result.onerror(event)
+            if (!event.cancelBubble) transaction.onerror()
+            if (!event.defaultPrevented) {
+              transaction.error = error
+              abort()
+            }
           } else {
             result.result = run()
             result.onsuccess()
@@ -92,8 +108,11 @@ function memoryIndexedDb(initial?: unknown) {
 
       function objectStore() {
         return {
-          get: (key: string) => request(() => structuredClone(pending.get(key))),
-          put: (value: unknown, key: string) => request(() => pending.set(key, structuredClone(value)), true),
+          get: (key: string) => request(() => structuredClone(pending.get(key)), false, key),
+          put: (value: unknown, key: string) => {
+            const copy = structuredClone(value)
+            return request(() => pending.set(key, copy), true)
+          },
           delete: (key: string) => request(() => pending.delete(key), true),
           clear: () => request(() => pending.clear(), true),
         }
@@ -150,6 +169,118 @@ function brokenRecords() {
   }
   return { good, missingPhoto, records: [good, missingPhoto, 'junk', { title: 'No id' }, null] }
 }
+
+test('an unreadable corrupt copy is reported without hiding the library on load', async () => {
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  env.read().set(corruptKey, ['old damage', 'more damage'])
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+
+  assert.deepEqual(await readArchiveWithReport({ migrateLegacy: true }), {
+    memoirs: [good],
+    unreadable: [unreadableValue],
+  })
+})
+
+test('backup includes the healthy library when only the corrupt copy is unreadable', async () => {
+  const { env, indexedDB } = memoryIndexedDb([createSampleMemoir()])
+  env.read().set(corruptKey, ['old damage'])
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+
+  const outcome = await runLibraryBackup({
+    deliver: async () => 'download',
+    recordBackup: () => null,
+  })
+
+  assert.ok(outcome.ok)
+  assert.equal(outcome.savedCount, 1)
+  assert.deepEqual(outcome.unreadable, [unreadableValue])
+})
+
+test('a save succeeds and preserves the unreadable corrupt copy', async () => {
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  const corrupt = ['old damage']
+  env.read().set(corruptKey, corrupt)
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+  const edited = { ...good, title: 'Edited title' }
+
+  assert.deepEqual(await updateArchive(() => [edited]), { memoirs: [edited], unreadable: [unreadableValue] })
+  assert.deepEqual(savedRecords(env.read()), [edited])
+  assert.equal(env.read().get(corruptKey), corrupt)
+})
+
+test('an unchanged update reports the unreadable corrupt copy without writing', async () => {
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  const corrupt = ['old damage']
+  env.read().set(corruptKey, corrupt)
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+  const archive = env.read().get(recordKey)
+
+  assert.deepEqual(await updateArchive((memoirs) => memoirs), { memoirs: [good], unreadable: [unreadableValue] })
+  assert.equal(env.read().get(recordKey), archive)
+  assert.equal(env.read().get(corruptKey), corrupt)
+})
+
+test('a save aborts when it needs to preserve new damage alongside an unreadable corrupt copy', async () => {
+  const archive = { version: 99, future: ['new damage'] }
+  const { env, indexedDB } = memoryIndexedDb(archive)
+  const corrupt = ['old damage']
+  env.read().set(corruptKey, corrupt)
+  env.failReadKey = corruptKey
+  const raw = JSON.stringify([createSampleMemoir()])
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+
+  await assert.rejects(writeArchive([createSampleMemoir()]), /Read failed: memoir\.archive\.corrupt/)
+  assert.deepEqual(env.read().get(recordKey), archive)
+  assert.equal(env.read().get(corruptKey), corrupt)
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(local.writes, [])
+})
+
+test('a synchronous write error still aborts after the corrupt copy read fails', async () => {
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  const corrupt = ['old damage']
+  env.read().set(corruptKey, corrupt)
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+  const uncloneable = { ...good, extra: () => {} }
+
+  await assert.rejects(writeArchive([uncloneable]), { name: 'DataCloneError' })
+  assert.deepEqual(env.read().get(recordKey), [good])
+  assert.equal(env.read().get(corruptKey), corrupt)
+})
+
+test('Delete all clears the library and an unreadable corrupt copy', async () => {
+  const { env, indexedDB } = memoryIndexedDb([createSampleMemoir()])
+  env.read().set(corruptKey, ['old damage'])
+  env.failReadKey = corruptKey
+  installLocalStorage({}, indexedDB)
+
+  await clearArchiveStorage()
+
+  assert.equal(env.read().size, 0)
+})
+
+test('an archive read error still falls back on load and rejects strict reads and saves', async () => {
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  env.failReadKey = recordKey
+  const fallback = { ...good, id: 'local-fallback' }
+  const local = installLocalStorage({ [archiveKey]: JSON.stringify([fallback]) }, indexedDB)
+
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [fallback], unreadable: [], indexedDbUnavailable: true })
+  await assert.rejects(readArchiveWithReport({ strict: true }), /Read failed: memoir\.archive$/)
+  await assert.rejects(writeArchive([]), /Read failed: memoir\.archive$/)
+  assert.deepEqual(env.read().get(recordKey), [good])
+  assert.deepEqual(local.writes, [])
+})
 
 test('Delete all defers an unavailable IndexedDB clear, and the next read finishes it', async () => {
   const { good, records } = brokenRecords()

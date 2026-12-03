@@ -342,6 +342,11 @@ async function readArchiveFromIndexedDb(): Promise<{ value: unknown; corrupt: un
         marker = pending
         const corrupt = store.get(corruptArchiveKey)
         corrupt.onsuccess = () => { result = { value, corrupt: indexedCorruptArchives(corrupt.result) } }
+        corrupt.onerror = (event) => {
+          event.preventDefault()
+          event.stopPropagation()
+          result = { value, corrupt: [null] }
+        }
       }, (error) => {
         readError = error
         transaction.abort()
@@ -426,9 +431,17 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
         if (needsWrite && malformed) preserved.unshift(value)
 
         const saved = store.get(corruptArchiveKey)
-        saved.onsuccess = () => {
+        saved.onsuccess = () => finish(false)
+        saved.onerror = (event) => {
+          if (preserved.length) return
+          event.preventDefault()
+          event.stopPropagation()
+          finish(true)
+        }
+
+        function finish(corruptReadFailed: boolean) {
           try {
-            const corrupt = [...indexedCorruptArchives(saved.result), ...preserved]
+            const corrupt = [...(corruptReadFailed ? [null] : indexedCorruptArchives(saved.result)), ...preserved]
             indexedDamage = corrupt.map(() => describeUnreadable(null))
             if (malformed && !needsWrite) indexedDamage.push(describeUnreadable(null))
             if (preserved.length) store.put(corrupt, corruptArchiveKey)
