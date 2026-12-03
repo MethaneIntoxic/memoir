@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
-import { parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport } from './storage.ts'
+import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, writeArchive } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 
-type FakeWindow = { localStorage: Storage }
+const archiveKey = 'memoir.archive.v2'
+const legacyKey = 'memoir.archive.v1'
+const recordKey = 'memoir.archive'
+const unreadableValue = { id: null, title: null }
 
-function installLocalStorage(initial: Record<string, string>): { writes: string[] } {
+type FakeWindow = { localStorage: Storage; indexedDB?: IDBFactory }
+
+function installLocalStorage(initial: Record<string, string>, indexedDB?: IDBFactory) {
   const data = new Map(Object.entries(initial))
   const writes: string[] = []
   const storage = {
@@ -19,8 +24,93 @@ function installLocalStorage(initial: Record<string, string>): { writes: string[
       data.delete(key)
     },
   } as unknown as Storage
-  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: storage }
-  return { writes }
+  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: storage, indexedDB }
+  return { data, writes }
+}
+
+function memoryIndexedDb(initial?: unknown) {
+  let data = new Map<string, unknown>()
+  if (initial !== undefined) data.set(recordKey, structuredClone(initial))
+  let queued = Promise.resolve()
+  const env = {
+    read: () => data,
+    failNextWrite: false,
+    abortNextWrite: false,
+  }
+
+  const database = {
+    close() {},
+    transaction(_store: string, mode: IDBTransactionMode) {
+      const operations: Array<() => void> = []
+      const transaction = { error: null as Error | null, oncomplete() {}, onabort() {}, onerror() {}, abort, objectStore }
+      let pending: Map<string, unknown>
+      let aborted = false
+
+      function abort() {
+        aborted = true
+      }
+
+      function request(run: () => unknown, writes = false) {
+        const result = { result: undefined as unknown, error: null as Error | null, onsuccess() {}, onerror() {} }
+        operations.push(() => {
+          if (writes && env.failNextWrite) {
+            env.failNextWrite = false
+            result.error = transaction.error = new Error('Write failed')
+            result.onerror()
+            transaction.onerror()
+            abort()
+          } else {
+            result.result = run()
+            result.onsuccess()
+          }
+        })
+        return result
+      }
+
+      function objectStore() {
+        return {
+          get: (key: string) => request(() => structuredClone(pending.get(key))),
+          put: (value: unknown, key: string) => request(() => pending.set(key, structuredClone(value)), true),
+          delete: (key: string) => request(() => pending.delete(key), true),
+          clear: () => request(() => pending.clear(), true),
+        }
+      }
+
+      queued = queued.then(() => {
+        pending = new Map(data)
+        for (const operation of operations) {
+          if (aborted) break
+          operation()
+        }
+        if (mode === 'readwrite' && env.abortNextWrite) {
+          env.abortNextWrite = false
+          abort()
+        }
+        if (aborted) {
+          transaction.onabort()
+        } else {
+          if (mode === 'readwrite') data = pending
+          transaction.oncomplete()
+        }
+      })
+      return transaction
+    },
+  }
+
+  const indexedDB = {
+    open() {
+      const request = { result: database, onsuccess() {} }
+      queueMicrotask(() => request.onsuccess())
+      return request
+    },
+  } as unknown as IDBFactory
+
+  return { env, indexedDB }
+}
+
+function savedRecords(data: Map<string, unknown>): unknown[] {
+  const value = data.get(recordKey) as { memoirs: unknown[] }
+  return value.memoirs
 }
 
 afterEach(() => {
@@ -73,4 +163,157 @@ test('readArchiveWithReport reads the legacy store without migrating or deleting
   assert.deepEqual(report.memoirs, [good])
   assert.equal(report.unreadable.length, 4)
   assert.deepEqual(env.writes, [])
+})
+
+test('saving keeps raw unreadable records with the same id, without restoring readable deletions or adding copies', async () => {
+  const { good, missingPhoto, records } = brokenRecords()
+  const replacement = { ...good, id: missingPhoto.id }
+  const { env, indexedDB } = memoryIndexedDb(records)
+  installLocalStorage({}, indexedDB)
+
+  await writeArchive([replacement])
+  await writeArchive(await readArchive())
+
+  assert.deepEqual(savedRecords(env.read()), [replacement, ...records.slice(1)])
+  assert.deepEqual(await readArchiveWithReport(), {
+    memoirs: [replacement],
+    unreadable: parseArchiveReport(records).unreadable,
+  })
+})
+
+test('migration stores the unparsed local records before removing the legacy copy', async () => {
+  const { good, records } = brokenRecords()
+  const raw = JSON.stringify(records)
+  const { env, indexedDB } = memoryIndexedDb()
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+
+  assert.deepEqual(await readArchiveWithReport(), parseArchiveReport(records))
+  assert.equal(env.read().size, 0)
+  assert.equal(local.data.get(legacyKey), raw)
+
+  assert.deepEqual(await readArchive(), [good])
+  assert.deepEqual(savedRecords(env.read()), records)
+  assert.equal(local.data.has(legacyKey), false)
+  assert.deepEqual(await readArchiveWithReport(), parseArchiveReport(records))
+})
+
+test('a failed IndexedDB write leaves the stored archive and legacy copy intact', async () => {
+  const { good, records } = brokenRecords()
+  const raw = JSON.stringify(records)
+  const { env, indexedDB } = memoryIndexedDb(records)
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+  env.failNextWrite = true
+
+  await assert.rejects(writeArchive([good]))
+  assert.deepEqual(env.read().get(recordKey), records)
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(local.writes, [])
+})
+
+test('migration can retry after an abort following a successful put', async () => {
+  const { good, records } = brokenRecords()
+  const raw = JSON.stringify(records)
+  const { env, indexedDB } = memoryIndexedDb()
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+  env.abortNextWrite = true
+
+  assert.deepEqual(await readArchive(), [good])
+  assert.equal(env.read().size, 0)
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(local.writes, [])
+
+  assert.deepEqual(await readArchive(), [good])
+  assert.deepEqual(savedRecords(env.read()), records)
+  assert.equal(local.data.has(legacyKey), false)
+})
+
+test('overlapping saves carry forward an unreadable record written by the first save', async () => {
+  const { good } = brokenRecords()
+  const missingPhotos = { ...good, assets: [] }
+  const { env, indexedDB } = memoryIndexedDb()
+  installLocalStorage({}, indexedDB)
+
+  await Promise.all([writeArchive([missingPhotos]), writeArchive([good])])
+
+  assert.deepEqual(savedRecords(env.read()), [good, missingPhotos])
+  assert.deepEqual((await readArchiveWithReport()).unreadable, [{ id: good.id, title: good.title }])
+})
+
+test('local-only saves preserve raw unreadable records and respect readable deletions', async () => {
+  const { good, records } = brokenRecords()
+  const local = installLocalStorage({ [legacyKey]: JSON.stringify(records) })
+
+  await writeArchive([good])
+  await writeArchive([])
+
+  assert.deepEqual(JSON.parse(local.data.get(archiveKey)!).memoirs, records.slice(1))
+  assert.equal(local.data.has(legacyKey), false)
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('corrupt IndexedDB archives are reported, saved separately on replacement, and cleared on request', async () => {
+  const { good, records } = brokenRecords()
+  const corrupt = { version: 99, future: [1, 2, 3] }
+  const { env, indexedDB } = memoryIndexedDb(corrupt)
+  const local = installLocalStorage({ [legacyKey]: JSON.stringify(records) }, indexedDB)
+
+  const report = await readArchiveWithReport()
+  assert.deepEqual(report.unreadable, [...parseArchiveReport(records).unreadable, unreadableValue])
+  assert.equal(env.read().size, 1)
+  assert.deepEqual(local.writes, [])
+
+  await readArchive()
+  await writeArchive([good])
+  const kept = [...env.read()].filter(([key]) => key !== recordKey)
+  assert.ok(kept.some(([, value]) => JSON.stringify(value).includes(JSON.stringify(corrupt))))
+  assert.deepEqual((await readArchiveWithReport()).unreadable, report.unreadable)
+
+  await clearArchiveStorage()
+  assert.equal(env.read().size, 0)
+  assert.equal(local.data.size, 0)
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+})
+
+test('a malformed local archive is saved separately verbatim and cleared on request', async () => {
+  const { good } = brokenRecords()
+  const malformed = ' {"unfinished": '
+  const local = installLocalStorage({ [archiveKey]: malformed })
+
+  assert.deepEqual((await readArchiveWithReport()).unreadable, [unreadableValue])
+  await writeArchive([good])
+  await writeArchive(await readArchive())
+
+  const kept = [...local.data].filter(([key]) => key !== archiveKey)
+  assert.ok(kept.some(([, value]) => value === malformed || JSON.stringify(JSON.parse(value)).includes(JSON.stringify(malformed))))
+  assert.deepEqual((await readArchiveWithReport()).unreadable, [unreadableValue])
+
+  await clearArchiveStorage()
+  assert.equal(local.data.size, 0)
+})
+
+test('a malformed current local archive does not hide or destroy an older readable archive during migration', async () => {
+  const { good, records } = brokenRecords()
+  const malformed = '{broken'
+  const { env, indexedDB } = memoryIndexedDb()
+  const local = installLocalStorage({ [archiveKey]: malformed, [legacyKey]: JSON.stringify(records) }, indexedDB)
+
+  assert.deepEqual(await readArchive(), [good])
+  assert.deepEqual(savedRecords(env.read()), records)
+  assert.equal(local.data.size, 0)
+  assert.deepEqual((await readArchiveWithReport()).unreadable, [...parseArchiveReport(records).unreadable, unreadableValue])
+})
+
+test('a save leaves an independent legacy copy intact and clear removes both stores', async () => {
+  const { good, records } = brokenRecords()
+  const raw = JSON.stringify(records)
+  const { env, indexedDB } = memoryIndexedDb([good])
+  const local = installLocalStorage({ [legacyKey]: raw }, indexedDB)
+
+  await writeArchive([])
+  assert.equal(local.data.get(legacyKey), raw)
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+
+  await clearArchiveStorage()
+  assert.equal(env.read().size, 0)
+  assert.equal(local.data.size, 0)
 })
