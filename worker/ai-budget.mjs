@@ -1,4 +1,4 @@
-import { budgetLimits, createBudget } from './quota.mjs'
+import { budgetLimits, createBudget, OPEN, SETTLED } from './quota.mjs'
 
 export function sqliteBudgetStore(storage) {
   const exec = (query, ...bindings) => storage.sql.exec(query, ...bindings)
@@ -6,17 +6,22 @@ export function sqliteBudgetStore(storage) {
 
   exec('CREATE TABLE IF NOT EXISTS cookie_key (id INTEGER PRIMARY KEY CHECK (id = 1), secret TEXT NOT NULL)')
   exec('CREATE TABLE IF NOT EXISTS day_budget (day INTEGER PRIMARY KEY, salt TEXT NOT NULL, neurons INTEGER NOT NULL DEFAULT 0)')
+  // person and network are day-scoped hashes. After midnight they are cleared, leaving an anonymous
+  // receipt (state, billing day, held neurons, expiry) until the hold would have expired anyway.
   exec(`CREATE TABLE IF NOT EXISTS writing_hold (
-    id TEXT PRIMARY KEY, day INTEGER, kind TEXT, person TEXT, network TEXT,
-    expiresAt INTEGER NOT NULL, estimate INTEGER, settled INTEGER NOT NULL DEFAULT 0
+    id TEXT PRIMARY KEY, day INTEGER NOT NULL, kind TEXT, person TEXT, network TEXT,
+    expiresAt INTEGER NOT NULL, state INTEGER NOT NULL DEFAULT 0,
+    billingDay INTEGER NOT NULL, outstanding INTEGER NOT NULL DEFAULT 0
   )`)
   exec('CREATE INDEX IF NOT EXISTS hold_person ON writing_hold (day, person, kind)')
   exec('CREATE INDEX IF NOT EXISTS hold_network ON writing_hold (day, network, kind)')
 
   const count = (column, day, time, key) => new Map(
     exec(
-      `SELECT kind, COUNT(*) AS active, SUM(settled) AS used FROM writing_hold
-       WHERE day = ? AND ${column} = ? AND (settled = 1 OR expiresAt > ?) GROUP BY kind`,
+      `SELECT kind, COUNT(*) AS active, SUM(CASE WHEN state = ${SETTLED} THEN 1 ELSE 0 END) AS used
+       FROM writing_hold
+       WHERE day = ? AND ${column} = ? AND (state = ${SETTLED} OR (state = ${OPEN} AND expiresAt > ?))
+       GROUP BY kind`,
       day, key, time,
     ).toArray().map((entry) => [entry.kind, entry]),
   )
@@ -27,8 +32,9 @@ export function sqliteBudgetStore(storage) {
     openDay: (day, salt) => exec('INSERT INTO day_budget (day, salt) VALUES (?, ?)', day, salt),
     cookieKey: () => row('SELECT secret FROM cookie_key WHERE id = 1')?.secret,
     saveCookieKey: (secret) => exec('INSERT INTO cookie_key VALUES (1, ?)', secret),
-    neurons: (day) => row('SELECT neurons FROM day_budget WHERE day = ?', day).neurons,
-    addNeurons: (day, delta) => exec('UPDATE day_budget SET neurons = neurons + ? WHERE day = ?', delta, day),
+    neurons: (day) => row('SELECT neurons FROM day_budget WHERE day = ?', day)?.neurons ?? 0,
+    // A day that was already deleted has nothing left to adjust.
+    addNeurons: (day, delta) => exec('UPDATE day_budget SET neurons = MAX(0, neurons + ?) WHERE day = ?', delta, day),
     counts(day, time, person, network) {
       const people = count('person', day, time, person)
       const networks = count('network', day, time, network)
@@ -42,20 +48,23 @@ export function sqliteBudgetStore(storage) {
         rewrite: countsFor('rewrite'),
       }
     },
-    addHold: ({ id, day, kind, person, network, expiresAt, estimate }) => exec(
-      'INSERT INTO writing_hold (id, day, kind, person, network, expiresAt, estimate) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      id, day, kind, person, network, expiresAt, estimate,
+    addHold: ({ id, day, kind, person, network, expiresAt, billingDay, outstanding }) => exec(
+      `INSERT INTO writing_hold (id, day, kind, person, network, expiresAt, billingDay, outstanding)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, day, kind, person, network, expiresAt, billingDay, outstanding,
     ),
-    getHold: (id) => row('SELECT day, expiresAt, estimate, settled FROM writing_hold WHERE id = ?', id),
-    markSettled: (id) => exec('UPDATE writing_hold SET settled = 1 WHERE id = ?', id),
-    removeHold: (id) => exec('DELETE FROM writing_hold WHERE id = ?', id),
+    getHold: (id) => row('SELECT state, expiresAt, billingDay, outstanding FROM writing_hold WHERE id = ?', id),
+    setState: (id, state) => exec('UPDATE writing_hold SET state = ? WHERE id = ?', state, id),
+    setOutstanding: (id, billingDay, outstanding) => exec(
+      'UPDATE writing_hold SET billingDay = ?, outstanding = ? WHERE id = ?', billingDay, outstanding, id,
+    ),
     prune(day, time) {
       exec('DELETE FROM day_budget WHERE day < ?', day)
-      exec('DELETE FROM writing_hold WHERE (day < ? OR day IS NULL) AND (settled = 1 OR expiresAt <= ?)', day, time)
+      exec('DELETE FROM writing_hold WHERE day < ? AND expiresAt <= ?', day, time)
       // Only an unexpired, anonymous receipt can survive midnight.
-      exec('UPDATE writing_hold SET day = NULL, kind = NULL, person = NULL, network = NULL, estimate = NULL WHERE day < ?', day)
+      exec('UPDATE writing_hold SET kind = NULL, person = NULL, network = NULL WHERE day < ?', day)
     },
-    nextReceiptExpiry: () => row('SELECT MIN(expiresAt) AS expiry FROM writing_hold WHERE day IS NULL').expiry,
+    nextReceiptExpiry: () => row('SELECT MIN(expiresAt) AS expiry FROM writing_hold WHERE kind IS NULL').expiry,
   }
 }
 
@@ -95,12 +104,19 @@ export class AiBudget {
       return Response.json(keys)
     }
 
-    const { identity, id, cost, kind, estimate } = await request.json()
+    const { identity, id, cost, kind, estimate, admit, next } = await request.json()
     switch (operation) {
       case 'usage':
         return Response.json(this.budget.usage(identity))
       case 'reserve':
-        return Response.json(this.budget.reserve(identity, kind, estimate))
+        return Response.json(this.budget.reserve(identity, kind, estimate, admit))
+      case 'advance': {
+        const result = this.budget.advance(id, cost, next)
+        await this.scheduleCleanup()
+        return Response.json(result)
+      }
+      case 'reconcile':
+        return Response.json(this.budget.reconcile(id, cost))
       case 'settle':
         return Response.json(this.budget.settle(identity, id, cost))
       case 'release':

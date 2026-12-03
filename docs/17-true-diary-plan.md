@@ -13,24 +13,59 @@ Rules, enforced only on the server (the browser just displays them):
 
 - Person: `PERSON_DAILY_MEMOIRS` (default 3) and `PERSON_DAILY_REWRITES` (default 20) per UTC day.
 - Network: 4x the person limits, so clearing cookies does not remove the limit but a shared home works.
-- Site: stop new AI work at `SITE_DAILY_NEURONS` (default 9000). Before a call, reserve an estimate;
-  after it, settle to the real cost from the model's `usage` (keep the estimate if usage is missing).
+  A network is an IPv4 address or an IPv6 /64 (IPv4-mapped IPv6 counts as its IPv4 address). A missing or
+  malformed address shares one bucket. The daily and per-minute limits use the same network key.
+- Site: stop new AI work at `SITE_DAILY_NEURONS` (default 9000). Neurons are reserved and reconciled per
+  stage, not once per request: the photo batch, the story call, and the second-model call if the first
+  story fails. Before each stage the counter checks that it still fits, then holds an estimate; after it,
+  the stage is settled to the real cost from the model's `usage`. Usage that is missing, malformed or
+  zero/zero keeps the estimate for that attempted call only. A call that never ran costs nothing. A
+  request is accepted only if every stage it could run still fits, so a memoir is not started that
+  cannot finish; if the site runs out between stages, the memoir stops with `429 site-limit` and the
+  turn is given back.
 - Reserve before any AI call, in one atomic step, so parallel requests cannot pass the limit.
 - Count a memoir only when the AI really wrote it. Failure or cancel gives the count back, but neurons
-  already spent stay spent. A reservation that never settles expires after 5 minutes.
+  already spent stay spent. A reservation that never settles expires after 5 minutes and keeps its
+  estimate.
+- Cancelling frees the turn at once, without waiting for the AI. Neurons are reconciled when the call
+  ends, if the runtime allows it (Workers keep a request alive for up to 30 seconds after the client
+  leaves); otherwise the estimate stays. Once a memoir has settled, the turn counts, even if the client
+  cancelled a moment later. Settle and release are idempotent by reservation id: repeating either
+  returns the first outcome, so a lost response can be retried.
+- At UTC midnight the day's people and networks are cleared. A hold still in flight keeps an anonymous
+  receipt (no person, no network) with its billing day and held neurons for at most its 5 minutes, so
+  its real cost lands on the right day and the memoir can finish; stages that start after midnight are
+  reserved against the new day, and the finished memoir does not use a turn from the new day.
 - If the counter itself is unavailable, refuse (fail closed). Never call the AI uncounted.
 
-Identity, with no accounts: a random HttpOnly, Secure, SameSite=Lax cookie. The network key is an HMAC of
-the IP using a random salt made each day and deleted with that day's rows. Never store or log a raw IP,
-photos or text. Invalid cookies are replaced, never trusted as a storage key without validation.
+Identity, with no accounts: a random HttpOnly, Secure, SameSite=Lax cookie holding a random id signed
+with a long-lived key. Writing needs a valid cookie: a compose or rewrite without one does no work and
+returns `428 needs-cookie` with a `Set-Cookie`. `GET /api/usage` also sets the cookie, so the client
+calls usage first and retries a write once on 428 (and sends first-visit requests one at a time).
+Clearing cookies gains nothing, because the network limit still applies. The stored person id is an HMAC
+of the cookie id with that day's salt, and the network key is an HMAC of the canonical network with the
+same salt, so rows cannot be linked across days. The cookie id itself is never stored. Never store or
+log a raw IP, photos or text. Invalid cookies are replaced, never trusted as a storage key without
+validation.
+
+Retention: a day's rows and salt are deleted at its UTC midnight. Cloudflare keeps point-in-time recovery
+copies of Durable Object SQLite data for up to 30 days; we accept that, because what is stored is only
+day-scoped hashes, and the copy below says so.
 
 Storage: one SQLite Durable Object class, `AiBudget` (one instance). Keep the existing per-minute limiters.
+
+Local testing: the cookie is `Secure`. Browsers treat `http://localhost` as secure (Chrome, Firefox), but
+Safari does not, so test the hosted worker there over https (for example `wrangler dev --local-protocol
+https`) or in Chrome. Without the cookie every write gets `428 needs-cookie`.
 
 API contract:
 
 - `GET /api/usage` -> `{ memoirs: { limit, used, remaining }, rewrites: { limit, used, remaining },
-  resetsAt: ISO string, siteOpen: boolean }`
+  resetsAt: ISO string, siteOpen: boolean, rewriteOpen: boolean }`, with a `Set-Cookie` when the browser
+  had no valid cookie. `siteOpen` means a memoir of 3 photos can still be reserved; `rewriteOpen` means
+  a rewrite can (it costs far less, so it can stay open after `siteOpen` is false).
 - A successful compose or rewrite response also carries `usage` in that shape.
+- `428 needs-cookie` (with `Set-Cookie`) when a write has no valid cookie; nothing was reserved or called.
 - `429 daily-limit` (person or network), `429 site-limit`, `429 rate-limited`; each with `resetsAt` or
   `retryAfterSeconds`, and `usage` when known.
 - `503 writer-unavailable` when the AI fails. The hosted worker no longer returns template text as a story.
@@ -79,5 +114,6 @@ out: "Memoir is out of writing for today. More at 8:00 am." Unknown usage shows 
 
 ## Privacy copy
 
-Hosted: "Photos are sent once to write the story and aren't stored. Memoir keeps a daily count for your
-browser and network, and deletes it after the day ends."
+Hosted: "Photos are sent once to write the story and aren't stored. Memoir keeps a scrambled daily count
+for your browser and network. It is deleted after the day ends, and Cloudflare's recovery copies last up
+to 30 days."

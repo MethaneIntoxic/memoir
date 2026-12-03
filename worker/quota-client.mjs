@@ -1,10 +1,5 @@
-export const SCOUT_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct'
-export const GEMMA_MODEL = '@cf/google/gemma-4-26b-a4b-it'
+import { callCost } from './neurons.mjs'
 
-const TOKEN_RATES = {
-  [SCOUT_MODEL]: [24_545, 77_273],
-  [GEMMA_MODEL]: [9_091, 27_273],
-}
 const COOKIE_NAME = '__Secure-memoir-id'
 const COOKIE_VALUE = /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([0-9a-f]{64})$/
 const encoder = new TextEncoder()
@@ -40,72 +35,117 @@ export function readCookie(request) {
     .find((part) => part.startsWith(`${COOKIE_NAME}=`))?.slice(COOKIE_NAME.length + 1)
 }
 
+function parseIPv4(text) {
+  const parts = text.split('.')
+  if (parts.length !== 4) return null
+  const octets = []
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part) || Number(part) > 255) return null
+    octets.push(Number(part))
+  }
+  return octets
+}
+
+function parseIPv6(text) {
+  if (!/^[0-9a-f:.]+$/i.test(text)) return null
+  const halves = text.split('::')
+  if (halves.length > 2) return null
+
+  const read = (part) => {
+    if (part === '') return []
+    const groups = []
+    const pieces = part.split(':')
+    for (const [index, piece] of pieces.entries()) {
+      if (piece.includes('.')) {
+        const octets = index === pieces.length - 1 ? parseIPv4(piece) : null
+        if (!octets) return null
+        groups.push(octets[0] * 256 + octets[1], octets[2] * 256 + octets[3])
+      } else if (/^[0-9a-f]{1,4}$/i.test(piece)) {
+        groups.push(Number.parseInt(piece, 16))
+      } else {
+        return null
+      }
+    }
+    return groups
+  }
+
+  const head = read(halves[0])
+  const tail = halves.length === 2 ? read(halves[1]) : []
+  if (!head || !tail) return null
+  if (halves.length === 1) return head.length === 8 ? head : null
+  const missing = 8 - head.length - tail.length
+  return missing >= 1 ? [...head, ...Array(missing).fill(0), ...tail] : null
+}
+
+// One network, as the limits see it: an IPv4 address, or an IPv6 /64 (the block one home or phone
+// is handed, so rotating inside it gains nothing). IPv4-mapped IPv6 is the IPv4 address. Anything
+// missing or malformed shares one bucket rather than getting a fresh one.
+export function canonicalNetwork(value) {
+  const text = typeof value === 'string' ? value.trim() : ''
+  const octets = parseIPv4(text)
+  if (octets) return `v4:${octets.join('.')}`
+  const groups = parseIPv6(text)
+  if (!groups) return 'unknown'
+  if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
+    return `v4:${[groups[6] >> 8, groups[6] & 255, groups[7] >> 8, groups[7] & 255].join('.')}`
+  }
+  return `v6:${groups.slice(0, 4).map((group) => group.toString(16)).join(':')}`
+}
+
+// The person and network hashes use the day's salt, so they cannot be linked across days. The
+// cookie only carries a random id signed with a long-lived key; the id itself is never stored.
+// `valid` is false when the request had no usable cookie; `cookieHeader` is then the one to set.
 export async function identify(quota, request, cookie) {
   const { day, salt, cookieKey } = await quota('keys')
-  const [personKey, networkKey] = await Promise.all([importKey(cookieKey), importKey(salt)])
-  const ip = request.headers.get('cf-connecting-ip')?.trim() || 'unknown'
-  const network = await sign(networkKey, ip)
+  const [cookieSigner, dailyKey] = await Promise.all([importKey(cookieKey), importKey(salt)])
+  const network = await sign(dailyKey, `network:${canonicalNetwork(request.headers.get('cf-connecting-ip'))}`)
+
   const match = COOKIE_VALUE.exec(cookie ?? '')
   if (match) {
-    const [, person, tag] = match
+    const [, id, tag] = match
     const signature = Uint8Array.from(tag.match(/../g), (byte) => Number.parseInt(byte, 16))
-    if (await crypto.subtle.verify('HMAC', personKey, signature, encoder.encode(person))) {
-      return { identity: { day, person, network }, cookie }
+    if (await crypto.subtle.verify('HMAC', cookieSigner, signature, encoder.encode(id))) {
+      return { identity: { day, person: await sign(dailyKey, `person:${id}`), network }, valid: true, cookie }
     }
   }
 
-  const person = crypto.randomUUID()
-  const value = `${person}.${await sign(personKey, person)}`
+  const id = crypto.randomUUID()
+  const value = `${id}.${await sign(cookieSigner, id)}`
   return {
-    identity: { day, person, network },
+    identity: { day, person: await sign(dailyKey, `person:${id}`), network },
+    valid: false,
     cookie: value,
     cookieHeader: `${COOKIE_NAME}=${value}; Path=/api; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax`,
   }
 }
 
-function neuronCost(model, input, output) {
-  const [inputRate, outputRate] = TOKEN_RATES[model]
-  return (input * inputRate + output * outputRate) / 1_000_000
+// A stage was refused after it was asked for: the site budget ran out, or the hold ended.
+export class StageRefused extends Error {
+  constructor(code) {
+    super(`Writing stage refused: ${code}`)
+    this.code = code
+  }
 }
 
-export function estimateCall(model, stage, photoCount) {
-  // Allow for image tokens, the longest accepted note and photo descriptions, and both story models.
-  if (stage === 'vision') return neuronCost(model, 6144, 90)
-  if (stage === 'rewrite') return neuronCost(model, 1024, 180)
-  return neuronCost(model, 2048 + photoCount * 384, 1400)
-}
-
-export function estimateRequest(kind, photoCount) {
-  if (kind === 'rewrite') return Math.ceil(estimateCall(SCOUT_MODEL, 'rewrite', 0))
-  return Math.ceil(
-    photoCount * estimateCall(SCOUT_MODEL, 'vision', photoCount)
-    + estimateCall(SCOUT_MODEL, 'story', photoCount)
-    + estimateCall(GEMMA_MODEL, 'story', photoCount),
-  )
-}
-
-function costFromUsage(model, usage) {
-  const input = usage?.prompt_tokens
-  const output = usage?.completion_tokens
-  if (!Number.isSafeInteger(input) || input < 0 || !Number.isSafeInteger(output) || output < 0) return null
-  return neuronCost(model, input, output)
-}
-
-export function trackAi(ai, { signal, expiresAt, resetsAt, estimate, photoCount }) {
-  const deadline = Math.min(expiresAt, Date.parse(resetsAt))
-  let total = 0
-  let missingUsage = false
+// Wraps the AI binding for one writing hold. The hold already covers the first stage. Each call adds
+// its real cost (or its own estimate when usage is unusable) to the open stage; `nextStage` closes
+// that stage at its real cost and asks the counter for the next one, which can be refused.
+export function trackAi(ai, { signal, expiresAt, photoCount, advance }) {
+  let stageCost = 0
+  let unsure = false
 
   function account(model, stage, usage) {
-    const cost = costFromUsage(model, usage)
-    missingUsage ||= cost === null
-    total += cost ?? estimateCall(model, stage, photoCount)
+    stageCost += callCost(model, stage, photoCount, usage)
+  }
+
+  function assertRunning() {
+    signal.throwIfAborted()
+    if (Date.now() >= expiresAt) throw new Error('Writing reservation ended')
   }
 
   return {
     async run(model, stage, options) {
-      signal.throwIfAborted()
-      if (Date.now() >= deadline) throw new Error('Writing reservation ended')
+      assertRunning()
       let result
       try {
         result = await ai.run(model, options)
@@ -116,8 +156,22 @@ export function trackAi(ai, { signal, expiresAt, resetsAt, estimate, photoCount 
       account(model, stage, result?.usage)
       return result
     },
+    async nextStage(estimate) {
+      assertRunning()
+      let result
+      try {
+        result = await advance(Math.ceil(stageCost), estimate)
+      } catch (error) {
+        // Whether the counter closed the stage is unknown, so leave what it holds alone.
+        unsure = true
+        throw error
+      }
+      stageCost = 0
+      if (result.code) throw new StageRefused(result.code)
+    },
+    // Neurons spent by the open stage, or null when the counter's state is unknown.
     cost() {
-      return Math.ceil(missingUsage ? Math.max(estimate, total) : total)
+      return unsure ? null : Math.ceil(stageCost)
     },
   }
 }

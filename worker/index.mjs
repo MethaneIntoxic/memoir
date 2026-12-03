@@ -1,4 +1,5 @@
-import { SCOUT_MODEL, GEMMA_MODEL, estimateRequest, identify, quotaClient, readCookie, trackAi } from './quota-client.mjs'
+import { GEMMA_MODEL, SCOUT_MODEL, firstStageEstimate, requestEstimate, stageEstimate } from './neurons.mjs'
+import { StageRefused, identify, quotaClient, readCookie, trackAi } from './quota-client.mjs'
 
 export { AiBudget } from './ai-budget.mjs'
 
@@ -373,6 +374,9 @@ async function generateComposeDraft(ai, payload) {
   const messages = buildStoryMessages(payload, visualNotes)
 
   for (const model of [SCOUT_MODEL, GEMMA_MODEL]) {
+    // Each story call is its own stage: the counter closes the last one and checks the site budget
+    // first. A refusal or counter failure stops the memoir; it is not a reason to try the next model.
+    await ai.nextStage(stageEstimate('story', model, payload.assets.length))
     try {
       const response = await ai.run(model, 'story', {
         messages,
@@ -498,82 +502,123 @@ function writerUnavailable(headers = {}, usage) {
   }, 503, headers)
 }
 
-async function withIdentity(quota, request, cookie, operation) {
+function needsCookie(headers) {
+  return jsonResponse(
+    { error: { code: 'needs-cookie', message: 'Try again to continue.' } },
+    428,
+    headers,
+  )
+}
+
+// Looks the browser up and, when it has no valid cookie, mints one. Reading the cookie first keeps a
+// first visit from doing any work: only a browser that already holds a signed cookie can write.
+async function openSession(request, env) {
+  try {
+    const quota = quotaClient(env)
+    return { quota, person: await identify(quota, request, readCookie(request)) }
+  } catch {
+    return { error: writerUnavailable() }
+  }
+}
+
+// Runs a counter step for the browser's identity. If UTC midnight passed since the identity was made,
+// the step returns null and is run again with the new day's identity.
+async function withIdentity(quota, request, person, operation) {
+  let current = person
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const person = await identify(quota, request, cookie)
-    const result = await operation(person.identity)
-    if (result !== null) return { ...person, result }
+    const result = await operation(current.identity)
+    if (result !== null) return { person: current, result }
+    current = await identify(quota, request, current.cookie)
   }
   throw new Error('Quota day changed')
 }
 
-async function writeWithQuota(request, env, ctx, kind, photoCount, write) {
-  const estimate = estimateRequest(kind, photoCount)
-  let headers = {}
+// Finishing a hold is replayable by its id, so one lost response can be retried safely.
+async function retried(operation) {
   try {
-    const quota = quotaClient(env)
-    const person = await withIdentity(quota, request, readCookie(request), async (identity) => {
+    return await operation()
+  } catch {
+    return operation()
+  }
+}
+
+async function writeWithQuota(request, env, ctx, { quota, person: opened }, kind, photoCount, write) {
+  try {
+    const reserved = await withIdentity(quota, request, opened, async (identity) => {
       const retryAfterSeconds = await rateLimitRetryAfter(identity.network, env, kind)
       if (retryAfterSeconds) {
         const usage = await quota('usage', { identity }).catch(() => null)
         return { code: 'rate-limited', retryAfterSeconds, usage }
       }
-      return quota('reserve', { identity, kind, estimate })
+      return quota('reserve', {
+        identity,
+        kind,
+        estimate: firstStageEstimate(kind, photoCount),
+        admit: requestEstimate(kind, photoCount),
+      })
     })
-    if (person.cookieHeader) headers = { 'Set-Cookie': person.cookieHeader }
-
-    const reservation = person.result
+    const { identity } = reserved.person
+    const reservation = reserved.result
     if (reservation.code === 'rate-limited') {
       const { retryAfterSeconds, usage } = reservation
       return jsonResponse({
         error: { code: 'rate-limited', message: 'Too many requests. Try again in a minute.' },
         retryAfterSeconds,
         ...(usage ? { usage } : {}),
-      }, 429, { ...headers, 'Retry-After': String(retryAfterSeconds) })
+      }, 429, { 'Retry-After': String(retryAfterSeconds) })
     }
-    if (reservation.code) {
-      const message = reservation.code === 'site-limit'
-        ? 'Memoir is out of writing for today.'
-        : 'None left today.'
-      return jsonResponse({
-        error: { code: reservation.code, message },
-        resetsAt: reservation.usage.resetsAt,
-        usage: reservation.usage,
-      }, 429, headers)
-    }
-    if (typeof reservation.id !== 'string' || !Number.isFinite(reservation.expiresAt)
-      || !Number.isFinite(Date.parse(reservation.usage?.resetsAt))) {
-      return writerUnavailable(headers)
+    if (reservation.code) return limitResponse(reservation.code, reservation.usage)
+    if (typeof reservation.id !== 'string' || !Number.isFinite(reservation.expiresAt)) {
+      return writerUnavailable()
     }
 
+    const { id } = reservation
     const ai = trackAi(env.AI, {
       signal: request.signal,
       expiresAt: reservation.expiresAt,
-      resetsAt: reservation.usage.resetsAt,
-      estimate,
       photoCount,
+      advance: (cost, next) => quota('advance', { id, cost, next }),
     })
+
+    // Cancelling gives the turn back at once. The held neurons stay until the model call ends and
+    // reports its real cost.
+    let cancelled = null
+    const cancel = () => {
+      cancelled ??= retried(() => quota('release', { identity, id, cost: null })).catch(() => null)
+      return cancelled
+    }
+
     const work = (async () => {
       let draft = null
+      let refusal = null
       try {
         if (typeof env.AI?.run === 'function') draft = await write(ai)
-      } catch {
-        // Release the writing slot and keep the cost of calls already attempted.
+      } catch (error) {
+        // Give the turn back and keep the cost of the calls already attempted.
+        if (error instanceof StageRefused) refusal = error.code
       }
-      const success = Boolean(draft) && !request.signal.aborted
-      const finished = await quota(success ? 'settle' : 'release', {
-        identity: person.identity,
-        id: reservation.id,
-        cost: ai.cost(),
-      })
-      const usage = finished.usage ?? (await withIdentity(
-        quota, request, person.cookie, (identity) => quota('usage', { identity }),
-      )).result
-      if (!success || !finished.accepted) return writerUnavailable(headers, usage)
-      return jsonResponse({ ...draft, usage }, 200, headers)
-    })().catch(() => writerUnavailable(headers))
+      const cost = ai.cost()
 
-    const onAbort = () => ctx?.waitUntil(work)
+      if (request.signal.aborted) {
+        await cancel()
+        await retried(() => quota('reconcile', { id, cost })).catch(() => null)
+        return writerUnavailable()
+      }
+
+      const success = Boolean(draft)
+      const finished = await retried(() => quota(success ? 'settle' : 'release', { identity, id, cost }))
+      const usage = finished.usage ?? (await withIdentity(
+        quota, request, reserved.person, (current) => quota('usage', { identity: current }),
+      )).result
+      if (success && finished.accepted) return jsonResponse({ ...draft, usage }, 200)
+      if (refusal === 'site-limit') return limitResponse(refusal, usage)
+      return writerUnavailable({}, usage)
+    })().catch(() => writerUnavailable())
+
+    const onAbort = () => {
+      cancel()
+      ctx?.waitUntil(work)
+    }
     request.signal.addEventListener('abort', onAbort, { once: true })
     if (request.signal.aborted) onAbort()
     try {
@@ -582,8 +627,17 @@ async function writeWithQuota(request, env, ctx, kind, photoCount, write) {
       request.signal.removeEventListener('abort', onAbort)
     }
   } catch {
-    return writerUnavailable(headers)
+    return writerUnavailable()
   }
+}
+
+function limitResponse(code, usage) {
+  const message = code === 'site-limit' ? 'Memoir is out of writing for today.' : 'None left today.'
+  return jsonResponse({
+    error: { code, message },
+    resetsAt: usage.resetsAt,
+    usage,
+  }, 429)
 }
 
 export default {
@@ -627,11 +681,14 @@ export default {
     if (url.pathname === '/api/usage' && request.method === 'GET') {
       const originError = verifyApiRequestOrigin(request, url)
       if (originError) return originError
+      const session = await openSession(request, env)
+      if (session.error) return session.error
       try {
-        const quota = quotaClient(env)
-        const person = await withIdentity(quota, request, readCookie(request), (identity) => quota('usage', { identity }))
-        const headers = person.cookieHeader ? { 'Set-Cookie': person.cookieHeader } : {}
-        return jsonResponse(person.result, 200, headers)
+        const { result } = await withIdentity(
+          session.quota, request, session.person, (identity) => session.quota('usage', { identity }),
+        )
+        const { cookieHeader } = session.person
+        return jsonResponse(result, 200, cookieHeader ? { 'Set-Cookie': cookieHeader } : {})
       } catch {
         return writerUnavailable()
       }
@@ -640,6 +697,11 @@ export default {
     if ((url.pathname === '/api/generation-jobs' || url.pathname === '/api/generate') && request.method === 'POST') {
       const originError = verifyApiRequestOrigin(request, url)
       if (originError) return originError
+
+      // No valid cookie, no work: the browser gets one and asks again.
+      const session = await openSession(request, env)
+      if (session.error) return session.error
+      if (!session.person.valid) return needsCookie({ 'Set-Cookie': session.person.cookieHeader })
 
       const startedAt = Date.now()
       const { body, error } = await readBoundedJson(request)
@@ -659,7 +721,7 @@ export default {
         if (!text) {
           return jsonResponse({ error: { code: 'invalid-request', message: 'Rewrite text is required.' } }, 400)
         }
-        return writeWithQuota(request, env, ctx, 'rewrite', 0, (ai) => handleRewrite(ai, tone, text))
+        return writeWithQuota(request, env, ctx, session, 'rewrite', 0, (ai) => handleRewrite(ai, tone, text))
       }
 
       const { assets, inputWarnings } = sanitizeAssets(body.assets)
@@ -675,7 +737,7 @@ export default {
         inputWarnings,
       }
 
-      return writeWithQuota(request, env, ctx, 'compose', assets.length, async (ai) => {
+      return writeWithQuota(request, env, ctx, session, 'compose', assets.length, async (ai) => {
         const draft = await generateComposeDraft(ai, composePayload)
         if (!draft) return null
         console.log(JSON.stringify({
