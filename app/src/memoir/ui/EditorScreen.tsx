@@ -1,19 +1,25 @@
-import { memo, useEffect, useEffectEvent, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
+import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
+import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
-type SectionField = 'caption' | 'body'
-
 type EditorScreenProps = {
   draft: Memoir
   currentAssetMap: Map<string, Asset>
-  busySection: string
+  busyRewrite: SectionRewrite | null
   hasUnsavedChanges: boolean
   showDebugUi: boolean
+  /** Why rewriting is not possible now (the daily rewrite limit), or null. Unknown usage is null. */
+  rewriteBlockedNote?: string | null
+  rewriteSiteNote?: string | null
   onDone: () => void
+  /** Called only with a real day that is not after today. */
+  onDayChange: (day: string) => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
@@ -28,14 +34,15 @@ type EditorScreenProps = {
 }
 
 const ChapterFields = memo(function ChapterFields({
-  sectionCount, asset, section, index, busySection, onSectionChange, onRewriteSection, onMoveSection,
-}: Pick<EditorScreenProps, 'busySection' | 'onSectionChange' | 'onRewriteSection' | 'onMoveSection'> & {
+  sectionCount, asset, section, index, isBusy, rewriteDisabled, onSectionChange, onRewriteSection, onMoveSection,
+}: Pick<EditorScreenProps, 'onSectionChange' | 'onRewriteSection' | 'onMoveSection'> & {
+  isBusy: boolean
+  rewriteDisabled: boolean
   sectionCount: number
   asset: Asset | undefined
   section: Memoir['sections'][number]
   index: number
 }) {
-  const isBusy = busySection === section.id
   return (
     <li className="editor-chapter">
       <div className="editor-chapter-index">
@@ -55,10 +62,10 @@ const ChapterFields = memo(function ChapterFields({
         </label>
         <div className="editor-chapter-actions">
           <div className="editor-rewrite-actions">
-            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'caption')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled} onClick={() => onRewriteSection(section.id, 'caption')}>
               {isBusy ? 'Rewriting…' : 'Rewrite caption'}
             </button>
-            <button type="button" className="btn btn-quiet btn-sm" disabled={isBusy} onClick={() => onRewriteSection(section.id, 'body')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled} onClick={() => onRewriteSection(section.id, 'body')}>
               {isBusy ? 'Rewriting…' : 'Rewrite text'}
             </button>
           </div>
@@ -78,7 +85,7 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busySection, hasUnsavedChanges, showDebugUi, onDone, onTitleChange,
+  draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null, onDone, onDayChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -86,6 +93,18 @@ export function EditorScreen({
   const [audioError, setAudioError] = useState('')
   const [audioFile, setAudioFile] = useState<File | null>(null)
   const pendingSongUpdate = useRef<'cue' | 'attachment' | null>(null)
+  const dayId = useId()
+  const dayErrorId = useId()
+  // What is typed in the date field. Null shows the memoir's own day, so a half-typed date is never saved.
+  const [dayInput, setDayInput] = useState<string | null>(null)
+  const storedDay = memoirDay(draft)
+  const dayProblem = dayInput === null ? null : describeDayProblem(dayInput)
+  const pendingDay = pendingEditorDay(dayInput, storedDay)
+  if (dayInput === storedDay) setDayInput(null)
+
+  useLayoutEffect(() => {
+    if (pendingDay !== null) onDayChange(pendingDay)
+  }, [pendingDay, onDayChange])
   const noteId = useId()
   const songId = useId()
   const audioErrorId = useId()
@@ -152,6 +171,31 @@ export function EditorScreen({
 
       <div className="editor-cover stack">
         <h1 className="sr-only">Edit memoir</h1>
+        <div className="field editor-date">
+          <label className="label" htmlFor={dayId}>Date</label>
+          <input
+            className="input"
+            id={dayId}
+            type="date"
+            value={dayInput ?? storedDay}
+            min="1900-01-01"
+            max={latestDay()}
+            aria-invalid={dayProblem ? true : undefined}
+            aria-describedby={dayProblem ? dayErrorId : undefined}
+            onChange={(event) => {
+              const value = event.target.value
+              const problem = describeDayProblem(value)
+              setDayInput(problem ? value : null)
+              if (!problem) onDayChange(value)
+            }}
+            onBlur={() => {
+              const day = pendingEditorDay(dayInput, storedDay)
+              if (day !== null) onDayChange(day)
+              setDayInput(null)
+            }}
+          />
+          {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
+        </div>
         <label className="field">
           <span className="label">Title</span>
           <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />
@@ -168,12 +212,18 @@ export function EditorScreen({
 
       <section className="editor-chapters">
         <h2 className="screen-title">Chapters</h2>
+        {rewriteBlockedNote || rewriteSiteNote ? (
+          <p className="editor-rewrite-note" role="status">{rewriteBlockedNote ?? rewriteSiteNote}</p>
+        ) : null}
         <ol className="editor-chapter-list" role="list">
-          {draft.sections.map((section, index) => (
-            <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
-              section={section} index={index} busySection={busySection} onSectionChange={onSectionChange}
-              onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} />
-          ))}
+          {draft.sections.map((section, index) => {
+            const { busy, disabled } = rewriteButtonState(draft.id, section.id, busyRewrite, rewriteBlockedNote !== null)
+            return (
+              <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
+                section={section} index={index} isBusy={busy} rewriteDisabled={disabled} onSectionChange={onSectionChange}
+                onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} />
+            )
+          })}
         </ol>
       </section>
 

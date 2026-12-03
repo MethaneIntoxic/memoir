@@ -1,0 +1,6 @@
+# Photos and results can contain real people. They never go in git.
+photos/
+results/
+*.local.*
+*.scores.json
+*.html

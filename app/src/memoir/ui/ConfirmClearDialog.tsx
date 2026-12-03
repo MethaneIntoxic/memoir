@@ -1,13 +1,17 @@
 import { useEffect, useRef } from 'react'
+import { describeClearArchive } from '../backup-flow.ts'
 import { XIcon } from './icons.tsx'
 
 type ConfirmClearDialogProps = {
   memoirCount: number
+  damagedCount: number
+  archiveCountUnknown: boolean
+  isDeleting: boolean
   onCancel: () => void
   onConfirm: () => void
 }
 
-export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: ConfirmClearDialogProps) {
+export function ConfirmClearDialog({ memoirCount, damagedCount, archiveCountUnknown, isDeleting, onCancel, onConfirm }: ConfirmClearDialogProps) {
   const cancelButton = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
@@ -29,11 +33,11 @@ export function ConfirmClearDialog({ memoirCount, onCancel, onConfirm }: Confirm
           <h2 id="clear-dialog-title" className="dialog-title">Delete all memoirs?</h2>
         </header>
         <p id="clear-dialog-description" className="dialog-body">
-          This removes {memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} from this device. Files you&apos;ve exported aren&apos;t affected. This can&apos;t be undone.
+          {describeClearArchive(memoirCount, damagedCount, archiveCountUnknown)} Files you&apos;ve exported aren&apos;t affected. This can&apos;t be undone.
         </p>
         <footer className="dialog-footer">
           <button ref={cancelButton} type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
-          <button type="button" className="btn btn-danger-solid" onClick={onConfirm}>Delete all</button>
+          <button type="button" className="btn btn-danger-solid" onClick={onConfirm} disabled={isDeleting}>Delete all</button>
         </footer>
       </section>
     </div>

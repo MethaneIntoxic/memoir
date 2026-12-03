@@ -13,7 +13,8 @@ export type PrivacyNoteInput = {
 
 const NEUTRAL_NOTE = 'Your library stays in this browser.'
 const DEVICE_NOTE = 'Everything, including the writing, happens on this device.'
-const HOSTED_NOTE = "Photos are sent once to write the story and aren't stored. Your library stays in this browser."
+const HOSTED_NOTE =
+  "Photos are sent once to write the story and aren't stored. Memoir keeps a scrambled daily count for your browser and network. It is deleted after the day ends, and Cloudflare's recovery copies last up to 30 days."
 const LOCAL_SERVER_NOTE = 'Stories are written by an AI server on this computer. Your library stays in this browser.'
 
 function isLocalHostname(hostname: string): boolean {

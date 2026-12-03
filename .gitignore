@@ -9,6 +9,7 @@ desktop/dist-agent/
 .codex-logs/
 .playwright-cli/
 .worktrees/
+.wrangler/
 archive/
 output/
 *.log

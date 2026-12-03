@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import type { Tone } from '../memoir/types.ts'
+import { fetchWithCookieRetry, parseHostedWriteError } from '../memoir/usage.ts'
 
 export type RuntimePhase =
   | 'checking'
@@ -193,6 +194,13 @@ export async function rewriteWithRuntime(input: {
   tone: Tone
   text: string
   bridge?: NativeRuntimeBridge
+  fetchImpl?: typeof fetch
+  hosted?: boolean
+  signal?: AbortSignal
+  /** Called with the `usage` of every response that carries one. */
+  onUsage?: (usage: unknown) => void
+  /** Called when the server asks for the daily-count cookie (428); the request is then sent once more. */
+  refreshUsage?: () => Promise<unknown>
 }): Promise<unknown> {
   const bridge = input.bridge || getNativeRuntimeBridge()
   if (bridge) {
@@ -208,19 +216,39 @@ export async function rewriteWithRuntime(input: {
     throw new Error('native-ai-plugin-unavailable')
   }
 
-  const response = await fetch(`${input.apiBase}/generate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      mode: 'rewrite-block',
-      tone: input.tone,
-      text: input.text,
-    }),
-  })
-
+  const hosted = input.hosted ?? (getRuntimePlatform() === 'web' && /^\/(?!\/)/.test(input.apiBase))
+  const timeout = hosted ? AbortSignal.timeout(60_000) : undefined
+  const signal = timeout && input.signal ? AbortSignal.any([input.signal, timeout]) : timeout ?? input.signal
+  let response: Response
+  let payload: unknown
+  try {
+    response = await fetchWithCookieRetry(input.fetchImpl ?? fetch, `${input.apiBase}/generate`, {
+      method: 'POST',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'rewrite-block',
+        tone: input.tone,
+        text: input.text,
+      }),
+    }, input.refreshUsage)
+    payload = await response.json().catch(() => null)
+    signal?.throwIfAborted()
+  } catch (error) {
+    if (timeout?.aborted && signal?.reason === timeout.reason) {
+      throw new Error('Rewriting took too long. Try again.', { cause: error })
+    }
+    throw error
+  }
   if (!response.ok) {
+    const refusal = parseHostedWriteError(response.status, payload)
+    if (refusal) {
+      if (refusal.usage) input.onUsage?.(refusal.usage)
+      throw refusal
+    }
     throw new Error(`Section rewrite failed (${response.status})`)
   }
 
-  return response.json()
+  if (isRecord(payload) && payload.usage !== undefined) input.onUsage?.(payload.usage)
+  return payload
 }

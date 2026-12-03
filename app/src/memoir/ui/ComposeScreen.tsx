@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent } from 'react'
+import { memo, useEffect, useId, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react'
 import { MAX_CLIENT_ASSETS } from '../assets.ts'
 import { dayColourVars, type DayColour } from '../day-colour.ts'
+import { latestDay } from '../day-date.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
@@ -25,12 +26,20 @@ type ComposeScreenProps = {
   notes: string
   musicCue: string
   musicTrack: MemoirMusicTrack | null
+  /** The day the memoir is about, as shown in the date field (YYYY-MM-DD, or '' while it is being typed). */
+  dayDate: string
+  /** Why the date cannot be used, or null. */
+  dayDateError: string | null
   apiBase: string
   /** Plain-language note when the writing model is degraded or unavailable; null when fine. */
   runtimeNote: string | null
   showAdvancedRuntimeSettings: boolean
   isGenerating: boolean
   generationProgress: ComposeGenerationProgress
+  /** The daily limit meter, shown by the main button. Nothing when the usage is unknown. */
+  usageSlot?: ReactNode
+  /** True when the daily limit says no memoir can be written now. Unknown usage never blocks. */
+  writeBlocked?: boolean
   onBack: () => void
   onFiles: (event: ChangeEvent<HTMLInputElement>) => void
   onDropFiles: (files: File[]) => void
@@ -41,6 +50,8 @@ type ComposeScreenProps = {
   onNotesChange: (notes: string) => void
   onMusicCueChange: (musicCue: string) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null) => void
+  /** The person set the date by hand; null puts the automatic date back. */
+  onDayDateChange: (day: string | null) => void
   onApiBaseChange: (apiBase: string) => void
   onGenerate: () => void
   onCancel: () => void
@@ -133,11 +144,12 @@ function ProgressView({
 
 export function ComposeScreen(props: ComposeScreenProps) {
   const {
-    assets, tone, notes, musicCue, musicTrack, apiBase, runtimeNote, showAdvancedRuntimeSettings,
-    isGenerating, generationProgress, onBack, onFiles, onDropFiles, onRemoveAsset, onMoveAsset,
-    onReorderAsset, onToneChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
+    assets, tone, notes, musicCue, musicTrack, dayDate, dayDateError, apiBase, runtimeNote, showAdvancedRuntimeSettings,
+    isGenerating, generationProgress, usageSlot, writeBlocked = false, onBack, onFiles, onDropFiles, onRemoveAsset, onMoveAsset,
+    onReorderAsset, onToneChange, onNotesChange, onMusicCueChange, onMusicTrackChange, onDayDateChange,
     onApiBaseChange, onGenerate, onCancel, onToast,
   } = props
+  const dayErrorId = useId()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const voiceRefs = useRef<Array<HTMLButtonElement | null>>([])
   const [isDraggingFiles, setIsDraggingFiles] = useState(false)
@@ -236,7 +248,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
                 <strong>We couldn't write this one.</strong>
                 <p>{generationProgress.label}</p>
               </div>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={onGenerate} disabled={missingPhotoCount > 0}>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onGenerate} disabled={missingPhotoCount > 0 || writeBlocked}>
                 Try again
               </button>
             </div>
@@ -289,6 +301,22 @@ export function ComposeScreen(props: ComposeScreenProps) {
                     <span className="hint">or drop them here</span>
                   </button>
                 )}
+                <label className="field compose-date">
+                  <span className="field-label">Date</span>
+                  <input
+                    className="input"
+                    type="date"
+                    value={dayDate}
+                    min="1900-01-01"
+                    max={latestDay()}
+                    disabled={isGenerating}
+                    aria-invalid={dayDateError ? true : undefined}
+                    aria-describedby={dayDateError ? dayErrorId : undefined}
+                    onChange={(event) => onDayDateChange(event.target.value)}
+                    onBlur={(event) => { if (!event.target.value) onDayDateChange(null) }}
+                  />
+                </label>
+                {dayDateError ? <p className="field-error" role="alert" id={dayErrorId}>{dayDateError}</p> : null}
               </section>
             </li>
             <li>
@@ -383,7 +411,8 @@ export function ComposeScreen(props: ComposeScreenProps) {
         <div className="compose-actions">
           {generationProgress.status === 'cancelled' ? <p className="hint" role="status">Cancelled.</p> : null}
           {runtimeNote ? <p className="hint compose-runtime-note">{runtimeNote}</p> : null}
-          <button type="button" className="btn btn-primary btn-lg compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating}>
+          {usageSlot}
+          <button type="button" className="btn btn-primary btn-lg compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating || dayDateError !== null || writeBlocked}>
             {actionLabel}
           </button>
         </div>

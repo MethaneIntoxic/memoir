@@ -252,6 +252,20 @@
   color: var(--muted);
 }
 
+.compose-date {
+  max-width: 16rem;
+}
+
+.compose-date .input {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (pointer: coarse) {
+  .compose-date .input {
+    min-height: 44px;
+  }
+}
+
 .compose-song {
   border-block: 1px solid var(--rule);
 }

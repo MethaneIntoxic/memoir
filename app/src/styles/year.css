@@ -1,0 +1,354 @@
+/* Year view: twelve months of day squares. See docs/16-interface-design.md and docs/17-true-diary-plan.md. */
+
+.year-view {
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.year-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-2) var(--space-3);
+  padding-block: var(--space-5);
+}
+
+.year-empty h2 {
+  font: inherit;
+}
+
+.year-header {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding-block: var(--space-4) var(--space-5);
+  border-bottom: 1px solid var(--rule);
+}
+
+.year-title {
+  color: var(--ink);
+  font-size: var(--type-date);
+  font-weight: 900;
+  font-stretch: 62%;
+  font-variant-numeric: tabular-nums;
+  line-height: 0.82;
+  letter-spacing: -0.02em;
+}
+
+.year-nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
+.year-nav-btn {
+  width: 44px;
+  height: 44px;
+  border: 1.5px solid var(--ink);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+}
+
+.year-nav-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.year-months {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-6) var(--space-5);
+  padding-top: var(--space-5);
+}
+
+.year-month {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.year-month-name {
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--rule);
+  color: var(--ink);
+  font-size: var(--text-md);
+  font-weight: 700;
+  line-height: 1.25;
+}
+
+.year-month-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+}
+
+@media (max-width: 519px), (pointer: coarse) and (max-width: 719px) {
+  .year-month-grid.is-empty {
+    display: none;
+  }
+}
+
+/* Empty day: plain ruled square, not focusable. */
+.year-day {
+  width: 100%;
+  min-width: 24px;
+  min-height: 24px;
+  aspect-ratio: 1;
+  border: 1px solid var(--rule);
+  border-radius: 0;
+  background: transparent;
+}
+
+.year-day.is-today {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+
+/* Filled day: button coloured by that day's memoir. */
+.year-day-btn {
+  position: relative;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--day-fill);
+  color: var(--day-on-fill);
+  font-family: var(--font);
+  line-height: 1;
+  appearance: none;
+}
+
+.year-day-btn.is-today {
+  z-index: 1;
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .year-day-btn:hover {
+    z-index: 1;
+    outline: 2px solid var(--ink);
+    outline-offset: 1px;
+  }
+}
+
+.year-day-btn:focus-visible {
+  z-index: 2;
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.year-day-btn.is-today:focus-visible {
+  z-index: 2;
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.year-day-btn.is-multiple::after {
+  content: '';
+  position: absolute;
+  right: 3px;
+  bottom: 2px;
+  left: 3px;
+  height: 2px;
+  background: var(--day-on-fill);
+}
+
+.year-day-num {
+  font-size: 0.6875rem;
+  font-weight: 800;
+  font-stretch: 75%;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+
+@media (min-width: 520px) {
+  .year-months {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 720px) {
+  .year-months {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-6) var(--space-5);
+  }
+}
+
+@media (min-width: 1024px) {
+  .year-months {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-7) var(--space-6);
+  }
+
+  .year-month-grid {
+    gap: 4px;
+  }
+
+  .year-day-num {
+    font-size: var(--text-xs);
+  }
+}
+
+/* Keep filled day targets at least 44px on touch screens wherever the grid allows. */
+@media (pointer: coarse) {
+  .year-months {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-6) var(--space-5);
+  }
+
+  .year-month-grid {
+    gap: 3px;
+  }
+
+  .year-day-num {
+    font-size: var(--text-sm);
+  }
+}
+
+@media (pointer: coarse) and (min-width: 720px) {
+  .year-months {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .year-month-grid {
+    gap: 2px;
+  }
+}
+
+@media (pointer: coarse) and (min-width: 1100px) {
+  .year-months {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+/* Multi-memoir day chooser dialog */
+.dialog.year-day-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(calc(100% - 2 * var(--gutter)), 480px);
+  max-width: none;
+  margin: auto;
+  border: 1px solid var(--rule-strong);
+  border-radius: 0;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: none;
+}
+
+.year-day-dialog::backdrop {
+  background: rgb(20 18 16 / 45%);
+  animation: fade-in var(--dur) var(--ease);
+}
+
+@media (prefers-color-scheme: dark) {
+  .year-day-dialog::backdrop {
+    background: rgb(0 0 0 / 72%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .year-day-dialog::backdrop {
+    animation: none;
+  }
+}
+
+.year-day-dialog .dialog-header {
+  padding-right: 48px;
+  padding-bottom: var(--space-4);
+  margin-bottom: 0;
+  border-bottom: 2px solid var(--rule-heavy);
+}
+
+.year-day-dialog .dialog-title {
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: clamp(1.5rem, 1.25rem + 1vw, 1.875rem);
+  font-stretch: 75%;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 0.98;
+  letter-spacing: -0.02em;
+}
+
+.year-day-choices {
+  border-bottom: 1px solid var(--rule);
+}
+
+.year-day-choices li + li {
+  border-top: 1px solid var(--rule);
+}
+
+.year-day-choice {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 56px;
+  padding: var(--space-3) var(--space-2);
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  transition: background-color var(--dur) var(--ease);
+}
+
+.year-day-choice:hover {
+  background: var(--hover);
+}
+
+.year-day-choice:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+.year-day-choice-swatch {
+  flex: 0 0 12px;
+  background: var(--day-fill);
+}
+
+.year-day-choice-copy {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.year-day-choice-voice {
+  color: var(--day-text);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.year-day-choice-title {
+  color: var(--ink);
+  font-size: var(--text-lg);
+  font-weight: 800;
+  font-stretch: 75%;
+  line-height: 1.08;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 719px) {
+  .dialog.year-day-dialog {
+    inset-block-start: auto;
+    width: 100%;
+    border-radius: 0;
+    border-inline: 0;
+    border-bottom: 0;
+    border-top: 2px solid var(--rule-heavy);
+  }
+}
+
+@media (pointer: coarse) {
+  .year-day-choice {
+    min-height: 64px;
+  }
+}

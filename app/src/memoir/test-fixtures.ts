@@ -26,6 +26,23 @@ export function createSampleAssets(): Asset[] {
   ]
 }
 
+/** A tiny JPEG whose EXIF block holds one DateTimeOriginal, written as "YYYY:MM:DD HH:MM:SS". */
+export function createJpegWithExifDate(exifDate: string): Uint8Array {
+  const text = `${exifDate}\0`
+  const little = (value: number, size: 2 | 4) =>
+    Array.from({ length: size }, (_, index) => (value >>> (8 * index)) & 0xff)
+  const exifIfdAt = 8 + 2 + 12 + 4
+  const tiff = [
+    0x49, 0x49, ...little(42, 2), ...little(8, 4),
+    ...little(1, 2), ...little(0x8769, 2), ...little(4, 2), ...little(1, 4), ...little(exifIfdAt, 4), ...little(0, 4),
+    ...little(1, 2), ...little(0x9003, 2), ...little(2, 2), ...little(text.length, 4), ...little(exifIfdAt + 2 + 12 + 4, 4), ...little(0, 4),
+    ...Array.from(text, (char) => char.charCodeAt(0)),
+  ]
+  const body = [0x45, 0x78, 0x69, 0x66, 0, 0, ...tiff]
+  const length = body.length + 2
+  return Uint8Array.from([0xff, 0xd8, 0xff, 0xe1, length >> 8, length & 0xff, ...body, 0xff, 0xd9])
+}
+
 export function createSampleGeneratePayload(): GenerateMemoirPayload {
   return {
     title: 'Train Window Keepsake',

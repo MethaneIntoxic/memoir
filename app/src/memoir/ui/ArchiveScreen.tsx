@@ -1,17 +1,37 @@
-import { memo, useMemo, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type Ref } from 'react'
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
+import {
+  compareMemoirsNewestFirst,
+  dayOfMonth,
+  formatFullDay,
+  formatMonthWeekday,
+  formatMonthYear,
+  memoirDay,
+  msUntilNextLocalDay,
+  todayDay,
+} from '../day-date.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
+import {
+  entriesOnThisDay,
+  readLibraryViewMode,
+  writeLibraryViewMode,
+  yearOfDay,
+  type LibraryViewMode,
+} from '../year.ts'
 import { PlayIcon, TrashIcon } from './icons.tsx'
 import { useDayColour, useDayColours } from './useDayColour.ts'
+import { YearView } from './YearView.tsx'
 
 type ArchiveScreenProps = {
   archiveReady: boolean
+  chooserDay?: string | null
+  onChooserChange?: (day: string | null) => void
   isEdgeAi?: boolean
   privacyNote: string
   memoirs: Memoir[]
   onCreate: () => void
-  onOpen: (memoir: Memoir) => void
+  onOpen: (memoir: Memoir) => boolean | void
   onPlayCinema: (memoir: Memoir) => void
   onOpenSampleRoll: () => void
   onDeleteMemoir: (memoirId: string) => void
@@ -20,22 +40,21 @@ type ArchiveScreenProps = {
 
 const MAX_THUMBS = 4
 const SAMPLE_TONE = 'romantic'
+const EMPTY_MEMOIRS: Memoir[] = []
 
-function parseDate(value: string): Date | null {
-  const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? null : date
+let rememberedViewMode: LibraryViewMode | undefined
+let rememberedYear: number | null = null
+let returnDay: string | null = null
+
+function rememberYear(year: number, day: string | null = null) {
+  rememberedYear = year
+  returnDay = day
 }
 
-function formatFullDate(date: Date | null) {
-  if (!date) return 'Saved memoir'
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
-}
-
-function formatMonthDay(date: Date | null) {
-  if (!date) return ''
-  const month = date.toLocaleDateString(undefined, { month: 'long' })
-  const weekday = date.toLocaleDateString(undefined, { weekday: 'long' })
-  return `${month}, ${weekday}`
+function takeReturnDay(): string | null {
+  const day = returnDay
+  returnDay = null
+  return day
 }
 
 function formatVoice(tone: string) {
@@ -44,27 +63,33 @@ function formatVoice(tone: string) {
 }
 
 type DiaryRowProps = {
-  date: Date | null
+  /** The row's day as YYYY-MM-DD, or '' when it has none. */
+  day: string
   voice: string
   title: string
   summary: string
   photos: string[]
   colour: DayColour
   openLabel: string
+  showYear?: boolean
   onOpen: () => void
   actions?: ReactNode
 }
 
 /** One entry in the day book: [date block | text | photos | actions]. */
-function DiaryRow({ date, voice, title, summary, photos, colour, openLabel, onOpen, actions }: DiaryRowProps) {
+function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showYear = false, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
+  const year = showYear ? yearOfDay(day) : ''
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
       <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
         <span className="diary-date">
-          <span className="diary-day">{date ? date.getDate() : '–'}</span>
-          <span className="diary-month-day">{formatMonthDay(date)}</span>
+          <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
+          <span className="diary-date-meta">
+            {year ? <span className="diary-year">{year}</span> : null}
+            <span className="diary-month-day">{formatMonthWeekday(day)}</span>
+          </span>
         </span>
         <span className="diary-text">
           <span className="diary-voice">{voice}</span>
@@ -87,28 +112,31 @@ function DiaryRow({ date, voice, title, summary, photos, colour, openLabel, onOp
 const MemoirRow = memo(function MemoirRow({
   memoir,
   colour,
+  showYear = false,
   onOpen,
   onPlayCinema,
   onDeleteMemoir,
 }: {
   memoir: Memoir
   colour: DayColour
+  showYear?: boolean
   onOpen: (memoir: Memoir) => void
   onPlayCinema: (memoir: Memoir) => void
   onDeleteMemoir: (memoirId: string) => void
 }) {
-  const date = parseDate(memoir.createdAt)
+  const day = memoirDay(memoir)
   const photos = memoir.assets.flatMap((asset) => (asset.dataUrl ? [asset.dataUrl] : []))
 
   return (
     <DiaryRow
-      date={date}
+      day={day}
       voice={formatVoice(String(memoir.tone))}
       title={memoir.title}
       summary={memoir.summary}
       photos={photos}
       colour={colour}
-      openLabel={`Open ${memoir.title}, ${formatFullDate(date)}`}
+      openLabel={`Open ${memoir.title}, ${formatFullDay(day) || 'Saved memoir'}`}
+      showYear={showYear}
       onOpen={() => onOpen(memoir)}
       actions={(
         <>
@@ -126,21 +154,24 @@ const MemoirRow = memo(function MemoirRow({
 
 function EmptyArchive({
   archiveReady,
+  headingRef,
   privacyNote,
   onCreate,
   onOpenSampleRoll,
   onImport,
-}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'>) {
+}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'> & {
+  headingRef: Ref<HTMLHeadingElement>
+}) {
   // Static preview data: no ids are generated while rendering (crypto.randomUUID is
   // missing on plain-HTTP origins). The real example is only built when it is opened.
   const [sample] = useState(getSampleFilmRollPreview)
-  const [today] = useState(() => new Date())
+  const [today] = useState(todayDay)
   const colour = useDayColour(sample.assets)
 
   return (
     <div className="library-empty">
       <div className="library-hero">
-        <h1>Your days, written down.</h1>
+        <h1 ref={headingRef} tabIndex={-1}>Your days, written down.</h1>
         <p className="library-lead" aria-live="polite">
           {archiveReady
             ? 'Pick 3 to 10 photos from one day. Memoir writes the story that goes with them.'
@@ -158,7 +189,7 @@ function EmptyArchive({
 
       <div className="diary library-example">
         <DiaryRow
-          date={today}
+          day={today}
           voice={`Example · ${formatVoice(SAMPLE_TONE)}`}
           title={sample.title}
           summary={sample.leadCaption}
@@ -179,9 +210,9 @@ type MonthGroup = { key: string; label: string; memoirs: Memoir[] }
 function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
   const groups: MonthGroup[] = []
   for (const memoir of memoirs) {
-    const date = parseDate(memoir.createdAt)
-    const key = date ? `${date.getFullYear()}-${date.getMonth()}` : 'undated'
-    const label = date ? date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) : 'Undated'
+    const day = memoirDay(memoir)
+    const key = day ? day.slice(0, 7) : 'undated'
+    const label = formatMonthYear(day) || 'Undated'
     const last = groups[groups.length - 1]
     if (last && last.key === key) last.memoirs.push(memoir)
     else groups.push({ key, label, memoirs: [memoir] })
@@ -189,13 +220,10 @@ function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
   return groups
 }
 
-function timeOf(memoir: Memoir) {
-  const time = new Date(memoir.createdAt).getTime()
-  return Number.isNaN(time) ? 0 : time
-}
-
 export function ArchiveScreen({
   archiveReady,
+  chooserDay,
+  onChooserChange,
   privacyNote,
   memoirs,
   onCreate,
@@ -206,9 +234,57 @@ export function ArchiveScreen({
   onImport,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
-  const colours = useDayColours(memoirs)
+  const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
+  const viewMode = chooserDay ? 'year' : preferredViewMode
+  const [today, setToday] = useState(todayDay)
+  const onThisDayHeadingId = useId()
+  const listButtonRef = useRef<HTMLButtonElement>(null)
+  const emptyHeadingRef = useRef<HTMLHeadingElement>(null)
+  const yearViewWasVisible = useRef(false)
+  const hasMemoirs = archiveReady && memoirs.length > 0
+
+  useEffect(() => {
+    const syncToday = () => {
+      const current = todayDay()
+      setToday((previous) => (previous === current ? previous : current))
+    }
+    let timer = 0
+    const arm = () => {
+      timer = window.setTimeout(() => {
+        syncToday()
+        arm()
+      }, msUntilNextLocalDay())
+    }
+    arm()
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') syncToday()
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      window.clearTimeout(timer)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [])
+
+  useLayoutEffect(() => {
+    rememberedViewMode = preferredViewMode
+    if (yearViewWasVisible.current && !hasMemoirs) emptyHeadingRef.current?.focus()
+    if (!hasMemoirs || viewMode === 'list') returnDay = null
+    if (!hasMemoirs) rememberedYear = null
+    yearViewWasVisible.current = hasMemoirs && viewMode === 'year'
+  }, [hasMemoirs, preferredViewMode, viewMode])
+
+  useEffect(() => {
+    if (chooserDay && !hasMemoirs) onChooserChange?.(null)
+  }, [chooserDay, hasMemoirs, onChooserChange])
+
+  const searchAvailable = memoirs.length >= 6
+  if (!searchAvailable && query !== '') setQuery('')
+  const activeQuery = searchAvailable ? query.trim() : ''
+  const isSearching = activeQuery.length > 0
+  const colours = useDayColours(viewMode === 'list' ? memoirs : EMPTY_MEMOIRS)
   const visibleMemoirs = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase()
+    const normalizedQuery = activeQuery.toLowerCase()
     const matching = normalizedQuery
       ? memoirs.filter((memoir) =>
         memoir.title.toLowerCase().includes(normalizedQuery)
@@ -216,15 +292,21 @@ export function ArchiveScreen({
         || memoir.notes.toLowerCase().includes(normalizedQuery),
       )
       : memoirs
-    return [...matching].sort((a, b) => timeOf(b) - timeOf(a))
-  }, [memoirs, query])
+    return [...matching].sort(compareMemoirsNewestFirst)
+  }, [memoirs, activeQuery])
   const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
+  const onThisDayMemoirs = useMemo(() => entriesOnThisDay(memoirs, today), [memoirs, today])
   const showMonths = groups.length > 1
 
-  if (!archiveReady || memoirs.length === 0) {
+  function selectViewMode(next: LibraryViewMode) {
+    setViewMode(next)
+    writeLibraryViewMode(next)
+  }
+
+  if (!hasMemoirs) {
     return (
       <section className="screen library-screen">
-        <EmptyArchive archiveReady={archiveReady} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
+        <EmptyArchive archiveReady={archiveReady} headingRef={emptyHeadingRef} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
       </section>
     )
   }
@@ -236,34 +318,66 @@ export function ArchiveScreen({
           <h1 className="screen-title">Library</h1>
           <p className="library-count">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
         </div>
-        <label className="btn btn-secondary btn-sm file-btn">
-          <span>Import</span>
-          <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
-        </label>
+        <div className="library-controls">
+          <div className="library-view-switch" role="group" aria-label="Library view">
+            <button
+              ref={listButtonRef}
+              type="button"
+              className="library-view-btn"
+              aria-pressed={viewMode === 'list'}
+              onClick={() => selectViewMode('list')}
+            >
+              List
+            </button>
+            <button
+              type="button"
+              className="library-view-btn"
+              aria-pressed={viewMode === 'year'}
+              onClick={() => selectViewMode('year')}
+            >
+              Year
+            </button>
+          </div>
+          <label className="btn btn-secondary btn-sm file-btn">
+            <span>Import</span>
+            <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
+          </label>
+        </div>
       </header>
 
-      {memoirs.length >= 6 ? (
-        <div className="library-search">
-          <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
-        </div>
-      ) : null}
-
-      {visibleMemoirs.length === 0 ? (
-        <div className="diary library-no-results">
-          <p>No memoirs match “{query}”.</p>
-          <button type="button" className="link-btn" onClick={() => setQuery('')}>Clear search</button>
-        </div>
+      {viewMode === 'year' ? (
+        <YearView
+          memoirs={memoirs}
+          today={today}
+          initialYear={rememberedYear}
+          rememberYear={rememberYear}
+          takeReturnDay={takeReturnDay}
+          chooserDay={chooserDay}
+          onChooserChange={onChooserChange}
+          onOpen={onOpen}
+          onShowList={() => {
+            selectViewMode('list')
+            listButtonRef.current?.focus()
+          }}
+        />
       ) : (
-        <div className="diary">
-          {groups.map((group) => (
-            <section key={group.key} className="diary-group" aria-label={showMonths ? group.label : undefined}>
-              {showMonths ? <h2 className="diary-month-label">{group.label}</h2> : null}
+        <>
+          {searchAvailable ? (
+            <div className="library-search">
+              <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
+            </div>
+          ) : null}
+
+          {!isSearching && onThisDayMemoirs.length > 0 ? (
+            <section className="on-this-day" aria-labelledby={onThisDayHeadingId}>
+              <h2 id={onThisDayHeadingId} className="on-this-day-heading">On this day</h2>
               <ul className="diary-rows">
-                {group.memoirs.map((memoir) => (
+                {onThisDayMemoirs.map((memoir) => (
                   <li key={memoir.id}>
                     <MemoirRow
                       memoir={memoir}
                       colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
+                      showYear
                       onOpen={onOpen}
                       onPlayCinema={onPlayCinema}
                       onDeleteMemoir={onDeleteMemoir}
@@ -272,8 +386,36 @@ export function ArchiveScreen({
                 ))}
               </ul>
             </section>
-          ))}
-        </div>
+          ) : null}
+
+          {visibleMemoirs.length === 0 ? (
+            <div className="diary library-no-results">
+              <p>No memoirs match “{query}”.</p>
+              <button type="button" className="link-btn" onClick={() => setQuery('')}>Clear search</button>
+            </div>
+          ) : (
+            <div className="diary">
+              {groups.map((group) => (
+                <section key={group.key} className="diary-group" aria-label={showMonths ? group.label : undefined}>
+                  {showMonths ? <h2 className="diary-month-label">{group.label}</h2> : null}
+                  <ul className="diary-rows">
+                    {group.memoirs.map((memoir) => (
+                      <li key={memoir.id}>
+                        <MemoirRow
+                          memoir={memoir}
+                          colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
+                          onOpen={onOpen}
+                          onPlayCinema={onPlayCinema}
+                          onDeleteMemoir={onDeleteMemoir}
+                        />
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </section>
   )

@@ -1,5 +1,8 @@
+import { memoirDay } from './day-date.ts'
 import { createId } from './ids.ts'
+import { normalizeDay, normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
+import { parseMemoir } from './validation.ts'
 
 type CreateMemoirDraftInput = {
   assets: Asset[]
@@ -9,6 +12,8 @@ type CreateMemoirDraftInput = {
   musicCue: string
   accentColor?: string
   musicTrack?: MemoirMusicTrack | null
+  /** The day the memoir is about, YYYY-MM-DD. Left out, the memoir uses the local day it was created. */
+  dayDate?: string
   payload: GenerateMemoirPayload
 }
 
@@ -26,14 +31,17 @@ export function createMemoirDraft({
   musicCue,
   accentColor,
   musicTrack,
+  dayDate,
   payload,
 }: CreateMemoirDraftInput): Memoir {
   const timestamp = nowIso()
+  const day = normalizeDay(dayDate)
 
   return {
     id: createId(),
     createdAt: timestamp,
     updatedAt: timestamp,
+    ...(day ? { dayDate: day } : {}),
     title: payload.title,
     summary: payload.summary,
     quote: payload.quote,
@@ -57,6 +65,18 @@ export function updateMemoir(memoir: Memoir, patch: Partial<Memoir>): Memoir {
   }
 }
 
+/**
+ * Moves a memoir to another day. The same memoir comes back when the day is not a real day, is
+ * later than latestDay(), or is the day it already has, so a rejected or repeated entry is not an edit.
+ */
+export function updateMemoirDay(memoir: Memoir, day: string, now: Date = new Date()): Memoir {
+  if (!normalizeStoredDay(day, now) || day === memoirDay(memoir)) {
+    return memoir
+  }
+
+  return updateMemoir(memoir, { dayDate: day })
+}
+
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {
   const hasTarget = memoir.sections.some((section) => section.id === sectionId)
   if (!hasTarget) {
@@ -68,6 +88,48 @@ export function updateMemoirSection(memoir: Memoir, sectionId: string, field: Se
       section.id === sectionId ? { ...section, [field]: value } : section,
     ),
   })
+}
+
+export function resolveDraftAfterDelete(
+  liveDraft: Memoir | null,
+  before: Memoir[],
+  deleted?: Pick<Memoir, 'id' | 'updatedAt'>,
+): Memoir | null {
+  // Keep local edits, even if they were made in the same millisecond as a saved revision.
+  if (!liveDraft || isDraftUnsaved(liveDraft, before)) return liveDraft
+  if (deleted && (liveDraft.id !== deleted.id || liveDraft.updatedAt !== deleted.updatedAt)) return liveDraft
+  return null
+}
+
+/** A clean draft follows the stored revision. A draft with edits keeps its own text. */
+export function resolveDraftAfterArchiveUpdate(
+  draft: Memoir | null,
+  before: Memoir[],
+  stored: Memoir[],
+): Memoir | null {
+  if (!draft || isDraftUnsaved(draft, before)) return draft
+  return stored.find((memoir) => memoir.id === draft.id) ?? draft
+}
+
+export type SectionRewrite = { memoirId: string; sectionId: string; field: SectionField; original: string }
+
+export function rewriteButtonState(
+  memoirId: string,
+  sectionId: string,
+  pending: SectionRewrite | null,
+  limitReached: boolean,
+) {
+  return {
+    busy: pending?.memoirId === memoirId && pending.sectionId === sectionId,
+    disabled: pending !== null || limitReached,
+  }
+}
+
+export function applySectionRewrite(draft: Memoir | null, request: SectionRewrite, text: string): Memoir | null {
+  if (draft?.id !== request.memoirId) return null
+  const section = draft.sections.find(({ id }) => id === request.sectionId)
+  if (!section || section[request.field] !== request.original) return null
+  return updateMemoirSection(draft, request.sectionId, request.field, text)
 }
 
 export function moveMemoirSection(memoir: Memoir, sectionId: string, direction: -1 | 1): Memoir {
@@ -103,12 +165,50 @@ export function resolveDraftAfterSave(liveDraft: Memoir | null, savedFrom: Memoi
   return liveDraft === savedFrom ? saved : liveDraft
 }
 
+export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Memoir | undefined): Memoir {
+  if (!base || !stored) return draft
+
+  const fields = new Set([...Object.keys(base), ...Object.keys(stored), ...Object.keys(draft)] as Array<keyof Memoir>)
+  const differs = (left: unknown, right: unknown) => !Object.is(left, right) && JSON.stringify(left) !== JSON.stringify(right)
+  if (![...fields].some((field) => differs(base[field], stored[field]))) return draft
+
+  const changes = [...fields].filter((field) => differs(base[field], draft[field]))
+  const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
+  const assetIds = new Set(merged.assets.map(({ id }) => id))
+  if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
+    merged.assets = draft.assets
+    merged.sections = draft.sections
+  }
+  if (!parseMemoir(merged)) throw new Error('Invalid memoir after merging edits')
+  return merged
+}
+
 /**
  * The open draft is unsaved unless it is the very same object as its archive entry.
  * A draft that is not in the archive at all is unsaved too.
  */
 export function isDraftUnsaved(draft: Memoir | null, archive: Memoir[]): boolean {
   return draft !== null && draft !== archive.find((memoir) => memoir.id === draft.id)
+}
+
+/**
+ * True while the New memoir screen holds work that would be lost by leaving it: photos, a note,
+ * a song, or a date the person typed. Once a story is written the draft is what counts instead.
+ */
+export function hasUnsavedComposeWork(input: {
+  draft: Memoir | null
+  assets: readonly Asset[]
+  notes: string
+  musicCue: string
+  musicTrack: MemoirMusicTrack | null
+  typedDay: string | null
+}): boolean {
+  return input.draft === null
+    && (input.assets.length > 0
+      || input.notes.trim().length > 0
+      || input.musicCue.trim().length > 0
+      || input.musicTrack !== null
+      || input.typedDay !== null)
 }
 
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {

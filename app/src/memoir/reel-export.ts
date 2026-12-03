@@ -11,6 +11,7 @@ import {
   resolveExportPageStyle,
   wrapCanvasText,
 } from './export.ts'
+import { memoirDay } from './day-date.ts'
 import type { Memoir } from './types.ts'
 
 export type CinemaReelOptions = {
@@ -155,7 +156,7 @@ export async function renderCinemaReelMedia(
 
   const includeStamp = options.includeStamp === true
   const slides = buildMemoirSlides(memoir)
-  const date = formatExportDate(memoir.createdAt)
+  const date = formatExportDate(memoirDay(memoir))
   const dateFont = `900 94px ${CANVAS_STORY_FONT}`
   const titleFont = `900 56px ${CANVAS_STORY_FONT}`
   const captionFont = `900 42px ${CANVAS_STORY_FONT}`

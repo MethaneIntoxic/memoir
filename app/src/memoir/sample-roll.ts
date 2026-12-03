@@ -1,3 +1,4 @@
+import { todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import type { Asset, Memoir } from './types.ts'
 
@@ -307,6 +308,7 @@ export function createSampleFilmRollMemoir(): Memoir {
     id: `sample-roll-${createId()}`,
     createdAt: now,
     updatedAt: now,
+    dayDate: todayDay(),
     title: SAMPLE_TITLE,
     summary: 'Five candid frames from an unplanned coastal evening that refused to end early.',
     quote: 'Some nights only make sense once the train window turns them into a blur.',

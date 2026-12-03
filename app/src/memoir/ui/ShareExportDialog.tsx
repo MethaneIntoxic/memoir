@@ -7,6 +7,7 @@ import {
   shareBinaryFilesViaWebShare,
   type BinaryShareFile,
 } from '../../platform/export-adapter.ts'
+import { SHARE_SHEET_FILE_NOTE } from '../backup-flow.ts'
 import { ArrowLeftIcon, XIcon } from './icons.tsx'
 
 type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'slides-zip' | 'poster' | 'reel'
@@ -123,7 +124,7 @@ export function ShareExportDialog({
     setIsError(false)
     try {
       await callback()
-      setMessage(action === 'pdf' && nativeMobile ? 'Printable page ready to share.' : actionLabels[action])
+      setMessage(nativeMobile ? SHARE_SHEET_FILE_NOTE : actionLabels[action])
     } catch (error) {
       setIsError(true)
       setMessage(friendlyExportError(error))
@@ -185,7 +186,7 @@ export function ShareExportDialog({
       if (isNativeMobile()) {
         const { deliverBinaryFile } = await import('../../platform/export-adapter.ts')
         await deliverBinaryFile(file.name, file.content, file.mimeType)
-        setMessage(actionLabels.reel)
+        setMessage(SHARE_SHEET_FILE_NOTE)
         return
       }
       setProofTray({ kind: 'reel', file })

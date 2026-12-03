@@ -10,11 +10,14 @@ const base: PrivacyNoteInput = {
   pageHostname: 'memoir.example.dev',
 }
 
-test('hosted Cloudflare runtime says photos are sent once and not stored', () => {
-  assert.equal(
-    describePrivacyNote({ ...base, runtime: 'cloudflare-workers-ai' }),
-    "Photos are sent once to write the story and aren't stored. Your library stays in this browser.",
-  )
+const HOSTED_SENTENCE =
+  "Photos are sent once to write the story and aren't stored. Memoir keeps a scrambled daily count for your browser and network. It is deleted after the day ends, and Cloudflare's recovery copies last up to 30 days."
+
+test('hosted Cloudflare runtime says photos are sent once and what the daily count keeps', () => {
+  assert.equal(describePrivacyNote({ ...base, runtime: 'cloudflare-workers-ai' }), HOSTED_SENTENCE)
+  // Only the hosted site keeps a count: not a local server, not a phone.
+  assert.notEqual(describePrivacyNote({ ...base, runtime: 'local-http', pageHostname: 'localhost' }), HOSTED_SENTENCE)
+  assert.notEqual(describePrivacyNote({ ...base, platform: 'android', runtime: 'cloudflare-workers-ai' }), HOSTED_SENTENCE)
 })
 
 test('native mobile and packaged desktop keep everything on the device', () => {
