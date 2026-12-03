@@ -16,6 +16,8 @@ import {
   resolveComposeDay,
   todayDay,
 } from './day-date.ts'
+import { msUntilNextDayBoundary, msUntilNextUtcDay } from './day-clock.ts'
+import { msUntilNextLocalDay } from './day-date.ts'
 import { renderMemoirHtml } from './export.ts'
 import { createArchiveStore, parseArchiveMemoirs } from './storage.ts'
 import { createSampleAssets, createSampleGeneratePayload, createSampleMemoir } from './test-fixtures.ts'
@@ -220,9 +222,15 @@ test('a day that a time zone skipped still shows as itself', () => {
     assert.equal(formatDayDate('2011-12-30'), 'FRI 30 DEC')
     assert.equal(formatDayDate('2011-12-31'), 'SAT 31 DEC')
     assert.equal(dayOfMonth('2011-12-30'), 30)
-    assert.match(formatMonthWeekday('2011-12-30'), /December/)
-    assert.match(formatMonthWeekday('2011-12-30'), /Friday/)
-    assert.match(formatFullDay('2011-12-30'), /30/)
+    // Compared with the host language's own words for 30 December 2011, so the test holds in any locale.
+    const noonUtc = new Date(Date.UTC(2011, 11, 30, 12))
+    const inUtc = (options: Intl.DateTimeFormatOptions) => noonUtc.toLocaleDateString(undefined, { ...options, timeZone: 'UTC' })
+    assert.equal(
+      formatMonthWeekday('2011-12-30'),
+      `${inUtc({ month: 'long' })}, ${inUtc({ weekday: 'long' })}`,
+    )
+    assert.equal(formatFullDay('2011-12-30'), inUtc({ month: 'short', day: 'numeric', year: 'numeric' }))
+    assert.notEqual(formatFullDay('2011-12-30'), formatFullDay('2011-12-31'))
     assert.match(renderMemoirHtml(memoir), /<time datetime="2011-12-30">Fri 30 Dec<\/time>/)
   })
 })
@@ -299,4 +307,37 @@ test('sorting uses the memoir day in any time zone', () => {
       )
     })
   }
+})
+
+test('where the device midnight and UTC midnight differ, the form refreshes at both', () => {
+  // Singapore is UTC+8: its midnight is 16:00 UTC, and UTC midnight is 08:00 there.
+  const SINGAPORE = { zone: 'Asia/Singapore', offsetMinutes: -480 }
+  inZone(SINGAPORE, () => {
+    // 18:00 on the 14th in Singapore (10:00 UTC): the device midnight comes first, in six hours.
+    const evening = new Date(Date.UTC(2026, 5, 14, 10))
+    assert.equal(msUntilNextLocalDay(evening), 6 * 3_600_000)
+    assert.equal(msUntilNextUtcDay(evening), 14 * 3_600_000)
+    assert.equal(msUntilNextDayBoundary(evening), 6 * 3_600_000)
+
+    // 00:00:01 on the 15th in Singapore (16:00:01 UTC): the device midnight is a day away, but UTC midnight is
+    // eight hours away, and that is when the latest accepted date moves on. A timer for the device midnight alone
+    // would leave the form wrong from 08:00 until midnight.
+    const justAfterMidnight = new Date(Date.UTC(2026, 5, 14, 16, 0, 1))
+    assert.equal(msUntilNextLocalDay(justAfterMidnight), 24 * 3_600_000 - 1000)
+    assert.equal(msUntilNextUtcDay(justAfterMidnight), 8 * 3_600_000 - 1000)
+    assert.equal(msUntilNextDayBoundary(justAfterMidnight), 8 * 3_600_000 - 1000)
+
+    // The date that is refused before that boundary is accepted after it.
+    assert.ok(resolveComposeDay('2026-06-16', [], justAfterMidnight).problem)
+    const afterUtcMidnight = new Date(justAfterMidnight.getTime() + msUntilNextDayBoundary(justAfterMidnight))
+    assert.equal(resolveComposeDay('2026-06-16', [], afterUtcMidnight).problem, null)
+  })
+})
+
+test('Edit follows UTC midnight on its own', () => {
+  const now = new Date(Date.UTC(2026, 5, 14, 23, 59, 30))
+  assert.equal(msUntilNextUtcDay(now), 30_000)
+  // Never less than a second, so a timer cannot spin at the boundary.
+  assert.equal(msUntilNextUtcDay(new Date(Date.UTC(2026, 5, 14, 23, 59, 59, 999))), 1000)
+  assert.equal(msUntilNextUtcDay(new Date(Date.UTC(2026, 5, 15, 0, 0, 0))), 24 * 3_600_000)
 })

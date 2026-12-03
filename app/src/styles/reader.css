@@ -319,3 +319,11 @@
     outline-offset: 0;
   }
 }
+
+.reader-plain-notice {
+  max-width: 52ch;
+  margin-top: var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  line-height: 1.45;
+}

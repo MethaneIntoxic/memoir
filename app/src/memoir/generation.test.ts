@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { describeGenerationFailure, startComposeGeneration, type ComposeGenerationProgress } from './generation.ts'
+import { describeGenerationFailure, isPlainDraftBackend, startComposeGeneration, type ComposeGenerationProgress } from './generation.ts'
+import { HostedWriteError } from './usage.ts'
 import { createSampleAssets, createSampleGeneratePayload } from './test-fixtures.ts'
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -232,4 +233,139 @@ test('native generation rejects sections that do not preserve selected photo ord
     }),
     /wrong photos/,
   )
+})
+
+const hostedUsage = {
+  memoirs: { limit: 3, used: 1, remaining: 2 },
+  rewrites: { limit: 20, used: 0, remaining: 20 },
+  resetsAt: '2030-06-15T00:00:00.000Z',
+  siteOpen: true,
+}
+
+test('photos are sent without their capture date or anything else about them', async () => {
+  const bodies: Array<{ assets: Array<Record<string, unknown>> }> = []
+  const payload = createSampleGeneratePayload()
+  const dated = createSampleAssets().map((asset) => ({ ...asset, takenAt: '2025-06-14', gps: 'secret' }))
+
+  await startComposeGeneration({
+    apiBase: '/api',
+    assets: dated,
+    tone: 'diary',
+    notes: '',
+    musicCue: '',
+    fetchImpl: async (input, init) => {
+      bodies.push(JSON.parse(String(init?.body)))
+      return String(input).endsWith('/generation-jobs') ? new Response('', { status: 404 }) : jsonResponse(payload)
+    },
+  })
+
+  // Both the jobs request and the direct fallback.
+  assert.equal(bodies.length, 2)
+  for (const body of bodies) {
+    for (const asset of body.assets) {
+      assert.deepEqual(Object.keys(asset).sort(), ['dataUrl', 'height', 'id', 'name', 'width'])
+    }
+    assert.equal(JSON.stringify(body).includes('2025-06-14'), false)
+    assert.equal(JSON.stringify(body).includes('secret'), false)
+  }
+  // What stays on this device is untouched.
+  assert.equal(dated[0].takenAt, '2025-06-14')
+})
+
+test('a 428 refreshes usage and the same request is sent once more; usage comes from the answer', async () => {
+  const payload = createSampleGeneratePayload()
+  const calls: string[] = []
+  const usages: unknown[] = []
+  let refreshed = 0
+
+  const result = await startComposeGeneration({
+    apiBase: '/api',
+    assets: createSampleAssets(),
+    tone: 'diary',
+    notes: '',
+    musicCue: '',
+    wait: async () => {},
+    onUsage: (usage) => usages.push(usage),
+    refreshUsage: async () => { refreshed += 1 },
+    fetchImpl: async (input) => {
+      calls.push(String(input))
+      return calls.length === 1
+        ? jsonResponse({ error: { code: 'needs-cookie', message: 'Cookie needed.' } }, 428)
+        : jsonResponse({ jobId: 'job-1', status: 'completed', stage: 'completed', progressPct: 100, result: payload, usage: hostedUsage })
+    },
+  })
+
+  assert.equal(result.title, payload.title)
+  assert.equal(refreshed, 1)
+  assert.deepEqual(calls, ['/api/generation-jobs', '/api/generation-jobs'])
+  assert.deepEqual(usages, [hostedUsage])
+})
+
+test('a daily limit is a clear refusal with the reset time, and the usage is passed on', async () => {
+  const usages: unknown[] = []
+  const exhausted = { ...hostedUsage, memoirs: { limit: 3, used: 3, remaining: 0 } }
+
+  await assert.rejects(
+    startComposeGeneration({
+      apiBase: '/api',
+      assets: createSampleAssets(),
+      tone: 'diary',
+      notes: '',
+      musicCue: '',
+      onUsage: (usage) => usages.push(usage),
+      fetchImpl: async () => jsonResponse({
+        error: { code: 'daily-limit', message: 'None left today.' },
+        resetsAt: hostedUsage.resetsAt,
+        usage: exhausted,
+      }, 429),
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof HostedWriteError)
+      assert.equal(error.code, 'daily-limit')
+      assert.match(describeGenerationFailure(error), /^None left today\. More at .+\.$/)
+      return true
+    },
+  )
+  assert.deepEqual(usages, [exhausted])
+
+  await assert.rejects(
+    startComposeGeneration({
+      apiBase: '/api',
+      assets: createSampleAssets(),
+      tone: 'diary',
+      notes: '',
+      musicCue: '',
+      fetchImpl: async () => jsonResponse({ error: { code: 'writer-unavailable', message: 'Writing is unavailable right now.' } }, 503),
+    }),
+    (error: unknown) => {
+      assert.equal(describeGenerationFailure(error), "Writing isn't available right now. Try again in a moment.")
+      return true
+    },
+  )
+})
+
+test('a dropped connection reads as a network problem, not as a server message', async () => {
+  await assert.rejects(
+    startComposeGeneration({
+      apiBase: '/api',
+      assets: createSampleAssets(),
+      tone: 'diary',
+      notes: '',
+      musicCue: '',
+      fetchImpl: async () => { throw new TypeError('Failed to fetch') },
+    }),
+    (error: unknown) => {
+      assert.equal(describeGenerationFailure(error), "Couldn't reach Memoir. Check your connection and try again.")
+      return true
+    },
+  )
+})
+
+test('only template and fallback backends count as a plain draft', () => {
+  for (const backend of ['fallback', 'cloudflare-fallback', 'local-prototype', 'Template']) {
+    assert.equal(isPlainDraftBackend(backend), true, backend)
+  }
+  for (const backend of ['ollama', 'embedded-llama', 'cloudflare-workers-ai', 'sample-film-roll', '', undefined]) {
+    assert.equal(isPlainDraftBackend(backend), false, String(backend))
+  }
 })

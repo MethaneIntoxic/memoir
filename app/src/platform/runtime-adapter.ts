@@ -1,5 +1,6 @@
 import { Capacitor, registerPlugin } from '@capacitor/core'
 import type { Tone } from '../memoir/types.ts'
+import { fetchWithCookieRetry, parseHostedWriteError } from '../memoir/usage.ts'
 
 export type RuntimePhase =
   | 'checking'
@@ -193,6 +194,11 @@ export async function rewriteWithRuntime(input: {
   tone: Tone
   text: string
   bridge?: NativeRuntimeBridge
+  fetchImpl?: typeof fetch
+  /** Called with the `usage` of every response that carries one. */
+  onUsage?: (usage: unknown) => void
+  /** Called when the server asks for the daily-count cookie (428); the request is then sent once more. */
+  refreshUsage?: () => Promise<unknown>
 }): Promise<unknown> {
   const bridge = input.bridge || getNativeRuntimeBridge()
   if (bridge) {
@@ -208,7 +214,7 @@ export async function rewriteWithRuntime(input: {
     throw new Error('native-ai-plugin-unavailable')
   }
 
-  const response = await fetch(`${input.apiBase}/generate`, {
+  const response = await fetchWithCookieRetry(input.fetchImpl ?? fetch, `${input.apiBase}/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -216,11 +222,18 @@ export async function rewriteWithRuntime(input: {
       tone: input.tone,
       text: input.text,
     }),
-  })
+  }, input.refreshUsage)
 
+  const payload: unknown = await response.json().catch(() => null)
   if (!response.ok) {
+    const refusal = parseHostedWriteError(response.status, payload)
+    if (refusal) {
+      if (refusal.usage) input.onUsage?.(refusal.usage)
+      throw refusal
+    }
     throw new Error(`Section rewrite failed (${response.status})`)
   }
 
-  return response.json()
+  if (isRecord(payload) && payload.usage !== undefined) input.onUsage?.(payload.usage)
+  return payload
 }

@@ -7,6 +7,14 @@ import {
   isNativeRuntimePlatform,
   type NativeRuntimeBridge,
 } from '../platform/runtime-adapter.ts'
+import {
+  describeWriteFailure,
+  fetchWithCookieRetry,
+  HostedWriteError,
+  isNetworkFailure,
+  NETWORK_FAILURE_MESSAGE,
+  parseHostedWriteError,
+} from './usage.ts'
 
 const DEFAULT_POLL_INTERVAL_MS = 1200
 
@@ -47,9 +55,27 @@ export type StartComposeGenerationInput = {
   wait?: (delayMs: number, signal?: AbortSignal) => Promise<void>
   pollIntervalMs?: number
   nativeRuntimeBridge?: NativeRuntimeBridge
+  /** Called with the `usage` of every response that carries one. */
+  onUsage?: (usage: unknown) => void
+  /** Called when the server asks for the daily-count cookie (428); the request is then sent once more. */
+  refreshUsage?: () => Promise<unknown>
 }
 
+/** Backends that mean the text was put together from a template, not written by a model. */
+export function isPlainDraftBackend(backend: string | undefined | null): boolean {
+  const name = (backend ?? '').toLowerCase()
+  return name.includes('fallback') || name.includes('template') || name === 'local-prototype'
+}
+
+export const PLAIN_DRAFT_NOTICE = 'This is a plain draft, not written by the AI.'
+
 export function describeGenerationFailure(error: unknown): string {
+  if (error instanceof HostedWriteError) {
+    return describeWriteFailure(error)
+  }
+  if (isNetworkFailure(error)) {
+    return NETWORK_FAILURE_MESSAGE
+  }
   const message = error instanceof Error ? error.message : String(error || '')
 
   if (message.includes('native-ai-device-too-hot')) {
@@ -75,7 +101,7 @@ export function describeGenerationFailure(error: unknown): string {
 }
 
 type ComposeRequestBody = {
-  assets: Asset[]
+  assets: Array<Pick<Asset, 'id' | 'name' | 'dataUrl' | 'width' | 'height'>>
   tone: Tone
   notes: string
   musicCue: string
@@ -273,9 +299,22 @@ function buildProgress(
   }
 }
 
+type ServerAsset = Pick<Asset, 'id' | 'name' | 'dataUrl' | 'width' | 'height'>
+
+/** Only what the writer needs. The capture date and anything else about a photo stays on this device. */
+export function toServerAsset(asset: Asset): ServerAsset {
+  return {
+    id: asset.id,
+    name: asset.name,
+    dataUrl: asset.dataUrl,
+    width: asset.width,
+    height: asset.height,
+  }
+}
+
 function buildComposeRequestBody(input: StartComposeGenerationInput): ComposeRequestBody {
   return {
-    assets: input.assets,
+    assets: input.assets.map(toServerAsset),
     tone: input.tone,
     notes: input.notes,
     musicCue: input.musicCue,
@@ -374,14 +413,35 @@ async function defaultWait(delayMs: number, signal?: AbortSignal): Promise<void>
   })
 }
 
-async function readApiErrorMessage(response: Response): Promise<string | null> {
-  const payload = await readJsonResponse(response)
+function readApiErrorMessage(payload: unknown): string | null {
   if (!isRecord(payload)) return null
   if (isRecord(payload.error)) {
     const nested = readString(payload.error.message)
     if (nested) return nested
   }
   return readString(payload.message)
+}
+
+/** The error for a response that was not ok: a structured refusal when the server sent one, else its message. */
+async function readFailure(
+  response: Response,
+  input: StartComposeGenerationInput,
+  fallbackMessage: string,
+): Promise<Error> {
+  const payload = await readJsonResponse(response)
+  const refusal = parseHostedWriteError(response.status, payload)
+  if (refusal) {
+    if (refusal.usage) input.onUsage?.(refusal.usage)
+    return refusal
+  }
+  return new Error(readApiErrorMessage(payload) || fallbackMessage)
+}
+
+/** Reads a successful body and passes on its `usage`. */
+async function readBody(response: Response, input: StartComposeGenerationInput): Promise<unknown> {
+  const payload = await readJsonResponse(response)
+  if (isRecord(payload) && payload.usage !== undefined) input.onUsage?.(payload.usage)
+  return payload
 }
 
 async function generateViaLegacyEndpoint(input: StartComposeGenerationInput): Promise<GenerateMemoirPayload> {
@@ -396,16 +456,15 @@ async function generateViaLegacyEndpoint(input: StartComposeGenerationInput): Pr
     label: describeStage('legacy-direct', 'running', 'legacy-direct'),
   })
 
-  const response = await fetchImpl(`${input.apiBase}/generate`, {
+  const response = await fetchWithCookieRetry(fetchImpl, `${input.apiBase}/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(buildComposeRequestBody(input)),
     signal: input.signal,
-  })
+  }, input.refreshUsage)
 
   if (!response.ok) {
-    const serverMessage = await readApiErrorMessage(response)
-    throw new Error(serverMessage || `Local AI request failed (${response.status})`)
+    throw await readFailure(response, input, `Local AI request failed (${response.status})`)
   }
 
   emitProgress(input.onProgress, {
@@ -417,7 +476,7 @@ async function generateViaLegacyEndpoint(input: StartComposeGenerationInput): Pr
     label: describeStage('assembling-draft', 'running', 'legacy-direct'),
   })
 
-  const payload = parseGenerateMemoirPayload(await readJsonResponse(response))
+  const payload = parseGenerateMemoirPayload(await readBody(response, input))
   if (!payload) {
     throw new Error('Local AI returned an invalid memoir draft')
   }
@@ -484,23 +543,22 @@ export async function startComposeGeneration(input: StartComposeGenerationInput)
     label: 'Preparing generation job',
   })
 
-  const createResponse = await fetchImpl(`${input.apiBase}/generation-jobs`, {
+  const createResponse = await fetchWithCookieRetry(fetchImpl, `${input.apiBase}/generation-jobs`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(buildComposeRequestBody(input)),
     signal: input.signal,
-  })
+  }, input.refreshUsage)
 
   if (jobsRouteUnavailable(createResponse.status)) {
     return generateViaLegacyEndpoint(input)
   }
 
   if (!createResponse.ok) {
-    const serverMessage = await readApiErrorMessage(createResponse)
-    throw new Error(serverMessage || `Generation job request failed (${createResponse.status})`)
+    throw await readFailure(createResponse, input, `Generation job request failed (${createResponse.status})`)
   }
 
-  let snapshot = parsePollingJobSnapshot(await readJsonResponse(createResponse))
+  let snapshot = parsePollingJobSnapshot(await readBody(createResponse, input))
   if (!snapshot) {
     throw new Error('Generation job response was invalid')
   }
@@ -518,10 +576,10 @@ export async function startComposeGeneration(input: StartComposeGenerationInput)
       })
 
       if (!pollResponse.ok) {
-        throw new Error(`Generation job polling failed (${pollResponse.status})`)
+        throw await readFailure(pollResponse, input, `Generation job polling failed (${pollResponse.status})`)
       }
 
-      const nextSnapshot = parsePollingJobSnapshot(await readJsonResponse(pollResponse))
+      const nextSnapshot = parsePollingJobSnapshot(await readBody(pollResponse, input))
       if (!nextSnapshot) {
         throw new Error('Generation job status response was invalid')
       }

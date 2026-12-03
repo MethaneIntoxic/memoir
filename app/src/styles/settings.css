@@ -162,3 +162,19 @@
     border-top: 2px solid var(--rule-heavy);
   }
 }
+
+.settings-backup-notice {
+  max-width: 64ch;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.settings-backup-notice.is-error {
+  color: var(--danger);
+}
+
+.settings-backup-notice ul {
+  margin: var(--space-1) 0 0;
+  padding-left: 1.2em;
+}

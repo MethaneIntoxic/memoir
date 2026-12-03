@@ -2,6 +2,7 @@
 import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
+import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Memoir } from '../types.ts'
@@ -13,8 +14,10 @@ const CinemaPlayer = lazy(() => import('./CinemaPlayer.tsx').then((mod) => ({ de
 type ReaderScreenProps = {
   draft: Memoir
   isSaved: boolean
-  autoOpenCinema?: boolean
-  onClearAutoCinema?: () => void
+  /** The slideshow is open. The app owns this so that Back can close it. */
+  cinemaOpen: boolean
+  onOpenCinema: () => void
+  onCloseCinema: () => void
   onBack: () => void
   onEdit: () => void
   onSave: () => void
@@ -24,7 +27,7 @@ type ReaderScreenProps = {
 }
 
 export function ReaderScreen({
-  draft, isSaved, autoOpenCinema = false, onClearAutoCinema,
+  draft, isSaved, cinemaOpen, onOpenCinema, onCloseCinema,
   onBack, onEdit, onSave, onShare, onSelectChromaAccent, onToast,
 }: ReaderScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
@@ -36,7 +39,6 @@ export function ReaderScreen({
   const slides = useMemo(() => buildMemoirSlides(draft), [draft])
   const soundscapeRef = useRef<MemoirSoundscape | null>(null)
   const audioRef = useRef<HTMLAudioElement | null>(null)
-  const [cinemaOpen, setCinemaOpen] = useState(false)
   const [soundOn, setSoundOn] = useState(false)
   const [showEmbedPlayer, setShowEmbedPlayer] = useState(false)
   const [failedAudioUrl, setFailedAudioUrl] = useState<string | null>(null)
@@ -58,22 +60,18 @@ export function ReaderScreen({
   const songName = attachedAudio?.name || (parsedLink && (!musicCue || detectMusicLink(musicCue))
     ? draft.musicTrack?.name || parsedLink.label
     : musicCue)
-  const closeCinema = useCallback(() => {
-    setCinemaOpen(false)
-    onClearAutoCinema?.()
-  }, [onClearAutoCinema])
+  const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
-  const cinemaVisible = cinemaOpen || autoOpenCinema
   useEffect(() => {
-    if (wasCinemaVisibleRef.current && !cinemaVisible) {
+    if (wasCinemaVisibleRef.current && !cinemaOpen) {
       const active = document.activeElement
       if (!active || active === document.body) {
         toolbarRef.current?.querySelector<HTMLButtonElement>('button[data-reader-play]')?.focus()
       }
     }
-    wasCinemaVisibleRef.current = cinemaVisible
-  }, [cinemaVisible])
+    wasCinemaVisibleRef.current = cinemaOpen
+  }, [cinemaOpen])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -115,7 +113,7 @@ export function ReaderScreen({
         <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}>
           <BackIcon aria-hidden="true" /><span>Library</span>
         </button>
-        <button type="button" className="btn btn-quiet btn-sm" data-reader-play onClick={() => setCinemaOpen(true)}>Play</button>
+        <button type="button" className="btn btn-quiet btn-sm" data-reader-play onClick={onOpenCinema}>Play</button>
         <button type="button" className="btn btn-quiet btn-sm" onClick={onEdit}>Edit</button>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onShare}>Share</button>
         <button type="button" className={`btn btn-sm ${isSaved ? 'btn-quiet' : 'btn-primary'}`} aria-disabled={isSaved || undefined} onClick={isSaved ? undefined : onSave}>
@@ -129,6 +127,7 @@ export function ReaderScreen({
           <h1>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <p className="reader-summary">{draft.summary}</p>
+          {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>
 
         {swatches.length ? (
@@ -220,9 +219,9 @@ export function ReaderScreen({
         </footer>
       </article>
 
-      {cinemaVisible ? (
+      {cinemaOpen ? (
         <Suspense fallback={<p className="hint" role="status">Opening slideshow…</p>}>
-          <CinemaPlayer memoir={draft} slides={slides} initialIndex={0} soundOn={soundOn} onToggleSound={toggleSound} onClose={closeCinema} />
+          <CinemaPlayer memoir={draft} slides={slides} initialIndex={0} soundOn={soundOn} onToggleSound={toggleSound} onClose={onCloseCinema} />
         </Suspense>
       ) : null}
     </section>
