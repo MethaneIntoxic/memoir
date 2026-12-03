@@ -1,15 +1,30 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
-import { formatFullDay } from '../day-date.ts'
 import type { Memoir } from '../types.ts'
-import { adjacentYears, buildYear, resolveActiveYear, yearsWithEntries } from '../year.ts'
+import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from './icons.tsx'
 import { useDayColours } from './useDayColour.ts'
 
 type YearViewProps = {
   memoirs: Memoir[]
   today: string
-  onOpen: (memoir: Memoir) => void
+  onOpen: (memoir: Memoir) => boolean | void
+  onShowList: () => void
+}
+
+let rememberedYear: number | null = null
+let returnDay: string | null = null
+const dayNumber = new Intl.NumberFormat(undefined, { useGrouping: false })
+
+function rememberYear(year: number, day: string | null = null) {
+  rememberedYear = year
+  returnDay = day
+}
+
+function takeReturnDay(): string | null {
+  const day = returnDay
+  returnDay = null
+  return day
 }
 
 function formatVoice(tone: string): string {
@@ -17,19 +32,28 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, onOpen }: YearViewProps) {
+export function YearView({ memoirs, today, onOpen, onShowList }: YearViewProps) {
   const colours = useDayColours(memoirs)
-  const years = useMemo(() => yearsWithEntries(memoirs), [memoirs])
-  const [selectedYear, setSelectedYear] = useState<number | null>(null)
+  const [selectedYear, setSelectedYear] = useState(() => rememberedYear)
   const [chosenDay, setChosenDay] = useState<string | null>(null)
   const idPrefix = useId()
-  const dialogRef = useRef<HTMLElement | null>(null)
+  const viewRef = useRef<HTMLDivElement>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  const dialogRef = useRef<HTMLDialogElement>(null)
   const firstChoiceRef = useRef<HTMLButtonElement | null>(null)
   const openerRef = useRef<HTMLButtonElement | null>(null)
 
-  const activeYear = resolveActiveYear(years, selectedYear, today)
-  const { previous: previousYear, next: nextYear } = adjacentYears(years, activeYear)
-  const months = useMemo(() => buildYear(memoirs, activeYear), [memoirs, activeYear])
+  const { months, previousYear, nextYear, yearHeading } = useMemo(() => {
+    const years = yearsWithEntries(memoirs)
+    const activeYear = resolveActiveYear(years, selectedYear, today)
+    const { previous, next } = adjacentYears(years, activeYear)
+    return {
+      months: years.length > 0 ? buildYear(memoirs, activeYear) : [],
+      previousYear: previous,
+      nextYear: next,
+      yearHeading: formatYearHeading(activeYear),
+    }
+  }, [memoirs, selectedYear, today])
 
   const chosenDayEntry = useMemo(() => {
     if (!chosenDay) return null
@@ -42,69 +66,70 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
   }, [chosenDay, months])
 
   const chosenDayKey = chosenDayEntry?.day ?? null
-
-  const closeChooser = useCallback(() => {
-    setChosenDay(null)
-    const opener = openerRef.current
-    openerRef.current = null
-    opener?.focus()
-  }, [])
+  if (chosenDay && !chosenDayKey) setChosenDay(null)
 
   useEffect(() => {
-    if (!chosenDayKey) return
-    firstChoiceRef.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        closeChooser()
-        return
+    if (!returnDay) return
+    // The app resets scroll when the library opens.
+    const frame = window.requestAnimationFrame(() => {
+      const day = takeReturnDay()
+      if (!day) return
+      const button = viewRef.current?.querySelector<HTMLButtonElement>(`button[data-day="${day}"]`)
+      const focusTarget = button ?? headingRef.current
+      focusTarget?.focus()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [])
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current
+    if (chosenDayKey && dialog) {
+      if (!dialog.open) {
+        dialog.showModal()
+        firstChoiceRef.current?.focus()
       }
-      if (event.key === 'Tab' && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>('button:not(:disabled)'),
-        )
-        if (focusables.length === 0) return
-        const first = focusables[0]
-        const last = focusables[focusables.length - 1]
-        if (event.shiftKey) {
-          if (document.activeElement === first || !dialogRef.current.contains(document.activeElement)) {
-            event.preventDefault()
-            last?.focus()
-          }
-        } else if (document.activeElement === last || !dialogRef.current.contains(document.activeElement)) {
-          event.preventDefault()
-          first?.focus()
-        }
-      }
+      return
     }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [chosenDayKey, closeChooser])
+    if (dialog?.open) dialog.close()
+    const opener = openerRef.current
+    if (!opener) return
+    openerRef.current = null
+    const focusTarget = opener.isConnected ? opener : headingRef.current
+    focusTarget?.focus()
+  }, [chosenDayKey])
 
   function handleSelectYear(year: number | null) {
     if (year === null) return
-    setChosenDay(null)
-    openerRef.current = null
+    rememberYear(year)
     setSelectedYear(year)
   }
 
-  function handleChooseMemoir(memoir: Memoir) {
+  function openDayMemoir(memoir: Memoir, day: string) {
+    if (onOpen(memoir) === false) return
+    rememberYear(Number(day.slice(0, 4)), day)
     setChosenDay(null)
-    openerRef.current = null
-    onOpen(memoir)
+  }
+
+  if (months.length === 0) {
+    return (
+      <div className="year-view year-empty">
+        <h2 ref={headingRef} tabIndex={-1}>Your memoirs have no dates.</h2>
+        <button type="button" className="link-btn" onClick={onShowList}>Show list</button>
+      </div>
+    )
   }
 
   return (
-    <div className="year-view">
+    <div ref={viewRef} className="year-view">
       <header className="year-header">
-        <h2 className="year-title" aria-live="polite">{activeYear}</h2>
+        <h2 ref={headingRef} tabIndex={-1} className="year-title" aria-live="polite">{yearHeading}</h2>
         <div className="year-nav" role="group" aria-label="Change year">
           <button
             type="button"
             className="icon-btn year-nav-btn"
             disabled={previousYear === null}
             onClick={() => handleSelectYear(previousYear)}
-            aria-label={previousYear !== null ? `Previous year, ${previousYear}` : 'Previous year'}
+            aria-label={previousYear !== null ? `Previous year, ${formatYearHeading(previousYear)}` : 'Previous year'}
           >
             <ArrowLeftIcon aria-hidden="true" />
           </button>
@@ -113,7 +138,7 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
             className="icon-btn year-nav-btn"
             disabled={nextYear === null}
             onClick={() => handleSelectYear(nextYear)}
-            aria-label={nextYear !== null ? `Next year, ${nextYear}` : 'Next year'}
+            aria-label={nextYear !== null ? `Next year, ${formatYearHeading(nextYear)}` : 'Next year'}
           >
             <ArrowRightIcon aria-hidden="true" />
           </button>
@@ -123,10 +148,14 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
       <div className="year-months">
         {months.map((month) => {
           const monthHeadingId = `${idPrefix}-month-${month.key}`
+          const showGridOnMobile = today.startsWith(`${month.key}-`) || month.days.some((entry) => entry.memoirs.length > 0)
           return (
             <section key={month.key} className="year-month" aria-labelledby={monthHeadingId}>
               <h3 id={monthHeadingId} className="year-month-name">{month.name}</h3>
-              <div className="year-month-grid">
+              <div className={showGridOnMobile ? 'year-month-grid' : 'year-month-grid is-empty'}>
+                {month.weekdayOffset > 0 ? (
+                  <span aria-hidden="true" style={{ gridColumn: `span ${month.weekdayOffset}` }} />
+                ) : null}
                 {month.days.map((entry) => {
                   const isToday = entry.day === today
                   const firstMemoir = entry.memoirs[0]
@@ -135,12 +164,15 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
                       <div
                         key={entry.day}
                         className={isToday ? 'year-day is-today' : 'year-day'}
-                        aria-hidden="true"
-                      />
+                        aria-current={isToday ? 'date' : undefined}
+                        aria-hidden={isToday ? undefined : true}
+                      >
+                        {isToday ? <span className="sr-only">Today, {formatYearDay(entry.day)}</span> : null}
+                      </div>
                     )
                   }
                   const colour = colours.get(firstMemoir.id) ?? NEUTRAL_DAY
-                  const dateLabel = formatFullDay(entry.day) || entry.day
+                  const dateLabel = formatYearDay(entry.day)
                   const isMultiple = entry.memoirs.length > 1
                   const label = isMultiple
                     ? `${firstMemoir.title} and ${entry.memoirs.length - 1} more, ${dateLabel}`
@@ -161,7 +193,9 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
                       type="button"
                       className={classes}
                       style={dayColourVars(colour) as CSSProperties}
+                      data-day={entry.day}
                       aria-label={label}
+                      aria-current={isToday ? 'date' : undefined}
                       aria-haspopup={isMultiple ? 'dialog' : undefined}
                       aria-expanded={isMultiple ? chosenDayKey === entry.day : undefined}
                       title={label}
@@ -170,11 +204,11 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
                           openerRef.current = event.currentTarget
                           setChosenDay(entry.day)
                         } else {
-                          onOpen(firstMemoir)
+                          openDayMemoir(firstMemoir, entry.day)
                         }
                       }}
                     >
-                      <span className="year-day-num" aria-hidden="true">{entry.dayOfMonth}</span>
+                      <span className="year-day-num" aria-hidden="true">{dayNumber.format(entry.dayOfMonth)}</span>
                     </button>
                   )
                 })}
@@ -184,31 +218,35 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
         })}
       </div>
 
-      {chosenDayEntry ? (
-        <div
-          className="dialog-backdrop"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) closeChooser()
-          }}
-        >
-          <section
-            ref={dialogRef}
-            className="dialog year-day-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={`${idPrefix}-day-dialog-title`}
-          >
+      <dialog
+        ref={dialogRef}
+        className="dialog year-day-dialog"
+        aria-labelledby={`${idPrefix}-day-dialog-title`}
+        onCancel={(event) => {
+          event.preventDefault()
+          setChosenDay(null)
+        }}
+        onClick={(event) => {
+          if (event.target !== event.currentTarget) return
+          const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect()
+          if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) {
+            setChosenDay(null)
+          }
+        }}
+      >
+        {chosenDayEntry ? (
+          <>
             <button
               type="button"
               className="icon-btn dialog-close"
-              onClick={closeChooser}
+              onClick={() => setChosenDay(null)}
               aria-label="Close"
             >
               <XIcon aria-hidden="true" />
             </button>
             <header className="dialog-header">
               <h2 id={`${idPrefix}-day-dialog-title`} className="dialog-title">
-                {formatFullDay(chosenDayEntry.day) || chosenDayEntry.day}
+                {formatYearDay(chosenDayEntry.day)}
               </h2>
             </header>
             <ul className="year-day-choices">
@@ -221,7 +259,7 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
                       type="button"
                       className="year-day-choice day"
                       style={dayColourVars(choiceColour) as CSSProperties}
-                      onClick={() => handleChooseMemoir(memoir)}
+                      onClick={() => openDayMemoir(memoir, chosenDayEntry.day)}
                     >
                       <span className="year-day-choice-swatch" aria-hidden="true" />
                       <span className="year-day-choice-copy">
@@ -233,9 +271,9 @@ export function YearView({ memoirs, today, onOpen }: YearViewProps) {
                 )
               })}
             </ul>
-          </section>
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </dialog>
     </div>
   )
 }

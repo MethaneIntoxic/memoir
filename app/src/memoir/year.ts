@@ -25,6 +25,8 @@ export type YearMonth = {
   key: string
   /** Month display name, e.g. "January". */
   name: string
+  /** Empty columns before the first day of the month. */
+  weekdayOffset: number
   /** Every calendar day of this month, from 1 to 28/29/30/31. */
   days: YearDay[]
 }
@@ -33,14 +35,23 @@ function pad2(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-function isLeapYear(year: number): boolean {
-  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0
+type WeekInfo = { firstDay: number }
+
+function firstDayOfWeek(locale: string): number {
+  if (typeof Intl.Locale !== 'function') return 1
+  const regional = new Intl.Locale(locale) as Intl.Locale & {
+    getWeekInfo?: () => WeekInfo
+    weekInfo?: WeekInfo
+  }
+  return (regional.getWeekInfo?.() ?? regional.weekInfo)?.firstDay ?? 1
 }
 
-function daysInMonth(year: number, month: number): number {
-  if (month === 2) return isLeapYear(year) ? 29 : 28
-  if (month === 4 || month === 6 || month === 9 || month === 11) return 30
-  return 31
+export function formatYearDay(day: string, locale?: string): string {
+  return formatDay(day, locale, { calendar: 'gregory', year: 'numeric', month: 'short', day: 'numeric' })
+}
+
+export function formatYearHeading(year: number, locale?: string): string {
+  return formatDay(`${year}-01-01`, locale, { calendar: 'gregory', year: 'numeric' })
 }
 
 /** Four-digit year of a YYYY-MM-DD calendar day, or '' when it is not a real day. */
@@ -83,7 +94,11 @@ export function yearsWithEntries(memoirs: ReadonlyArray<Memoir>): number[] {
  * Every day of `year` grouped into its 12 months, each carrying the dated memoirs of that day.
  * Undated memoirs and memoirs from other years are omitted.
  */
-export function buildYear(memoirs: ReadonlyArray<Memoir>, year: number): YearMonth[] {
+export function buildYear(
+  memoirs: ReadonlyArray<Memoir>,
+  year: number,
+  locale: string = new Intl.DateTimeFormat().resolvedOptions().locale,
+): YearMonth[] {
   if (!Number.isInteger(year) || year < MIN_YEAR || year > MAX_YEAR) return []
 
   const yearStr = String(year).padStart(4, '0')
@@ -103,10 +118,12 @@ export function buildYear(memoirs: ReadonlyArray<Memoir>, year: number): YearMon
   }
 
   const months: YearMonth[] = []
+  const firstDay = firstDayOfWeek(locale)
   for (let month = 1; month <= 12; month += 1) {
     const monthStr = pad2(month)
     const key = `${yearStr}-${monthStr}`
-    const count = daysInMonth(year, month)
+    const count = new Date(Date.UTC(year, month, 0)).getUTCDate()
+    const firstWeekday = new Date(Date.UTC(year, month - 1, 1)).getUTCDay()
     const days: YearDay[] = []
     for (let d = 1; d <= count; d += 1) {
       const day = `${key}-${pad2(d)}`
@@ -119,7 +136,8 @@ export function buildYear(memoirs: ReadonlyArray<Memoir>, year: number): YearMon
     months.push({
       month,
       key,
-      name: formatDay(`${key}-01`, undefined, { month: 'long' }),
+      name: formatDay(`${key}-01`, locale, { calendar: 'gregory', month: 'long' }),
+      weekdayOffset: (firstWeekday - firstDay + 7) % 7,
       days,
     })
   }
