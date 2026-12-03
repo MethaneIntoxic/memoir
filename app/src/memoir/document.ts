@@ -2,6 +2,7 @@ import { memoirDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
+import { parseMemoir } from './validation.ts'
 
 type CreateMemoirDraftInput = {
   assets: Asset[]
@@ -143,6 +144,24 @@ export function moveMemoirSection(memoir: Memoir, sectionId: string, direction: 
  */
 export function resolveDraftAfterSave(liveDraft: Memoir | null, savedFrom: Memoir, saved: Memoir): Memoir | null {
   return liveDraft === savedFrom ? saved : liveDraft
+}
+
+export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Memoir | undefined): Memoir {
+  if (!base || !stored) return draft
+
+  const fields = new Set([...Object.keys(base), ...Object.keys(stored), ...Object.keys(draft)] as Array<keyof Memoir>)
+  const differs = (left: unknown, right: unknown) => !Object.is(left, right) && JSON.stringify(left) !== JSON.stringify(right)
+  if (![...fields].some((field) => differs(base[field], stored[field]))) return draft
+
+  const changes = [...fields].filter((field) => differs(base[field], draft[field]))
+  const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
+  const assetIds = new Set(merged.assets.map(({ id }) => id))
+  if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
+    merged.assets = draft.assets
+    merged.sections = draft.sections
+  }
+  if (!parseMemoir(merged)) throw new Error('Invalid memoir after merging edits')
+  return merged
 }
 
 /**

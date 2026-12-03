@@ -35,6 +35,7 @@ function memoryIndexedDb(initial?: unknown) {
   let queued = Promise.resolve()
   const env = {
     read: () => data,
+    failOpen: false,
     failNextWrite: false,
     abortNextWrite: false,
   }
@@ -100,8 +101,8 @@ function memoryIndexedDb(initial?: unknown) {
 
   const indexedDB = {
     open() {
-      const request = { result: database, onsuccess() {} }
-      queueMicrotask(() => request.onsuccess())
+      const request = { result: database, error: new Error('Open failed'), onsuccess() {}, onerror() {} }
+      queueMicrotask(() => env.failOpen ? request.onerror() : request.onsuccess())
       return request
     },
   } as unknown as IDBFactory
@@ -129,15 +130,10 @@ function brokenRecords() {
   return { good, missingPhoto, records: [good, missingPhoto, 'junk', { title: 'No id' }, null] }
 }
 
-test('Delete all clears the local archive when IndexedDB cannot open', async () => {
-  const { records } = brokenRecords()
-  const indexedDB = {
-    open() {
-      const request = { error: new Error('Open failed'), onerror() {} }
-      queueMicrotask(() => request.onerror())
-      return request
-    },
-  } as unknown as IDBFactory
+test('Delete all defers an unavailable IndexedDB clear, and the next read finishes it', async () => {
+  const { good, records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb(records)
+  env.failOpen = true
   const local = installLocalStorage({
     [archiveKey]: JSON.stringify(records),
     [legacyKey]: JSON.stringify(records),
@@ -146,8 +142,74 @@ test('Delete all clears the local archive when IndexedDB cannot open', async () 
 
   await clearArchiveStorage()
 
-  assert.equal(local.data.size, 0)
+  assert.equal(local.data.has(archiveKey), false)
+  assert.equal(local.data.has(legacyKey), false)
+  assert.equal(local.data.has(corruptKey), false)
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+  env.failOpen = false
+  const saved = { ...good, id: 'saved-after-delete' }
+  const [, firstRead, secondRead] = await Promise.all([writeArchive([saved]), readArchiveWithReport(), readArchive()])
+  assert.deepEqual(firstRead, { memoirs: [saved], unreadable: [] })
+  assert.deepEqual(secondRead, [saved])
+  assert.deepEqual(await readArchive(), [saved])
+  assert.equal(local.data.size, 0)
+})
+
+test('reopening IndexedDB after a deferred delete does not read the old library', async () => {
+  const { records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb(records)
+  env.failOpen = true
+  const local = installLocalStorage({}, indexedDB)
+  await clearArchiveStorage()
+  env.failOpen = false
+  assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: [] })
+  assert.equal(local.data.size, 0)
+})
+
+test('a deferred clear whose marker cleanup failed does not replay over a later save', async () => {
+  const { good, records } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb(records)
+  env.failOpen = true
+  const local = installLocalStorage({}, indexedDB)
+  await clearArchiveStorage()
+  const remove = window.localStorage.removeItem
+  window.localStorage.removeItem = () => { throw new Error('Storage unavailable') }
+  env.failOpen = false
+  await writeArchive([good])
+  assert.equal(local.data.size, 1)
+  window.localStorage.removeItem = remove
+  assert.deepEqual(await readArchive(), [good])
+  assert.equal(local.data.size, 0)
+})
+
+test('the app load reports a library with only kept-aside corrupt records', async () => {
+  const { indexedDB } = memoryIndexedDb()
+  installLocalStorage({ [archiveKey]: '{damaged' }, indexedDB)
+  assert.deepEqual(await readArchiveWithReport({ migrateLegacy: true }), { memoirs: [], unreadable: [unreadableValue] })
+  assert.deepEqual(await readArchiveWithReport({ migrateLegacy: true }), { memoirs: [], unreadable: [unreadableValue] })
+  await clearArchiveStorage()
+  assert.deepEqual(await readArchiveWithReport({ migrateLegacy: true }), { memoirs: [], unreadable: [] })
+})
+
+test('a malformed deferred delete marker leaves the IndexedDB library alone', async () => {
+  const { good } = brokenRecords()
+  const { env, indexedDB } = memoryIndexedDb([good])
+  env.failOpen = true
+  const local = installLocalStorage({}, indexedDB)
+  await clearArchiveStorage()
+  assert.equal(local.data.size, 1)
+  const [key] = local.data.keys()
+  local.data.set(key, 'broken')
+  env.failOpen = false
+  assert.deepEqual(await readArchive(), [good])
+})
+
+test('Delete all fails when IndexedDB is unavailable and the marker cannot be written', async () => {
+  const { env, indexedDB } = memoryIndexedDb()
+  env.failOpen = true
+  installLocalStorage({}, indexedDB)
+  window.localStorage.setItem = () => { throw new Error('Quota exceeded') }
+  await assert.rejects(clearArchiveStorage(), /Quota exceeded/)
 })
 
 test('Delete all removes readable, unreadable and kept-aside records from both stores', async () => {
@@ -383,6 +445,20 @@ test('two tabs transform the same archive without losing either save', async () 
   assert.deepEqual((await second).map(({ id }) => id), [b.id, a.id, good.id])
   await updateArchive(() => [])
   assert.deepEqual(await readArchiveWithReport(), { memoirs: [], unreadable: parseArchiveReport(records).unreadable })
+})
+
+test('cancelling a restore before the IndexedDB transaction commits leaves the archive unchanged', async () => {
+  const { good } = brokenRecords()
+  const { indexedDB } = memoryIndexedDb([good])
+  installLocalStorage({}, indexedDB)
+  const controller = new AbortController()
+  const reason = new Error('Library deleted')
+  const pending = updateArchive((memoirs) => {
+    controller.abort(reason)
+    return [...memoirs, { ...good, id: 'restored-too-late' }]
+  }, controller.signal)
+  await assert.rejects(pending, (error) => error === reason)
+  assert.deepEqual(await readArchive(), [good])
 })
 
 test('a fallback write is authoritative when IndexedDB returns', async () => {

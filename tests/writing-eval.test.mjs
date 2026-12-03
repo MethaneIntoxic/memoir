@@ -84,7 +84,7 @@ async function startFakeServer(handler = () => undefined) {
   const calls = []
   const server = http.createServer(async (request, response) => {
     const body = await readBody(request)
-    const call = { method: request.method, url: request.url, body, index: calls.length }
+    const call = { method: request.method, url: request.url, body, index: calls.length, cookie: request.headers.cookie }
     calls.push(call)
     const custom = await handler(call, calls)
     let reply = custom
@@ -382,6 +382,37 @@ test('more than ten photos in a set is refused', async () => {
 })
 
 /* ------------------------------------------------------- run: fake server */
+
+test('the eval retries a cookie challenge once and keeps the cookie at its origin', async () => {
+  await withTemp(async (root) => {
+    const dir = await makePhotoFolder(root)
+    const cookie = '__Secure-memoir-id=fake.signed'
+    const challenge = {
+      status: 428,
+      headers: { 'Set-Cookie': [`other=ignore; Path=/`, `${cookie}; Path=/; HttpOnly; Secure; SameSite=Lax`] },
+      json: { error: { code: 'needs-cookie', message: 'Cookie needed.' } },
+    }
+    const server = await startFakeServer((call) => call.cookie === cookie ? undefined : challenge)
+    const other = await startFakeServer(() => challenge)
+    try {
+      const logs = []
+      const out = path.join(root, 'results.json')
+      const result = await runEval({ dir, base: server.base, out, voices: ['diary'] }, { log: (line) => logs.push(line) })
+      assert.equal(result.results.filter((row) => row.status === 'ok').length, 2)
+      assert.deepEqual(server.calls.map((call) => call.cookie), [undefined, cookie, cookie])
+      assert.deepEqual(server.calls[0].body, server.calls[1].body)
+      assert.ok(!(await readFile(out, 'utf8')).includes(cookie))
+      assert.ok(!logs.join('\n').includes(cookie))
+
+      const failed = await runEval({ dir, base: other.base, out: path.join(root, 'other.json'), voices: ['diary'] })
+      assert.deepEqual(other.calls.map((call) => call.cookie), [undefined, cookie, cookie, cookie])
+      assert.equal(failed.stopped, null)
+      assert.deepEqual(failed.results.map(({ status }) => status), ['error', 'error'])
+    } finally {
+      await Promise.all([server.close(), other.close()])
+    }
+  })
+})
 
 test('a full run writes every set in every voice and saves raw results', async () => {
   await withTemp(async (root) => {

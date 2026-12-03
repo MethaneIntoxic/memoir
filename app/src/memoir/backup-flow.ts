@@ -111,6 +111,14 @@ function plural(count: number, one: string, many: string): string {
   return count === 1 ? one : many
 }
 
+export function describeClearArchive(readable: number, damaged: number): string {
+  const memoirCount = (count: number) => `${count} ${plural(count, 'memoir', 'memoirs')}`
+  const count = damaged === 0 ? memoirCount(readable)
+    : readable === 0 ? `${memoirCount(damaged)} that couldn't be read`
+      : `${memoirCount(readable)} and ${damaged} that couldn't be read`
+  return `This removes ${count} from this device.`
+}
+
 export type BackupMessage = {
   message: string
   isError: boolean
@@ -163,6 +171,7 @@ export type RestoreOutcome =
 
 export type RestoreInput = {
   file: Blob
+  signal?: AbortSignal
   /** Merges with the current library and commits in the same transaction. */
   update: (transform: ArchiveTransform) => Promise<Memoir[]>
   read?: typeof readLibraryBackup
@@ -173,21 +182,23 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   const read = input.read ?? readLibraryBackup
   const merge = input.merge ?? mergeLibrary
 
-  const backup = await read(input.file)
-  if (!backup.ok) {
-    return { ok: false, error: backup.error }
-  }
-
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
   try {
+    const backup = await read(input.file)
+    input.signal?.throwIfAborted()
+    if (!backup.ok) return { ok: false, error: backup.error }
+
     memoirs = await input.update((live) => {
+      input.signal?.throwIfAborted()
       let suffix = 0
       merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : live
     })
-  } catch {
+  } catch (error) {
+    const failure = input.signal?.aborted ? input.signal.reason : error
+    if (failure instanceof RestoreCancelled) return { ok: false, error: failure.message }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
   if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
@@ -200,6 +211,24 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     unchanged: merged.unchanged,
     renamed: merged.renamed ?? [],
     wrote: merged.added + merged.updated > 0,
+  }
+}
+
+export class RestoreCancelled extends Error {
+  constructor() {
+    super('Nothing was restored because the library was deleted.')
+  }
+}
+
+export function createRestoreGuard() {
+  let controller = new AbortController()
+  return {
+    start: () => controller.signal,
+    invalidate() {
+      const previous = controller
+      controller = new AbortController()
+      previous.abort(new RestoreCancelled())
+    },
   }
 }
 

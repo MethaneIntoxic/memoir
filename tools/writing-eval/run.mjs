@@ -427,15 +427,23 @@ function withTimeout(signal, timeoutMs) {
 }
 
 async function requestOnce(ctx, method, url, body) {
+  const origin = new URL(url).origin
+  const cookie = ctx.cookies.get(origin)
   const response = await ctx.fetchImpl(url, {
     method,
-    headers: body === undefined
-      ? { Accept: 'application/json' }
-      : { 'Content-Type': 'application/json', Accept: 'application/json' },
+    headers: {
+      Accept: 'application/json',
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
     body: body === undefined ? undefined : JSON.stringify(body),
     redirect: 'error',
     signal: withTimeout(ctx.signal, ctx.timeoutMs),
   })
+  for (const header of response.headers.getSetCookie()) {
+    const pair = header.split(';', 1)[0].trim()
+    if (/^__Secure-memoir-id=[\w.-]+$/.test(pair)) ctx.cookies.set(origin, pair)
+  }
   const json = readJsonSafe(await response.text())
   return { status: response.status, json, headers: response.headers }
 }
@@ -446,7 +454,8 @@ async function composeOnce(ctx, body) {
 
   for (const route of routes) {
     const url = `${ctx.base}/api/${route === 'jobs' ? 'generation-jobs' : 'generate'}`
-    const reply = await requestOnce(ctx, 'POST', url, body)
+    let reply = await requestOnce(ctx, 'POST', url, body)
+    if (reply.status === 428) reply = await requestOnce(ctx, 'POST', url, body)
     const outcome = interpretResponse(reply.status, reply.json, reply.headers)
 
     if (outcome.type === 'missing') {
@@ -560,6 +569,7 @@ export async function runEval(options, deps = {}) {
   const sleep = deps.sleep ?? defaultSleep
   const ctx = {
     base,
+    cookies: new Map(),
     fetchImpl: deps.fetchImpl ?? fetch,
     sleep,
     now: deps.now ?? Date.now,

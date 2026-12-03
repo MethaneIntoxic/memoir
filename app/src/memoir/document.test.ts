@@ -4,6 +4,7 @@ import {
   applySectionRewrite,
   createMemoirDraft,
   isDraftUnsaved,
+  mergeDraftForSave,
   moveMemoirSection,
   resolveDraftAfterDelete,
   resolveDraftAfterSave,
@@ -11,7 +12,42 @@ import {
   updateMemoirSection,
 } from './document.ts'
 import { pendingEditorDay } from './day-clock.ts'
+import { parseMemoir } from './validation.ts'
 import { createSampleAssets, createSampleGeneratePayload, createSampleMemoir } from './test-fixtures.ts'
+
+test('saving an open edit keeps unrelated restored fields and wins conflicts', () => {
+  const base = { ...createSampleMemoir(), dayDate: '2026-04-24' }
+  const draft = { ...base, title: 'My title', dayDate: undefined }
+  const stored = structuredClone({ ...base, title: 'Restored title', summary: 'Restored summary', dayDate: '2026-04-23' })
+  const saved = mergeDraftForSave(draft, base, stored)
+  assert.equal(saved.title, 'My title')
+  assert.equal(saved.summary, 'Restored summary')
+  assert.equal(saved.dayDate, undefined)
+  assert.deepEqual(saved.sections, stored.sections)
+  assert.ok(parseMemoir(saved))
+})
+
+test('two edits to different sections still conflict as whole lists', () => {
+  const base = createSampleMemoir()
+  const draft = updateMemoirSection(base, base.sections[0].id, 'caption', 'My first caption')
+  const stored = updateMemoirSection(base, base.sections[1].id, 'caption', 'Restored second caption')
+  assert.deepEqual(mergeDraftForSave(draft, base, stored).sections, draft.sections)
+})
+
+test('saving keeps the open sections and photos together if the restored photos no longer fit', () => {
+  const base = createSampleMemoir()
+  const draft = updateMemoirSection(base, base.sections[0].id, 'caption', 'My caption')
+  const assets = base.assets.map((asset) => ({ ...asset, id: `restored-${asset.id}` }))
+  const stored = {
+    ...base, assets, summary: 'Restored summary',
+    sections: base.sections.map((section) => ({ ...section, assetId: `restored-${section.assetId}` })),
+  }
+  const saved = mergeDraftForSave(draft, base, stored)
+  assert.equal(saved.summary, stored.summary)
+  assert.deepEqual(saved.sections, draft.sections)
+  assert.deepEqual(saved.assets, draft.assets)
+  assert.ok(parseMemoir(saved))
+})
 
 test('createMemoirDraft keeps payload diagnostics and selected inputs together', () => {
   const draft = createMemoirDraft({

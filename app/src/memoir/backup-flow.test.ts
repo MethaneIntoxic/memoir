@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   createSerialQueue,
+  createRestoreGuard,
+  describeClearArchive,
   describeBackupOutcome,
   describeRestoreOutcome,
   runLibraryBackup,
@@ -22,6 +24,35 @@ function fakeBackup(skipped: LibraryBackupResult['skipped'] = []): () => Promise
 }
 
 const NOW = new Date('2026-12-02T09:30:00.000Z')
+
+test('confirmation cancels restores and imports that have not written yet, and later restores work', async () => {
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    signal,
+    update: async (transform) => {
+      guard.invalidate()
+      return transform([])
+    },
+  })
+  assert.deepEqual(outcome, { ok: false, error: 'Nothing was restored because the library was deleted.' })
+  assert.throws(() => signal.throwIfAborted(), /Nothing was restored because the library was deleted/)
+  const later = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    signal: guard.start(),
+    update: async (transform) => transform([]),
+  })
+  assert.ok(later.ok && later.wrote)
+})
+
+test('Delete all describes readable and damaged entries with the right counts', () => {
+  assert.equal(describeClearArchive(1, 1), "This removes 1 memoir and 1 that couldn't be read from this device.")
+  assert.equal(describeClearArchive(0, 2), "This removes 2 memoirs that couldn't be read from this device.")
+  assert.equal(describeClearArchive(2, 0), 'This removes 2 memoirs from this device.')
+})
 
 test('the backup time is recorded only after the file was handed over', async () => {
   const steps: string[] = []

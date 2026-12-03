@@ -12,6 +12,8 @@ import {
   isNetworkFailure,
   parseHostedWriteError,
   parseUsage,
+  refreshEmptyUsageOnEntry,
+  watchEmptyUsage,
   usesHostedUsage,
   type Usage,
 } from './usage.ts'
@@ -31,6 +33,36 @@ function usage(overrides: Partial<Usage> & { memoirsLeft?: number; rewritesLeft?
 function json(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), { status, headers: { 'Content-Type': 'application/json' } })
 }
+
+test('empty counts refresh on writing screen entry and every minute the tab is visible', (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  const page = new class extends EventTarget {
+    visibilityState: DocumentVisibilityState = 'visible'
+  }()
+  let snapshot = usage({ rewritesLeft: 0 })
+  let refreshes = 0
+  const refresh = () => { refreshes += 1 }
+  refreshEmptyUsageOnEntry(snapshot, 'archive', refresh)
+  refreshEmptyUsageOnEntry(snapshot, 'compose', refresh)
+  refreshEmptyUsageOnEntry(snapshot, 'editor', refresh)
+  assert.equal(refreshes, 2)
+  const stop = watchEmptyUsage(page, () => snapshot, refresh)
+  t.mock.timers.tick(59_999)
+  assert.equal(refreshes, 2)
+  t.mock.timers.tick(1)
+  assert.equal(refreshes, 3)
+  page.visibilityState = 'hidden'
+  page.dispatchEvent(new Event('visibilitychange'))
+  t.mock.timers.tick(120_000)
+  assert.equal(refreshes, 3)
+  page.visibilityState = 'visible'
+  page.dispatchEvent(new Event('visibilitychange'))
+  snapshot = usage()
+  t.mock.timers.tick(60_000)
+  refreshEmptyUsageOnEntry(snapshot, 'editor', refresh)
+  assert.equal(refreshes, 3)
+  stop()
+})
 
 // Singapore is UTC+8, so UTC midnight is 08:00 there.
 const SINGAPORE = { locale: 'en-US', timeZone: 'Asia/Singapore' }

@@ -346,10 +346,50 @@ export const usageStore: UsageStore = createUsageStore()
 const FIRST_RETRY_MS = 1000
 const MAX_RETRY_MS = 60_000
 
+function hasEmptyCount(usage: Usage | null): boolean {
+  return usage?.memoirs.remaining === 0 || usage?.rewrites.remaining === 0
+}
+
+export function refreshEmptyUsageOnEntry(usage: Usage | null, view: string, refresh: () => void) {
+  if ((view === 'compose' || view === 'editor') && hasEmptyCount(usage)) refresh()
+}
+
+export function watchEmptyUsage(
+  page: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
+  getUsage: () => Usage | null,
+  refresh: () => void,
+): () => void {
+  let timer: ReturnType<typeof setInterval> | undefined
+  const updateTimer = () => {
+    clearInterval(timer)
+    if (page.visibilityState === 'visible' && hasEmptyCount(getUsage())) {
+      timer = setInterval(() => {
+        if (page.visibilityState === 'visible' && hasEmptyCount(getUsage())) refresh()
+      }, 60_000)
+    }
+  }
+  updateTimer()
+  page.addEventListener('visibilitychange', updateTimer)
+  return () => {
+    clearInterval(timer)
+    page.removeEventListener('visibilitychange', updateTimer)
+  }
+}
+
 /** Fetches hosted usage on entry, on visibility, at reset, and after a failed refresh. */
-export function useUsage(enabled: boolean, apiBase: string, store: UsageStore = usageStore): Usage | null {
+export function useUsage(enabled: boolean, apiBase: string, view: string, store: UsageStore = usageStore): Usage | null {
   const stored = useSyncExternalStore(store.subscribe, store.get, store.get)
   const [, tick] = useReducer((count: number) => count + 1, 0)
+  const empty = hasEmptyCount(currentUsage(stored))
+
+  useEffect(() => {
+    if (enabled) refreshEmptyUsageOnEntry(currentUsage(store.get()), view, () => { void store.refresh(apiBase) })
+  }, [enabled, apiBase, view, store])
+
+  useEffect(() => {
+    if (!enabled || !empty) return
+    return watchEmptyUsage(document, () => currentUsage(store.get()), () => { void store.refresh(apiBase) })
+  }, [enabled, empty, apiBase, store])
 
   useEffect(() => {
     if (!enabled) return
