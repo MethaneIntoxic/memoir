@@ -802,22 +802,23 @@ function App() {
   async function confirmClearArchive() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
-    const confirmed = new Map(memoirs.map((memoir) => [memoir.id, memoir.updatedAt]))
     setClearing(true)
     try {
-      const stored = await queueArchive(async () => {
-        const next = await commitArchive((current) => current.filter((memoir) => confirmed.get(memoir.id) !== memoir.updatedAt))
+      await queueArchive(async () => {
+        const { clearArchiveStorage } = await import('./memoir/storage.ts')
+        await clearArchiveStorage()
+        const before = memoirsRef.current
+        memoirsRef.current = []
+        archiveWrittenRef.current = true
+        archiveLoadFailedRef.current = false
+        setMemoirs(memoirsRef.current)
+        setArchiveReady(true)
         if (routerRef.current?.closeOverlay(entry)) {
           setOverlay(null)
-          setDraft((live) => live && memoirs.includes(live)
-            && !next.some(({ id }) => id === live.id) ? null : live)
+          setDraft((live) => live && before.includes(live) ? null : live)
         }
-        return next
       })
-      const retained = stored.filter(({ id }) => confirmed.has(id)).length
-      const message = retained === confirmed.size
-        ? 'Your library changed. Review it before deleting.'
-        : stored.length ? 'Memoirs deleted' : 'All memoirs deleted'
+      const message = 'All memoirs deleted'
       setStage(message)
       showToast(message)
     } catch {

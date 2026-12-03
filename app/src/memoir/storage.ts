@@ -416,6 +416,31 @@ export async function writeArchive(memoirs: Memoir[]): Promise<void> {
   await updateArchive(() => memoirs)
 }
 
+export async function clearArchiveStorage(): Promise<void> {
+  const storage = getLocalStorage()
+  const database = await openArchiveDatabase().catch((error: unknown) => {
+    if (!storage) throw error
+    return null
+  })
+
+  if (database) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(archiveObjectStoreName, 'readwrite', { durability: 'strict' })
+        transaction.oncomplete = () => resolve()
+        transaction.onabort = () => reject(transaction.error ?? new Error('Archive clear aborted'))
+        transaction.objectStore(archiveObjectStoreName).clear()
+      })
+    } finally {
+      database.close()
+    }
+  }
+
+  storage?.removeItem(archiveKey)
+  storage?.removeItem(legacyArchiveKey)
+  storage?.removeItem(corruptArchiveKey)
+}
+
 export function readApiBase(): string {
   const desktopApiBase =
     typeof window !== 'undefined' && typeof window.memoirDesktop?.apiBase === 'string'
