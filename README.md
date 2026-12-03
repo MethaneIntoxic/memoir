@@ -10,7 +10,7 @@ Memoir turns a day of photos into a short written story. Pick 3 to 10 photos, ch
 - **Guided creation**: three steps (photos, voice, optional details and song). The day's colour appears as you add photos, and each voice shows a sample sentence.
 - **Reading**: a day-coloured header with the date, ruled chapters, a colour you can re-pick from the day's own palette, and a full-screen Play slideshow with your song.
 - **Share or keep**, in the same Day book style: 1080×1350 carousel images, a 4:5 poster, a local `MediaRecorder` video, a standalone HTML page, print/PDF, and a re-importable `.memoir` backup.
-- **Hosted Web (Cloudflare Workers Free Tier)**: Serves static assets via Workers Assets with zero-storage ephemeral vision + scrapbook story drafting via Cloudflare Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`), protected by edge rate limiting (`worker/index.mjs`, `cloudflare.config.ts`). Your archive stays strictly in your browser’s IndexedDB.
+- **Hosted Web (Cloudflare Workers Free Tier)**: Serves static assets via Workers Assets with zero-storage ephemeral vision + scrapbook story drafting via Cloudflare Workers AI (`@cf/meta/llama-4-scout-17b-16e-instruct`), protected by a daily limit per person and edge rate limiting (`worker/index.mjs`, `wrangler.jsonc`). Your archive stays strictly in your browser’s IndexedDB.
 
 ## Current implementation
 

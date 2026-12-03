@@ -27,6 +27,19 @@
         "dev"
       ],
       "port": 5173
+    },
+    {
+      "name": "memoir-worker",
+      "runtimeExecutable": "npx",
+      "runtimeArgs": [
+        "--yes",
+        "wrangler@4.170.0",
+        "dev",
+        "--local",
+        "--port",
+        "8799"
+      ],
+      "port": 8799
     }
   ]
 }
