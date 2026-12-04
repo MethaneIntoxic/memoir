@@ -11,22 +11,22 @@ Close all old Memoir tabs before each deploy or rollback. Run each command block
 
 ## Step 1 commands
 
+Run this on `deploy/step-1`.
+
 ```powershell
-if ((git branch --show-current) -ne 'deploy/step-1') { throw 'Open the deploy/step-1 checkout.' }
 npm run deploy:web
 ```
 
 ## How to check step 1
 
-In Cloudflare, open the Memoir Worker's Deployments page and record the active version ID. Check that the Worker has the `AI_BUDGET` binding. Open the live site in a fresh tab, then generate, edit and save a test memoir. Reload and check that the edit is still there.
+Write down the `Current Version ID` that Wrangler prints. In Cloudflare, check that this version is active and the Worker has the `AI_BUDGET` binding. In a fresh tab, generate, edit and save a test memoir. Reload and check that the edit is still there.
 
 ## Step 2 commands
 
-Run these after step 1 is active and checked.
+Run this on `master` after you check that step 1 is active.
 
 ```powershell
-if ((git branch --show-current) -ne 'true-diary') { throw 'Open the true-diary checkout.' }
-npm run deploy:web
+& { $branch = git branch --show-current 2>$null; if ($LASTEXITCODE -ne 0 -or $branch -cne 'master') { Write-Host 'Switch to branch master.'; return }; $changes = git status --porcelain --untracked-files=all 2>$null; if ($LASTEXITCODE -ne 0) { Write-Host 'Could not check Git status.'; return }; foreach ($change in $changes) { if ($change -cnotin @(' M mobile/ios/App/CapApp-SPM/Package.swift', ' M mobile/scripts/run-android-emulator-smoke.sh')) { Write-Host 'The working tree has changes.'; return }; git diff --ignore-cr-at-eol --quiet -- ($change.Substring(3)) 2>$null; if ($LASTEXITCODE -ne 0) { Write-Host "Could not confirm line-ending-only changes in $($change.Substring(3))."; return } }; git fetch origin 2>$null | Out-Null; if ($LASTEXITCODE -ne 0) { Write-Host 'Could not fetch origin.'; return }; $head = git rev-parse HEAD 2>$null; if ($LASTEXITCODE -ne 0) { Write-Host 'Could not resolve HEAD.'; return }; $remote = git rev-parse origin/master 2>$null; if ($LASTEXITCODE -ne 0 -or $head -cne $remote) { Write-Host 'HEAD must match origin/master.'; return }; npm run deploy:web }
 ```
 
 ## How to check step 2
@@ -35,10 +35,12 @@ Check that the step 2 version is active in Cloudflare. Open the live site in a f
 
 ## How to undo step 2
 
-From either release checkout, enter the version ID you saved after step 1, then confirm the rollback.
+Use the step 1 version ID you wrote down. `npx wrangler@4.170.0 deployments list` shows past versions. A plain `npx wrangler@4.170.0 rollback` goes back one version.
+
+From either release checkout, enter the step 1 version ID and confirm the rollback.
 
 ```powershell
-if ((git branch --show-current) -notin @('deploy/step-1', 'true-diary')) { throw 'Open a Memoir release checkout.' }
+if ((git branch --show-current) -notin @('deploy/step-1', 'master')) { throw 'Open a Memoir release checkout.' }
 $step1Version = Read-Host 'Step 1 version ID'
 if ([string]::IsNullOrWhiteSpace($step1Version)) { throw 'Enter the recorded step 1 version ID.' }
 npx wrangler@4.170.0 rollback $step1Version

@@ -13,6 +13,7 @@ archive/
 output/
 *.log
 .env
+.wrangler/
 
 # Large binary assets - never commit
 desktop/resources/llama/

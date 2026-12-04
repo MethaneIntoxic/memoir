@@ -25,9 +25,11 @@ function fakeBrowser(t: TestContext, { indexed = true, abort = false, failLocalW
     close() {},
     transaction(_name: string, mode: string) {
       const snapshot = new Map(records)
+      let aborted = abort
       const transaction = {
         oncomplete: () => {},
         onabort: () => {},
+        abort: () => { aborted = true },
         objectStore: () => ({
           get(key: string) {
             const request = { result: structuredClone(snapshot.get(key)), onsuccess: () => {} }
@@ -36,12 +38,13 @@ function fakeBrowser(t: TestContext, { indexed = true, abort = false, failLocalW
           },
           put: (value: unknown, key: string) => snapshot.set(key, structuredClone(value)),
           delete: (key: string) => snapshot.delete(key),
+          clear: () => snapshot.clear(),
         }),
       }
       setImmediate(() => {
         if (mode === 'readwrite') {
           beforeCommit()
-          if (abort) {
+          if (aborted) {
             transaction.onabort()
             return
           }
@@ -67,6 +70,19 @@ function fakeBrowser(t: TestContext, { indexed = true, abort = false, failLocalW
 
 function archive(memoirs: unknown[]) {
   return { version: 3, updatedAt: '2026-04-25T12:00:00.000Z', memoirs }
+}
+
+function reopenInStepTwo({ records, local }: ReturnType<typeof fakeBrowser>) {
+  const marker = local.get(pendingClearKey)
+  if (marker && /^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(marker)) {
+    if (records.get(pendingClearKey) !== marker) {
+      records.delete(archiveKey)
+      records.delete(corruptKey)
+      records.set(pendingClearKey, marker)
+    }
+    local.delete(pendingClearKey)
+  }
+  return { archive: records.get(archiveKey), corrupt: records.get(corruptKey) }
 }
 
 test('a loaded memoir keeps its date and photo dates after editing, saving and reloading', async (t) => {
@@ -115,11 +131,13 @@ test('saving keeps the v3 fallback revision and the separate corrupt record', as
   const corrupt = [{ raw: 'unreadable' }]
   browser.records.set(archiveKey, { ...archive([memoir]), fallbackRevision: 'fallback-1' })
   browser.records.set(corruptKey, corrupt)
+  browser.local.set(corruptKey, 'local damage')
 
   await writeArchive(await readArchive())
 
   assert.partialDeepStrictEqual(browser.records.get(archiveKey), { version: 3, fallbackRevision: 'fallback-1' })
   assert.equal(browser.records.get(corruptKey), corrupt)
+  assert.equal(browser.local.get(corruptKey), 'local damage')
 })
 
 test('saving a local archive keeps unreadable records', async (t) => {
@@ -146,33 +164,109 @@ test('migrating a local archive keeps unreadable records', async (t) => {
   assert.partialDeepStrictEqual(browser.records.get(archiveKey), { memoirs: [memoir, unreadable] })
 })
 
-test('an IndexedDB save cancels a pending clear after commit', async (t) => {
+test('an IndexedDB save applies a pending clear in the same transaction', async (t) => {
   const browser = fakeBrowser(t, {
     beforeCommit: () => assert.equal(browser.local.get(pendingClearKey), pendingClear),
   })
   browser.local.set(pendingClearKey, pendingClear)
   const memoir = createSampleMemoir()
+  browser.records.set(archiveKey, archive([{ id: 'deleted-damaged-memoir' }]))
+  browser.records.set(corruptKey, ['deleted-damage'])
 
-  await readArchive()
-  assert.equal(browser.local.get(pendingClearKey), pendingClear)
   await writeArchive([memoir])
 
   assert.equal(browser.local.has(pendingClearKey), false)
-  assert.deepEqual(await readArchive(), [memoir])
+  assert.equal(browser.records.get(pendingClearKey), pendingClear)
+  assert.partialDeepStrictEqual(reopenInStepTwo(browser), { archive: { memoirs: [memoir] }, corrupt: undefined })
 })
 
-test('a failed IndexedDB save can cancel a pending clear with a successful fallback write', async (t) => {
+test('loading applies a pending clear before migrating a newer local memoir', async (t) => {
+  const browser = fakeBrowser(t)
+  const memoir = createSampleMemoir()
+  browser.records.set(archiveKey, archive([{ ...memoir, id: 'deleted' }]))
+  browser.records.set(corruptKey, ['deleted-damage'])
+  browser.local.set(pendingClearKey, pendingClear)
+  browser.local.set(localArchiveKey, JSON.stringify({ ...archive([memoir]), version: 2 }))
+
+  assert.deepEqual(await readArchive(), [memoir])
+  assert.equal(browser.records.get(pendingClearKey), pendingClear)
+  assert.equal(browser.local.has(pendingClearKey), false)
+  assert.equal(browser.local.has(localArchiveKey), false)
+
+  const saved = { ...memoir, title: 'Saved after the clear' }
+  await writeArchive([saved])
+  // A cleanup failure can leave the same marker behind for step 2 to replay.
+  browser.local.set(pendingClearKey, pendingClear)
+  assert.partialDeepStrictEqual(reopenInStepTwo(browser), { archive: { memoirs: [saved] }, corrupt: undefined })
+})
+
+test('a failed IndexedDB save preserves the pending clear during a fallback write', async (t) => {
   const browser = fakeBrowser(t, {
     abort: true,
     beforeCommit: () => assert.equal(browser.local.get(pendingClearKey), pendingClear),
   })
   browser.local.set(pendingClearKey, pendingClear)
   const memoir = createSampleMemoir()
+  browser.records.set(archiveKey, archive([{ ...memoir, id: 'deleted' }]))
+  browser.records.set(corruptKey, ['deleted-damage'])
 
   await writeArchive([memoir])
 
-  assert.equal(browser.local.has(pendingClearKey), false)
+  assert.equal(browser.local.get(pendingClearKey), pendingClear)
+  assert.equal(browser.records.has(pendingClearKey), false)
+  assert.equal(browser.records.has(corruptKey), true)
   assert.partialDeepStrictEqual(JSON.parse(browser.local.get(localArchiveKey) ?? 'null'), { memoirs: [memoir] })
+})
+
+test('a malformed marker leaves both IndexedDB records alone', async (t) => {
+  const browser = fakeBrowser(t)
+  const memoir = createSampleMemoir()
+  browser.local.set(pendingClearKey, 'v1:invalid')
+  browser.records.set(archiveKey, archive([memoir]))
+  browser.records.set(corruptKey, ['damage'])
+
+  assert.deepEqual(await readArchive(), [memoir])
+  await writeArchive([memoir])
+
+  assert.equal(browser.local.get(pendingClearKey), 'v1:invalid')
+  assert.equal(browser.records.has(pendingClearKey), false)
+  assert.deepEqual(browser.records.get(corruptKey), ['damage'])
+})
+
+test('a matching receipt lets step 1 reopen newer memoirs and damage', async (t) => {
+  const browser = fakeBrowser(t)
+  const memoir = createSampleMemoir()
+  browser.local.set(pendingClearKey, pendingClear)
+  browser.records.set(pendingClearKey, pendingClear)
+  browser.records.set(archiveKey, archive([memoir]))
+  browser.records.set(corruptKey, ['new damage'])
+
+  assert.deepEqual(await readArchive(), [memoir])
+  assert.equal(browser.local.has(pendingClearKey), false)
+  assert.deepEqual(browser.records.get(corruptKey), ['new damage'])
+})
+
+test('Delete all clears damage in both stores and leaves a receipt for step 2', async (t) => {
+  const browser = fakeBrowser(t)
+  const memoir = createSampleMemoir()
+  browser.records.set(archiveKey, archive([memoir]))
+  browser.records.set(corruptKey, ['indexed damage'])
+  browser.local.set(corruptKey, 'local damage')
+  browser.local.set(localArchiveKey, JSON.stringify(archive([memoir])))
+  browser.local.set(pendingClearKey, pendingClear)
+
+  await clearArchiveStorage()
+
+  assert.equal(browser.records.has(archiveKey), false)
+  assert.equal(browser.records.has(corruptKey), false)
+  assert.equal(browser.local.has(corruptKey), false)
+  assert.equal(browser.local.has(localArchiveKey), false)
+  assert.equal(browser.local.has(pendingClearKey), false)
+  assert.equal(browser.records.get(pendingClearKey), pendingClear)
+
+  await writeArchive([memoir])
+  browser.local.set(pendingClearKey, pendingClear)
+  assert.partialDeepStrictEqual(reopenInStepTwo(browser), { archive: { memoirs: [memoir] }, corrupt: undefined })
 })
 
 test('a save that fails in both stores leaves the pending clear in place', async (t) => {

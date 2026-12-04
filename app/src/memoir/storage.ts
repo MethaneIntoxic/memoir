@@ -3,6 +3,7 @@ import { normalizeApiBase, parseMemoir, parseMemoirList } from './validation.ts'
 
 const archiveKey = 'memoir.archive.v2'
 const legacyArchiveKey = 'memoir.archive.v1'
+const corruptArchiveKey = 'memoir.archive.corrupt'
 const apiBaseKey = 'memoir.api-base.v2'
 const legacyApiBaseKey = 'memoir.api-base.v1'
 const archiveDatabaseName = 'memoir.client'
@@ -10,6 +11,7 @@ const archiveDatabaseVersion = 1
 const archiveObjectStoreName = 'archive'
 const archiveRecordKey = 'memoir.archive'
 const pendingClearKey = 'memoir.archive.pending-clear'
+const pendingClearFormat = /^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 
 type ArchiveStoreV2 = {
   version: 2
@@ -39,7 +41,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function getLocalStorage(): Storage | null {
-  return typeof window === 'undefined' ? null : window.localStorage
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage
+  } catch {
+    return null
+  }
 }
 
 function getIndexedDb(): IDBFactory | null {
@@ -110,21 +116,46 @@ function unreadableMemoirs(value: unknown): unknown[] {
   return storedMemoirs(value)?.filter((memoir) => !parseMemoir(memoir)) ?? []
 }
 
-function readPendingClear(): string | null {
+function readPendingClear(storage: Storage | null): string | null {
+  const marker = storage?.getItem(pendingClearKey) ?? ''
+  return pendingClearFormat.test(marker) ? marker : null
+}
+
+function removePendingClear(storage: Storage | null, marker: string | null) {
+  // The receipt makes a committed clear safe to replay if local cleanup fails.
   try {
-    return getLocalStorage()?.getItem(pendingClearKey) ?? null
+    if (marker !== null && storage?.getItem(pendingClearKey) === marker) storage.removeItem(pendingClearKey)
   } catch {
-    return null
+    // Retry cleanup on the next archive transaction.
   }
 }
 
-function removePendingClear(marker: string | null) {
-  if (marker === null) return
-  try {
-    const storage = getLocalStorage()
-    if (storage?.getItem(pendingClearKey) === marker) storage.removeItem(pendingClearKey)
-  } catch {
-    // A local cleanup failure cannot undo a committed archive write.
+function readIndexedRecord(
+  store: IDBObjectStore,
+  storage: Storage | null,
+  onRead: (value: unknown, marker: string | null) => void,
+  onError: (error: unknown) => void,
+) {
+  const receipt = store.get(pendingClearKey)
+  receipt.onsuccess = () => {
+    try {
+      const marker = readPendingClear(storage)
+      if (marker && receipt.result !== marker) {
+        store.delete(archiveRecordKey)
+        store.delete(corruptArchiveKey)
+        store.put(marker, pendingClearKey)
+      }
+      const archive = store.get(archiveRecordKey)
+      archive.onsuccess = () => {
+        try {
+          onRead(archive.result, marker)
+        } catch (error) {
+          onError(error)
+        }
+      }
+    } catch (error) {
+      onError(error)
+    }
   }
 }
 
@@ -140,9 +171,7 @@ function writeArchiveToLocalStorage(memoirs: Memoir[]): boolean {
     memoirs: [...memoirs, ...unreadableMemoirs(readLocalArchive().value)],
   } satisfies ArchiveStoreV2
 
-  const pendingClear = readPendingClear()
   storage.setItem(archiveKey, JSON.stringify(payload))
-  removePendingClear(pendingClear)
   storage.removeItem(legacyArchiveKey)
   return true
 }
@@ -184,13 +213,24 @@ async function readArchiveFromIndexedDb(): Promise<unknown> {
 
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = database.transaction(archiveObjectStoreName, 'readonly')
-      const request = transaction.objectStore(archiveObjectStoreName).get(archiveRecordKey)
+      const transaction = database.transaction(archiveObjectStoreName, 'readwrite', { durability: 'strict' })
+      const storage = getLocalStorage()
+      let result: unknown
+      let marker: string | null = null
+      let readError: unknown
 
-      request.onerror = () => reject(request.error ?? new Error('Archive read failed'))
-      transaction.oncomplete = () => resolve(request.result)
-      transaction.onabort = () => reject(transaction.error ?? new Error('Archive read aborted'))
-      transaction.onerror = () => reject(transaction.error ?? new Error('Archive read failed'))
+      readIndexedRecord(transaction.objectStore(archiveObjectStoreName), storage, (value, pending) => {
+        result = value
+        marker = pending
+      }, (error) => {
+        readError = error
+        transaction.abort()
+      })
+      transaction.oncomplete = () => {
+        removePendingClear(storage, marker)
+        resolve(result)
+      }
+      transaction.onabort = () => reject(readError ?? transaction.error ?? new Error('Archive read aborted'))
     })
   } finally {
     database.close()
@@ -201,31 +241,30 @@ async function writeArchiveToIndexedDb(memoirs: Memoir[], legacyArchive?: unknow
   const database = await openArchiveDatabase()
 
   try {
-    const pendingClear = readPendingClear()
     await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(archiveObjectStoreName, 'readwrite')
+      const transaction = database.transaction(archiveObjectStoreName, 'readwrite', { durability: 'strict' })
       const store = transaction.objectStore(archiveObjectStoreName)
-      const request = store.get(archiveRecordKey)
-      request.onsuccess = () => {
-        try {
-          const stored: unknown = request.result
-          const payload = createArchiveStore(memoirs)
-          payload.memoirs = [...memoirs, ...unreadableMemoirs(stored), ...unreadableMemoirs(legacyArchive)]
-          if (isArchiveStoreV3(stored) && typeof stored.fallbackRevision === 'string') {
-            payload.fallbackRevision = stored.fallbackRevision
-          }
-          store.put(payload, archiveRecordKey)
-        } catch (error) {
-          transaction.abort()
-          reject(error)
+      const storage = getLocalStorage()
+      let marker: string | null = null
+      let writeError: unknown
+
+      readIndexedRecord(store, storage, (stored, pending) => {
+        marker = pending
+        const payload = createArchiveStore(memoirs)
+        payload.memoirs = [...memoirs, ...unreadableMemoirs(stored), ...unreadableMemoirs(legacyArchive)]
+        if (isArchiveStoreV3(stored) && typeof stored.fallbackRevision === 'string') {
+          payload.fallbackRevision = stored.fallbackRevision
         }
-      }
+        store.put(payload, archiveRecordKey)
+      }, (error) => {
+        writeError = error
+        transaction.abort()
+      })
       transaction.oncomplete = () => {
-        removePendingClear(pendingClear)
+        removePendingClear(storage, marker)
         resolve()
       }
-      transaction.onabort = () => reject(transaction.error ?? new Error('Archive write aborted'))
-      transaction.onerror = () => reject(transaction.error ?? new Error('Archive write failed'))
+      transaction.onabort = () => reject(writeError ?? transaction.error ?? new Error('Archive write aborted'))
     })
   } finally {
     database.close()
@@ -237,11 +276,17 @@ async function clearIndexedDbArchive(): Promise<void> {
 
   try {
     await new Promise<void>((resolve, reject) => {
-      const transaction = database.transaction(archiveObjectStoreName, 'readwrite')
-      transaction.objectStore(archiveObjectStoreName).delete(archiveRecordKey)
-      transaction.oncomplete = () => resolve()
+      const storage = getLocalStorage()
+      const marker = storage?.getItem(pendingClearKey) ?? null
+      const transaction = database.transaction(archiveObjectStoreName, 'readwrite', { durability: 'strict' })
+      const store = transaction.objectStore(archiveObjectStoreName)
+      store.clear()
+      if (marker !== null && pendingClearFormat.test(marker)) store.put(marker, pendingClearKey)
+      transaction.oncomplete = () => {
+        removePendingClear(storage, marker)
+        resolve()
+      }
       transaction.onabort = () => reject(transaction.error ?? new Error('Archive clear aborted'))
-      transaction.onerror = () => reject(transaction.error ?? new Error('Archive clear failed'))
     })
   } finally {
     database.close()
@@ -291,6 +336,7 @@ export async function clearArchiveStorage(): Promise<void> {
     .catch(() => false)
 
   const localArchiveCleared = clearLocalArchiveStorage()
+  getLocalStorage()?.removeItem(corruptArchiveKey)
   if (!indexedDbCleared && !localArchiveCleared) {
     throw new Error('Archive storage unavailable')
   }

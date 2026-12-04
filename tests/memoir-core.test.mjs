@@ -107,6 +107,15 @@ test('portable memoir archive round-trips a memoir with manifest, export metadat
   assert.equal(parsed.memoir.sections[2].caption, memoir.sections[2].caption)
 })
 
+test('portable memoir round trip keeps photo dates and assets without dates', () => {
+  const memoir = createSampleMemoir()
+  memoir.assets[0].takenAt = '2026-04-24'
+
+  const imported = parsePortableMemoirArchive(buildPortableMemoirArchive(memoir)).memoir
+
+  assert.deepEqual(imported.assets, memoir.assets)
+})
+
 test('diagnostics export excludes raw image data and declares portable memoir support', () => {
   const payload = buildMemoirDiagnosticsExport(createSampleMemoir())
 
