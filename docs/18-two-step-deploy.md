@@ -11,7 +11,7 @@ Close all old Memoir tabs before each deploy or rollback. Run each command block
 
 ## Step 1 commands
 
-Run this on `deploy/step-1`.
+Run this on `deploy/step-1`. The branch must be on GitHub first; the script stops if your copy differs from it.
 
 ```powershell
 npm run deploy:web
@@ -40,10 +40,7 @@ Use the step 1 version ID you wrote down. `npx wrangler@4.170.0 deployments list
 From either release checkout, enter the step 1 version ID and confirm the rollback.
 
 ```powershell
-if ((git branch --show-current) -notin @('deploy/step-1', 'master')) { throw 'Open a Memoir release checkout.' }
-$step1Version = Read-Host 'Step 1 version ID'
-if ([string]::IsNullOrWhiteSpace($step1Version)) { throw 'Enter the recorded step 1 version ID.' }
-npx wrangler@4.170.0 rollback $step1Version
+& { if ((git branch --show-current) -notin @('deploy/step-1', 'master')) { Write-Host 'Open a Memoir release checkout.'; return }; $step1Version = Read-Host 'Step 1 version ID'; if ([string]::IsNullOrWhiteSpace($step1Version)) { Write-Host 'Enter the step 1 version ID.'; return }; npx wrangler@4.170.0 rollback $step1Version }
 ```
 
 Cloudflare's docs do not spell out every rollback case. The real proof is Cloudflare accepting this rollback. Check that the step 1 version is active, then open the live site again and check that the step 2 memoir opens. [Cloudflare rollback docs](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/)

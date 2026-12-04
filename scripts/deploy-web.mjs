@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const branch = 'deploy/step-1'
 const allowedStatus = new Set([
@@ -55,4 +55,7 @@ export function deployWeb(args, run = runCommand, report = console.error) {
   return 0
 }
 
-if (import.meta.main) process.exitCode = deployWeb(process.argv.slice(2))
+// Works on every Node version, so an older Node can never skip the checks and still report success.
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  process.exitCode = deployWeb(process.argv.slice(2))
+}
