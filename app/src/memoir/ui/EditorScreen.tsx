@@ -4,7 +4,8 @@ import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
-import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
+import type { Asset, Feeling, Memoir, MemoirMusicTrack } from '../types.ts'
+import { FeelingPicker } from './FeelingPicker.tsx'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -20,6 +21,7 @@ type EditorScreenProps = {
   onDone: () => void
   /** Called only with a real day that is not after today. */
   onDayChange: (day: string) => void
+  onFeelingChange: (feeling: Feeling | null) => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
@@ -85,7 +87,7 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null, onDone, onDayChange, onTitleChange,
+  draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null, onDone, onDayChange, onFeelingChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -196,6 +198,7 @@ export function EditorScreen({
           />
           {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
         </div>
+        <FeelingPicker feeling={draft.feeling} onChange={onFeelingChange} />
         <label className="field">
           <span className="label">Title</span>
           <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />

@@ -1,5 +1,6 @@
-import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
+import { feelingPhrase, filterByFeeling, type FeelingFilter } from '../feeling.ts'
 import type { Memoir } from '../types.ts'
 import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
@@ -14,6 +15,10 @@ type YearViewProps = {
   initialYear: number | null
   rememberYear: (year: number, day?: string) => void
   takeReturnDay: () => string | null
+  /** Days whose memoirs do not have this feeling are shown empty. '' shows every day. */
+  feelingFilter?: FeelingFilter
+  /** The feeling select, placed by the Library so it sits with its other filters. */
+  feelingControl?: ReactNode
   chooserDay?: string | null
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
@@ -28,7 +33,7 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, feelingFilter = '', feelingControl = null, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
   const colours = useDayColours(memoirs)
   const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
@@ -49,12 +54,13 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
     const activeYear = resolveActiveYear(years, chooserYear ?? selectedYear, today)
     const { previous, next } = adjacentYears(years, activeYear)
     return {
-      months: years.length > 0 ? buildYear(memoirs, activeYear) : [],
+      // The years come from every memoir so the filter never makes a year vanish; only the days are filtered.
+      months: years.length > 0 ? buildYear(filterByFeeling(memoirs, feelingFilter), activeYear) : [],
       previousYear: previous,
       nextYear: next,
       yearHeading: formatYearHeading(activeYear),
     }
-  }, [memoirs, chooserYear, selectedYear, today])
+  }, [memoirs, feelingFilter, chooserYear, selectedYear, today])
 
   // A month gets a book only when the book has something to print, not merely a dated record.
   const bookMonths = useMemo(
@@ -143,6 +149,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
 
   return (
     <div ref={viewRef} className="year-view">
+      {feelingControl ? <div className="library-search year-filter">{feelingControl}</div> : null}
       <header className="year-header">
         <h2 ref={headingRef} tabIndex={-1} className="year-title" aria-live="polite">{yearHeading}</h2>
         <div className="year-nav" role="group" aria-label="Change year">
@@ -212,9 +219,10 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
                   const colour = colours.get(firstMemoir.id) ?? NEUTRAL_DAY
                   const dateLabel = formatYearDay(entry.day)
                   const isMultiple = entry.memoirs.length > 1
-                  const label = isMultiple
+                  const felt = feelingPhrase(firstMemoir.feeling)
+                  const label = (isMultiple
                     ? `${firstMemoir.title} and ${entry.memoirs.length - 1} more, ${dateLabel}`
-                    : `${firstMemoir.title}, ${dateLabel}`
+                    : `${firstMemoir.title}, ${dateLabel}`) + (felt ? `, ${felt}` : '')
                   const classes = [
                     'year-day',
                     'year-day-btn',

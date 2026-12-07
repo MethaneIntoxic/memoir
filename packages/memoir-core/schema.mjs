@@ -2,6 +2,8 @@ import { normalizeStoredDay } from './dates.mjs'
 
 const tones = ['romantic', 'playful', 'diary', 'editorial']
 const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
+// How the day felt, best first. Absent on a memoir means the person did not say.
+const feelings = ['great', 'good', 'okay', 'low', 'rough']
 const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
 const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
 // Link text is checked before and after URL normalisation, which can turn one character into nine
@@ -36,6 +38,16 @@ function parseTone(value) {
 
 function parseTheme(value) {
   return typeof value === 'string' && themes.includes(value) ? value : null
+}
+
+function parseFeeling(value) {
+  return typeof value === 'string' && feelings.includes(value) ? value : null
+}
+
+/** "Felt good" for a feeling, or '' when there is none (or it is not one of the known words). */
+function describeFeeling(value) {
+  const feeling = parseFeeling(value)
+  return feeling ? `Felt ${feeling}` : ''
 }
 
 function parseHexColor(value) {
@@ -211,6 +223,8 @@ function parseMemoir(value) {
   const musicTrack = parseMusicTrack(value.musicTrack)
   // An unusable day is dropped; the memoir falls back to the local day it was created.
   const dayDate = normalizeStoredDay(value.dayDate)
+  // An unknown feeling is dropped; the memoir keeps working with none set.
+  const feeling = parseFeeling(value.feeling)
 
   if (
     !id ||
@@ -250,6 +264,7 @@ function parseMemoir(value) {
     createdAt,
     updatedAt,
     ...(dayDate ? { dayDate } : {}),
+    ...(feeling ? { feeling } : {}),
     title,
     summary,
     quote,
@@ -312,10 +327,13 @@ function normalizeApiBase(value) {
 }
 
 export {
+  describeFeeling,
+  feelings,
   isRecord,
   normalizeApiBase,
   parseAsset,
   parseDiagnostics,
+  parseFeeling,
   parseGenerateMemoirPayload,
   parseMemoir,
   parseMemoirList,

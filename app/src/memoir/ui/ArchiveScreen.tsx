@@ -10,6 +10,7 @@ import {
   msUntilNextLocalDay,
   todayDay,
 } from '../day-date.ts'
+import { feelingLabel, feelings, filterLibrary, hasAnyFeeling, type FeelingFilter } from '../feeling.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
 import {
@@ -206,6 +207,27 @@ function EmptyArchive({
   )
 }
 
+/** A select for the feeling filter. Words only; feelings never get a colour. */
+function FeelingSelect({ value, onChange }: { value: FeelingFilter; onChange: (value: FeelingFilter) => void }) {
+  return (
+    <select
+      className="input library-feeling"
+      value={value}
+      aria-label="Filter by feeling"
+      onChange={(event) => onChange(event.target.value as FeelingFilter)}
+    >
+      <option value="">All feelings</option>
+      {feelings.map((word) => <option key={word} value={word}>{feelingLabel(word)}</option>)}
+    </select>
+  )
+}
+
+function noMatchText(query: string, feeling: FeelingFilter): string {
+  if (query && feeling) return `No memoirs match “${query}” with feeling ${feeling}.`
+  if (feeling) return `No memoirs with feeling ${feeling}.`
+  return `No memoirs match “${query}”.`
+}
+
 type MonthGroup = { key: string; label: string; memoirs: Memoir[] }
 
 function groupByMonth(memoirs: Memoir[]): MonthGroup[] {
@@ -236,6 +258,7 @@ export function ArchiveScreen({
   includeExportStamp,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
+  const [feelingFilter, setFeelingFilter] = useState<FeelingFilter>('')
   const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
   const viewMode = chooserDay ? 'year' : preferredViewMode
   const [today, setToday] = useState(todayDay)
@@ -285,17 +308,14 @@ export function ArchiveScreen({
   const activeQuery = searchAvailable ? query.trim() : ''
   const isSearching = activeQuery.length > 0
   const colours = useDayColours(viewMode === 'list' ? memoirs : EMPTY_MEMOIRS)
-  const visibleMemoirs = useMemo(() => {
-    const normalizedQuery = activeQuery.toLowerCase()
-    const matching = normalizedQuery
-      ? memoirs.filter((memoir) =>
-        memoir.title.toLowerCase().includes(normalizedQuery)
-        || memoir.summary.toLowerCase().includes(normalizedQuery)
-        || memoir.notes.toLowerCase().includes(normalizedQuery),
-      )
-      : memoirs
-    return [...matching].sort(compareMemoirsNewestFirst)
-  }, [memoirs, activeQuery])
+  const feelingsAvailable = hasAnyFeeling(memoirs)
+  if (!feelingsAvailable && feelingFilter !== '') setFeelingFilter('')
+  const activeFeeling: FeelingFilter = feelingsAvailable ? feelingFilter : ''
+  const isFiltering = isSearching || activeFeeling !== ''
+  const visibleMemoirs = useMemo(
+    () => filterLibrary(memoirs, activeQuery, activeFeeling).sort(compareMemoirsNewestFirst),
+    [memoirs, activeQuery, activeFeeling],
+  )
   const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
   const onThisDayMemoirs = useMemo(() => entriesOnThisDay(memoirs, today), [memoirs, today])
   const showMonths = groups.length > 1
@@ -354,6 +374,8 @@ export function ArchiveScreen({
           initialYear={rememberedYear}
           rememberYear={rememberYear}
           takeReturnDay={takeReturnDay}
+          feelingFilter={activeFeeling}
+          feelingControl={feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
           chooserDay={chooserDay}
           onChooserChange={onChooserChange}
           onOpen={onOpen}
@@ -365,13 +387,16 @@ export function ArchiveScreen({
         />
       ) : (
         <>
-          {searchAvailable ? (
+          {searchAvailable || feelingsAvailable ? (
             <div className="library-search">
-              <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
+              {searchAvailable ? (
+                <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
+              ) : null}
+              {feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
             </div>
           ) : null}
 
-          {!isSearching && onThisDayMemoirs.length > 0 ? (
+          {!isFiltering && onThisDayMemoirs.length > 0 ? (
             <section className="on-this-day" aria-labelledby={onThisDayHeadingId}>
               <h2 id={onThisDayHeadingId} className="on-this-day-heading">On this day</h2>
               <ul className="diary-rows">
@@ -393,8 +418,10 @@ export function ArchiveScreen({
 
           {visibleMemoirs.length === 0 ? (
             <div className="diary library-no-results">
-              <p>No memoirs match “{query}”.</p>
-              <button type="button" className="link-btn" onClick={() => setQuery('')}>Clear search</button>
+              <p>{noMatchText(activeQuery, activeFeeling)}</p>
+              <button type="button" className="link-btn" onClick={() => { setQuery(''); setFeelingFilter('') }}>
+                {isSearching && activeFeeling ? 'Clear filters' : isSearching ? 'Clear search' : 'Clear filter'}
+              </button>
             </div>
           ) : (
             <div className="diary">

@@ -1,4 +1,6 @@
 export type Tone = 'romantic' | 'playful' | 'diary' | 'editorial'
+/** How a day felt. Absent on a memoir means the person did not say. */
+export type Feeling = 'great' | 'good' | 'okay' | 'low' | 'rough'
 export type Theme = 'noir-journal' | 'soft-archive' | 'film-notes' | 'photo-chroma'
 
 export type MusicProvider = 'spotify' | 'apple' | 'youtube' | 'soundcloud' | 'web'
@@ -72,6 +74,8 @@ export type Memoir = {
   updatedAt: string
   /** The day this memoir is about, as plain YYYY-MM-DD with no time zone. */
   dayDate?: string
+  /** How the day felt. Absent when not set. */
+  feeling?: Feeling
   title: string
   summary: string
   quote: string
@@ -177,6 +181,7 @@ export const mobileRuntimeManifests: Record<
 >
 export const nativeBridgeContracts: Record<string, string[]>
 export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: string; extension: string; storeUpload: boolean }>
+export const feelings: Feeling[]
 export const themes: Theme[]
 export const tones: Tone[]
 
@@ -206,6 +211,8 @@ export function renderInstagramFeedSlideFiles(
   options: InstagramFeedSlideExportOptions,
 ): Promise<InstagramFeedSlideFile[]>
 export function normalizeApiBase(value: string): string
+export function describeFeeling(value: unknown): string
+export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null
 export function parseMemoir(value: unknown): Memoir | null
 export function parseMemoirList(value: unknown): Memoir[]

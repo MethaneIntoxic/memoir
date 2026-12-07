@@ -1,7 +1,7 @@
 import { memoirDay } from './day-date.ts'
 import { createId } from './ids.ts'
-import { normalizeDay, normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
-import type { Asset, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
+import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
+import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 import { parseMemoir } from './validation.ts'
 
 type CreateMemoirDraftInput = {
@@ -75,6 +75,20 @@ export function updateMemoirDay(memoir: Memoir, day: string, now: Date = new Dat
   }
 
   return updateMemoir(memoir, { dayDate: day })
+}
+
+/**
+ * Sets how the day felt, or clears it when `feeling` is null or is the feeling the memoir already
+ * has (so tapping the chosen word again un-sets it). A word that is not a known feeling is not an
+ * edit: the same memoir comes back.
+ */
+export function updateMemoirFeeling(memoir: Memoir, feeling: Feeling | null): Memoir {
+  if (feeling !== null && !parseFeeling(feeling)) return memoir
+  const next = feeling === memoir.feeling ? null : feeling
+  if (next === null && memoir.feeling === undefined) return memoir
+  const rest = { ...memoir }
+  delete rest.feeling
+  return { ...rest, ...(next ? { feeling: next } : {}), updatedAt: nowIso() }
 }
 
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {

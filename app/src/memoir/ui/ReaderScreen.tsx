@@ -5,7 +5,8 @@ import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
-import type { Memoir } from '../types.ts'
+import type { Feeling, Memoir } from '../types.ts'
+import { FeelingPicker } from './FeelingPicker.tsx'
 import { BackIcon, CheckIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -23,12 +24,13 @@ type ReaderScreenProps = {
   onSave: () => void
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
+  onFeelingChange: (feeling: Feeling | null) => void
   onToast?: (message: string, isError?: boolean) => void
 }
 
 export function ReaderScreen({
   draft, isSaved, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onToast,
+  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onToast,
 }: ReaderScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
   const swatches = colour.swatches.slice(0, 5)
@@ -144,6 +146,10 @@ export function ReaderScreen({
             </div>
           </div>
         ) : null}
+
+        <div className="reader-feeling">
+          <FeelingPicker feeling={draft.feeling} onChange={onFeelingChange} />
+        </div>
 
         {draft.quote ? <blockquote className="reader-quote">{draft.quote}</blockquote> : null}
         {draft.notes.trim() ? (
