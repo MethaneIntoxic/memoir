@@ -41,13 +41,15 @@ export type BackupOutcome =
       unreadable: UnreadableArchiveRecord[]
       recordedAt: string | null
       shareSheet?: boolean
+      /** Title of an unsaved edit that went into the file as a separate copy (see `readArchiveWithUnsavedMemoir`). */
+      editCopy?: string
     }
   | { ok: false; error: string }
 
 export type BackupInput = {
   now?: Date
   /** Reads the authoritative library. Defaults to a strict read of device storage. */
-  readArchive?: () => Promise<ArchiveReport>
+  readArchive?: () => Promise<ArchiveReport & { editCopy?: string }>
   /** Defaults to the real backup writer. */
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
   /** When set, the file is encrypted with this password before it is handed over. */
@@ -68,35 +70,53 @@ export function describeBackupError(error: unknown): string {
   return "Couldn't save the backup file. Your memoirs weren't changed."
 }
 
+/** The same edit always gets the same id, so several backups and restores of it add one copy, not many. */
+function editCopyId(memoir: Memoir): string {
+  return `${memoir.id}-edit-${memoir.updatedAt.replace(/[^0-9A-Za-z]/g, '')}`
+}
+
 /**
  * A reader for `runLibraryBackup` that adds one memoir that could not be saved, so a backup made after
  * a failed save still holds the edit. Without it the file would only have what was stored before.
- * The edit is merged with the stored copy the way a save would. A stored copy that is newer than the
- * edit is never replaced: the edit is added as a separate memoir instead, so neither is lost.
+ *
+ * The edit is merged with the stored copy the way a save would, and replaces it (with the later of the
+ * two times). Only when that merge cannot be done (no base to merge from, or the merge fails) and the
+ * stored copy is newer than the edit is the edit added as a separate copy with a fixed id, so neither
+ * is lost and repeated backups do not pile up copies.
  */
 export function readArchiveWithUnsavedMemoir(
   unsaved: { memoir: Memoir; base: Memoir | null },
   read: () => Promise<ArchiveReport> = () => readArchiveWithReport({ strict: true }),
-): () => Promise<ArchiveReport> {
+): () => Promise<ArchiveReport & { editCopy?: string }> {
   return async () => {
     const report = await read()
-    const stored = report.memoirs.find(({ id }) => id === unsaved.memoir.id)
-    let merged = unsaved.memoir
-    try {
-      merged = mergeDraftForSave(unsaved.memoir, unsaved.base, stored)
-    } catch {
-      // A merge that makes an invalid memoir falls back to the edit as the person has it.
+    const { memoir, base } = unsaved
+    const stored = report.memoirs.find(({ id }) => id === memoir.id)
+    let merged = memoir
+    let mergeDone = false
+    if (stored && base) {
+      try {
+        merged = mergeDraftForSave(memoir, base, stored)
+        mergeDone = true
+      } catch {
+        // A merge that makes an invalid memoir is treated like no merge at all.
+      }
     }
-    if (stored && stored.updatedAt > merged.updatedAt) {
-      return { ...report, memoirs: [{ ...merged, id: createId() }, ...report.memoirs] }
+    if (mergeDone && stored) {
+      const updatedAt = stored.updatedAt > merged.updatedAt ? stored.updatedAt : merged.updatedAt
+      return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, { ...merged, updatedAt }) }
     }
-    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, merged) }
+    if (stored && stored.updatedAt > memoir.updatedAt) {
+      const copy = { ...memoir, id: editCopyId(memoir) }
+      return { ...report, memoirs: [copy, ...report.memoirs.filter(({ id }) => id !== copy.id)], editCopy: memoir.title }
+    }
+    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, memoir) }
   }
 }
 
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
   const now = input.now ?? new Date()
-  let archive: ArchiveReport
+  let archive: ArchiveReport & { editCopy?: string }
   try {
     const readArchive = input.readArchive ?? (() => readArchiveWithReport({ strict: true }))
     archive = await readArchive()
@@ -146,6 +166,7 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
+    ...(archive.editCopy !== undefined ? { editCopy: archive.editCopy } : {}),
   }
 }
 
@@ -196,7 +217,8 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
     })
   }
   return {
-    message: outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`,
+    message: (outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`)
+      + (outcome.editCopy === undefined ? '' : ` Your unsaved edit to “${outcome.editCopy || 'Untitled memoir'}” is in the file as a separate copy, because a newer version was already saved.`),
     isError: false,
     ...(details.length ? { details } : {}),
   }

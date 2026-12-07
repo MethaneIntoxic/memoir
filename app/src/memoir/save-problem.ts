@@ -89,6 +89,33 @@ export type FailedSave = {
    * the save works and `memoir` is the change that was asked for.
    */
   followsDraft: boolean
+  /** For a failed seal or open-early: the draft that was on screen then. A different one means the person moved on. */
+  screenDraft?: Memoir | null
+}
+
+/**
+ * A failed seal keeps pointing at the sealed copy only while the person leaves the draft alone. Once the
+ * draft on screen is a different object (they edited it), they have moved on from the seal attempt, so
+ * the file should hold the live draft instead.
+ */
+export function followDraftAfterEdit(failed: FailedSave, live: Memoir | null): FailedSave {
+  if (failed.followsDraft || !failed.screenDraft || !live || live.id !== failed.memoir.id || live === failed.screenDraft) return failed
+  return { ...failed, followsDraft: true, screenDraft: null }
+}
+
+/** A failure only matters while its memoir is the one open; a discarded memoir must not ride along. */
+export function isFailureForOpenDraft(failed: FailedSave, live: Memoir | null): boolean {
+  return live !== null && live.id === failed.memoir.id
+}
+
+/**
+ * What to remember once the notice is dismissed or one file has been made. A failed edit stays, because
+ * the draft is still unsaved. A failed seal or open-early that the person left alone is done with:
+ * it is one attempt, not something to carry into later backups.
+ */
+export function keepAfterNotice(failed: FailedSave, live: Memoir | null): FailedSave | null {
+  const current = followDraftAfterEdit(failed, live)
+  return current.followsDraft ? current : null
 }
 
 /**
@@ -101,8 +128,9 @@ export function chooseMemoirToKeep(
   liveBase: Memoir | null,
   prepare: (memoir: Memoir) => Memoir,
 ): { memoir: Memoir; base: Memoir | null } {
-  if (failed.followsDraft && live && live.id === failed.memoir.id) return { memoir: prepare(live), base: liveBase }
-  return { memoir: failed.memoir, base: failed.base }
+  const current = followDraftAfterEdit(failed, live)
+  if (current.followsDraft && live && live.id === current.memoir.id) return { memoir: prepare(live), base: liveBase }
+  return { memoir: current.memoir, base: current.base }
 }
 
 /** What a failed save says. Short and calm. */

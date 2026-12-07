@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readArchiveWithUnsavedMemoir, runLibraryBackup, runLibraryRestore } from './backup-flow.ts'
+import { describeBackupOutcome, readArchiveWithUnsavedMemoir, runLibraryBackup, runLibraryRestore } from './backup-flow.ts'
 import { cleanOwnWordsForSave, updateMemoir } from './document.ts'
 import {
   LARGE_LIBRARY_NUDGE_BYTES,
   UNKNOWN_ERROR_TOO_LARGE_BYTES,
   chooseMemoirToKeep,
+  followDraftAfterEdit,
+  isFailureForOpenDraft,
+  keepAfterNotice,
   estimateArchiveBytesWith,
   VALUE_WALL_BYTES,
   classifySaveError,
@@ -116,22 +119,103 @@ test('the copy that failed is used when the draft is gone, is another memoir, or
   assert.equal(chooseMemoirToKeep(sealing, { ...stored, title: 'On screen' }, stored, prepare).memoir, failedCopy)
 })
 
-test('an edit is merged with the stored copy like a save would, and a newer stored copy is never replaced', async () => {
+test('an edit that merges with the stored copy replaces it, with the later time, and adds no copy', async () => {
   const base = createSampleMemoir()
-  const storedElsewhere: Memoir = { ...base, summary: 'Changed in another tab', updatedAt: '2026-06-15T10:00:00.000Z' }
+  const storedElsewhere: Memoir = { ...base, summary: 'Changed in another tab', updatedAt: '2026-06-15T13:00:00.000Z' }
   const edit: Memoir = { ...base, title: 'My new title', updatedAt: '2026-06-15T11:00:00.000Z' }
   const read = (stored: Memoir[]) => async () => ({ memoirs: stored, unreadable: [] })
 
+  // The stored copy is newer than the edit, but the merge holds both: no copy is needed.
   const merged = await readArchiveWithUnsavedMemoir({ memoir: edit, base }, read([storedElsewhere]))()
   assert.equal(merged.memoirs.length, 1)
   assert.equal(merged.memoirs[0].title, 'My new title')
   assert.equal(merged.memoirs[0].summary, 'Changed in another tab')
+  assert.equal(merged.memoirs[0].updatedAt, '2026-06-15T13:00:00.000Z')
+  assert.equal(merged.editCopy, undefined)
+})
 
+test('a copy is added only when no merge was possible and the stored copy is newer, with a fixed id', async () => {
+  const base = createSampleMemoir()
+  const edit: Memoir = { ...base, title: 'My new title', updatedAt: '2026-06-15T11:00:00.000Z' }
   const newer: Memoir = { ...base, updatedAt: '2026-06-15T12:30:00.000Z', title: 'Stored is newer' }
-  const both = await readArchiveWithUnsavedMemoir({ memoir: edit, base: null }, read([newer]))()
-  assert.equal(both.memoirs.length, 2)
-  assert.ok(both.memoirs.some((entry) => entry.id === base.id && entry.title === 'Stored is newer'))
-  assert.ok(both.memoirs.some((entry) => entry.id !== base.id && entry.title === 'My new title'))
+  const older: Memoir = { ...base, updatedAt: '2026-06-15T09:00:00.000Z', title: 'Stored is older' }
+  const read = (stored: Memoir[]) => async () => ({ memoirs: stored, unreadable: [] })
+
+  const first = await readArchiveWithUnsavedMemoir({ memoir: edit, base: null }, read([newer]))()
+  const second = await readArchiveWithUnsavedMemoir({ memoir: edit, base: null }, read([newer]))()
+  assert.equal(first.memoirs.length, 2)
+  assert.ok(first.memoirs.some((entry) => entry.id === base.id && entry.title === 'Stored is newer'))
+  const copy = first.memoirs.find((entry) => entry.id !== base.id)
+  assert.equal(copy?.title, 'My new title')
+  assert.equal(copy?.id, second.memoirs.find((entry) => entry.id !== base.id)?.id)
+  assert.equal(first.editCopy, 'My new title')
+
+  // An older stored copy is simply replaced; so is a memoir that is not stored yet.
+  const replaced = await readArchiveWithUnsavedMemoir({ memoir: edit, base: null }, read([older]))()
+  assert.deepEqual(replaced.memoirs.map(({ title }) => title), ['My new title'])
+  assert.equal(replaced.editCopy, undefined)
+  const added = await readArchiveWithUnsavedMemoir({ memoir: edit, base }, read([]))()
+  assert.deepEqual(added.memoirs.map(({ title }) => title), ['My new title'])
+})
+
+test('two backups with the same copy restore one copy, and the backup message mentions it', async () => {
+  const base = createSampleMemoir()
+  const edit: Memoir = { ...base, title: 'My new title', updatedAt: '2026-06-15T11:00:00.000Z' }
+  const newer: Memoir = { ...base, updatedAt: '2026-06-15T12:30:00.000Z', title: 'Stored is newer' }
+  const files: Uint8Array[] = []
+  let outcome
+  for (let run = 0; run < 2; run += 1) {
+    outcome = await runLibraryBackup({
+      readArchive: readArchiveWithUnsavedMemoir({ memoir: edit, base: null }, async () => ({ memoirs: [newer], unreadable: [] })),
+      deliver: async (_name, content) => { files.push(content); return 'download' },
+      recordBackup: () => null,
+    })
+  }
+  assert.ok(outcome?.ok)
+  assert.match(describeBackupOutcome(outcome).message, /Your unsaved edit to “My new title” is in the file as a separate copy/)
+
+  let library: Memoir[] = [newer]
+  for (const file of files) {
+    const restored = await runLibraryRestore({
+      file: new Blob([file as unknown as BlobPart]),
+      update: async (transform) => (library = transform(library)),
+    })
+    assert.equal(restored.ok, true)
+  }
+  assert.equal(library.length, 2)
+})
+
+const sealed: Memoir = { ...createSampleMemoir(), sealedUntil: '2099-01-01' }
+const onScreen: Memoir = createSampleMemoir()
+const failedSeal = { kind: 'too-large' as const, memoir: sealed, base: onScreen, followsDraft: false, screenDraft: onScreen }
+
+test('a failed seal is let go after the notice is dismissed or one file is made, but a failed edit is kept', () => {
+  assert.equal(keepAfterNotice(failedSeal, onScreen), null)
+  const failedEdit = { ...failedSeal, followsDraft: true, screenDraft: null }
+  assert.equal(keepAfterNotice(failedEdit, onScreen), failedEdit)
+})
+
+test('a failure for a memoir that is no longer open is ignored', () => {
+  assert.equal(isFailureForOpenDraft(failedSeal, onScreen), true)
+  assert.equal(isFailureForOpenDraft(failedSeal, { ...onScreen, id: 'another' }), false)
+  assert.equal(isFailureForOpenDraft(failedSeal, null), false)
+})
+
+test('after a failed seal, an edit to the draft makes the file follow the draft', () => {
+  const prepareAsIs = (memoir: Memoir) => memoir
+  // Left alone: the file holds the seal that was asked for.
+  assert.equal(chooseMemoirToKeep(failedSeal, onScreen, onScreen, prepareAsIs).memoir, sealed)
+  // Edited since: the person moved on, so the file holds the live unsealed draft.
+  const edited: Memoir = { ...onScreen, title: 'Typed after the failed seal' }
+  const kept = chooseMemoirToKeep(failedSeal, edited, onScreen, prepareAsIs)
+  assert.equal(kept.memoir.title, 'Typed after the failed seal')
+  assert.equal(kept.memoir.sealedUntil, undefined)
+  const followed = followDraftAfterEdit(failedSeal, edited)
+  assert.equal(followed.followsDraft, true)
+  // From then on it is a failed edit: it survives a dismissal.
+  assert.equal(keepAfterNotice(failedSeal, edited)?.followsDraft, true)
+  // A different memoir on screen does not switch anything.
+  assert.equal(followDraftAfterEdit(failedSeal, { ...edited, id: 'another' }), failedSeal)
 })
 
 test('the backup nudge starts at about 100 MiB and stays quiet after a recent backup or dismissal', () => {

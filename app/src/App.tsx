@@ -88,6 +88,9 @@ import {
 import {
   BACKUP_NUDGE_MESSAGE,
   chooseMemoirToKeep,
+  followDraftAfterEdit,
+  isFailureForOpenDraft,
+  keepAfterNotice,
   classifySaveError,
   describeSaveFailureLine,
   describeSaveProblem,
@@ -735,6 +738,8 @@ function App() {
   }, [saveProblemSucceeded])
 
   function recordSaveFailure(failed: FailedSave) {
+    // A memoir that was discarded while it was saving must not ride along in later files.
+    if (!isFailureForOpenDraft(failed, draftRef.current)) return
     failedSaveRef.current = failed
     saveProblemTokenRef.current += 1
     setSaveProblem({ token: saveProblemTokenRef.current, kind: failed.kind, result: null })
@@ -747,10 +752,18 @@ function App() {
     setSaveProblem(null)
   }
 
+  /** "Not now", or Done: hide the notice. A failed edit is still remembered; a failed seal is let go. */
+  function dismissSaveNotice() {
+    setSaveProblem(null)
+    if (failedSaveRef.current) failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
+  }
+
   /** The failed edit as it is now, for a file: the draft on screen if it is the same memoir. */
   function memoirToKeep() {
-    const failed = failedSaveRef.current
-    if (!failed) return undefined
+    if (!failedSaveRef.current) return undefined
+    // Once the draft changes after a failed seal, the person has moved on: follow the draft from here.
+    const failed = followDraftAfterEdit(failedSaveRef.current, draftRef.current)
+    failedSaveRef.current = failed
     return chooseMemoirToKeep(failed, draftRef.current, draftSessionRef.current.base, (memoir) => updateMemoir(cleanOwnWordsForSave(memoir), {}))
   }
 
@@ -813,7 +826,7 @@ function App() {
         showToast("Couldn't save. Your browser may be out of storage space.", true)
       } else {
         // The edit is still on screen. Offer a way to keep it that does not depend on this storage.
-        recordSaveFailure({ kind, memoir: nextSavedDraft, base: session.base, followsDraft: !options.replaces })
+        recordSaveFailure({ kind, memoir: nextSavedDraft, base: session.base, followsDraft: !options.replaces, screenDraft: options.replaces ?? null })
       }
       return false
     }
@@ -1423,6 +1436,9 @@ function App() {
       if (outcome.ok && outcome.recordedAt) {
         setLastBackupAt(outcome.recordedAt)
       }
+      if (outcome.ok && kept && failedSaveRef.current) {
+        failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
+      }
       if (outcome.ok) {
         // A phone's share sheet can't confirm a save, so there is no backup time. Quiet the reminders anyway.
         setBackupSnoozedAt(writeBackupSnoozedAt() ?? new Date().toISOString())
@@ -1574,7 +1590,7 @@ function App() {
                     {isBackingUp ? 'Saving…' : 'Save to a file'}
                   </button>
                 )}
-                <button type="button" className="btn btn-quiet btn-sm" ref={doneButtonRef} onClick={() => setSaveProblem(null)}>
+                <button type="button" className="btn btn-quiet btn-sm" ref={doneButtonRef} onClick={dismissSaveNotice}>
                   {saveProblem.result?.isError === false ? 'Done' : 'Not now'}
                 </button>
               </>
