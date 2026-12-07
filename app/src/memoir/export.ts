@@ -22,6 +22,7 @@ import {
   isNativeMobile,
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
+import { isSealed } from './capsule.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
@@ -75,7 +76,15 @@ async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverrid
 
 export const formatExportDate = formatDayDate
 
+/** Thrown by every single-memoir export while the memoir is sealed. A library backup is the way to keep it. */
+export const MEMOIR_SEALED = 'memoir-sealed'
+
+function assertNotSealed(memoir: Memoir) {
+  if (isSealed(memoir)) throw new Error(MEMOIR_SEALED)
+}
+
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
+  assertNotSealed(memoir)
   const themePalette = await resolveHtmlThemePalette(memoir)
   await deliverTextFile(
     buildMemoirFileName(memoir.title, 'html'),
@@ -85,6 +94,7 @@ export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOpti
 }
 
 export async function exportPortableMemoir(memoir: Memoir) {
+  assertNotSealed(memoir)
   await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoir), PORTABLE_MEMOIR_MIME)
 }
 
@@ -309,6 +319,7 @@ export async function prepareInstagramSlideFiles(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile[]> {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
@@ -317,6 +328,7 @@ export async function prepareInstagramSlideFiles(
 }
 
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
@@ -336,6 +348,7 @@ export async function prepareContactSheetPosterFile(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const width = 1080
   const height = 1350
@@ -448,6 +461,7 @@ export async function prepareCinemaReelFile(
   onProgress?: (pct: number) => void,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
+  assertNotSealed(memoir)
   const { renderCinemaReelMedia } = await import('./reel-export.ts')
   const output = await renderCinemaReelMedia(memoir, onProgress, options)
   return {
@@ -467,6 +481,7 @@ export async function exportCinemaReelVideo(
 }
 
 export async function exportMemoirDiagnostics(memoir: Memoir) {
+  assertNotSealed(memoir)
   await deliverTextFile(
     buildDiagnosticsFileName(memoir.title),
     renderMemoirDiagnosticsJson(memoir),
@@ -545,6 +560,7 @@ export async function openHtmlPrintPreview(request: PrintPreviewRequest): Promis
 }
 
 export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
+  assertNotSealed(memoir)
   return openHtmlPrintPreview({
     title: memoir.title,
     fileName: buildMemoirFileName(memoir.title, 'html'),

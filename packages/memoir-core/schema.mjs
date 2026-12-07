@@ -1,4 +1,4 @@
-import { normalizeStoredDay } from './dates.mjs'
+import { normalizeDay, normalizeStoredDay } from './dates.mjs'
 
 const tones = ['romantic', 'playful', 'diary', 'editorial']
 const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
@@ -225,6 +225,8 @@ function parseMemoir(value) {
   const dayDate = normalizeStoredDay(value.dayDate)
   // An unknown feeling is dropped; the memoir keeps working with none set.
   const feeling = parseFeeling(value.feeling)
+  // A capsule date is any real day, including one in the future. An unusable one is dropped; the memoir is then not sealed.
+  const sealedUntil = normalizeDay(value.sealedUntil)
 
   if (
     !id ||
@@ -265,6 +267,7 @@ function parseMemoir(value) {
     updatedAt,
     ...(dayDate ? { dayDate } : {}),
     ...(feeling ? { feeling } : {}),
+    ...(sealedUntil ? { sealedUntil } : {}),
     title,
     summary,
     quote,

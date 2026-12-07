@@ -21,6 +21,7 @@ import {
   updateMemoir,
   updateMemoirDay,
   updateMemoirFeeling,
+  updateMemoirSealedUntil,
   updateMemoirSection,
   upsertMemoirInArchive,
 } from './memoir/document.ts'
@@ -53,7 +54,7 @@ import {
   RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
-import { resolveComposeDay } from './memoir/day-date.ts'
+import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
 import {
   applyPop,
   createHistoryRouter,
@@ -78,6 +79,7 @@ import {
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
+import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
@@ -88,6 +90,7 @@ import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
 import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
+import { useToday } from './memoir/ui/useToday.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
@@ -224,9 +227,12 @@ function App() {
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
-  const shareOpen = view === 'reader' && draft !== null && overlay === 'share'
+  // The device's day, kept current, so a sealed memoir opens by itself at midnight while the app is open.
+  const today = useToday()
+  const draftSealed = draft !== null && isSealed(draft, today)
+  const shareOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'share'
   const clearConfirmationOpen = view === 'settings' && overlay === 'clear'
-  const cinemaOpen = view === 'reader' && draft !== null && overlay === 'cinema'
+  const cinemaOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'cinema'
   const chooserDay = view === 'archive' ? yearChooserDay(overlay) : null
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
@@ -673,14 +679,26 @@ function App() {
     void requestPersistentStorage()
   }
 
-  async function persistMemoir() {
-    if (!draft) {
-      return
+  function persistMemoir() {
+    return persistDraft(draft)
+  }
+
+  /**
+   * Saves `source`. `replaces` is the draft on screen that `source` was made from, when the screen
+   * should only take the saved copy once the save has worked (sealing and opening early).
+   * `message` replaces "Saved to your library". Returns whether the save worked.
+   */
+  async function persistDraft(
+    source: Memoir | null,
+    options: { replaces?: Memoir; message?: string } = {},
+  ): Promise<boolean> {
+    if (!source) {
+      return false
     }
 
     // Persist a snapshot. Edits made while storage is writing must not be overwritten,
     // so the live draft is only replaced if it is still the one that was saved.
-    const savedFrom = draft
+    const savedFrom = source
     const nextSavedDraft = updateMemoir(savedFrom, {})
     const session = draftSessionRef.current
 
@@ -693,21 +711,28 @@ function App() {
         const saved = stored.find(({ id }) => id === nextSavedDraft.id)
         if (saved) {
           // Undo goes back to the stored copy, not the object that was handed to storage.
-          editHistory.rebase(savedFrom, saved)
+          editHistory.rebase(options.replaces ?? savedFrom, saved)
           // A later edit still shows the pre-merge text. Use that snapshot as its base.
           session.base = savedFrom
           const live = draftRef.current
-          const next = resolveDraftAfterSave(live, savedFrom, saved)
+          const next = resolveDraftAfterSave(live, options.replaces ?? savedFrom, saved)
           if (next !== live) setDraft(next, saved)
         }
       })
-      setStage('Saved to your library')
-      showToast('Saved to your library')
+      setStage(options.message ?? 'Saved to your library')
+      showToast(options.message ?? 'Saved to your library')
       askForPersistentStorage()
+      return true
     } catch {
       setStage('Save failed')
       showToast("Couldn't save. Your browser may be out of storage space.", true)
+      return false
     }
+  }
+
+  // The status line never names a sealed memoir.
+  function openedStage(memoir: Memoir): string {
+    return isSealed(memoir, todayDay()) ? 'Opened a sealed memoir' : `Opened ${memoir.title}`
   }
 
   // Returns whether the memoir was opened (false when the user kept their unsaved work).
@@ -728,7 +753,7 @@ function App() {
     setDraft(memoir, memoirsRef.current.includes(memoir) ? memoir : null)
     navigateTo('reader', memoir.id)
     setGenerationProgress(createIdleGenerationProgress())
-    setStage(`Opened ${memoir.title}`)
+    setStage(openedStage(memoir))
     return true
   }
 
@@ -756,7 +781,14 @@ function App() {
 
   async function deleteMemoir(memoirId: string) {
     const target = memoirs.find((entry) => entry.id === memoirId)
-    if (!target || !window.confirm(`Delete "${target.title}" from this device?`)) {
+    if (!target) {
+      return
+    }
+    const sealedNow = isSealed(target, todayDay())
+    const askText = sealedNow
+      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))} from this device?`
+      : `Delete "${target.title}" from this device?`
+    if (!window.confirm(askText)) {
       return
     }
 
@@ -778,7 +810,7 @@ function App() {
         return
       }
       setStage('Memoir deleted')
-      showToast(`Deleted “${target.title}”`)
+      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
     } catch {
       setStage('Delete failed')
       showToast("Couldn't delete that memoir. Try again.", true)
@@ -948,7 +980,7 @@ function App() {
         }
         if (saved) {
           setStage('Memoir imported')
-          showToast(`Imported “${importedMemoir.title}”`)
+          showToast(isSealed(importedMemoir, todayDay()) ? 'Imported a sealed memoir' : `Imported “${importedMemoir.title}”`)
           askForPersistentStorage()
         } else if (canOpen) {
           setStage('Memoir opened, not saved')
@@ -1009,6 +1041,13 @@ function App() {
         showToast(message)
         return
       }
+      // A memoir sealed while the rewrite ran stays untouched.
+      if (draftRef.current && isSealed(draftRef.current, todayDay())) {
+        const message = 'Rewrite cancelled.'
+        setStage(message)
+        showToast(message)
+        return
+      }
       const rewritten = applySectionRewrite(draftRef.current, request, text)
       if (!rewritten) {
         const message = "The text changed, so the rewrite wasn't used."
@@ -1031,6 +1070,34 @@ function App() {
 
   function updateDraftAccentColor(hex: string) {
     editDraft((live) => updateMemoir(live, { theme: 'photo-chroma', accentColor: hex }))
+  }
+
+  // Focus has nowhere to stay when the Reader swaps between open and sealed, so it goes to the heading.
+  function focusReaderHeading() {
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.reader-screen h1')?.focus())
+  }
+
+  // Sealing and opening early save first and change the screen only once the save has worked, so the
+  // draft is never sealed or opened in memory alone. If the save fails the draft stays as it was.
+  async function sealDraft(day: string) {
+    if (!draft) return
+    const sealed = updateMemoirSealedUntil(draft, day)
+    if (sealed === draft) return
+    if (await persistDraft(sealed, { replaces: draft, message: `Sealed until ${formatSealDate(day)}` })) {
+      focusReaderHeading()
+    }
+  }
+
+  async function unsealDraft() {
+    if (!draft || !window.confirm('Open it now?')) return
+    const opened = updateMemoirSealedUntil(draft, null)
+    if (await persistDraft(opened, { replaces: draft, message: 'Opened' })) {
+      // Back and Forward entries made while it was sealed must not lead into the editor or the slideshow.
+      routerRef.current?.replace({ view: 'reader', memoirId: opened.id })
+      setView('reader')
+      setOverlay(null)
+      focusReaderHeading()
+    }
   }
 
   function updateDraftFeeling(feeling: Feeling | null) {
@@ -1154,7 +1221,7 @@ function App() {
       if (memoir) {
         setDraft(memoir, memoir)
         setGenerationProgress(createIdleGenerationProgress())
-        setStage(`Opened ${memoir.title}`)
+        setStage(openedStage(memoir))
       }
     }
     if (plan.dropDraft) {
@@ -1221,7 +1288,7 @@ function App() {
     }
     setDraft(memoir, memoir)
     setView(plan.location.view)
-    setStage(`Opened ${memoir.title}`)
+    setStage(openedStage(memoir))
   }
 
   useEffect(() => {
@@ -1347,7 +1414,7 @@ function App() {
         {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
             <p>
-              <strong>{draft.title}</strong> isn't saved yet.
+              <strong>{memoirName(draft, today)}</strong> isn't saved yet.
             </p>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
               Go back to it
@@ -1406,7 +1473,7 @@ function App() {
           />
         ) : null}
 
-        {view === 'editor' && draft ? (
+        {view === 'editor' && draft && !draftSealed ? (
           <Suspense fallback={null}>
             <EditorScreen
               draft={draft}
@@ -1444,9 +1511,10 @@ function App() {
           </Suspense>
         ) : null}
 
-        {view === 'reader' && draft ? (
+        {draft && (view === 'reader' || (view === 'editor' && draftSealed)) ? (
           <ReaderScreen
             draft={draft}
+            today={today}
             isSaved={!hasUnsavedDraft}
             cinemaOpen={cinemaOpen}
             onOpenCinema={openCinema}
@@ -1457,6 +1525,8 @@ function App() {
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
+            onSeal={(day) => void sealDraft(day)}
+            onUnseal={() => void unsealDraft()}
             onToast={showToast}
           />
         ) : null}

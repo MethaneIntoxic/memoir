@@ -1,4 +1,5 @@
 import { formatDay, memoirDay, normalizeDay, todayDay } from '../../../packages/memoir-core/index.mjs'
+import { isSealed } from './capsule.ts'
 import { compareMemoirsNewestFirst } from './day-date.ts'
 import type { Memoir } from './types.ts'
 
@@ -63,6 +64,7 @@ export function yearOfDay(day: string): string {
 /**
  * Past memoirs that share today's month and day from earlier years, newest first.
  * 29 February matches only 29 February. Undated memoirs and invalid `today` values yield none.
+ * Sealed memoirs are skipped: On this day must not reveal them.
  */
 export function entriesOnThisDay(memoirs: ReadonlyArray<Memoir>, today: string = todayDay()): Memoir[] {
   const normalizedToday = normalizeDay(today)
@@ -73,6 +75,7 @@ export function entriesOnThisDay(memoirs: ReadonlyArray<Memoir>, today: string =
 
   return memoirs
     .filter((memoir) => {
+      if (isSealed(memoir, normalizedToday)) return false
       const day = memoirDay(memoir)
       return day !== '' && day.slice(5) === todayMonthDay && day.slice(0, 4) < todayYear
     })

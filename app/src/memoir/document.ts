@@ -1,4 +1,5 @@
-import { memoirDay } from './day-date.ts'
+import { describeSealProblem, sealDay } from './capsule.ts'
+import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
@@ -89,6 +90,21 @@ export function updateMemoirFeeling(memoir: Memoir, feeling: Feeling | null): Me
   const rest = { ...memoir }
   delete rest.feeling
   return { ...rest, ...(next ? { feeling: next } : {}), updatedAt: nowIso() }
+}
+
+/**
+ * Seals the memoir until a day, or opens it (clears the seal) when `day` is null. A day that is not a
+ * real day after today is not an edit: the same memoir comes back. So is clearing a seal that is not there.
+ */
+export function updateMemoirSealedUntil(memoir: Memoir, day: string | null, now: Date = new Date()): Memoir {
+  const rest = { ...memoir }
+  delete rest.sealedUntil
+  if (day === null) {
+    return memoir.sealedUntil === undefined ? memoir : { ...rest, updatedAt: nowIso() }
+  }
+  if (describeSealProblem(day, todayDay(now))) return memoir
+  if (sealDay(memoir) === day) return memoir
+  return { ...rest, sealedUntil: day, updatedAt: nowIso() }
 }
 
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {

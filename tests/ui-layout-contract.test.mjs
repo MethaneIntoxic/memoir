@@ -90,7 +90,7 @@ test('only months with memoirs offer a month book, and it opens a labelled modal
 
   // The button sits behind the same "has a memoir" check the day squares use, and names its month.
   assert.match(year, /bookMonths\.has\(month\.key\) \? \(\s*<button[^>]*className="link-btn year-month-book"/s)
-  assert.match(year, /selectMonthMemoirs\(memoirs, month\.key\)\.length > 0/)
+  assert.match(year, /selectMonthMemoirs\(memoirs, month\.key, today\)\.length > 0/)
   assert.match(year, /includeStamp=\{includeExportStamp\}/)
   assert.match(year, /aria-label=\{`Make month book for \$\{month\.name\} \$\{yearHeading\}`\}/)
   assert.match(year, />\s*Make month book\s*</)
@@ -168,7 +168,7 @@ test('the editor has undo and redo, wired the way the history module expects', a
   // Every draft change goes through setDraft, which records edits and keeps history across saves.
   assert.match(app, /editHistory\.record\(prev, live, edit\)/)
   assert.match(app, /editHistory\.replace\(prev, live\)/)
-  assert.match(app, /editHistory\.rebase\(savedFrom, saved\)/)
+  assert.match(app, /editHistory\.rebase\((options\.replaces \?\? )?savedFrom, saved\)/)
   // A rewrite that was running when the person moved through history is dropped.
   assert.match(app, /rewriteMayLand\(startedAt, editHistory\.epoch\(\)\)/)
   // The history is never written to storage.

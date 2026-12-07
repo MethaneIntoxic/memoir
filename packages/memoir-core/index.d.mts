@@ -76,6 +76,8 @@ export type Memoir = {
   dayDate?: string
   /** How the day felt. Absent when not set. */
   feeling?: Feeling
+  /** The memoir is sealed until this day (plain YYYY-MM-DD, local, no time zone). Absent or past means open. */
+  sealedUntil?: string
   title: string
   summary: string
   quote: string

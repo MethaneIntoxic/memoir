@@ -1,4 +1,5 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type Ref } from 'react'
+import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
 import {
   compareMemoirsNewestFirst,
@@ -7,7 +8,6 @@ import {
   formatMonthWeekday,
   formatMonthYear,
   memoirDay,
-  msUntilNextLocalDay,
   todayDay,
 } from '../day-date.ts'
 import { feelingLabel, feelings, filterLibrary, hasAnyFeeling, type FeelingFilter } from '../feeling.ts'
@@ -22,6 +22,7 @@ import {
 } from '../year.ts'
 import { PlayIcon, TrashIcon } from './icons.tsx'
 import { useDayColour, useDayColours } from './useDayColour.ts'
+import { useToday } from './useToday.ts'
 import { YearView } from './YearView.tsx'
 
 type ArchiveScreenProps = {
@@ -94,7 +95,7 @@ function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showY
           </span>
         </span>
         <span className="diary-text">
-          <span className="diary-voice">{voice}</span>
+          {voice ? <span className="diary-voice">{voice}</span> : null}
           <span className="diary-title">{title}</span>
           {summary ? <span className="diary-summary">{summary}</span> : null}
         </span>
@@ -114,6 +115,7 @@ function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showY
 const MemoirRow = memo(function MemoirRow({
   memoir,
   colour,
+  today,
   showYear = false,
   onOpen,
   onPlayCinema,
@@ -121,12 +123,36 @@ const MemoirRow = memo(function MemoirRow({
 }: {
   memoir: Memoir
   colour: DayColour
+  today: string
   showYear?: boolean
   onOpen: (memoir: Memoir) => void
   onPlayCinema: (memoir: Memoir) => void
   onDeleteMemoir: (memoirId: string) => void
 }) {
   const day = memoirDay(memoir)
+
+  // A sealed memoir keeps the date and its colour. Its words, photos and Play stay hidden until it opens.
+  if (isSealed(memoir, today)) {
+    return (
+      <DiaryRow
+        day={day}
+        voice=""
+        title={describeSeal(memoir)}
+        summary=""
+        photos={[]}
+        colour={colour}
+        openLabel={`Open sealed memoir, ${formatFullDay(day) || 'Saved memoir'}`}
+        showYear={showYear}
+        onOpen={() => onOpen(memoir)}
+        actions={(
+          <button type="button" className="icon-btn is-danger" onClick={() => onDeleteMemoir(memoir.id)} aria-label={`Delete sealed memoir, ${formatFullDay(day) || 'saved memoir'}`}>
+            <TrashIcon aria-hidden="true" />
+          </button>
+        )}
+      />
+    )
+  }
+
   const photos = memoir.assets.flatMap((asset) => (asset.dataUrl ? [asset.dataUrl] : []))
 
   return (
@@ -261,35 +287,12 @@ export function ArchiveScreen({
   const [feelingFilter, setFeelingFilter] = useState<FeelingFilter>('')
   const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
   const viewMode = chooserDay ? 'year' : preferredViewMode
-  const [today, setToday] = useState(todayDay)
+  const today = useToday()
   const onThisDayHeadingId = useId()
   const listButtonRef = useRef<HTMLButtonElement>(null)
   const emptyHeadingRef = useRef<HTMLHeadingElement>(null)
   const yearViewWasVisible = useRef(false)
   const hasMemoirs = archiveReady && memoirs.length > 0
-
-  useEffect(() => {
-    const syncToday = () => {
-      const current = todayDay()
-      setToday((previous) => (previous === current ? previous : current))
-    }
-    let timer = 0
-    const arm = () => {
-      timer = window.setTimeout(() => {
-        syncToday()
-        arm()
-      }, msUntilNextLocalDay())
-    }
-    arm()
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') syncToday()
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => {
-      window.clearTimeout(timer)
-      document.removeEventListener('visibilitychange', onVisible)
-    }
-  }, [])
 
   useLayoutEffect(() => {
     rememberedViewMode = preferredViewMode
@@ -308,13 +311,13 @@ export function ArchiveScreen({
   const activeQuery = searchAvailable ? query.trim() : ''
   const isSearching = activeQuery.length > 0
   const colours = useDayColours(viewMode === 'list' ? memoirs : EMPTY_MEMOIRS)
-  const feelingsAvailable = hasAnyFeeling(memoirs)
+  const feelingsAvailable = hasAnyFeeling(memoirs, today)
   if (!feelingsAvailable && feelingFilter !== '') setFeelingFilter('')
   const activeFeeling: FeelingFilter = feelingsAvailable ? feelingFilter : ''
   const isFiltering = isSearching || activeFeeling !== ''
   const visibleMemoirs = useMemo(
-    () => filterLibrary(memoirs, activeQuery, activeFeeling).sort(compareMemoirsNewestFirst),
-    [memoirs, activeQuery, activeFeeling],
+    () => filterLibrary(memoirs, activeQuery, activeFeeling, today).sort(compareMemoirsNewestFirst),
+    [memoirs, activeQuery, activeFeeling, today],
   )
   const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
   const onThisDayMemoirs = useMemo(() => entriesOnThisDay(memoirs, today), [memoirs, today])
@@ -406,6 +409,7 @@ export function ArchiveScreen({
                     <MemoirRow
                       memoir={memoir}
                       colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
+                      today={today}
                       showYear
                       onOpen={onOpen}
                       onPlayCinema={onPlayCinema}
@@ -435,6 +439,7 @@ export function ArchiveScreen({
                         <MemoirRow
                           memoir={memoir}
                           colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
+                          today={today}
                           onOpen={onOpen}
                           onPlayCinema={onPlayCinema}
                           onDeleteMemoir={onDeleteMemoir}
