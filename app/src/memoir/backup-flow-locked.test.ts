@@ -7,7 +7,7 @@ import {
   runLibraryBackup,
   runLibraryRestore,
 } from './backup-flow.ts'
-import { isLockedBackup, lockBackup, MIN_LOCKED_ITERATIONS, unlockBackup } from './backup-lock.ts'
+import { isLockedBackup, LOCKED_HEADER_BYTES, lockBackup, MIN_LOCKED_ITERATIONS, unlockBackup } from './backup-lock.ts'
 import { createLibraryBackup, readLibraryBackup, type LibraryBackupResult } from './library-backup.ts'
 import type { ArchiveTransform } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
@@ -28,7 +28,7 @@ const FAST_LOCK = (content: Uint8Array, password: string) => lockBackup(content,
 
 async function protectedBackupOf(memoirs: Memoir[], password: string): Promise<Blob> {
   const created = await createLibraryBackup(memoirs, NOW)
-  return new Blob([await FAST_LOCK(new Uint8Array(await created.blob.arrayBuffer()), password) as BlobPart])
+  return FAST_LOCK(new Uint8Array(await created.blob.arrayBuffer()), password)
 }
 
 test('a protected backup is encrypted and named .memoir-locked, and the plain backup is unchanged', async () => {
@@ -62,7 +62,7 @@ test('a protected backup is encrypted and named .memoir-locked, and the plain ba
   // The password opens it, and the plain backup inside reads as usual.
   const opened = await unlockBackup(new Blob([delivered[1].content as BlobPart]), 'secret words')
   assert.ok(opened.ok)
-  const read = await readLibraryBackup(new Blob([opened.bytes as BlobPart]))
+  const read = await readLibraryBackup(opened.blob)
   assert.ok(read.ok)
   assert.deepEqual(read.memoirs.map((entry) => entry.id).sort(), ['a', 'b'])
 })
@@ -195,4 +195,40 @@ test('a plain backup never asks for a password', async () => {
   })
   assert.ok(outcome.ok && outcome.added === 1)
   assert.equal(asks, 0)
+})
+
+const unreadable = (bytes: Uint8Array) => new (class extends Blob {
+  slice() { return { arrayBuffer: () => Promise.reject(new DOMException('gone', 'NotReadableError')) } as unknown as Blob }
+  arrayBuffer() { return Promise.reject(new DOMException('gone', 'NotReadableError')) }
+})([bytes as BlobPart])
+
+const DAMAGED = "This backup file is damaged or isn't a valid Memoir library backup. Nothing was changed."
+
+test('a file that cannot be read at all is reported as damaged, not as a storage problem', async () => {
+  let writes = 0
+  const outcome = await runLibraryRestore({
+    file: unreadable(new Uint8Array(100)),
+    update: async (transform) => { writes += 1; return transform([]) },
+  })
+  assert.deepEqual(outcome, { ok: false, error: DAMAGED })
+  assert.equal(writes, 0)
+})
+
+test('a protected file that cannot be read after the header stops asking for the password', async () => {
+  const locked = new Uint8Array(await (await protectedBackupOf([memoir('a')], 'open sesame')).arrayBuffer())
+  const head = locked.slice(0, LOCKED_HEADER_BYTES)
+  const file = Object.assign(new (class extends Blob {
+    arrayBuffer() { return Promise.reject(new DOMException('gone', 'NotReadableError')) }
+  })([locked as BlobPart]), { slice: () => new Blob([head as BlobPart]) })
+
+  let asks = 0
+  let writes = 0
+  const outcome = await runLibraryRestore({
+    file,
+    askPassword: async () => { asks += 1; return asks > 3 ? null : 'open sesame' },
+    update: async (transform) => { writes += 1; return transform([]) },
+  })
+  assert.deepEqual(outcome, { ok: false, error: DAMAGED })
+  assert.equal(asks, 1)
+  assert.equal(writes, 0)
 })

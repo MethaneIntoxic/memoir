@@ -67,11 +67,13 @@ export type LockedInspection =
   | { ok: false }
 
 export type UnlockResult =
-  | { ok: true; bytes: Uint8Array }
+  | { ok: true; blob: Blob }
   /** The password is wrong, or the file was changed or cut short. They cannot be told apart. */
   | { ok: false; reason: 'cannot-open' }
   /** The header is not one this version of Memoir would have written, so no work was done. */
   | { ok: false; reason: 'not-valid' }
+  /** The file could not be read, or the key could not be made. A different password would not help. */
+  | { ok: false; reason: 'unreadable' }
 
 export type LockOptions = {
   /**
@@ -174,7 +176,7 @@ async function deriveKey(password: string, salt: Uint8Array, iterations: number,
 }
 
 /** Encrypts the finished backup bytes. A fresh salt and IV are drawn for every call. */
-export async function lockBackup(plain: Uint8Array, password: string, options: LockOptions = {}): Promise<Uint8Array> {
+export async function lockBackup(plain: Uint8Array, password: string, options: LockOptions = {}): Promise<Blob> {
   if (!password) throw new Error('backup-password-empty')
   const iterations = options.testOnlyIterations ?? LOCKED_BACKUP_ITERATIONS
   if (!Number.isInteger(iterations) || iterations < MIN_LOCKED_ITERATIONS || iterations > MAX_LOCKED_ITERATIONS) {
@@ -184,39 +186,59 @@ export async function lockBackup(plain: Uint8Array, password: string, options: L
   const iv = crypto.getRandomValues(new Uint8Array(LOCKED_IV_BYTES))
   const header = buildHeader(iterations, salt, iv)
   const key = await deriveKey(password, salt, iterations, 'encrypt')
-  const sealed = new Uint8Array(await crypto.subtle.encrypt(
+  const sealed = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv: iv as BufferSource, additionalData: header as BufferSource, tagLength: 128 },
     key,
     plain as BufferSource,
-  ))
-  const out = new Uint8Array(header.byteLength + sealed.byteLength)
-  out.set(header, 0)
-  out.set(sealed, header.byteLength)
-  return out
+  )
+  return new Blob([header as BlobPart, sealed], { type: LOCKED_BACKUP_MIME })
 }
 
-/**
- * Opens a protected backup. The header is checked before any key work, and a wrong password, a changed
- * header, a changed body and a cut-short file all come back as the same 'cannot-open'.
- */
-export async function unlockBackup(file: Blob, password: string): Promise<UnlockResult> {
-  const inspected = await inspectLockedBackup(file)
-  if (!inspected.ok) return { ok: false, reason: 'not-valid' }
+async function decryptWhole(file: Blob, password: string): Promise<{ plain: ArrayBuffer } | { reason: 'not-valid' | 'unreadable' | 'cannot-open' }> {
+  let all: Uint8Array
   try {
-    const all = new Uint8Array(await file.arrayBuffer())
-    // The file may have changed between the two reads, so the key and the additional data come from
-    // the header of the bytes that are actually decrypted.
-    const again = parseLockedHeader(all)
-    if (!again.ok) return { ok: false, reason: 'not-valid' }
-    const { header } = again
-    const key = await deriveKey(password, header.salt, header.iterations, 'decrypt')
+    all = new Uint8Array(await file.arrayBuffer())
+  } catch {
+    return { reason: 'unreadable' }
+  }
+  // The file may have changed between the two reads, so the key and the additional data come from
+  // the header of the bytes that are actually decrypted.
+  const again = parseLockedHeader(all)
+  if (!again.ok) return { reason: 'not-valid' }
+  const { header } = again
+  let key: CryptoKey
+  try {
+    key = await deriveKey(password, header.salt, header.iterations, 'decrypt')
+  } catch {
+    return { reason: 'unreadable' }
+  }
+  try {
     const plain = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv: header.iv as BufferSource, additionalData: header.raw as BufferSource, tagLength: 128 },
       key,
       all.subarray(LOCKED_HEADER_BYTES) as BufferSource,
     )
-    return { ok: true, bytes: new Uint8Array(plain) }
+    return { plain }
   } catch {
-    return { ok: false, reason: 'cannot-open' }
+    return { reason: 'cannot-open' }
   }
+}
+
+/**
+ * Opens a protected backup. The header is checked before any key work. A wrong password, a changed
+ * header, a changed body and a cut-short file all come back as the same 'cannot-open'; only a failed
+ * decryption does, so a file that cannot be read is never mistaken for a wrong password.
+ */
+export async function unlockBackup(file: Blob, password: string): Promise<UnlockResult> {
+  let inspected: LockedInspection
+  try {
+    inspected = await inspectLockedBackup(file)
+  } catch {
+    return { ok: false, reason: 'unreadable' }
+  }
+  if (!inspected.ok) return { ok: false, reason: 'not-valid' }
+  // The ciphertext is only held inside decryptWhole, so it can be released before the ZIP is read.
+  const opened = await decryptWhole(file, password)
+  if ('reason' in opened) return { ok: false, reason: opened.reason }
+  return { ok: true, blob: new Blob([opened.plain], { type: 'application/zip' }) }
 }

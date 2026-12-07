@@ -1180,29 +1180,33 @@ function App() {
     openRememberedMemoirRef.current = openRememberedMemoir
   })
 
-  async function handleBackupLibrary(password?: string) {
-    if (isBackingUp || isRestoringBackup) return
+  /** Returns false when the backup did not start, so the person's password stays in the form. */
+  function handleBackupLibrary(password?: string): boolean {
+    if (isBackingUp || isRestoringBackup) return false
     if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
       setBackupNotice({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
-      return
+      return false
     }
     setIsBackingUp(true)
     setBackupNotice(null)
-    try {
-      const outcome = await runLibraryBackup({
-        password,
-        deliver: deliverBinaryFile,
-        recordBackup: (at) => writeLastBackupAt(at),
-      })
-      if (outcome.ok && outcome.recordedAt) {
-        setLastBackupAt(outcome.recordedAt)
+    void (async () => {
+      try {
+        const outcome = await runLibraryBackup({
+          password,
+          deliver: deliverBinaryFile,
+          recordBackup: (at) => writeLastBackupAt(at),
+        })
+        if (outcome.ok && outcome.recordedAt) {
+          setLastBackupAt(outcome.recordedAt)
+        }
+        const message = describeBackupOutcome(outcome)
+        setBackupNotice(message)
+        setStage(message.message)
+      } finally {
+        setIsBackingUp(false)
       }
-      const message = describeBackupOutcome(outcome)
-      setBackupNotice(message)
-      setStage(message.message)
-    } finally {
-      setIsBackingUp(false)
-    }
+    })()
+    return true
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1410,7 +1414,7 @@ function App() {
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}
-              onBackupLibrary={(password) => void handleBackupLibrary(password)}
+              onBackupLibrary={handleBackupLibrary}
               onRestoreBackup={(event) => void handleRestoreBackup(event)}
               onRefreshHealth={refreshLocalAiHealth}
               onImport={handlePortableImport}

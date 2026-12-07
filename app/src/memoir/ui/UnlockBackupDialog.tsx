@@ -51,7 +51,7 @@ export function UnlockBackupDialog({ retry, onSubmit, onCancel }: UnlockBackupDi
             ref={field}
             className="input"
             type="password"
-            autoComplete="off"
+            autoComplete="current-password"
             spellCheck={false}
             value={password}
             onChange={(event) => setPassword(event.target.value)}

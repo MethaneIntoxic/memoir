@@ -29,7 +29,8 @@ export type SettingsScreenProps = {
   isRestoringBackup?: boolean
   backupNotice?: BackupNotice | null
   /** Called with the password when the person protected the backup with one. */
-  onBackupLibrary?: (password?: string) => void
+  /** Returns false when the backup did not start, so what was typed is kept. */
+  onBackupLibrary?: (password?: string) => boolean
   onRestoreBackup?: (event: ChangeEvent<HTMLInputElement>) => void
 }
 
@@ -94,19 +95,20 @@ export function SettingsScreen({
   const [protect, setProtect] = useState(false)
   const [password, setPassword] = useState('')
   const [repeat, setRepeat] = useState('')
-  const mismatch = protect && repeat !== '' && password !== repeat
+  const [repeatLeft, setRepeatLeft] = useState(false)
+  const mismatch = protect && repeatLeft && repeat !== '' && password !== repeat
   const passwordReady = !protect || (password !== '' && password === repeat)
 
   function clearPassword() {
     setPassword('')
     setRepeat('')
+    setRepeatLeft(false)
   }
 
   function backUp() {
     if (!passwordReady || !onBackupLibrary) return
-    const chosen = protect ? password : undefined
-    clearPassword()
-    onBackupLibrary(chosen)
+    // The fields are only emptied once the backup has really started.
+    if (onBackupLibrary(protect ? password : undefined)) clearPassword()
   }
 
   return (
@@ -149,7 +151,7 @@ export function SettingsScreen({
               <input
                 className="input"
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
                 spellCheck={false}
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
@@ -160,10 +162,11 @@ export function SettingsScreen({
               <input
                 className="input"
                 type="password"
-                autoComplete="off"
+                autoComplete="new-password"
                 spellCheck={false}
                 value={repeat}
                 onChange={(event) => setRepeat(event.target.value)}
+                onBlur={() => setRepeatLeft(true)}
                 aria-invalid={mismatch || undefined}
                 aria-describedby={mismatch ? 'settings-password-mismatch' : undefined}
               />
@@ -177,7 +180,7 @@ export function SettingsScreen({
             type="button"
             className="btn btn-secondary"
             onClick={backUp}
-            disabled={memoirCount === 0 || isBackingUp || !onBackupLibrary || !passwordReady}
+            disabled={memoirCount === 0 || isBackingUp || isRestoringBackup || !onBackupLibrary || !passwordReady}
           >
             {isBackingUp ? 'Backing up…' : 'Back up library'}
           </button>

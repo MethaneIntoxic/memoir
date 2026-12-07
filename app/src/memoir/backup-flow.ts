@@ -51,7 +51,7 @@ export type BackupInput = {
   /** When set, the file is encrypted with this password before it is handed over. */
   password?: string
   /** Encrypts the finished backup. Defaults to the real thing; tests pass one with fewer iterations. */
-  lock?: (content: Uint8Array, password: string) => Promise<Uint8Array>
+  lock?: (content: Uint8Array, password: string) => Promise<Blob>
   /** Hands the file to a download or opens the phone share sheet. */
   deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
   /** Remembers the time of a download. */
@@ -79,15 +79,22 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     return { ok: false, error: 'There is nothing to back up yet.' }
   }
 
-  let created: LibraryBackupResult
+  let skipped: SkippedMemoir[]
   let content: Uint8Array
   try {
     const create = input.create ?? ((memoirs, at) => createLibraryBackup(memoirs, at))
-    created = await create(archive.memoirs, now)
-    content = new Uint8Array(await created.blob.arrayBuffer())
-    if (input.password) {
-      content = await (input.lock ?? lockBackup)(content, input.password)
+    // Only one whole copy of the file is kept at a time: the plain ZIP is let go once it is encrypted.
+    let file: Blob
+    {
+      const created = await create(archive.memoirs, now)
+      skipped = created.skipped
+      file = created.blob
     }
+    if (input.password) {
+      const plain = new Uint8Array(await file.arrayBuffer())
+      file = await (input.lock ?? lockBackup)(plain, input.password)
+    }
+    content = new Uint8Array(await file.arrayBuffer())
   } catch (error) {
     return { ok: false, error: describeBackupError(error) }
   }
@@ -106,8 +113,8 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   return {
     ok: true,
     fileName,
-    savedCount: Math.max(0, archive.memoirs.length - created.skipped.length),
-    skipped: created.skipped,
+    savedCount: Math.max(0, archive.memoirs.length - skipped.length),
+    skipped,
     unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
@@ -215,7 +222,14 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   let memoirs: Memoir[]
   try {
     let source: Blob = input.file
-    if (await isLockedBackup(input.file)) {
+    let locked: boolean
+    try {
+      locked = await isLockedBackup(input.file)
+    } catch {
+      // A file that cannot be read at all is reported like any other damaged file.
+      return { ok: false, error: LOCKED_BACKUP_DAMAGED }
+    }
+    if (locked) {
       const opened = await openLockedBackup(input)
       if (!opened.ok) return opened.outcome
       source = opened.blob
@@ -257,7 +271,11 @@ type OpenedBackup = { ok: true; blob: Blob } | { ok: false; outcome: RestoreOutc
  */
 async function openLockedBackup(input: RestoreInput): Promise<OpenedBackup> {
   const fail = (error: string, cancelled = false): OpenedBackup => ({ ok: false, outcome: { ok: false, error, ...(cancelled ? { cancelled: true as const } : {}) } })
-  if (!(await inspectLockedBackup(input.file)).ok) return fail(LOCKED_BACKUP_DAMAGED)
+  try {
+    if (!(await inspectLockedBackup(input.file)).ok) return fail(LOCKED_BACKUP_DAMAGED)
+  } catch {
+    return fail(LOCKED_BACKUP_DAMAGED)
+  }
   const askPassword = input.askPassword
   if (!askPassword) return fail(LOCKED_BACKUP_UNSUPPORTED)
 
@@ -268,8 +286,9 @@ async function openLockedBackup(input: RestoreInput): Promise<OpenedBackup> {
     if (password === null) return fail('Nothing was restored.', true)
     const unlocked = await unlockBackup(input.file, password)
     input.signal?.throwIfAborted()
-    if (unlocked.ok) return { ok: true, blob: new Blob([unlocked.bytes as BlobPart], { type: LIBRARY_BACKUP_MIME }) }
-    if (unlocked.reason === 'not-valid') return fail(LOCKED_BACKUP_DAMAGED)
+    if (unlocked.ok) return { ok: true, blob: unlocked.blob }
+    // Only a failed decryption is a wrong password. A file that cannot be read ends the loop.
+    if (unlocked.reason !== 'cannot-open') return fail(LOCKED_BACKUP_DAMAGED)
   }
 }
 
