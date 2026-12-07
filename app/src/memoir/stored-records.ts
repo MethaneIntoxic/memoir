@@ -195,7 +195,8 @@ export function describeUnreadableRecord(record: unknown, sealAware: boolean = S
 // ---------------------------------------------------------------------------------------------------
 // Writing
 
-function sameValue(left: unknown, right: unknown): boolean {
+/** Deep equality as the pass-through compares values (a key that is undefined does not count). */
+export function sameValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true
   if (Array.isArray(left)) {
     return Array.isArray(right) && left.length === right.length && left.every((entry, index) => sameValue(entry, right[index]))
@@ -343,6 +344,15 @@ function wrapSealed(body: Record<string, unknown>, outer?: Record<string, unknow
     sealed: { ...inner, v: 1, memoir: body },
   }
   return readEnvelope(envelope) ? envelope : null
+}
+
+/**
+ * `body` (a record as the old format stores it unsealed) wrapped in the sealed envelope, or null when it has
+ * no valid seal. `outer` is an earlier envelope of the same memoir whose extra keys are kept. For callers
+ * that must put a library body back into the old layout (docs/19 3.10).
+ */
+export function wrapStoredBody(body: Record<string, unknown>, outer?: Record<string, unknown>): Record<string, unknown> | null {
+  return wrapSealed(body, outer)
 }
 
 /**

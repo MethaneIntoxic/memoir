@@ -176,6 +176,11 @@ lease).
 | `salvage` | `key` (string) | `SalvageRecord` | none |
 | `tombstones` | `id` | `Tombstone` | none |
 
+**Lock note for 4a and 5a.** Web Locks are not reentrant, and every old-record helper in `storage.ts`
+(`readArchiveWithReport`, `updateArchive`, the clear) takes the `memoir.archive` lock itself. A migration or
+a facade step that touches both layouts under one lock needs a lock-held variant of those helpers (their
+bodies without the lock request) first, or it deadlocks. `withLibraryLock` is documented the same way.
+
 Why these indexes. `byUpdatedAt` serves the imports (3.6), "changed since the last backup" and any future
 sync. `byDay` serves Year view and "On this day" if the list is ever paged. Neither is needed for the first
 release, because all text records are loaded at start. They are cheap to create now and a later
@@ -247,8 +252,9 @@ type MemoirRecord = {
                                   // { size, mime } (see StoredAsset)
   cover?: string                  // asset id for list cards
   swatches?: string[]             // cached day colours (derived, safe to drop)
+  envelope?: { outer: Record<string, unknown>; inner: Record<string, unknown> }  // keys a later build kept around a sealed envelope (3.10), put back when the memoir leaves the library
 }
-type StoredAsset = { size: number; mime: string }  // replaces `dataUrl` inside body.assets[i] and body.musicTrack
+type StoredAsset = { size: number; mime: string; key: string }  // replaces `dataUrl` inside body.assets[i] and body.musicTrack; `key` is the asset record's key (see below)
 
 // assets
 type AssetRecord = {
@@ -284,6 +290,20 @@ format. This is also what makes verification raw against raw (3.5, step 4).
 
 The rules that make this safe:
 
+- **Asset keys are content-stable.** `StoredAsset` is `{ size, mime, key, hash }`: `key` is the asset
+  record's key and `hash` is a fast synchronous hash of the kind and data (not `crypto.subtle`, which may not
+  be awaited while a transaction is open). An object that was already in the stored memoir where a data
+  string goes is kept inside `{ literal: ... }`, so only a reference the codec wrote counts as one. A photo's
+  key is its entry id. The audio always has the content key `audio:<memoirId>#<hash>:<length>`, because it is
+  replaced in place (one slot per memoir) and a plain key would hold different data from one save to the
+  next. The schema also lets a memoir repeat an asset id with different data, and one key cannot hold both:
+  when an id has more than one distinct data string in a body, every entry with that id uses the key
+  `<id>#<hash>:<length>` and none uses the plain id. So a key never holds different data from one save to the
+  next, whatever photos are added or removed. A save writes the asset records whose key is new or whose
+  recorded `size`, `mime` or `hash` differs from the record stored at save time (a same-length replacement
+  under one id is caught by the hash), writes all of them for a restore or import ('replace'), and deletes
+  the keys that stored record had and the new body does not, in the same transaction. The save must hand the
+  codec real data strings, not the `asset:` placeholders of 4.2, because the hash is taken over the data.
 - A memoir's photos never change after they are written (a photo has a new id when it changes), so a save
   only has to write asset records that are new. Removed photos are deleted in the same transaction as the
   memoir record that stopped referencing them.
@@ -551,6 +571,12 @@ Consequences, stated plainly:
   the field" rule (3.6). A sealed memoir is protected twice: the sealed envelope (3.10) means no shipped
   build shows it, and if an old build re-saves the array the envelope is carried verbatim as an unreadable
   record.
+- **Any release that raises `format` also raises the IndexedDB version of `memoir.library`.** That is what
+  makes every older open tab receive `versionchange` and close, and what makes an older build that opens the
+  database later fail with a VersionError, which the facade reports as the newer-format read-only state, never
+  as "no library". As a second line of defence every write transaction of a build reads `meta['library']`
+  first and aborts if the gate is closed, and nothing is written into a library that has no meta record
+  (only `ensureMeta` creates it).
 - The sentinel replaces a real library in the old key, so it must never be written by a build that has not
   committed (3.5 steps 1 to 5). A test pins this order.
 
