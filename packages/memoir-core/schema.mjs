@@ -55,6 +55,40 @@ const MAX_NAME_LENGTH = 60
 const MAX_NAME_COUNT = 20
 
 /**
+ * What makes two names the same: composed (NFC) and case-folded, so "José" typed two ways, "Straße" and
+ * "STRASSE", and "İzmir" and "izmir" are each one name. Used to dedupe, filter, count and merge.
+ */
+function nameKey(name) {
+  return String(name ?? '')
+    .normalize('NFC')
+    .replace(/\u0130/g, 'i')
+    .toLowerCase()
+    .replace(/\u00df/g, 'ss')
+    .replace(/\u1e9e/g, 'ss')
+}
+
+const graphemes = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null
+
+/**
+ * Cuts text to `limit` characters as a person sees them (a flag, an emoji with a skin tone or a joined
+ * family is one), never in the middle of one. Without Intl.Segmenter it cuts by code points.
+ * A hard limit on UTF-16 units keeps a pathological pile of combining marks small.
+ */
+function cutName(text, limit) {
+  const parts = graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : Array.from(text)
+  let out = ''
+  let count = 0
+  for (const part of parts) {
+    if (count >= limit || out.length + part.length > limit * 4) break
+    out += part
+    count += 1
+  }
+  return out
+}
+
+/**
  * Cleans one list of names: only text entries, trimmed, inner whitespace collapsed to single spaces,
  * empty ones dropped, each cut to MAX_NAME_LENGTH, repeats (ignoring case) dropped keeping the first
  * spelling, and at most MAX_NAME_COUNT kept. Returns null (not an empty list) when nothing is left,
@@ -66,9 +100,9 @@ function parseNames(value) {
   const names = []
   for (const entry of value) {
     if (typeof entry !== 'string') continue
-    const name = entry.replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH).trim()
+    const name = cutName(entry.normalize('NFC').replace(/\s+/g, ' ').trim(), MAX_NAME_LENGTH).trim()
     if (!name) continue
-    const key = name.toLowerCase()
+    const key = nameKey(name)
     if (seen.has(key)) continue
     seen.add(key)
     names.push(name)
@@ -401,6 +435,7 @@ export {
   describeFeeling,
   feelings,
   isRecord,
+  nameKey,
   normalizeApiBase,
   parseAsset,
   parseDiagnostics,

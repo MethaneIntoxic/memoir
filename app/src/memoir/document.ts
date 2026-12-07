@@ -3,7 +3,7 @@ import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
 import { parseOwnWords, typedOwnWords } from './own-words.ts'
-import { addName, removeName, type NameKind } from './people-places.ts'
+import { addName, mergeNameLists, removeName, type NameKind } from './people-places.ts'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 import { parseMemoir } from './validation.ts'
 
@@ -255,13 +255,22 @@ export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Me
   if (!base || !stored) return draft
 
   const fields = new Set([...Object.keys(base), ...Object.keys(stored), ...Object.keys(draft)] as Array<keyof Memoir>)
+  // The person's own words are compared as they are stored: trailing blanks they typed are not a change.
+  const read = (memoir: Memoir, field: keyof Memoir): unknown => field === 'ownWords' ? parseOwnWords(memoir.ownWords) ?? undefined : memoir[field]
   const differs = (left: unknown, right: unknown) => !Object.is(left, right) && JSON.stringify(left) !== JSON.stringify(right)
-  if (![...fields].some((field) => differs(base[field], stored[field]))) return draft
+  if (![...fields].some((field) => differs(read(base, field), read(stored, field)))) return draft
 
-  const changes = [...fields].filter((field) => differs(base[field], draft[field]))
+  const changes = [...fields].filter((field) => differs(read(base, field), read(draft, field)))
   const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
   // A field the draft cleared is absent, not present as undefined.
   for (const field of changes) if (merged[field] === undefined) delete (merged as Partial<Memoir>)[field]
+  // Names are lists, so edits from two tabs are merged name by name: neither tab's added name is lost.
+  for (const kind of ['people', 'places'] as const) {
+    if (!changes.includes(kind)) continue
+    const names = mergeNameLists(base[kind], draft[kind], stored[kind])
+    if (names.length) merged[kind] = names
+    else delete merged[kind]
+  }
   const assetIds = new Set(merged.assets.map(({ id }) => id))
   if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
     merged.assets = draft.assets

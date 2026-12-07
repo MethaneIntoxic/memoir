@@ -182,6 +182,66 @@ test('saving merges names with another tab: it wins its own field and keeps thei
   assert.deepEqual(mergeDraftForSave(titleOnly, base, namedElsewhere).people, ['Sam'])
 })
 
+test('a name is cut by what a person sees, never through the middle of an emoji', () => {
+  const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
+  const cut = parseNames(['a'.repeat(MAX_NAME_LENGTH - 1) + family])?.[0] ?? ''
+  assert.equal(cut, 'a'.repeat(MAX_NAME_LENGTH - 1) + family, 'the joined family is one character and fits')
+  const over = parseNames(['a'.repeat(MAX_NAME_LENGTH) + family])?.[0] ?? ''
+  assert.equal(over, 'a'.repeat(MAX_NAME_LENGTH))
+  const flags = parseNames(['\u{1F1EF}\u{1F1F5}'.repeat(MAX_NAME_LENGTH + 5)])?.[0] ?? ''
+  assert.equal(flags, '\u{1F1EF}\u{1F1F5}'.repeat(MAX_NAME_LENGTH))
+  assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(flags), false, 'no half a surrogate pair')
+})
+
+test('names that only differ by accent composition, ß or the Turkish dotted I are one name', () => {
+  assert.deepEqual(parseNames(['Jos\u00e9', 'Jose\u0301', 'JOS\u00c9']), ['Jos\u00e9'])
+  assert.deepEqual(parseNames(['Stra\u00dfe', 'STRASSE']), ['Stra\u00dfe'])
+  assert.deepEqual(parseNames(['\u0130zmir', 'izmir', 'IZMIR']), ['\u0130zmir'])
+  assert.deepEqual(parseNames(['Jose\u0301'])?.[0]?.normalize('NFC'), 'Jos\u00e9')
+  const nfd = make('n', { people: ['Jose\u0301'] })
+  assert.deepEqual(filterByName([nfd], { kind: 'people', name: 'Jos\u00e9' }, TODAY).map((m) => m.id), ['n'])
+  assert.deepEqual(filterBySearch([make('s', { places: ['Stra\u00dfe'] })], 'strasse', TODAY).map((m) => m.id), ['s'])
+  assert.deepEqual(addName(['Jos\u00e9'], 'Jose\u0301'), ['Jos\u00e9'])
+  assert.deepEqual(removeName(['Jos\u00e9'], 'Jose\u0301'), [])
+  assert.deepEqual(collectNames([make('x', { people: ['Jos\u00e9'] }), make('y', { dayDate: '2026-03-09', people: ['Jose\u0301'] })], TODAY).people.map((e) => e.days), [2])
+})
+
+test('saving merges name lists across tabs: an add in each tab keeps both', () => {
+  const base = make('a', { people: ['Mum'] })
+  const stored = addMemoirName(structuredClone(base), 'people', 'Sam')
+  const draft = addMemoirName(base, 'people', 'Dad')
+  assert.deepEqual(mergeDraftForSave(draft, base, stored).people, ['Mum', 'Sam', 'Dad'])
+  // The same name added in both tabs appears once.
+  const both = mergeDraftForSave(addMemoirName(base, 'people', 'SAM'), base, stored)
+  assert.deepEqual(both.people, ['Mum', 'Sam'])
+})
+
+test('saving merges name lists across tabs: removing one name keeps the other tab\'s new one', () => {
+  const base = make('a', { people: ['Mum'], places: ['Tokyo'] })
+  const stored = addMemoirName(structuredClone(base), 'people', 'Sam')
+  const removing = removeMemoirName(base, 'people', 'Mum')
+  const saved = mergeDraftForSave(removing, base, stored)
+  assert.deepEqual(saved.people, ['Sam'])
+  assert.deepEqual(saved.places, ['Tokyo'])
+  assert.ok(parseMemoir(saved))
+})
+
+test('saving merges name lists across tabs: both tabs removing the same name leaves no field', () => {
+  const base = make('a', { people: ['Mum'] })
+  const stored = removeMemoirName(structuredClone(base), 'people', 'Mum')
+  const draft = removeMemoirName(base, 'people', 'Mum')
+  const saved = mergeDraftForSave(draft, base, { ...stored, title: 'Other tab' })
+  assert.equal('people' in saved, false)
+  assert.equal(saved.title, 'Other tab')
+  // One tab removes Mum, the other keeps her and adds Sam: removal wins for Mum, Sam stays.
+  const kept = mergeDraftForSave(removeMemoirName(base, 'people', 'Mum'), base, addMemoirName(structuredClone(base), 'people', 'Sam'))
+  assert.deepEqual(kept.people, ['Sam'])
+  // Places merge on their own.
+  const placeBase = make('p', { places: ['Tokyo'] })
+  const placeMerged = mergeDraftForSave(addMemoirName(placeBase, 'places', 'Oslo'), placeBase, addMemoirName(structuredClone(placeBase), 'places', 'Rome'))
+  assert.deepEqual(placeMerged.places, ['Tokyo', 'Rome', 'Oslo'])
+})
+
 /* ---------- portable file, backup, merge ---------- */
 
 test('names round-trip through a .memoir file, and stay absent when unset', () => {
@@ -387,18 +447,26 @@ test('the Month book shows the company line for a day only when it is set', () =
 
 const noop = () => {}
 
-function renderReader(draft: Memoir, today: string) {
+function renderReader(draft: Memoir, today: string, browsable = { people: ['Mum', 'Sam'] as string[], places: ['Tokyo'] as string[] }) {
   return renderToStaticMarkup(createElement(ReaderScreen, {
     draft, today, isSaved: true, cinemaOpen: false, onOpenCinema: noop, onCloseCinema: noop, onBack: noop, onEdit: noop, onAddOwnWords: noop,
-    onSave: noop, onShare: noop, onSelectChromaAccent: noop, onFeelingChange: noop, onBrowseName: noop, onSeal: noop, onUnseal: noop,
+    onSave: noop, onShare: noop, onSelectChromaAccent: noop, onFeelingChange: noop, onBrowseName: noop, browsableNames: browsable, onSeal: noop, onUnseal: noop,
   }))
 }
 
 test('the Reader shows "With … · In …" with each name as a text button, and nothing when unset', () => {
   const markup = renderReader(make('r', { people: ['Mum', 'Sam'], places: ['Tokyo'] }), TODAY).replaceAll('<!-- -->', '')
-  assert.match(markup, /With <button[^>]*type="button"[^>]*>Mum<\/button>, <button[^>]*>Sam<\/button> · In <button[^>]*>Tokyo<\/button>/)
+  assert.match(markup, /With <button[^>]*type="button"[^>]*aria-label="Show days with Mum"[^>]*>Mum<\/button>, <button[^>]*aria-label="Show days with Sam"[^>]*>Sam<\/button> · In <button[^>]*aria-label="Show days with Tokyo"[^>]*>Tokyo<\/button>/)
   assert.equal(renderReader(make('r'), TODAY).includes('With '), false)
   assert.equal(renderReader(make('r'), TODAY).includes('reader-company'), false)
+})
+
+test('a name that is only in an unsaved edit is plain text, not a link', () => {
+  const markup = renderReader(make('r', { people: ['Mum', 'Dad'], places: ['Tokyo'] }), TODAY, { people: ['mum'], places: [] })
+    .replaceAll('<!-- -->', '')
+  assert.match(markup, /With <button[^>]*>Mum<\/button>, Dad · In Tokyo<\/p>/)
+  assert.equal(markup.includes('Show days with Dad'), false)
+  assert.equal(markup.includes('Show days with Tokyo'), false)
 })
 
 test('the Reader of a sealed memoir shows no names', () => {
@@ -432,8 +500,18 @@ test('the Editor has People and Places fields with Add, a Remove button per name
   assert.match(markup, /<datalist[^>]*><option value="Dad"><\/option><\/datalist>/)
   assert.equal(markup.includes('<option value="Mum"'), false)
   const empty = renderEditor(make('e'), { people: [], places: [] })
+  assert.match(markup, /aria-label="People on this day"/)
+  assert.match(markup, /aria-label="Places on this day"/)
   assert.equal(empty.includes('Remove '), false)
   assert.equal(empty.includes('<datalist'), false)
+})
+
+test('a full People field keeps its input enabled and says so in one plain line', () => {
+  const full = Array.from({ length: MAX_NAME_COUNT }, (_, index) => `Person ${index}`)
+  const markup = renderEditor(make('e', { people: full }))
+  assert.match(markup, /That&#x27;s the most for one day\./)
+  assert.equal((markup.match(/names-add"><input[^>]*disabled/g) ?? []).length, 0)
+  assert.equal(renderEditor(make('e', { people: ['Mum'] })).includes('most for one day'), false)
 })
 
 function renderLibrary(memoirs: Memoir[], initialNameFilter = null as null | { kind: 'people' | 'places'; name: string }) {

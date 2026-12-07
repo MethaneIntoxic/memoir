@@ -472,7 +472,7 @@ const noop = () => {}
 function renderReader(draft: Memoir, today = TODAY) {
   return renderToStaticMarkup(createElement(ReaderScreen, {
     draft, today, isSaved: true, cinemaOpen: false, onOpenCinema: noop, onCloseCinema: noop, onBack: noop, onEdit: noop,
-    onAddOwnWords: noop, onSave: noop, onShare: noop, onSelectChromaAccent: noop, onFeelingChange: noop, onBrowseName: noop,
+    onAddOwnWords: noop, onSave: noop, onShare: noop, onSelectChromaAccent: noop, onFeelingChange: noop, onBrowseName: noop, browsableNames: { people: [], places: [] },
     onSeal: noop, onUnseal: noop,
   }))
 }
@@ -550,4 +550,27 @@ test('Compose has an "In your own words" field in the optional details, with the
   assert.match(details, /maxLength="280"/)
   // The note for the AI is a separate field with its own wording.
   assert.match(details, /Anything the photos don&#x27;t show\?/)
+})
+
+test('trailing blanks the person typed never count as a change when saving after another tab wrote its own words', () => {
+  // Tab A types "hello " and saves: the stored copy holds "hello", the session base is cleaned.
+  const typed = updateMemoirOwnWords(make('a'), 'hello ')
+  const savedA = { ...cleanOwnWordsForSave(typed), updatedAt: '2026-06-01T10:00:00.000Z' }
+  // Tab B sets other words and saves.
+  const storedB = { ...savedA, ownWords: 'goodbye', updatedAt: '2026-06-01T11:00:00.000Z' }
+  // Tab A edits the title only (unsaved), then saves.
+  const draftA = { ...savedA, title: 'New title', updatedAt: '2026-06-01T12:00:00.000Z' }
+
+  for (const base of [cleanOwnWordsForSave(typed), typed]) {
+    const merged = mergeDraftForSave(cleanOwnWordsForSave(draftA), base, storedB)
+    assert.equal(merged.ownWords, 'goodbye', base === typed ? 'even a base that kept the typed blanks' : 'the cleaned base')
+    assert.equal(merged.title, 'New title')
+  }
+
+  // Words really changed in tab A still win over the stored copy.
+  const retyped = { ...draftA, ownWords: 'hello again' }
+  assert.equal(mergeDraftForSave(cleanOwnWordsForSave(retyped), typed, storedB).ownWords, 'hello again')
+  // A draft that cleared the words still clears them, though the base held only blanks around text.
+  const cleared = updateMemoirOwnWords(draftA, '')
+  assert.equal('ownWords' in mergeDraftForSave(cleanOwnWordsForSave(cleared), typed, storedB), false)
 })

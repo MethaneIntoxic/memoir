@@ -8,7 +8,7 @@ import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
 import { ownWordsOf } from '../own-words.ts'
-import { namesOf, type NameFilter } from '../people-places.ts'
+import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { SealDialog } from './SealDialog.tsx'
 import { BackIcon, CheckIcon } from './icons.tsx'
@@ -35,6 +35,8 @@ type ReaderScreenProps = {
   onFeelingChange: (feeling: Feeling | null) => void
   /** Opens the Library filtered to this person or place. */
   onBrowseName: (filter: NameFilter) => void
+  /** The names the saved, open library has. A name outside it (only in an unsaved edit) is not a link. */
+  browsableNames: Record<NameKind, readonly string[]>
   /** Seals the memoir until this day and saves it. */
   onSeal: (day: string) => void
   /** Opens a sealed memoir early (after the person has confirmed) and saves it. */
@@ -43,7 +45,7 @@ type ReaderScreenProps = {
 }
 
 /** "With Mum, Sam · In Tokyo": each name opens the Library filtered to it. Nothing when there are no names. */
-function ReaderCompany({ draft, today, onBrowseName }: Pick<ReaderScreenProps, 'draft' | 'today' | 'onBrowseName'>) {
+function ReaderCompany({ draft, today, onBrowseName, browsableNames }: Pick<ReaderScreenProps, 'draft' | 'today' | 'onBrowseName' | 'browsableNames'>) {
   const groups = ([['people', 'With'], ['places', 'In']] as const)
     .map(([kind, lead]) => ({ kind, lead, names: namesOf(draft, kind, today) }))
     .filter((group) => group.names.length > 0)
@@ -57,7 +59,9 @@ function ReaderCompany({ draft, today, onBrowseName }: Pick<ReaderScreenProps, '
           {group.names.map((name, index) => (
             <Fragment key={name}>
               {index > 0 ? ', ' : null}
-              <button type="button" className="link-btn" onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
+              {browsableNames[group.kind].some((known) => nameKey(known) === nameKey(name)) ? (
+                <button type="button" className="link-btn" aria-label={`Show days with ${name}`} onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
+              ) : name}
             </Fragment>
           ))}
         </Fragment>
@@ -100,7 +104,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, onSeal, onToast,
+  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -202,7 +206,7 @@ function OpenReader({
           {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
           <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
-          <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} />
+          <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
           <p className="reader-summary">{draft.summary}</p>
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>

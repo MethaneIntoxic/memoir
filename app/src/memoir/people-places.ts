@@ -1,4 +1,4 @@
-import { MAX_NAME_COUNT, MAX_NAME_LENGTH, describeCompany, parseNames, todayDay } from '../../../packages/memoir-core/index.mjs'
+import { MAX_NAME_COUNT, MAX_NAME_LENGTH, describeCompany, nameKey, parseNames, todayDay } from '../../../packages/memoir-core/index.mjs'
 import { isSealed } from './capsule.ts'
 import { memoirDay } from './day-date.ts'
 import type { Memoir } from './types.ts'
@@ -10,7 +10,7 @@ import type { Memoir } from './types.ts'
  * suggestion or a count.
  */
 
-export { MAX_NAME_COUNT, MAX_NAME_LENGTH, parseNames }
+export { MAX_NAME_COUNT, MAX_NAME_LENGTH, nameKey, parseNames }
 
 export type NameKind = 'people' | 'places'
 
@@ -24,11 +24,6 @@ export type NameFilter = { kind: NameKind; name: string }
 export type NameCount = { name: string; days: number }
 
 export type LibraryNames = { people: NameCount[]; places: NameCount[] }
-
-/** The spelling that identifies a name: names are the same when they match ignoring case. */
-export function nameKey(name: string): string {
-  return name.toLowerCase()
-}
 
 /** The memoir's names of this kind, cleaned. A sealed memoir keeps its names to itself: it reads as having none. */
 export function namesOf(memoir: Named, kind: NameKind, today: string = todayDay()): string[] {
@@ -57,8 +52,9 @@ export function hasAnyNames(memoirs: ReadonlyArray<Named>, today: string = today
   return memoirs.some((memoir) => namesOf(memoir, 'people', today).length > 0 || namesOf(memoir, 'places', today).length > 0)
 }
 
-/** True when a name of this memoir (open now) contains the text. `needle` is already trimmed and lower case. */
-export function nameMatchesText(memoir: Named, needle: string, today: string = todayDay()): boolean {
+/** True when a name of this memoir (open now) contains the text, ignoring case and how accents are composed. */
+export function nameMatchesText(memoir: Named, text: string, today: string = todayDay()): boolean {
+  const needle = nameKey(text.trim())
   if (!needle) return false
   return (['people', 'places'] as const).some((kind) =>
     namesOf(memoir, kind, today).some((name) => nameKey(name).includes(needle)),
@@ -141,4 +137,22 @@ export function addName(list: ReadonlyArray<string> | undefined, name: string): 
 export function removeName(list: ReadonlyArray<string> | undefined, name: string): string[] {
   const gone = nameKey(name.trim())
   return (parseNames(list) ?? []).filter((have) => nameKey(have) !== gone)
+}
+
+/**
+ * Merges one list of names edited in this tab with the copy another tab saved meanwhile: what the other
+ * tab has, plus names this tab added, minus names this tab removed. Names compare by nameKey. Returns
+ * the cleaned list (empty when nothing is left).
+ */
+export function mergeNameLists(
+  base: ReadonlyArray<string> | undefined,
+  draft: ReadonlyArray<string> | undefined,
+  stored: ReadonlyArray<string> | undefined,
+): string[] {
+  const keys = (list: ReadonlyArray<string> | undefined) => new Set((parseNames(list) ?? []).map(nameKey))
+  const before = keys(base)
+  const now = keys(draft)
+  const added = (parseNames(draft) ?? []).filter((name) => !before.has(nameKey(name)))
+  const removed = new Set([...before].filter((key) => !now.has(key)))
+  return parseNames([...(parseNames(stored) ?? []).filter((name) => !removed.has(nameKey(name))), ...added]) ?? []
 }
