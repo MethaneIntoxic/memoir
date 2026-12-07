@@ -1,5 +1,6 @@
 import { feelings, parseFeeling, todayDay } from '../../../packages/memoir-core/index.mjs'
 import { isSealed } from './capsule.ts'
+import { ownWordsMatchText } from './own-words.ts'
 import { filterByName, nameMatchesText, type NameFilter } from './people-places.ts'
 import type { Feeling, Memoir } from './types.ts'
 
@@ -35,10 +36,10 @@ export function filterByFeeling<T extends Pick<Memoir, 'feeling' | 'sealedUntil'
 }
 
 /**
- * The memoirs whose title, summary, note, people or places contain the text (ignoring case). Blank text
+ * The memoirs whose title, summary, note, people, places or own words contain the text (ignoring case). Blank text
  * keeps them all. A sealed memoir never matches text: its words and names are hidden until it opens.
  */
-export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places'>>>(
+export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places' | 'ownWords'>>>(
   memoirs: ReadonlyArray<T>,
   query: string,
   today: string = todayDay(),
@@ -52,12 +53,13 @@ export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'not
     && (memoir.title.toLowerCase().includes(needle)
       || memoir.summary.toLowerCase().includes(needle)
       || memoir.notes.toLowerCase().includes(needle)
-      || nameMatchesText(memoir, rawQuery, today)),
+      || nameMatchesText(memoir, rawQuery, today)
+      || ownWordsMatchText(memoir, needle, today)),
   )
 }
 
 /** The Library list: search, feeling filter and person or place filter together. */
-export function filterLibrary<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'feeling' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places'>>>(
+export function filterLibrary<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'feeling' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places' | 'ownWords'>>>(
   memoirs: ReadonlyArray<T>,
   query: string,
   feeling: string,

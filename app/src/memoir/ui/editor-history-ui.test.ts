@@ -32,6 +32,7 @@ function render(history: HistoryState, hasUnsavedChanges = false) {
     onSummaryChange: noop,
     onQuoteChange: noop,
     onNotesChange: noop,
+    onOwnWordsChange: noop,
     onMusicCueChange: noop,
     onMusicTrackChange: noop,
     onSectionChange: noop,

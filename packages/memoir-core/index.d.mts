@@ -82,6 +82,8 @@ export type Memoir = {
   people?: string[]
   /** Names of places in the day, typed by the person. Absent when there are none. */
   places?: string[]
+  /** The person's own line about the day, kept as typed (at most 280 characters). Never sent to the AI. Absent when empty. */
+  ownWords?: string
   title: string
   summary: string
   quote: string
@@ -190,6 +192,7 @@ export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: str
 export const feelings: Feeling[]
 export const MAX_NAME_COUNT: number
 export const MAX_NAME_LENGTH: number
+export const MAX_OWN_WORDS_LENGTH: number
 export const themes: Theme[]
 export const tones: Tone[]
 
@@ -223,6 +226,7 @@ export function describeCompany(memoir: { people?: unknown; places?: unknown } |
 export function describeFeeling(value: unknown): string
 export function nameKey(name: string): string
 export function parseNames(value: unknown): string[] | null
+export function parseOwnWords(value: unknown): string | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null
 export function parseMemoir(value: unknown): Memoir | null

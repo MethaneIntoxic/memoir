@@ -469,7 +469,7 @@ const noop = () => {}
 
 function renderReader(draft: Memoir, today: string, browsable = { people: ['Mum', 'Sam'] as string[], places: ['Tokyo'] as string[] }) {
   return renderToStaticMarkup(createElement(ReaderScreen, {
-    draft, today, isSaved: true, cinemaOpen: false, onOpenCinema: noop, onCloseCinema: noop, onBack: noop, onEdit: noop,
+    draft, today, isSaved: true, cinemaOpen: false, onOpenCinema: noop, onCloseCinema: noop, onBack: noop, onEdit: noop, onAddOwnWords: noop,
     onSave: noop, onShare: noop, onSelectChromaAccent: noop, onFeelingChange: noop, onBrowseName: noop, browsableNames: browsable, onSeal: noop, onUnseal: noop,
   }))
 }
@@ -504,7 +504,7 @@ function renderEditor(draft: Memoir, suggestions = { people: ['Mum', 'Dad'] as s
     history: { canUndo: false, canRedo: false, canRestoreFirst: false },
     onUndo: noop, onRedo: noop, onRestoreFirstDraft: noop, onDone: noop, onDayChange: noop, onFeelingChange: noop,
     nameSuggestions: suggestions, onAddName: noop, onRemoveName: noop,
-    onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onMusicCueChange: noop,
+    onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onOwnWordsChange: noop, onMusicCueChange: noop,
     onMusicTrackChange: noop, onSectionChange: noop, onRewriteSection: noop, onMoveSection: noop, onSave: noop, onDiagnostics: noop,
   }))
 }

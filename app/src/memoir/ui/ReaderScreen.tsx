@@ -7,6 +7,7 @@ import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
+import { ownWordsOf } from '../own-words.ts'
 import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { SealDialog } from './SealDialog.tsx'
@@ -26,6 +27,8 @@ type ReaderScreenProps = {
   onCloseCinema: () => void
   onBack: () => void
   onEdit: () => void
+  /** Opens the Editor with the cursor in the person's own words. */
+  onAddOwnWords: () => void
   onSave: () => void
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
@@ -101,7 +104,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
+  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -136,6 +139,7 @@ function OpenReader({
     ? draft.musicTrack?.name || parsedLink.label
     : musicCue)
   const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
+  const ownWords = ownWordsOf(draft, today)
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
   useEffect(() => {
@@ -227,6 +231,16 @@ function OpenReader({
         </div>
 
         {draft.quote ? <blockquote className="reader-quote">{draft.quote}</blockquote> : null}
+        {ownWords ? (
+          <aside className="reader-detail reader-own-words">
+            <h2 className="label">In your words</h2>
+            <p>{ownWords}</p>
+          </aside>
+        ) : (
+          <div className="reader-own-words-add">
+            <button type="button" className="btn btn-quiet btn-sm" onClick={onAddOwnWords}>Add your own words</button>
+          </div>
+        )}
         {draft.notes.trim() ? (
           <aside className="reader-detail reader-note">
             <h2 className="label">Your note</h2>
