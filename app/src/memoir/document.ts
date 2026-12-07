@@ -1,4 +1,4 @@
-import { describeSealProblem, sealDay } from './capsule.ts'
+import { describeSealProblem, isSealed, sealDay } from './capsule.ts'
 import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
@@ -151,16 +151,34 @@ export function removeMemoirName(memoir: Memoir, kind: NameKind, name: string): 
 /**
  * Seals the memoir until a day, or opens it (clears the seal) when `day` is null. A day that is not a
  * real day after today is not an edit: the same memoir comes back. So is clearing a seal that is not there.
+ * Opening early records the day it was opened as `capsuleOpenedOn`, so it still reads as a past time
+ * capsule; sealing again clears that day.
  */
 export function updateMemoirSealedUntil(memoir: Memoir, day: string | null, now: Date = new Date()): Memoir {
   const rest = { ...memoir }
   delete rest.sealedUntil
   if (day === null) {
-    return memoir.sealedUntil === undefined ? memoir : { ...rest, updatedAt: nowIso() }
+    if (memoir.sealedUntil === undefined) return memoir
+    const opened = isSealed(memoir, todayDay(now)) ? todayDay(now) : memoir.capsuleOpenedOn ?? sealDay(memoir)
+    return { ...rest, ...(opened ? { capsuleOpenedOn: opened } : {}), updatedAt: nowIso() }
   }
   if (describeSealProblem(day, todayDay(now))) return memoir
   if (sealDay(memoir) === day) return memoir
+  delete rest.capsuleOpenedOn
   return { ...rest, sealedUntil: day, updatedAt: nowIso() }
+}
+
+/**
+ * A memoir whose seal day has come, as it is stored once it has been opened: the seal is gone and the day
+ * it opened on is `capsuleOpenedOn`. Nothing else changes, not even `updatedAt`. The same memoir comes back
+ * when there is no seal.
+ */
+export function settleCapsule(memoir: Memoir): Memoir {
+  const day = sealDay(memoir)
+  if (!day) return memoir
+  const rest = { ...memoir }
+  delete rest.sealedUntil
+  return { ...rest, capsuleOpenedOn: sealDay({ sealedUntil: memoir.capsuleOpenedOn }) || day }
 }
 
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {
@@ -310,6 +328,11 @@ export function hasUnsavedComposeWork(input: {
       || input.typedDay !== null)
 }
 
+/**
+ * Puts the memoir first, replacing the one existing memoir with its id. Only the first such memoir is
+ * replaced: any others with the same id are kept, so a library that holds duplicates loses nothing here.
+ */
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {
-  return [memoir, ...memoirs.filter((current) => current.id !== memoir.id)]
+  const index = memoirs.findIndex((current) => current.id === memoir.id)
+  return index < 0 ? [memoir, ...memoirs] : [memoir, ...memoirs.slice(0, index), ...memoirs.slice(index + 1)]
 }

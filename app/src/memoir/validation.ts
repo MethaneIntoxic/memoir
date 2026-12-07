@@ -1,4 +1,5 @@
 export {
+  carriesSeal,
   normalizeApiBase,
   parseGenerateMemoirPayload,
   parseMemoir,

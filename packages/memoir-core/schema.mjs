@@ -317,6 +317,8 @@ function parseMemoir(value) {
   const feeling = parseFeeling(value.feeling)
   // A capsule date is any real day, including one in the future. An unusable one is dropped; the memoir is then not sealed.
   const sealedUntil = normalizeDay(value.sealedUntil)
+  // The day a time capsule opened, kept after the seal is gone from the stored record (docs/19 3.10).
+  const capsuleOpenedOn = normalizeDay(value.capsuleOpenedOn)
   // Names of people and places are cleaned; a list that is not a list of text is dropped.
   const people = parseNames(value.people)
   const places = parseNames(value.places)
@@ -363,6 +365,7 @@ function parseMemoir(value) {
     ...(dayDate ? { dayDate } : {}),
     ...(feeling ? { feeling } : {}),
     ...(sealedUntil ? { sealedUntil } : {}),
+    ...(capsuleOpenedOn ? { capsuleOpenedOn } : {}),
     ...(people ? { people } : {}),
     ...(places ? { places } : {}),
     ...(ownWords ? { ownWords } : {}),
@@ -379,6 +382,25 @@ function parseMemoir(value) {
     sections: repairedSections,
     diagnostics: parseDiagnostics(value.diagnostics),
   }
+}
+
+/**
+ * True for a record that carries a seal: a `sealed` key or a top-level `sealedUntil` key. A build
+ * without seal support must not show or edit such a record as plain content (docs/19 S1). This is not
+ * part of `parseMemoir`: callers on a storage or incoming-file path ask it separately.
+ */
+function carriesSeal(value) {
+  return isRecord(value) && (Object.hasOwn(value, 'sealed') || Object.hasOwn(value, 'sealedUntil'))
+}
+
+/**
+ * True for a record whose seal a build with seal support still cannot honour: it has the envelope's
+ * `sealed` key (an envelope belongs in a library, never in a single memoir file), or a `sealedUntil` key
+ * whose value is not a real day. A real day is fine: `parseMemoir` keeps it.
+ */
+function carriesUnreadableSeal(value) {
+  if (!isRecord(value)) return false
+  return Object.hasOwn(value, 'sealed') || (Object.hasOwn(value, 'sealedUntil') && normalizeDay(value.sealedUntil) === null)
 }
 
 function parseMemoirList(value) {
@@ -434,6 +456,8 @@ export {
   describeCompany,
   describeFeeling,
   feelings,
+  carriesSeal,
+  carriesUnreadableSeal,
   isRecord,
   nameKey,
   normalizeApiBase,

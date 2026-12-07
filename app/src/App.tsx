@@ -25,6 +25,7 @@ import {
   updateMemoirDay,
   updateMemoirFeeling,
   updateMemoirOwnWords,
+  settleCapsule,
   updateMemoirSealedUntil,
   updateMemoirSection,
   upsertMemoirInArchive,
@@ -36,6 +37,8 @@ import {
   exportMemoirHtml,
   exportPortableMemoir,
   importPortableMemoirFile,
+  NewerMemoirFileError,
+  NoticeMemoirFileError,
   openMemoirPrintPreview,
   prepareCinemaReelFile,
   prepareContactSheetPosterFile,
@@ -54,6 +57,9 @@ import {
   describeFileExport,
   describeRestoreOutcome,
   readArchiveWithUnsavedMemoir,
+  describeKeptSealed,
+  describeSealedSkipped,
+  sealedClashKind,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -707,8 +713,12 @@ function App() {
     setStage('Generation cancelled')
   }
 
-  async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
+  async function commitArchive(
+    transform: ArchiveTransform,
+    signal?: AbortSignal,
+    derivedFrom: 'edit' | 'replace' = 'edit',
+  ): Promise<Memoir[]> {
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
@@ -730,6 +740,27 @@ function App() {
       setSaveProblem(null)
     }
   }, [draftId])
+
+  // A capsule whose day has come is written plain when the person opens it in the Reader (docs/19 3.10).
+  // Nothing else settles it except an edit of that memoir: not a backup, a restore, or a write of another
+  // memoir. The day is read again inside the write, so a day that is no longer past leaves it sealed.
+  const settledCapsuleRef = useRef('')
+  useEffect(() => {
+    if (view !== 'reader' || !draft || !archiveReady) return
+    if (sealDay(draft) === '' || isSealed(draft, today)) return
+    const key = `${draft.id}@${draft.updatedAt}`
+    if (settledCapsuleRef.current === key) return
+    settledCapsuleRef.current = key
+    const memoirId = draft.id
+    void queueArchive(() => commitArchive((current) => {
+      const live = current.find(({ id }) => id === memoirId)
+      if (!live || sealDay(live) === '' || isSealed(live, todayDay())) return current
+      return current.map((memoir) => (memoir === live ? settleCapsule(live) : memoir))
+    })).catch(() => {
+      settledCapsuleRef.current = ''
+    })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, draft, archiveReady, today])
 
   // After a successful file backup the way forward is the Done button.
   const saveProblemSucceeded = saveProblem?.result?.isError === false
@@ -1063,13 +1094,25 @@ function App() {
 
         let saved = false
         let importFailure: SaveProblemKind = 'other'
+        let sealedClash: 'hidden' | 'kept' | null = null
         try {
-          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
-          saved = true
+          await commitArchive((current, context) => {
+            // A sealed memoir, hidden or shown, has this id: replacing it would quietly undo the seal.
+            sealedClash = sealedClashKind(importedMemoir, current, context)
+            return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
+          }, signal, 'replace')
+          saved = sealedClash === null
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
           importFailure = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, importedMemoir) })
+        }
+
+        if (sealedClash) {
+          const message = sealedClash === 'kept' ? describeKeptSealed(1) : describeSealedSkipped(1)
+          setStage(message)
+          showToast(message, true)
+          return
         }
 
         // Opening the import must not replace a draft edited during the write.
@@ -1108,6 +1151,11 @@ function App() {
         const message = await failure.describe('imported')
         setStage(message)
         showToast(message, true)
+        return
+      }
+      if (error instanceof NewerMemoirFileError || error instanceof NoticeMemoirFileError) {
+        setStage(error.message)
+        showToast(error.message, true)
         return
       }
       setStage(error instanceof Error ? error.message : 'Import failed')
@@ -1523,7 +1571,7 @@ function App() {
           signal.addEventListener('abort', onAbort, { once: true })
           setPasswordPrompt({ retry, answer })
         }),
-        update: (transform) => queueArchive(() => commitArchive(transform, signal)),
+        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
       })
       const message = describeRestoreOutcome(outcome)
       if (!outcome.ok && outcome.cancelled) {

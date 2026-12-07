@@ -7,6 +7,7 @@ import {
   exportInstagramFeedSlides,
   parsePortableMemoirArchive,
   PORTABLE_MEMOIR_MIME,
+  PORTABLE_MEMOIR_NEWER_VERSION,
   renderInstagramFeedSlideFiles,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
@@ -26,6 +27,7 @@ import { isSealed } from './capsule.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
@@ -93,9 +95,19 @@ export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOpti
   )
 }
 
+/**
+ * The memoir as a `.memoir` file holds it. One that is open carries no `sealedUntil` (a build that reads the
+ * key as a seal would refuse the file): the day moves to `capsuleOpenedOn`, as in storage.
+ */
+export function memoirForPortableFile(memoir: Memoir): Memoir {
+  if (memoir.sealedUntil === undefined) return memoir
+  const { sealedUntil, ...rest } = memoir
+  return { ...rest, capsuleOpenedOn: memoir.capsuleOpenedOn ?? sealedUntil }
+}
+
 export async function exportPortableMemoir(memoir: Memoir) {
   assertNotSealed(memoir)
-  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoir), PORTABLE_MEMOIR_MIME)
+  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoirForPortableFile(memoir)), PORTABLE_MEMOIR_MIME)
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -489,9 +501,36 @@ export async function exportMemoirDiagnostics(memoir: Memoir) {
   )
 }
 
+export const NEWER_MEMOIR_FILE_MESSAGE = "This memoir was made with a newer version of Memoir and can't be opened here."
+
+/** The file is a memoir that a newer build sealed. It is refused whole, never opened as plain content. */
+export class NewerMemoirFileError extends Error {
+  constructor() {
+    super(NEWER_MEMOIR_FILE_MESSAGE)
+    this.name = 'NewerMemoirFileError'
+  }
+}
+
+export const NOTICE_MEMOIR_FILE_MESSAGE = 'This file only holds the update notice an older version of Memoir left. There is nothing to import.'
+
+/** The file holds the reserved notice memoir (docs/19 3.6), which is never added to a library. */
+export class NoticeMemoirFileError extends Error {
+  constructor() {
+    super(NOTICE_MEMOIR_FILE_MESSAGE)
+    this.name = 'NoticeMemoirFileError'
+  }
+}
+
 export async function importPortableMemoirFile(file: File): Promise<Memoir> {
-  const result = parsePortableMemoirArchive(await file.arrayBuffer())
-  return result.memoir
+  let memoir: Memoir
+  try {
+    memoir = parsePortableMemoirArchive(await file.arrayBuffer()).memoir
+  } catch (error) {
+    if (error instanceof Error && error.message === PORTABLE_MEMOIR_NEWER_VERSION) throw new NewerMemoirFileError()
+    throw error
+  }
+  if (memoir.id === NOTICE_MEMOIR_ID) throw new NoticeMemoirFileError()
+  return memoir
 }
 
 export type PrintPreviewRequest = {
