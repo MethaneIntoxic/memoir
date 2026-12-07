@@ -8,17 +8,31 @@
 //  - The `.ts` test files rely on Node's built-in type stripping (on by default from Node 22.18).
 //
 // Extra arguments are passed through to `node --test`, e.g. `npm test -- --test-name-pattern=palette`.
+// If any argument ends in `.test.ts`, only the `.test.ts` files named are run instead of every file:
+// `npm test -- src/memoir/ids.test.ts`.
 import { spawnSync } from 'node:child_process'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const [major, minor] = process.versions.node.split('.').map(Number)
+if (major < 22 || (major === 22 && minor < 18)) {
+  console.error(`run-tests: Memoir's tests need Node 22.18 or newer (this is ${process.version}); see .nvmrc`)
+  process.exit(1)
+}
+
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-const files = readdirSync(path.join(appDir, 'src'), { recursive: true })
-  .map((file) => `src/${String(file).split(path.sep).join('/')}`)
-  .filter((file) => file.endsWith('.test.ts'))
-  .sort()
+const args = process.argv.slice(2)
+const named = args.filter((arg) => arg.endsWith('.test.ts'))
+const options = args.filter((arg) => !named.includes(arg))
+
+const files = named.length > 0
+  ? named
+  : readdirSync(path.join(appDir, 'src'), { recursive: true })
+    .map((file) => `src/${String(file).split(path.sep).join('/')}`)
+    .filter((file) => file.endsWith('.test.ts'))
+    .sort()
 
 if (files.length === 0) {
   console.error('run-tests: no src/**/*.test.ts files found')
@@ -36,7 +50,7 @@ if (!isolationFlag) {
 
 const result = spawnSync(
   process.execPath,
-  ['--test', isolationFlag, ...process.argv.slice(2), ...files],
+  ['--test', isolationFlag, ...options, ...files],
   { cwd: appDir, stdio: 'inherit' },
 )
 

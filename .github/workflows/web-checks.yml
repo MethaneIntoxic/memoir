@@ -10,13 +10,18 @@ on:
 permissions:
   contents: read
 
+# Newer runs replace older ones on the same ref, except on master, where every push keeps its result.
 concurrency:
   group: web-checks-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
+# A branch in this repository is already checked by its push run, so for pull requests only the ones from
+# forks (which never trigger a push here) run the jobs. On a same-repo pull request the jobs below show as
+# skipped, and the push run's checks of the same name on the same commit are the ones that count.
 jobs:
   app-tests:
     name: App tests
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -33,6 +38,7 @@ jobs:
 
   app-lint:
     name: App lint
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,6 +55,7 @@ jobs:
 
   app-build:
     name: App build and Worker dry run
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -72,6 +79,7 @@ jobs:
 
   root-tests:
     name: Root tests
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -91,6 +99,7 @@ jobs:
 
   worker-runtime:
     name: Worker runtime (workerd)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -99,9 +108,10 @@ jobs:
         with:
           node-version-file: .nvmrc
       # Starts the real Worker and AiBudget Durable Object in workerd through `wrangler dev --local`
-      # (wrangler is fetched by npx, as the test itself does). The test skips with a message if
-      # wrangler cannot start, so check the log if this job ever finishes suspiciously fast.
+      # (wrangler is fetched by npx, as the test itself does). Locally the test skips when wrangler
+      # cannot start; MEMOIR_REQUIRE_WORKERD makes that a failure here.
       - name: Run Worker runtime tests
         env:
+          MEMOIR_REQUIRE_WORKERD: '1'
           WRANGLER_SEND_METRICS: 'false'
         run: npm run test:worker-runtime
