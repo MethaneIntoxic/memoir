@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import { runLibraryBackup } from './backup-flow.ts'
 import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
+import { BUILD, KNOWN_MEMOIR_FIELDS } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 
 const archiveKey = 'memoir.archive.v2'
@@ -9,6 +10,11 @@ const legacyKey = 'memoir.archive.v1'
 const corruptKey = 'memoir.archive.corrupt'
 const recordKey = 'memoir.archive'
 const unreadableValue = { id: null, title: null }
+
+/** A record this build wrote from a memoir it edited or created: the memoir plus the writer stamp. */
+function stamped<T extends object>(memoir: T) {
+  return { ...memoir, _w: { build: BUILD, fields: [...KNOWN_MEMOIR_FIELDS] } }
+}
 
 test('a backup fails when IndexedDB cannot open, even when the library screen has a fallback', async () => {
   for (const fallback of [[], [createSampleMemoir()]]) {
@@ -209,7 +215,7 @@ test('a save succeeds and preserves the unreadable corrupt copy', async () => {
   const edited = { ...good, title: 'Edited title' }
 
   assert.deepEqual(await updateArchive(() => [edited]), { memoirs: [edited], unreadable: [unreadableValue] })
-  assert.deepEqual(savedRecords(env.read()), [edited])
+  assert.deepEqual(savedRecords(env.read()), [stamped(edited)])
   assert.equal(env.read().get(corruptKey), corrupt)
 })
 
@@ -442,7 +448,7 @@ test('saving keeps raw unreadable records with the same id, without restoring re
   await writeArchive([replacement])
   await writeArchive(await readArchive())
 
-  assert.deepEqual(savedRecords(env.read()), [replacement, ...records.slice(1)])
+  assert.deepEqual(savedRecords(env.read()), [stamped(replacement), ...records.slice(1)])
   assert.deepEqual(await readArchiveWithReport(), {
     memoirs: [replacement],
     unreadable: parseArchiveReport(records).unreadable,
@@ -503,7 +509,7 @@ test('overlapping saves carry forward an unreadable record written by the first 
 
   await Promise.all([writeArchive([missingPhotos]), writeArchive([good])])
 
-  assert.deepEqual(savedRecords(env.read()), [good, missingPhotos])
+  assert.deepEqual(savedRecords(env.read()), [stamped(good), stamped(missingPhotos)])
   assert.deepEqual((await readArchiveWithReport()).unreadable, [{ id: good.id, title: good.title }])
 })
 
@@ -754,4 +760,89 @@ test('a committed IndexedDB clear followed by failed local cleanup reports a par
   await assert.rejects(clearArchiveStorage(), { name: 'PartialArchiveClearError' })
   assert.equal(env.read().has(recordKey), false)
   assert.equal(data.has(archiveKey), true)
+})
+
+function recordWithLaterFields(extra: Record<string, unknown> = {}, id = 'memoir-1') {
+  return { ...structuredClone(createSampleMemoir()), id, feeling: 'a word from a later build', ...extra }
+}
+
+test('a save through IndexedDB keeps what it did not change, stamps edited records and tags the envelope', async () => {
+  const edited = recordWithLaterFields({}, 'edited')
+  const carried = recordWithLaterFields({ people: ['Ana'] }, 'carried')
+  const { env, indexedDB } = memoryIndexedDb([edited, carried])
+  installLocalStorage({}, indexedDB)
+
+  await updateArchive((memoirs) => memoirs.map((memoir) => (memoir.id === 'edited' ? { ...memoir, title: 'New title' } : memoir)))
+
+  const envelope = env.read().get(recordKey) as { version: number; w: string }
+  assert.equal(envelope.version, 3)
+  assert.equal(envelope.w, BUILD)
+  const [first, second] = savedRecords(env.read()) as Array<Record<string, unknown>>
+  assert.equal(first.title, 'New title')
+  assert.equal(first.feeling, 'a word from a later build')
+  assert.deepEqual(first._w, { build: BUILD, fields: [...KNOWN_MEMOIR_FIELDS] })
+  assert.deepEqual(second, carried)
+  assert.equal('_w' in second, false)
+})
+
+test('a save in replace mode writes the memoir as is and keeps untouched records', async () => {
+  const stored = recordWithLaterFields({}, 'a')
+  const other = recordWithLaterFields({}, 'b')
+  const { env, indexedDB } = memoryIndexedDb([stored, other])
+  installLocalStorage({}, indexedDB)
+  const restored = { ...createSampleMemoir(), id: 'a', title: 'Restored' }
+
+  await updateArchive((memoirs) => [restored, ...memoirs.slice(1)], undefined, { derivedFrom: 'replace' })
+
+  assert.deepEqual(savedRecords(env.read()), [stamped(restored), other])
+})
+
+test('S1: a sealed record is reported as damaged without its title and kept through saves and deletions', async () => {
+  const sealed = recordWithLaterFields({ title: 'Secret title', sealedUntil: '2031-01-01' }, 'sealed')
+  const envelope = {
+    id: 'env',
+    createdAt: sealed.createdAt,
+    updatedAt: sealed.updatedAt,
+    sealedUntil: '2031-01-01',
+    sealed: { v: 1, memoir: { ...createSampleMemoir(), id: 'env' } },
+  }
+  const good = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([sealed, good, envelope])
+  installLocalStorage({}, indexedDB)
+
+  const report = await readArchiveWithReport()
+  assert.deepEqual(report.memoirs.map(({ id }) => id), [good.id])
+  assert.deepEqual(report.unreadable, [{ id: 'sealed', title: null }, { id: 'env', title: null }])
+
+  await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })))
+  await updateArchive(() => [])
+  assert.deepEqual(savedRecords(env.read()), [sealed, envelope])
+})
+
+test('S1: a sealed record survives a save on the local fallback, and the plain memoir keeps its later fields', async () => {
+  const sealed = recordWithLaterFields({ sealedUntil: '2031-01-01' }, 'sealed')
+  const local = installLocalStorage({
+    [archiveKey]: JSON.stringify({ version: 2, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [sealed, recordWithLaterFields({}, 'plain')] }),
+  })
+
+  const report = await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })))
+  assert.deepEqual(report.memoirs.map(({ title }) => title), ['Edited'])
+  assert.deepEqual(report.unreadable, [{ id: 'sealed', title: null }])
+
+  const saved = JSON.parse(local.data.get(archiveKey)!) as { memoirs: Array<Record<string, unknown>> }
+  assert.equal(saved.memoirs.length, 2)
+  assert.equal(saved.memoirs[0].feeling, 'a word from a later build')
+  assert.equal(saved.memoirs[0].title, 'Edited')
+  assert.deepEqual(saved.memoirs[1], sealed)
+})
+
+test('a library written by this build is read in full by a build that has no pass-through', async () => {
+  const { env, indexedDB } = memoryIndexedDb([recordWithLaterFields({}, 'a'), recordWithLaterFields({}, 'b')])
+  installLocalStorage({}, indexedDB)
+
+  await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, title: `Edited ${memoir.id}` })))
+
+  const older = parseArchiveReport(env.read().get(recordKey))
+  assert.deepEqual(older.memoirs.map(({ title }) => title), ['Edited a', 'Edited b'])
+  assert.deepEqual(older.unreadable, [])
 })

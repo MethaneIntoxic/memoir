@@ -211,6 +211,11 @@ export function hasUnsavedComposeWork(input: {
       || input.typedDay !== null)
 }
 
+/**
+ * Puts the memoir first, replacing the one existing memoir with its id. Only the first such memoir is
+ * replaced: any others with the same id are kept, so a library that holds duplicates loses nothing here.
+ */
 export function upsertMemoirInArchive(memoirs: Memoir[], memoir: Memoir): Memoir[] {
-  return [memoir, ...memoirs.filter((current) => current.id !== memoir.id)]
+  const index = memoirs.findIndex((current) => current.id === memoir.id)
+  return index < 0 ? [memoir, ...memoirs] : [memoir, ...memoirs.slice(0, index), ...memoirs.slice(index + 1)]
 }

@@ -13,6 +13,7 @@ import {
   rewriteButtonState,
   updateMemoirDay,
   updateMemoirSection,
+  upsertMemoirInArchive,
 } from './document.ts'
 import { pendingEditorDay } from './day-clock.ts'
 import { parseMemoir } from './validation.ts'
@@ -211,4 +212,23 @@ test('a pending edit date is applied when it becomes valid at UTC midnight', () 
   const accepted = pendingEditorDay(typed, draft.dayDate ?? '', after)
   assert.equal(accepted, typed)
   assert.equal(updateMemoirDay(draft, accepted!, after).dayDate, typed)
+})
+
+test('saving replaces only the first memoir with that id and keeps any duplicates', () => {
+  const first = { ...createSampleMemoir(), title: 'First' }
+  const second = { ...createSampleMemoir(), title: 'Second' }
+  const other = { ...createSampleMemoir(), id: 'other' }
+  const saved = { ...first, title: 'Saved' }
+
+  const next = upsertMemoirInArchive([other, first, second], saved)
+
+  assert.deepEqual(next, [saved, other, second])
+  assert.equal(next[1], other)
+  assert.equal(next[2], second)
+})
+
+test('saving a memoir that is not in the archive adds it first', () => {
+  const stored = createSampleMemoir()
+  const added = { ...createSampleMemoir(), id: 'new' }
+  assert.deepEqual(upsertMemoirInArchive([stored], added), [added, stored])
 })

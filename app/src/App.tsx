@@ -627,8 +627,12 @@ function App() {
     setStage('Generation cancelled')
   }
 
-  async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
+  async function commitArchive(
+    transform: ArchiveTransform,
+    signal?: AbortSignal,
+    derivedFrom: 'edit' | 'replace' = 'edit',
+  ): Promise<Memoir[]> {
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
@@ -889,7 +893,7 @@ function App() {
 
         let saved = false
         try {
-          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
+          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal, 'replace')
           saved = true
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
@@ -1217,7 +1221,7 @@ function App() {
       const outcome = await runLibraryRestore({
         file,
         signal,
-        update: (transform) => queueArchive(() => commitArchive(transform, signal)),
+        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
       })
       const message = describeRestoreOutcome(outcome)
       setBackupNotice(message)
