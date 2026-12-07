@@ -221,6 +221,7 @@ export function renderInstagramFeedSlideFiles(
 export function normalizeApiBase(value: string): string
 export function describeCompany(memoir: { people?: unknown; places?: unknown } | null | undefined): string
 export function describeFeeling(value: unknown): string
+export function nameKey(name: string): string
 export function parseNames(value: unknown): string[] | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null

@@ -81,7 +81,7 @@ import {
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
-import { ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
+import { collectNames, ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
 import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
@@ -238,6 +238,10 @@ function App() {
   // Names already used in the library (sealed memoirs add none), minus what this day already has.
   const draftPeople = draft?.people
   const draftPlaces = draft?.places
+  const browsableNames = useMemo(() => {
+    const all = collectNames(memoirs, today)
+    return { people: all.people.map((entry) => entry.name), places: all.places.map((entry) => entry.name) }
+  }, [memoirs, today])
   const nameSuggestions = useMemo(() => ({
     people: suggestNames(memoirs, 'people', ownNames({ people: draftPeople }, 'people'), today),
     places: suggestNames(memoirs, 'places', ownNames({ places: draftPlaces }, 'places'), today),
@@ -1548,6 +1552,7 @@ function App() {
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
             onBrowseName={browseByName}
+            browsableNames={browsableNames}
             onSeal={(day) => void sealDraft(day)}
             onUnseal={() => void unsealDraft()}
             onToast={showToast}

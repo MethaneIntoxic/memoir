@@ -374,6 +374,8 @@ export function ArchiveScreen({
     const found = nameFilter ? names[nameFilter.kind].find((entry) => nameKey(entry.name) === nameKey(nameFilter.name)) : undefined
     return nameFilter && found ? { kind: nameFilter.kind, name: found.name } : null
   }, [nameFilter, names])
+  // A filter that is hidden is dropped, so it cannot come back by itself when its name reappears.
+  if (nameFilter !== null && shownName === null) setNameFilter(null)
   const isFiltering = isSearching || activeFeeling !== '' || shownName !== null
   const visibleMemoirs = useMemo(
     () => filterLibrary(memoirs, activeQuery, activeFeeling, today, shownName).sort(compareMemoirsNewestFirst),

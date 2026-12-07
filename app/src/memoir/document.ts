@@ -2,7 +2,7 @@ import { describeSealProblem, sealDay } from './capsule.ts'
 import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
-import { addName, removeName, type NameKind } from './people-places.ts'
+import { addName, mergeNameLists, removeName, type NameKind } from './people-places.ts'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 import { parseMemoir } from './validation.ts'
 
@@ -231,6 +231,13 @@ export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Me
   const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
   // A field the draft cleared is absent, not present as undefined.
   for (const field of changes) if (merged[field] === undefined) delete (merged as Partial<Memoir>)[field]
+  // Names are lists, so edits from two tabs are merged name by name: neither tab's added name is lost.
+  for (const kind of ['people', 'places'] as const) {
+    if (!changes.includes(kind)) continue
+    const names = mergeNameLists(base[kind], draft[kind], stored[kind])
+    if (names.length) merged[kind] = names
+    else delete merged[kind]
+  }
   const assetIds = new Set(merged.assets.map(({ id }) => id))
   if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
     merged.assets = draft.assets
