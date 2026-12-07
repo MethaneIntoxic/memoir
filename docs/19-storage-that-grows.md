@@ -247,8 +247,9 @@ type MemoirRecord = {
                                   // { size, mime } (see StoredAsset)
   cover?: string                  // asset id for list cards
   swatches?: string[]             // cached day colours (derived, safe to drop)
+  envelope?: { outer: Record<string, unknown>; inner: Record<string, unknown> }  // keys a later build kept around a sealed envelope (3.10), put back when the memoir leaves the library
 }
-type StoredAsset = { size: number; mime: string }  // replaces `dataUrl` inside body.assets[i] and body.musicTrack
+type StoredAsset = { size: number; mime: string; key: string }  // replaces `dataUrl` inside body.assets[i] and body.musicTrack; `key` is the asset record's key (see below)
 
 // assets
 type AssetRecord = {
@@ -284,6 +285,16 @@ format. This is also what makes verification raw against raw (3.5, step 4).
 
 The rules that make this safe:
 
+- **Asset keys are content-stable.** An asset record's key is its entry id (`audio:<memoirId>` for the audio),
+  and `StoredAsset.key` says so. An object that was already in the stored memoir where a data string goes is
+  kept inside `{ literal: ... }`, so only a `{ size, mime, key }` the codec wrote counts as a reference. The
+  schema lets a memoir repeat an asset id with different data, and one key cannot hold both. When an id has
+  more than one distinct data string in a body, every entry with that id uses the key
+  `<id>#<hash>:<length>` (a fast synchronous hash of the kind and data; the length is part of the key) and
+  none uses the plain id, so a key never holds different data from one save to the next, whatever photos are
+  added or removed. A save writes the asset records whose key is new or whose recorded `size` or `mime`
+  differs from what the stored body had, writes all of them for a restore or import ('replace'), and deletes
+  the keys the new body no longer refers to in the same transaction.
 - A memoir's photos never change after they are written (a photo has a new id when it changes), so a save
   only has to write asset records that are new. Removed photos are deleted in the same transaction as the
   memoir record that stopped referencing them.
@@ -551,6 +562,12 @@ Consequences, stated plainly:
   the field" rule (3.6). A sealed memoir is protected twice: the sealed envelope (3.10) means no shipped
   build shows it, and if an old build re-saves the array the envelope is carried verbatim as an unreadable
   record.
+- **Any release that raises `format` also raises the IndexedDB version of `memoir.library`.** That is what
+  makes every older open tab receive `versionchange` and close, and what makes an older build that opens the
+  database later fail with a VersionError, which the facade reports as the newer-format read-only state, never
+  as "no library". As a second line of defence every write transaction of a build reads `meta['library']`
+  first and aborts if the gate is closed, and nothing is written into a library that has no meta record
+  (only `ensureMeta` creates it).
 - The sentinel replaces a real library in the old key, so it must never be written by a build that has not
   committed (3.5 steps 1 to 5). A test pins this order.
 

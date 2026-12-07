@@ -1,10 +1,14 @@
 import { todayDay } from '../../../packages/memoir-core/index.mjs'
+import { ARCHIVE_LOCK_NAME } from './archive-lock.ts'
 import { memoirDay } from './day-date.ts'
 import {
-  carryStoredItems,
+  hasSealedKey,
   readStoredRecord,
+  SEAL_AWARE,
+  sameValue,
   toStoredRecord,
   unwrapStoredRecord,
+  wrapStoredBody,
 } from './stored-records.ts'
 import type { DerivedFrom } from './stored-records.ts'
 import type { Memoir } from './types.ts'
@@ -22,12 +26,19 @@ import type { Memoir } from './types.ts'
 // Layout (3.1)
 
 export const LIBRARY_DB_NAME = 'memoir.library'
-/** The IndexedDB version of the database. A later release that adds a store raises it. */
+/**
+ * The IndexedDB version of the database. A later release that adds a store raises it.
+ *
+ * **Any release that raises `LIBRARY_FORMAT` must also raise this.** That is what makes every older open tab
+ * receive `versionchange` and close, and what makes an older build that opens the database later fail with a
+ * VersionError (`newer-version`). The gate that `handle.write` re-reads inside every write transaction is the
+ * second line of defence, not the first.
+ */
 export const LIBRARY_DB_VERSION = 1
 /** The layout version this build understands (`meta['library'].format`). */
 export const LIBRARY_FORMAT = 1
 /** The Web Lock every access to the library (and the old record) takes, so old and new builds exclude each other. */
-export const LIBRARY_LOCK_NAME = 'memoir.archive'
+export const LIBRARY_LOCK_NAME = ARCHIVE_LOCK_NAME
 /** The key of the library's own record in `meta`. */
 export const LIBRARY_META_KEY = 'library'
 
@@ -126,16 +137,13 @@ export type LibraryLease = { holder: string; token: number; until: number }
 /** meta['clear-intent'] and meta['clear-receipt'] */
 export type ClearMarker = { marker: string; at: string }
 
-/** Replaces `dataUrl` inside body.assets[i] and body.musicTrack. */
-export type StoredAsset = {
-  size: number
-  mime: string
-  /**
-   * The key of the asset record, only when it is not the entry's own id. A memoir that repeats an asset id
-   * with different data (the schema allows it) cannot put both under one key without losing one.
-   */
-  assetId?: string
-}
+/**
+ * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record (the
+ * entry's own id, `audio:<memoirId>` for the audio, or a content key when the memoir repeats an id with
+ * different data, see `dehydrateBody`). It is also what tells a reference from an object that was in the
+ * stored memoir already, which is kept inside `{ literal }` instead.
+ */
+export type StoredAsset = { size: number; mime: string; key: string }
 
 /** memoirs */
 export type MemoirRecord = {
@@ -154,10 +162,20 @@ export type MemoirRecord = {
    * replaced by a `StoredAsset`.
    */
   body: Record<string, unknown>
-  /** Asset id for list cards. */
+  /**
+   * Asset key for list cards: the first photo, taken from the body whatever the seal says. A screen that
+   * lists memoirs must not show it for a memoir that is sealed today (`isSealed(memoir, today)`).
+   */
   cover?: string
   /** Cached day colours (derived, safe to drop). */
   swatches?: string[]
+  /**
+   * What a later build kept around the memoir when it was a sealed envelope: keys of the envelope other
+   * than the memoir's own (`outer`) and keys inside `sealed` other than `v` and `memoir` (`inner`). Put back
+   * by `oldFormatRecord` when the memoir leaves the library for the old layout.
+   */
+  envelope?: { outer: Record<string, unknown>; inner: Record<string, unknown> }
+  // Keys a later build added to the record itself are not typed here; every write of this build carries them.
 }
 
 /** assets */
@@ -213,12 +231,14 @@ export function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   })
 }
 
-/** Resolves when the transaction commits, rejects when it aborts. */
+/**
+ * Resolves when the transaction commits, rejects when it aborts. A request error that is handled (with
+ * `preventDefault()`) does not end the transaction, so only `complete` and `abort` settle this.
+ */
 export function idbTransactionDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve()
     tx.onabort = () => reject(tx.error ?? new DOMException('The transaction was aborted.', 'AbortError'))
-    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'))
   })
 }
 
@@ -229,20 +249,33 @@ export function idbTransactionDone(tx: IDBTransaction): Promise<void> {
  * Whether this build may write. A library at a higher `format` than this build knows is read-only: "This
  * library was made by a newer Memoir. Update the app." The same gate disables retire, inbox imports and
  * migration, so an old build cannot disturb a newer layout. A meta record this build cannot interpret at
- * all fails closed the same way. No meta record yet (a database that was just created) is writable.
+ * all (including a format-1 record without its `stats`) fails closed the same way. A library with no meta
+ * record yet is not writable either: the record is created through `handle.ensureMeta`, which is the only
+ * way in, so nothing is ever written into a library that no build has claimed.
  */
 export type LibraryGate =
   | { writable: true }
   | { writable: false; reason: 'newer-format'; format: number }
   | { writable: false; reason: 'unreadable-meta' }
+  | { writable: false; reason: 'no-meta' }
+
+function hasMetaShape(meta: Record<string, unknown>): boolean {
+  const stats = meta.stats
+  return typeof meta.createdAt === 'string'
+    && typeof meta.authoritative === 'boolean'
+    && (meta.origin === 'fresh' || meta.origin === 'migrated')
+    && isRecord(stats)
+    && ['memoirs', 'photoBytes', 'audioBytes', 'textBytes'].every((key) => typeof stats[key] === 'number' && Number.isFinite(stats[key]))
+}
 
 export function libraryGate(meta: unknown): LibraryGate {
-  if (meta === undefined || meta === null) return { writable: true }
+  if (meta === undefined || meta === null) return { writable: false, reason: 'no-meta' }
   if (!isRecord(meta) || typeof meta.format !== 'number' || !Number.isInteger(meta.format) || meta.format < 1) {
     return { writable: false, reason: 'unreadable-meta' }
   }
+  // A higher format may have a different shape, so only the version is read from it.
   if (meta.format > LIBRARY_FORMAT) return { writable: false, reason: 'newer-format', format: meta.format }
-  return { writable: true }
+  return hasMetaShape(meta) ? { writable: true } : { writable: false, reason: 'unreadable-meta' }
 }
 
 /** Thrown when something tries to write while the gate is closed. */
@@ -252,7 +285,9 @@ export class LibraryReadOnlyError extends Error {
   constructor(gate: Extract<LibraryGate, { writable: false }>) {
     super(gate.reason === 'newer-format'
       ? 'This library was made by a newer Memoir. Update the app.'
-      : 'The library record could not be read, so nothing is written to it.')
+      : gate.reason === 'no-meta'
+        ? 'The library has not been set up, so nothing is written to it.'
+        : 'The library record could not be read, so nothing is written to it.')
     this.name = 'LibraryReadOnlyError'
     this.gate = gate
   }
@@ -261,7 +296,11 @@ export class LibraryReadOnlyError extends Error {
 export type LibraryOpenFailure =
   /** There is no IndexedDB. */
   | 'unavailable'
-  /** The database is at a higher IndexedDB version than this build opens (VersionError): a newer layout. */
+  /**
+   * The database is at a higher IndexedDB version than this build opens (VersionError): a newer layout.
+   * The facade (5a) must map this to the read-only `newer-format` state ("Update the app"), never to "there
+   * is no library": the library exists and is intact, and treating it as missing would invite a rebuild.
+   */
   | 'newer-version'
   /** The connection was closed (by `close()`, `versionchange` or the browser) while this was in use. */
   | 'closed'
@@ -331,9 +370,11 @@ export type LibraryStoreOptions = {
   onClose?: () => void
 }
 
-/** One open connection, with what was read from `meta['library']` when it opened. */
+/** One open connection, with what was last read from `meta['library']`. */
 export class LibraryHandle {
-  readonly db: IDBDatabase
+  // Private on purpose: every transaction goes through `begin` (reads) or `write` (writes), which keep the
+  // closed-connection error and the format gate in one place.
+  private readonly db: IDBDatabase
   /** True when this open created the database (the `upgradeneeded` signal with `oldVersion` 0). */
   readonly created: boolean
   private metaRecord: unknown
@@ -350,6 +391,7 @@ export class LibraryHandle {
     return isRecord(this.metaRecord) && typeof this.metaRecord.format === 'number' ? (this.metaRecord as LibraryMeta) : null
   }
 
+  /** The gate as of the last time this handle looked at the meta record (at open, and in every write). */
   get gate(): LibraryGate {
     return libraryGate(this.metaRecord)
   }
@@ -359,30 +401,62 @@ export class LibraryHandle {
     return !this.closed
   }
 
-  /** @internal */
+  /** @internal Called by the store when the connection goes away. */
   markClosed(): void {
     this.closed = true
   }
 
-  /** @internal */
-  setMeta(record: unknown): void {
-    this.metaRecord = record
-  }
-
-  /** Throws `LibraryReadOnlyError` when the gate is closed. */
+  /** Throws `LibraryReadOnlyError` when the gate, as last read, is closed. */
   assertWritable(): void {
     const gate = this.gate
     if (!gate.writable) throw new LibraryReadOnlyError(gate)
   }
 
-  /** A transaction. A `readwrite` one is refused while the gate is closed. */
-  begin(stores: LibraryStoreName | readonly LibraryStoreName[], mode: IDBTransactionMode = 'readonly'): IDBTransaction {
+  private transaction(stores: readonly LibraryStoreName[], mode: IDBTransactionMode): IDBTransaction {
     if (this.closed) throw new LibraryOpenError('closed')
-    if (mode !== 'readonly') this.assertWritable()
     try {
-      return this.db.transaction(typeof stores === 'string' ? stores : [...stores], mode)
+      return this.db.transaction([...stores], mode)
     } catch (error) {
       if (errorName(error) === 'InvalidStateError') throw new LibraryOpenError('closed', error)
+      throw error
+    }
+  }
+
+  /** A read-only transaction. */
+  begin(stores: LibraryStoreName | readonly LibraryStoreName[]): IDBTransaction {
+    return this.transaction(typeof stores === 'string' ? [stores] : stores, 'readonly')
+  }
+
+  /**
+   * The only way to write. Opens a `readwrite` transaction over `stores` plus `meta`, reads
+   * `meta['library']` first inside it, refreshes the handle's copy, and aborts with `LibraryReadOnlyError`
+   * when the gate is closed (a newer format, a meta record this build cannot read, or none at all). The check
+   * is made in the same transaction as the writes, so a newer build that raised `format` after this tab
+   * opened cannot be written into by this tab. (Such a build must also raise `LIBRARY_DB_VERSION`, which makes
+   * this tab close; this check is the second line of defence.)
+   *
+   * `run` gets the transaction and may await only IndexedDB requests of it. The result of `run` is returned
+   * once the transaction has committed; if `run` throws, the transaction is aborted and nothing is written.
+   */
+  async write<T>(stores: LibraryStoreName | readonly LibraryStoreName[], run: (tx: IDBTransaction) => Promise<T> | T): Promise<T> {
+    const wanted = typeof stores === 'string' ? [stores] : stores
+    const tx = this.transaction([...new Set<LibraryStoreName>([STORE_META, ...wanted])], 'readwrite')
+    const done = idbTransactionDone(tx)
+    done.catch(() => undefined) // a failure before it is awaited is reported by the await that threw
+    try {
+      const existing = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
+      this.metaRecord = existing
+      this.assertWritable()
+      const result = await run(tx)
+      await done
+      return result
+    } catch (error) {
+      try {
+        tx.abort()
+      } catch {
+        // The transaction has already finished.
+      }
+      await done.catch(() => undefined)
       throw error
     }
   }
@@ -390,29 +464,33 @@ export class LibraryHandle {
   /**
    * Creates `meta['library']` when it does not exist yet, in one transaction, and returns the record that is
    * there afterwards. An existing record is never replaced, so two tabs racing cannot both decide the
-   * library is theirs. Refused while the gate is closed.
+   * library is theirs. This is the one write that does not need a meta record to exist; it is still refused
+   * while the gate is closed by a record that is there.
    */
   async ensureMeta(make: () => LibraryMeta): Promise<LibraryMeta> {
-    const tx = this.begin(STORE_META, 'readwrite')
+    const tx = this.transaction([STORE_META], 'readwrite')
     const done = idbTransactionDone(tx)
-    done.catch(() => undefined) // a failure before it is awaited is reported by the await that threw
+    done.catch(() => undefined)
     const store = tx.objectStore(STORE_META)
     const existing = await idbRequest(store.get(LIBRARY_META_KEY))
-    const gate = libraryGate(existing)
-    if (!gate.writable) {
+    this.metaRecord = existing
+    if (existing !== undefined) {
+      const gate = libraryGate(existing)
       tx.abort()
       await done.catch(() => undefined)
-      this.setMeta(existing)
-      throw new LibraryReadOnlyError(gate)
+      if (!gate.writable) throw new LibraryReadOnlyError(gate)
+      return existing as LibraryMeta
     }
-    let record: unknown = existing
-    if (existing === undefined) {
-      record = make()
-      store.put(record, LIBRARY_META_KEY)
+    const record = make()
+    if (!libraryGate(record).writable) {
+      tx.abort()
+      await done.catch(() => undefined)
+      throw new LibraryCodecError('The library record to create is not a valid format 1 record.')
     }
+    store.put(record, LIBRARY_META_KEY)
     await done
-    this.setMeta(record)
-    return record as LibraryMeta
+    this.metaRecord = record
+    return record
   }
 }
 
@@ -539,6 +617,12 @@ type LockRequester = { request: (name: string, options: { signal?: AbortSignal }
  * Runs `run` under the Web Lock `memoir.archive`, as `storage.ts` does for the old record, so new and old
  * builds exclude each other where the lock exists. Without Web Locks it just runs (the lease of 3.5 is a
  * later phase).
+ *
+ * NOT REENTRANT (for 4a and everything that copies between the two layouts): Web Locks are exclusive and a
+ * request waits behind the holder even when the holder is the same page, so calling this from inside `run`,
+ * or calling one of `storage.ts`'s helpers that takes the same lock (`readArchiveWithReport`,
+ * `updateArchive`, ...) while holding it, deadlocks. A migration step that needs both layouts takes the lock
+ * once and uses lock-free internals for the old record.
  */
 export function withLibraryLock<T>(
   run: () => Promise<T> | T,
@@ -553,8 +637,8 @@ export function withLibraryLock<T>(
 // The codec (3.2 "body", 3.9, 3.10)
 
 export class LibraryCodecError extends Error {
-  constructor(message: string) {
-    super(message)
+  constructor(message: string, cause?: unknown) {
+    super(message, cause === undefined ? undefined : { cause })
     this.name = 'LibraryCodecError'
   }
 }
@@ -570,58 +654,109 @@ function mimeOf(data: string): string {
   return match?.[1]?.trim() ?? ''
 }
 
-function isStoredAsset(value: unknown): value is StoredAsset {
-  return isRecord(value)
-    && typeof value.size === 'number'
-    && typeof value.mime === 'string'
-    && (value.assetId === undefined || typeof value.assetId === 'string')
+/**
+ * A fast synchronous hash of a string: two independent 32-bit FNV-1a lanes, written as 16 hex digits. It
+ * only has to tell different data apart inside one memoir (the key also carries the length), and it cannot
+ * be `crypto.subtle`, which is asynchronous and may not be awaited while a transaction is open.
+ */
+function contentHash(text: string): string {
+  let a = 0x811c9dc5
+  let b = 0xcbf29ce4
+  for (let index = 0; index < text.length; index += 1) {
+    const unit = text.charCodeAt(index)
+    a = Math.imul(a ^ unit, 0x01000193)
+    b = Math.imul(b ^ unit, 0x000001b3)
+  }
+  return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
 }
+
+function isStoredAsset(value: unknown): value is StoredAsset {
+  return isRecord(value) && typeof value.size === 'number' && typeof value.mime === 'string' && typeof value.key === 'string'
+}
+
+/** An object that was already in the stored memoir where a data string goes, kept as `{ literal: <it> }`. */
+function isLiteral(value: unknown): value is { literal: unknown } {
+  return isRecord(value) && Object.keys(value).length === 1 && Object.hasOwn(value, 'literal')
+}
+
+type Wanted = { want: string; kind: 'photo' | 'audio'; data: string }
 
 /**
  * Moves every photo's and the audio's data string out of a stored memoir body. Returns the body with each
  * `dataUrl` replaced by a `StoredAsset`, and the asset records, one per distinct data string. Everything else
  * in the body (unknown fields, `_w`, odd values) is carried over as it is. Used on records that read as a
  * memoir, so every asset entry has an id and a data string.
+ *
+ * **Keys.** An asset's record key is its entry id (`audio:<memoirId>` for the audio). The schema allows a
+ * memoir to repeat an id with different data; one key cannot hold both. When an id (or the audio key) has
+ * more than one distinct data string in this body, *every* entry with it gets a content key
+ * `<id>#<hash of the data>:<length>` and none uses the plain id. A content key means the same data in every
+ * save, whichever other photos are added or removed, so a key can never hold different data from one save
+ * to the next. Records that this save no longer references are released by the caller.
+ *
+ * An object that was already where a data string goes (it cannot be a photo, but a link soundtrack may carry
+ * one) is kept inside `{ literal }`, so it can never be taken for a reference.
  */
 export function dehydrateBody(
   raw: Record<string, unknown>,
   memoirId: string,
 ): { body: Record<string, unknown>; assets: AssetRecord[] } {
-  const records = new Map<string, AssetRecord>()
+  const photoOf = (entry: unknown): Wanted | null =>
+    isRecord(entry) && typeof entry.dataUrl === 'string' && typeof entry.id === 'string'
+      ? { want: entry.id, kind: 'photo', data: entry.dataUrl }
+      : null
+  const track = raw.musicTrack
+  const audio: Wanted | null = isRecord(track) && typeof track.dataUrl === 'string'
+    ? { want: audioAssetKey(memoirId), kind: 'audio', data: track.dataUrl }
+    : null
 
-  function claim(want: string, kind: AssetRecord['kind'], data: string): StoredAsset {
-    let key = want
-    for (let attempt = 1; ; attempt += 1) {
-      const held = records.get(key)
-      if (!held) {
-        records.set(key, { memoirId, id: key, kind, mime: mimeOf(data), encoding: 'data-url', data, size: data.length })
-        break
-      }
-      // The same data under the same id is one asset. A different one needs its own key, or one would be lost.
-      if (held.data === data && held.kind === kind) break
-      key = `${want}#dup${attempt}`
+  const variants = new Map<string, Set<string>>()
+  const note = (wanted: Wanted | null) => {
+    if (!wanted) return
+    const set = variants.get(wanted.want) ?? new Set<string>()
+    set.add(`${wanted.kind}\0${wanted.data}`)
+    variants.set(wanted.want, set)
+  }
+  if (Array.isArray(raw.assets)) for (const entry of raw.assets) note(photoOf(entry))
+  note(audio)
+
+  const records = new Map<string, AssetRecord>()
+  function claim(wanted: Wanted): StoredAsset {
+    const key = variants.get(wanted.want)?.size === 1
+      ? wanted.want
+      : `${wanted.want}#${contentHash(`${wanted.kind}\0${wanted.data}`)}:${wanted.data.length}`
+    const held = records.get(key)
+    if (held && (held.data !== wanted.data || held.kind !== wanted.kind)) {
+      throw new LibraryCodecError(`Two different assets of one memoir would share the key ${key}.`)
     }
-    return { size: data.length, mime: mimeOf(data), ...(key === want ? {} : { assetId: key }) }
+    const mime = mimeOf(wanted.data)
+    if (!held) {
+      records.set(key, { memoirId, id: key, kind: wanted.kind, mime, encoding: 'data-url', data: wanted.data, size: wanted.data.length })
+    }
+    return { size: wanted.data.length, mime, key }
   }
 
   const body: Record<string, unknown> = { ...raw }
   if (Array.isArray(raw.assets)) {
     body.assets = raw.assets.map((entry: unknown) => {
-      if (!isRecord(entry) || typeof entry.dataUrl !== 'string' || typeof entry.id !== 'string') return entry
-      return { ...entry, dataUrl: claim(entry.id, 'photo', entry.dataUrl) }
+      const photo = photoOf(entry)
+      if (photo) return { ...(entry as Record<string, unknown>), dataUrl: claim(photo) }
+      if (isRecord(entry) && isRecord(entry.dataUrl)) return { ...entry, dataUrl: { literal: entry.dataUrl } }
+      return entry
     })
   }
-  const track = raw.musicTrack
-  if (isRecord(track) && typeof track.dataUrl === 'string') {
-    body.musicTrack = { ...track, dataUrl: claim(audioAssetKey(memoirId), 'audio', track.dataUrl) }
+  if (isRecord(track)) {
+    if (audio) body.musicTrack = { ...track, dataUrl: claim(audio) }
+    else if (isRecord(track.dataUrl)) body.musicTrack = { ...track, dataUrl: { literal: track.dataUrl } }
   }
   return { body, assets: [...records.values()] }
 }
 
 /**
- * The inverse of `dehydrateBody`: puts the data strings back from `lookup` (asset record key -> data).
- * Returns the keys that could not be found when any is missing; the memoir is then reported as damaged and
- * left alone (3.2 "Nothing is deleted on inference").
+ * The inverse of `dehydrateBody`: puts the data strings back from `lookup` (asset record key -> data) and
+ * unwraps `{ literal }`. Only a reference that `dehydrateBody` wrote counts (`size`, `mime` and `key`); any
+ * other object is left as it is. Returns the keys that could not be found when any is missing; the memoir is
+ * then reported as damaged and left alone (3.2 "Nothing is deleted on inference").
  */
 export function hydrateBody(
   body: Record<string, unknown>,
@@ -629,13 +764,13 @@ export function hydrateBody(
 ): { ok: true; raw: Record<string, unknown> } | { ok: false; missing: string[] } {
   const missing: string[] = []
 
-  function restore(entry: Record<string, unknown>, ownKey: string): Record<string, unknown> {
+  function restore(entry: Record<string, unknown>): Record<string, unknown> {
     const ref = entry.dataUrl
+    if (isLiteral(ref)) return { ...entry, dataUrl: ref.literal }
     if (!isStoredAsset(ref)) return entry
-    const key = ref.assetId ?? ownKey
-    const data = lookup(key)
+    const data = lookup(ref.key)
     if (data === undefined) {
-      missing.push(key)
+      missing.push(ref.key)
       return entry
     }
     return { ...entry, dataUrl: data }
@@ -643,17 +778,39 @@ export function hydrateBody(
 
   const raw: Record<string, unknown> = { ...body }
   if (Array.isArray(body.assets)) {
-    raw.assets = body.assets.map((entry: unknown) =>
-      isRecord(entry) && typeof entry.id === 'string' ? restore(entry, entry.id) : entry)
+    raw.assets = body.assets.map((entry: unknown) => (isRecord(entry) ? restore(entry) : entry))
   }
-  if (isRecord(body.musicTrack)) {
-    raw.musicTrack = restore(body.musicTrack, audioAssetKey(typeof body.id === 'string' ? body.id : ''))
-  }
+  if (isRecord(body.musicTrack)) raw.musicTrack = restore(body.musicTrack)
   return missing.length ? { ok: false, missing } : { ok: true, raw }
 }
 
+type StoredRefs = Map<string, { size: number; mime: string }>
+
+/** The asset keys a stored body refers to, with the size and type it recorded for each. */
+function storedRefs(body: unknown): StoredRefs {
+  const refs: StoredRefs = new Map()
+  if (!isRecord(body)) return refs
+  const visit = (entry: unknown) => {
+    if (isRecord(entry) && isStoredAsset(entry.dataUrl)) refs.set(entry.dataUrl.key, { size: entry.dataUrl.size, mime: entry.dataUrl.mime })
+  }
+  if (Array.isArray(body.assets)) body.assets.forEach(visit)
+  visit(body.musicTrack)
+  return refs
+}
+
+const RECORD_KEYS = new Set(['id', 'v', 'rev', 'updatedAt', 'dayKey', 'body', 'cover', 'swatches', 'envelope'])
+
 /** A memoir read from the library, with the stored body (data strings restored) it was read from. */
-export type LoadedMemoir = { memoir: Memoir; raw: Record<string, unknown> }
+export type LoadedMemoir = {
+  memoir: Memoir
+  /** The body with its data strings restored: the memoir as the old format stored it, unsealed. */
+  raw: Record<string, unknown>
+  /** What the stored body recorded for each asset key it refers to (3b compares new assets against this). */
+  stored: ReadonlyMap<string, { size: number; mime: string }>
+  /** Keys a later build added to the record itself. */
+  extra: Record<string, unknown>
+  envelope?: MemoirRecord['envelope']
+}
 
 export type MemoirLoadResult =
   | ({ ok: true } & LoadedMemoir)
@@ -674,51 +831,101 @@ export function memoirFromRecord(record: MemoirRecord, assets: Iterable<AssetRec
   if (!isRecord(record.body)) return { ok: false, reason: 'unreadable' }
   const hydrated = hydrateBody(record.body, (key) => data.get(key))
   if (!hydrated.ok) return { ok: false, reason: 'missing-assets', missing: hydrated.missing }
-  const item = readStoredRecord(hydrated.raw)
+  const item = readStoredRecord(hydrated.raw, SEAL_AWARE)
   if (!item || item.memoir.id !== record.id) return { ok: false, reason: 'unreadable' }
-  return { ok: true, memoir: item.memoir, raw: hydrated.raw }
+  const extra: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(record)) {
+    if (!RECORD_KEYS.has(key)) extra[key] = value
+  }
+  return {
+    ok: true,
+    memoir: item.memoir,
+    raw: hydrated.raw,
+    stored: storedRefs(record.body),
+    extra,
+    ...(record.envelope ? { envelope: record.envelope } : {}),
+  }
+}
+
+/** What building a record for a save produces. */
+export type BuiltRecord = {
+  record: MemoirRecord
+  /** One record per data string in the body, whether or not it changed. */
+  assets: AssetRecord[]
+  /**
+   * The asset records the writer must put: a key the stored body did not have, a key whose size or type
+   * differs from what the stored body recorded, and, for a replacement or a first write, all of them.
+   */
+  write: AssetRecord[]
+  /** Keys the stored body referred to that the new body does not: the writer deletes these with the record. */
+  release: string[]
+  memoir: Memoir
+}
+
+/** The keys of an envelope other than the memoir's own, and the keys inside `sealed` other than `v` and `memoir`. */
+function envelopeExtras(stored: unknown): MemoirRecord['envelope'] | undefined {
+  if (!hasSealedKey(stored) || !isRecord(stored.sealed)) return undefined
+  const outer: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(stored)) {
+    if (!['id', 'createdAt', 'updatedAt', 'sealedUntil', 'sealed'].includes(key)) outer[key] = value
+  }
+  const inner: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(stored.sealed)) {
+    if (key !== 'v' && key !== 'memoir') inner[key] = value
+  }
+  return Object.keys(outer).length || Object.keys(inner).length ? { outer, inner } : undefined
 }
 
 function buildRecord(
   body: Record<string, unknown>,
   memoir: Memoir,
   rev: number,
-): { record: MemoirRecord; assets: AssetRecord[] } {
+  carry: { extra?: Record<string, unknown>; envelope?: MemoirRecord['envelope']; before?: ReadonlyMap<string, { size: number; mime: string }>; all?: boolean },
+): BuiltRecord {
   const split = dehydrateBody(body, memoir.id)
   const first = Array.isArray(split.body.assets)
-    ? split.body.assets.find((entry): entry is Record<string, unknown> & { dataUrl: StoredAsset } =>
-      isRecord(entry) && isStoredAsset(entry.dataUrl) && typeof entry.id === 'string')
+    ? split.body.assets.find((entry): entry is Record<string, unknown> & { dataUrl: StoredAsset } => isRecord(entry) && isStoredAsset(entry.dataUrl))
     : undefined
-  const cover = first ? first.dataUrl.assetId ?? (first.id as string) : undefined
+  const before = carry.before
+  const write = carry.all || !before
+    ? split.assets
+    : split.assets.filter((asset) => {
+      const had = before.get(asset.id)
+      return !had || had.size !== asset.size || had.mime !== asset.mime
+    })
+  const now = new Set(split.assets.map((asset) => asset.id))
   return {
     record: {
+      ...carry.extra,
       id: memoir.id,
       v: 1,
       rev,
       updatedAt: memoir.updatedAt,
       dayKey: memoirDay(memoir),
       body: split.body,
-      ...(cover === undefined ? {} : { cover }),
+      ...(first ? { cover: first.dataUrl.key } : {}),
+      ...(carry.envelope ? { envelope: carry.envelope } : {}),
     },
     assets: split.assets,
+    write,
+    release: before ? [...before.keys()].filter((key) => !now.has(key)) : [],
+    memoir,
   }
 }
 
 /**
  * A record read from the old format (a migration or an import) as a library record: unwrapped from a sealed
- * envelope (a library keeps the plain body, 3.10) and with its data strings moved to asset records. The
- * body is otherwise exactly what was stored, `_w` and unknown fields included. `null` when the record
- * cannot be read as a memoir; callers keep it verbatim (salvage).
+ * envelope (a library keeps the plain body, 3.10, and what a later build kept around the envelope goes in
+ * `record.envelope`) and with its data strings moved to asset records. The body is otherwise exactly what was
+ * stored, `_w` and unknown fields included. `null` when the record cannot be read as a memoir; callers keep
+ * it verbatim (salvage). Every asset record is to be written.
  */
-export function recordFromStored(
-  raw: unknown,
-  { rev = 1 }: { rev?: number } = {},
-): { record: MemoirRecord; assets: AssetRecord[]; memoir: Memoir } | null {
-  const item = readStoredRecord(raw)
+export function recordFromStored(raw: unknown, { rev = 1 }: { rev?: number } = {}): BuiltRecord | null {
+  const item = readStoredRecord(raw, SEAL_AWARE)
   if (!item) return null
   const body = unwrapStoredRecord(raw)
   if (!isRecord(body)) return null
-  return { ...buildRecord(body, item.memoir, rev), memoir: item.memoir }
+  return buildRecord(body, item.memoir, rev, { envelope: envelopeExtras(raw), all: true })
 }
 
 /**
@@ -728,32 +935,46 @@ export function recordFromStored(
  * come is settled to `capsuleOpenedOn` by an edit (not by a replacement), and a cleared seal is gone.
  *
  * - `base` is what `memoirFromRecord` returned for the record this edit started from; `null` for a new memoir.
- * - `derivedFrom: 'replace'` writes the memoir as it is (a restore or an import), with no pass-through.
+ * - `derivedFrom: 'replace'` writes the memoir as it is (a restore or an import), with no pass-through, and
+ *   writes every asset record. A replacement that is the same memoir as `base` changes nothing: the stored
+ *   body is carried as it is (as `toStoredRecords` does) and only `rev` moves.
  *
- * The result's `assets` hold one record per data string in the body, whether or not it changed; the caller
- * (3b) writes only the ones that do not exist yet.
+ * The result says which asset records to `write` and which keys to `release` (see `BuiltRecord`).
  */
 export function recordFromEdit(
   edited: Memoir,
   base: LoadedMemoir | null,
   { rev = 1, derivedFrom = 'edit', today = todayDay() }: { rev?: number; derivedFrom?: DerivedFrom; today?: string } = {},
-): { record: MemoirRecord; assets: AssetRecord[]; memoir: Memoir } {
+): BuiltRecord {
   const edit = derivedFrom === 'edit'
-  const stored = edit && base
-    ? toStoredRecord(edited, base.memoir, base.raw, true, today)
-    : toStoredRecord(edited, edited, undefined, true, edit ? today : '')
+  const carry = { extra: base?.extra, before: base?.stored }
+  if (!edit && base && sameValue(edited, base.memoir)) {
+    return buildRecord(base.raw, base.memoir, rev, { ...carry, envelope: base.envelope, all: true })
+  }
+  let stored: Record<string, unknown>
+  try {
+    // The stored record is rebuilt as the old format held it (an envelope for a sealed memoir, with whatever
+    // a later build kept around it), so the pass-through sees exactly what it would see in the old layout.
+    const template = edit && base ? oldFormatRecord(base.raw, base.envelope) : undefined
+    stored = edit && base
+      ? toStoredRecord(edited, base.memoir, template, SEAL_AWARE, today)
+      : toStoredRecord(edited, edited, undefined, SEAL_AWARE, edit ? today : '')
+  } catch (error) {
+    throw new LibraryCodecError('The memoir could not be prepared for storage.', error)
+  }
   const body = unwrapStoredRecord(stored)
-  const item = readStoredRecord(body)
+  const item = readStoredRecord(body, SEAL_AWARE)
   if (!isRecord(body) || !item) throw new LibraryCodecError('The memoir could not be prepared for storage.')
-  return { ...buildRecord(body, item.memoir, rev), memoir: item.memoir }
+  return buildRecord(body, item.memoir, rev, { ...carry, envelope: envelopeExtras(stored), all: !edit })
 }
 
 /**
  * The record in the old format for a library body (data strings restored, as in `LoadedMemoir.raw`): a memoir
- * with a valid seal becomes a sealed envelope, anything else is returned as it is. For the sentinel, backups
- * and anything else that leaves the library for the old layout (3.10: "Where it applies").
+ * with a valid seal becomes a sealed envelope, anything else is returned as it is. `envelope` is
+ * `MemoirRecord.envelope`: what a later build kept around the envelope comes back with it. For the sentinel,
+ * backups and anything else that leaves the library for the old layout (3.10: "Where it applies").
  */
-export function oldFormatRecord(raw: Record<string, unknown>): unknown {
-  const item = readStoredRecord(raw)
-  return item ? carryStoredItems([raw], [item])[0] : raw
+export function oldFormatRecord(raw: Record<string, unknown>, envelope?: MemoirRecord['envelope']): unknown {
+  const template = envelope ? { ...envelope.outer, sealed: { ...envelope.inner } } : undefined
+  return wrapStoredBody({ ...raw }, template) ?? raw
 }

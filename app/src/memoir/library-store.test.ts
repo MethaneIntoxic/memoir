@@ -4,9 +4,11 @@
 // requests while a transaction is open.
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import { createFakeBrowser, createFakeIdb, FakeLocks } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { memoirDay } from './day-date.ts'
+import { ARCHIVE_LOCK_NAME } from './archive-lock.ts'
 import {
   audioAssetKey,
   createLibraryStore,
@@ -16,6 +18,7 @@ import {
   idbTransactionDone,
   LIBRARY_DB_NAME,
   LIBRARY_FORMAT,
+  LIBRARY_LOCK_NAME,
   LIBRARY_LAYOUT,
   libraryGate,
   LibraryOpenError,
@@ -81,11 +84,16 @@ function roundTrip(raw: unknown) {
   return { split, loaded: loaded as Extract<typeof loaded, { ok: true }> }
 }
 
-async function writeAll(handle: LibraryHandle, record: MemoirRecord, assets: AssetRecord[]): Promise<void> {
-  const tx = handle.begin([STORE_MEMOIRS, STORE_ASSETS], 'readwrite')
-  tx.objectStore(STORE_MEMOIRS).put(record)
-  for (const asset of assets) tx.objectStore(STORE_ASSETS).put(asset)
-  await idbTransactionDone(tx)
+const NOW = '2026-01-01T00:00:00.000Z'
+
+/** Claims the library if nobody has, then writes one memoir record and the given asset records in one transaction. */
+async function writeAll(handle: LibraryHandle, record: MemoirRecord, assets: AssetRecord[], release: string[] = []): Promise<void> {
+  await handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true, now: NOW }))
+  await handle.write([STORE_MEMOIRS, STORE_ASSETS], (tx) => {
+    tx.objectStore(STORE_MEMOIRS).put(record)
+    for (const asset of assets) tx.objectStore(STORE_ASSETS).put(asset)
+    for (const key of release) tx.objectStore(STORE_ASSETS).delete([record.id, key])
+  })
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -99,7 +107,7 @@ test('opening from nothing creates the database with the stores, key paths and i
   assert.equal(handle.created, true)
   assert.equal(handle.isOpen, true)
   assert.equal(handle.meta, null)
-  assert.deepEqual(handle.gate, { writable: true })
+  assert.deepEqual(handle.gate, { writable: false, reason: 'no-meta' })
   assert.deepEqual(fake.databaseNames(), [LIBRARY_DB_NAME])
   assert.equal(fake.version(LIBRARY_DB_NAME), 1)
   assert.deepEqual(fake.storeNames(LIBRARY_DB_NAME).sort(), ['assets', 'memoirs', 'meta', 'salvage', 'tombstones'])
@@ -241,13 +249,16 @@ test('two tabs deciding the library is theirs: one record wins, both see it', as
   assert.equal(fake.view(LIBRARY_DB_NAME, STORE_META).size, 1)
 })
 
-test('libraryGate: absent and format 1 write, a higher format and an unreadable record do not', () => {
-  assert.deepEqual(libraryGate(undefined), { writable: true })
-  assert.deepEqual(libraryGate(null), { writable: true })
-  assert.deepEqual(libraryGate({ format: 1 }), { writable: true })
+test('libraryGate: only a valid format 1 record writes; none, a higher format and an unreadable record do not', () => {
+  assert.deepEqual(libraryGate(undefined), { writable: false, reason: 'no-meta' })
+  assert.deepEqual(libraryGate(null), { writable: false, reason: 'no-meta' })
+  assert.deepEqual(libraryGate(newLibraryMeta({ origin: 'fresh', authoritative: false })), { writable: true })
   assert.deepEqual(libraryGate({ format: 2 }), { writable: false, reason: 'newer-format', format: 2 })
   assert.deepEqual(libraryGate({ format: 99, extra: true }), { writable: false, reason: 'newer-format', format: 99 })
-  for (const bad of [{}, { format: '1' }, { format: 0 }, { format: 1.5 }, { format: -1 }, { format: null }, 'x', 7, []]) {
+  for (const bad of [{}, { format: '1' }, { format: 0 }, { format: 1.5 }, { format: -1 }, { format: null }, 'x', 7, [],
+    { format: 1 }, { format: 1, createdAt: 'x', authoritative: true, origin: 'fresh' },
+    { ...newLibraryMeta({ origin: 'fresh', authoritative: true }), stats: { memoirs: 1 } },
+    { ...newLibraryMeta({ origin: 'fresh', authoritative: true }), origin: 'elsewhere' }]) {
     assert.deepEqual(libraryGate(bad), { writable: false, reason: 'unreadable-meta' }, JSON.stringify(bad))
   }
 })
@@ -269,12 +280,12 @@ test('the format gate refuses a newer format: reads work, every write is refused
   assert.equal(handle.meta?.format as number, 2)
 
   // Reads are fine.
-  const read = handle.begin([STORE_MEMOIRS, STORE_ASSETS], 'readonly')
+  const read = handle.begin([STORE_MEMOIRS, STORE_ASSETS])
   assert.equal((await idbRequest(read.objectStore(STORE_MEMOIRS).getAll())).length, 1)
   await idbTransactionDone(read)
 
   // Every way into a write is closed.
-  assert.throws(() => handle.begin(STORE_MEMOIRS, 'readwrite'), (error: unknown) =>
+  await assert.rejects(handle.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put({ id: 'x' }) }), (error: unknown) =>
     error instanceof LibraryReadOnlyError && error.gate.reason === 'newer-format' && /newer Memoir/.test(error.message))
   assert.throws(() => handle.assertWritable(), LibraryReadOnlyError)
   await assert.rejects(handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true })), LibraryReadOnlyError)
@@ -292,12 +303,18 @@ test('a meta record this build cannot read fails closed too, and a fresh databas
   const handle = await storeOn(fake).open()
   assert.deepEqual(handle.gate, { writable: false, reason: 'unreadable-meta' })
   assert.equal(handle.meta, null)
-  assert.throws(() => handle.begin(STORE_META, 'readwrite'), LibraryReadOnlyError)
+  await assert.rejects(handle.write(STORE_META, () => undefined), LibraryReadOnlyError)
   await assert.rejects(handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true })), LibraryReadOnlyError)
   assert.deepEqual(fake.view(LIBRARY_DB_NAME, STORE_META).get('library'), { format: 'one' })
 
+  // A database that no build has claimed yet takes nothing but the library record.
   const clean = await storeOn(createFakeIdb()).open()
-  assert.doesNotThrow(() => clean.begin(STORE_META, 'readwrite').abort())
+  assert.deepEqual(clean.gate, { writable: false, reason: 'no-meta' })
+  await assert.rejects(clean.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put({ id: 'x' }) }), (error: unknown) =>
+    error instanceof LibraryReadOnlyError && error.gate.reason === 'no-meta')
+  await clean.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true }))
+  assert.deepEqual(clean.gate, { writable: true })
+  await clean.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put({ id: 'x', dayKey: '', updatedAt: '' }) })
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -371,11 +388,12 @@ test('a transaction that was running when the connection dropped aborts, and not
   const handle = await store.open()
   const split = recordFromStored(rawRecord())
   assert.ok(split)
-  const tx = handle.begin([STORE_MEMOIRS, STORE_ASSETS], 'readwrite')
-  tx.objectStore(STORE_MEMOIRS).put(split.record)
-  const done = idbTransactionDone(tx)
+  await handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true }))
+  const writing = handle.write([STORE_MEMOIRS, STORE_ASSETS], (tx) => {
+    tx.objectStore(STORE_MEMOIRS).put(split.record)
+  })
   fake.dropConnection(LIBRARY_DB_NAME)
-  await assert.rejects(done, { name: 'AbortError' })
+  await assert.rejects(writing, { name: 'AbortError' })
   assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
   assert.equal((await store.open()).isOpen, true)
 })
@@ -514,8 +532,8 @@ test('a stored record round-trips through the library: body, memoir and the old 
   assert.equal(split.record.dayKey, memoirDay(split.memoir))
   assert.equal(split.record.cover, 'asset-1')
   const body = split.record.body as Raw & { assets: Array<Raw> }
-  assert.deepEqual(body.assets[0].dataUrl, { size: 'data:image/jpeg;base64,aaaa'.length, mime: 'image/jpeg' })
-  assert.deepEqual(body.musicTrack, { kind: 'audio', name: 'Song', dataUrl: { size: 'data:audio/mpeg;base64,AAAA'.length, mime: 'audio/mpeg' } })
+  assert.deepEqual(body.assets[0].dataUrl, { size: 'data:image/jpeg;base64,aaaa'.length, mime: 'image/jpeg', key: 'asset-1' })
+  assert.deepEqual(body.musicTrack, { kind: 'audio', name: 'Song', dataUrl: { size: 'data:audio/mpeg;base64,AAAA'.length, mime: 'audio/mpeg', key: 'audio:memoir-1' } })
   assert.deepEqual(body.futureField, { nested: [1, 2, { deep: true }] })
   assert.deepEqual(body._w, { build: 'older-build', fields: ['id', 'title'] })
   assert.equal(body.capsuleOpenedOn, '2026-01-01')
@@ -645,6 +663,9 @@ test('a memoir that repeats an asset id keeps every photo: same data is one reco
   const { split, loaded } = roundTrip(raw)
   assert.equal(split.assets.length, 3)
   assert.equal(new Set(split.assets.map((asset) => asset.id)).size, 3)
+  // No entry that repeats an id uses the plain id: every one of its keys names its content.
+  assert.equal(split.assets.some((asset) => asset.id === 'dup'), false)
+  assert.ok(split.assets.filter((asset) => asset.id.startsWith('dup#')).every((asset) => /^dup#[0-9a-f]{16}:\d+$/.test(asset.id) || asset.id === 'dup#dup1'))
   assert.deepEqual(split.assets.map((asset) => asset.data).sort(), [a, b, 'data:image/gif;base64,cccc'].sort())
   assert.deepEqual(loaded.raw, raw)
   assert.deepEqual(loaded.memoir.assets.map((asset) => asset.dataUrl), assets.map((asset) => asset.dataUrl))
@@ -813,4 +834,204 @@ test('records survive being written to IndexedDB and read back through structure
   assert.equal(loaded.ok, true)
   assert.deepEqual((loaded as { raw: Raw }).raw, raw)
   assert.deepEqual(oldFormatRecord((loaded as { raw: Raw }).raw), envelopeOf(raw))
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Review fixes: content-stable asset keys, the gate inside every write, references versus literals,
+// envelope extras, record extras, replacements
+
+const D1 = 'data:image/jpeg;base64,aaaa'
+const D2 = 'data:image/jpeg;base64,bbbb'
+
+/** A memoir whose photos are exactly `data`: [id, data url] pairs, ids may repeat. */
+function withPhotos(data: Array<[string, string]>, extra: Raw = {}): Raw {
+  const sample = createSampleMemoir()
+  const assets = data.map(([id, dataUrl]) => ({ ...sample.assets[0], id, dataUrl }))
+  return rawRecord({ assets, sections: [{ ...sample.sections[0], assetId: data[0][0] }], ...extra })
+}
+
+/** What the library holds for memoir `id`, read back through a real transaction. */
+async function loadFrom(fake: FakeIdb, handle: LibraryHandle, id: string) {
+  const tx = handle.begin([STORE_MEMOIRS, STORE_ASSETS])
+  const record = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(id)) as MemoirRecord
+  const assets = await idbRequest(tx.objectStore(STORE_ASSETS).getAll(fake.IDBKeyRange.bound([id, ''], [id, '￿']))) as AssetRecord[]
+  await idbTransactionDone(tx)
+  return { record, assets, loaded: memoirFromRecord(record, assets) }
+}
+
+test('a key never holds different data from one save to the next: removing the first of two photos that share an id keeps the second', async () => {
+  const fake = createFakeIdb()
+  const handle = await storeOn(fake).open()
+  const first = recordFromStored(withPhotos([['a', D1], ['a', D2]]))
+  assert.ok(first)
+  assert.equal(D1.length, D2.length, 'the same size, so size alone cannot tell them apart')
+  assert.equal(first.assets.length, 2)
+  assert.ok(first.assets.every((asset) => /^a#[0-9a-f]{16}:27$/.test(asset.id)), first.assets.map((asset) => asset.id).join())
+  await writeAll(handle, first.record, first.write)
+
+  // The person removes the first photo: the body is [a: D2].
+  const stored = await loadFrom(fake, handle, 'memoir-1')
+  assert.equal(stored.loaded.ok, true)
+  const base = stored.loaded as Extract<typeof stored.loaded, { ok: true }>
+  const edited: Memoir = { ...base.memoir, assets: [base.memoir.assets[1]] }
+  const saved = recordFromEdit(edited, base, { rev: 2 })
+  assert.deepEqual(saved.assets.map((asset) => [asset.id, asset.data]), [['a', D2]])
+  assert.deepEqual(saved.write.map((asset) => asset.id), ['a'], 'the plain key is new, so it is written')
+  assert.deepEqual([...saved.release].sort(), first.assets.map((asset) => asset.id).sort())
+  await writeAll(handle, saved.record, saved.write, saved.release)
+
+  const after = await loadFrom(fake, handle, 'memoir-1')
+  assert.equal(after.loaded.ok, true)
+  assert.deepEqual((after.loaded as { memoir: Memoir }).memoir.assets.map((asset) => asset.dataUrl), [D2])
+  assert.deepEqual(after.assets.map((asset) => asset.id), ['a'])
+})
+
+test('an untouched photo is not written again, a new one is, and a second use of an id moves both to content keys', () => {
+  const base = roundTrip(withPhotos([['a', D1], ['b', D2]])).loaded
+  const same = recordFromEdit({ ...base.memoir, title: 'x' }, base)
+  assert.deepEqual(same.write, [])
+  assert.deepEqual(same.release, [])
+  const added = recordFromEdit({ ...base.memoir, assets: [...base.memoir.assets, { ...base.memoir.assets[0], id: 'c', dataUrl: 'data:image/png;base64,cc' }] }, base)
+  assert.deepEqual(added.write.map((asset) => asset.id), ['c'])
+
+  // The second photo takes the first one's id with different data.
+  const clash = recordFromEdit({ ...base.memoir, assets: [base.memoir.assets[0], { ...base.memoir.assets[1], id: 'a' }] }, base)
+  assert.equal(clash.assets.length, 2)
+  assert.equal(clash.assets.some((asset) => asset.id === 'a'), false)
+  assert.deepEqual(clash.write.map((asset) => asset.id).sort(), clash.assets.map((asset) => asset.id).sort())
+  assert.deepEqual([...clash.release].sort(), ['a', 'b'])
+})
+
+test('a restore that reuses an id with different data writes the new data under the key, whatever its size', () => {
+  const base = roundTrip(withPhotos([['a', D1]])).loaded
+  const other = parseMemoir(withPhotos([['a', D2]])) as Memoir
+  const replaced = recordFromEdit(other, base, { derivedFrom: 'replace', rev: 3 })
+  assert.deepEqual(replaced.write.map((asset) => [asset.id, asset.data]), [['a', D2]])
+  assert.equal(replaced.record.rev, 3)
+  // In an edit only size and type are compared: that is the case 'replace' exists for.
+  const edited = recordFromEdit({ ...base.memoir, assets: other.assets }, base)
+  assert.deepEqual(edited.write, [])
+})
+
+test('the same memoir replaced by a copy of itself carries the stored body, only rev moves', () => {
+  const raw = fullRaw()
+  const { split, loaded } = roundTrip(raw)
+  const replaced = recordFromEdit(structuredClone(loaded.memoir), loaded, { derivedFrom: 'replace', rev: 7 })
+  assert.equal(replaced.record.rev, 7)
+  assert.deepEqual(replaced.record.body, split.record.body)
+  assert.deepEqual((replaced.record.body as Raw)._w, { build: 'older-build', fields: ['id', 'title'] })
+  assert.deepEqual(replaced.record.body.futureField, { nested: [1, 2, { deep: true }] })
+  assert.equal(replaced.write.length, 4, 'a replacement writes every asset record')
+  // A different copy is written as it is.
+  const different = recordFromEdit({ ...loaded.memoir, title: 'Other' }, loaded, { derivedFrom: 'replace' })
+  assert.equal('futureField' in different.record.body, false)
+})
+
+test('every write re-reads the format inside its own transaction: a newer build raising it closes the door on an open tab', async () => {
+  const fake = createFakeIdb()
+  const a = await storeOn(fake).open()
+  const b = await storeOn(fake).open()
+  const split = recordFromStored(rawRecord())
+  assert.ok(split)
+  // Nothing is written into a library that has no record yet, by either tab.
+  await assert.rejects(b.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put(split.record) }), (error: unknown) =>
+    error instanceof LibraryReadOnlyError && error.gate.reason === 'no-meta')
+  await a.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true, now: NOW }))
+  assert.equal(b.meta, null, 'b has not looked again yet')
+
+  // b's cached copy is stale, and its write still works, because the record is read inside it.
+  await b.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put(split.record) })
+  assert.deepEqual(b.gate, { writable: true })
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1)
+
+  // A newer build raises the format without anything this tab could see through its connection.
+  fake.view(LIBRARY_DB_NAME, STORE_META).set('library', { ...newLibraryMeta({ origin: 'fresh', authoritative: true }), format: 2 })
+  assert.deepEqual(b.gate, { writable: true }, 'the cached copy has not noticed yet')
+  const before = JSON.stringify(fake.snapshot())
+  await assert.rejects(b.write([STORE_MEMOIRS, STORE_ASSETS], (tx) => { tx.objectStore(STORE_MEMOIRS).delete('memoir-1') }), (error: unknown) =>
+    error instanceof LibraryReadOnlyError && error.gate.reason === 'newer-format')
+  assert.deepEqual(b.gate, { writable: false, reason: 'newer-format', format: 2 })
+  await assert.rejects(a.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).clear() }), LibraryReadOnlyError)
+  assert.equal(JSON.stringify(fake.snapshot()), before)
+})
+
+test('a write whose body throws is aborted and writes nothing; a handled request error does not end the transaction', async () => {
+  const fake = createFakeIdb()
+  const handle = await storeOn(fake).open()
+  await handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: true }))
+  const split = recordFromStored(rawRecord())
+  assert.ok(split)
+  await assert.rejects(handle.write(STORE_MEMOIRS, (tx) => {
+    tx.objectStore(STORE_MEMOIRS).put(split.record)
+    throw new Error('stop')
+  }), /stop/)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+
+  await handle.write(STORE_MEMOIRS, (tx) => { tx.objectStore(STORE_MEMOIRS).put(split.record) })
+  // Adding the same key again is a request error; handled, the transaction goes on and commits.
+  const outcome = await handle.write(STORE_MEMOIRS, (tx) => new Promise<string>((resolve) => {
+    const request = tx.objectStore(STORE_MEMOIRS).add(split.record)
+    request.onerror = (event) => {
+      event.preventDefault()
+      resolve(request.error?.name ?? 'error')
+    }
+  }))
+  assert.equal(outcome, 'ConstraintError')
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1)
+})
+
+test('only a reference the codec wrote is a reference: an object that was already there round-trips as itself', () => {
+  const lookalike = { size: 3, mime: 'x', key: 'audio:memoir-1' }
+  for (const dataUrl of [lookalike, { literal: 1 }, { literal: lookalike }, {}, { size: 1 }]) {
+    const raw = rawRecord({ musicTrack: { kind: 'link', name: 'x', url: 'https://example.com/a', provider: 'web', dataUrl } })
+    const { split, loaded } = roundTrip(raw)
+    assert.deepEqual(loaded.raw, raw, JSON.stringify(dataUrl))
+    assert.equal(split.assets.every((asset) => asset.kind === 'photo'), true)
+    assert.equal(memoirFromRecord(split.record, split.assets).ok, true)
+  }
+  // A body whose reference points nowhere is damage, not a literal.
+  const { split } = roundTrip(rawRecord())
+  assert.equal(memoirFromRecord(split.record, []).ok, false)
+})
+
+test('what a later build kept around a sealed envelope is kept, and comes back when the memoir leaves the library', () => {
+  const body = rawRecord({ sealedUntil: '2999-01-01' })
+  const envelope = { ...envelopeOf(body), laterOuter: { a: 1 }, sealed: { v: 1, memoir: body, laterInner: [1, 2] } }
+  const { split, loaded } = roundTrip(envelope)
+  assert.deepEqual(split.record.envelope, { outer: { laterOuter: { a: 1 } }, inner: { laterInner: [1, 2] } })
+  assert.deepEqual(loaded.envelope, split.record.envelope)
+  assert.deepEqual(oldFormatRecord(loaded.raw, loaded.envelope), envelope)
+  assert.deepEqual(oldFormatRecord(loaded.raw), envelopeOf(body), 'without it, only the plain envelope')
+
+  // An edit keeps them.
+  const saved = recordFromEdit({ ...loaded.memoir, title: 'Edited' }, loaded)
+  assert.deepEqual(saved.record.envelope, split.record.envelope)
+  // Opening the capsule early unwraps it for good.
+  const { sealedUntil: _day, ...rest } = loaded.memoir
+  void _day
+  const opened = recordFromEdit({ ...rest, capsuleOpenedOn: '2026-06-01' }, loaded, { today: '2026-06-01' })
+  assert.equal('envelope' in opened.record, false)
+  // A plain record has none.
+  assert.equal('envelope' in roundTrip(rawRecord()).split.record, false)
+})
+
+test('keys a later build added to the memoir record itself are carried by every write; derived ones are dropped', () => {
+  const { split } = roundTrip(fullRaw())
+  const record = { ...split.record, laterKey: { x: 1 }, swatches: ['#fff'] } as MemoirRecord
+  const loaded = memoirFromRecord(record, split.assets)
+  assert.equal(loaded.ok, true)
+  const base = loaded as Extract<typeof loaded, { ok: true }>
+  assert.deepEqual(base.extra, { laterKey: { x: 1 } })
+  for (const derivedFrom of ['edit', 'replace'] as const) {
+    const saved = recordFromEdit({ ...base.memoir, title: 'Changed' }, base, { derivedFrom, rev: 9 })
+    assert.deepEqual((saved.record as unknown as Raw).laterKey, { x: 1 }, derivedFrom)
+    assert.equal('swatches' in saved.record, false)
+    assert.equal(saved.record.rev, 9)
+  }
+})
+
+test('the Web Lock has one name for the old record and the library', () => {
+  assert.equal(LIBRARY_LOCK_NAME, ARCHIVE_LOCK_NAME)
+  const source = readFileSync(new URL('./storage.ts', import.meta.url), 'utf8')
+  assert.match(source, new RegExp(`const archiveRecordKey = '${ARCHIVE_LOCK_NAME}'`))
 })
