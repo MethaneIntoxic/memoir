@@ -1,5 +1,5 @@
 import { formatDayHeading, memoirDay } from './dates.mjs'
-import { describeCompany, describeFeeling } from './schema.mjs'
+import { describeCompany, describeFeeling, parseOwnWords } from './schema.mjs'
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -98,6 +98,16 @@ function renderMemoirArticle(memoir, options = {}) {
           </div>`
     : ''
 
+  // The person's own line, kept as typed: escaped, with its line breaks. Nothing is written when there is none.
+  const ownWords = parseOwnWords(memoir.ownWords)
+  const ownWordsMarkup = ownWords
+    ? `
+          <aside class="note own-words">
+            <${subTag} class="note-title">In your words</${subTag}>
+            <p>${escapeHtml(ownWords).replaceAll('\n', '<br>')}</p>
+          </aside>`
+    : ''
+
   const note = memoir.notes?.trim()
   const noteMarkup = note
     ? `
@@ -140,7 +150,7 @@ function renderMemoirArticle(memoir, options = {}) {
           <p class="meta">${escapeHtml(company)}</p>` : ''}
           <p class="summary">${escapeHtml(memoir.summary)}</p>
         </header>
-        ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${noteMarkup}${soundtrackMarkup}
+        ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${ownWordsMarkup}${noteMarkup}${soundtrackMarkup}
         <ol class="chapters" role="list">${sections}
         </ol>
         <footer>

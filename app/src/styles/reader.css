@@ -79,6 +79,7 @@
 
 .reader-summary,
 .reader-note p,
+.reader-own-words p,
 .reader-song,
 .reader-screen .chapter-body {
   font-size: var(--text-lg);
@@ -88,6 +89,18 @@
 
 .reader-summary {
   max-width: 52ch;
+}
+
+/* The person's own words: kept as typed, line breaks and spacing included. */
+.reader-own-words p {
+  max-width: 62ch;
+  color: var(--ink);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.reader-own-words-add {
+  padding-block: var(--space-2);
 }
 
 .reader-colour,

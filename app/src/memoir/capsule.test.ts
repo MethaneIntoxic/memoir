@@ -382,6 +382,7 @@ function renderReader(draft: Memoir, today: string) {
     onCloseCinema: noop,
     onBack: noop,
     onEdit: noop,
+    onAddOwnWords: noop,
     onSave: noop,
     onShare: noop,
     onSelectChromaAccent: noop,

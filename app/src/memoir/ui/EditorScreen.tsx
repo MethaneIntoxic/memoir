@@ -6,6 +6,7 @@ import { focusAfterHistoryMove, historyShortcut, type HistoryButton, type Histor
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack } from '../types.ts'
+import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { NamesField } from './NamesField.tsx'
@@ -38,6 +39,12 @@ type EditorScreenProps = {
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
   onNotesChange: (notes: string) => void
+  /** The person's own words, as typed. */
+  onOwnWordsChange: (ownWords: string) => void
+  /** A field to put the cursor in when the Editor opens. */
+  focusField?: 'ownWords' | null
+  /** Called once the cursor is placed, so the request is not repeated. */
+  onFocusHandled?: () => void
   /** `followUp` marks a change the editor makes to its own previous change, which then counts as the same undo step. */
   onMusicCueChange: (musicCue: string, followUp?: boolean) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null, followUp?: boolean) => void
@@ -102,7 +109,7 @@ const ChapterFields = memo(function ChapterFields({
 export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
   history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
-  onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
+  onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
@@ -133,8 +140,17 @@ export function EditorScreen({
   const clickedHistoryButton = useRef<HistoryButton | null>(null)
   const announce = (text: string) => setHistoryNote((current) => ({ text, count: current.count + 1 }))
   const noteId = useId()
+  const ownWordsId = useId()
+  const ownWordsRef = useRef<HTMLTextAreaElement | null>(null)
   const songId = useId()
   const audioErrorId = useId()
+
+  // "Add your own words" in the Reader opens the Editor with the cursor in that field.
+  const placeFocus = useEffectEvent(() => {
+    if (focusField === 'ownWords') ownWordsRef.current?.focus()
+    if (focusField) onFocusHandled?.()
+  })
+  useEffect(() => { placeFocus() }, [])
 
   const attachTrack = useEffectEvent((track: MemoirMusicTrack) => {
     pendingSongUpdate.current = 'attachment'
@@ -306,6 +322,12 @@ export function EditorScreen({
         <div className="field">
           <label className="label" htmlFor={noteId}>Your note</label>
           <textarea className="textarea editor-story-field" id={noteId} value={draft.notes} rows={3} placeholder="Anything the photos don't show" onChange={(event) => onNotesChange(event.target.value)} />
+        </div>
+        <div className="field">
+          <label className="label" htmlFor={ownWordsId}>In your own words</label>
+          <textarea className="textarea editor-story-field" id={ownWordsId} ref={ownWordsRef} value={draft.ownWords ?? ''} rows={2}
+            maxLength={MAX_OWN_WORDS_LENGTH} placeholder="What do you want to remember about this day?"
+            onChange={(event) => onOwnWordsChange(event.target.value)} />
         </div>
         <div className="field">
           <label className="label" htmlFor={songId}>Song</label>

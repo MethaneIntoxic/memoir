@@ -86,6 +86,26 @@ function describeCompany(memoir) {
     .join(' · ')
 }
 
+// The person's own line about a day, kept as typed. Never sent to the AI.
+const MAX_OWN_WORDS_LENGTH = 280
+
+/**
+ * Cleans the person's own words: only text, line endings made "\n", the ends trimmed, cut to
+ * MAX_OWN_WORDS_LENGTH characters (never in the middle of a surrogate pair). Everything inside is kept
+ * exactly as typed. Returns null (not '') when nothing is left, so a memoir without them carries no field.
+ */
+function parseOwnWords(value) {
+  if (typeof value !== 'string') return null
+  let text = value.replace(/\r\n?/g, '\n').trim()
+  if (text.length > MAX_OWN_WORDS_LENGTH) {
+    text = text.slice(0, MAX_OWN_WORDS_LENGTH)
+    // A cut between the two halves of a pair would leave a lone half.
+    if (/[\ud800-\udbff]/.test(text.at(-1))) text = text.slice(0, -1)
+    text = text.trimEnd()
+  }
+  return text ? text : null
+}
+
 function parseHexColor(value) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
@@ -266,6 +286,8 @@ function parseMemoir(value) {
   // Names of people and places are cleaned; a list that is not a list of text is dropped.
   const people = parseNames(value.people)
   const places = parseNames(value.places)
+  // The person's own words are trimmed and capped; anything that is not text is dropped.
+  const ownWords = parseOwnWords(value.ownWords)
 
   if (
     !id ||
@@ -309,6 +331,7 @@ function parseMemoir(value) {
     ...(sealedUntil ? { sealedUntil } : {}),
     ...(people ? { people } : {}),
     ...(places ? { places } : {}),
+    ...(ownWords ? { ownWords } : {}),
     title,
     summary,
     quote,
@@ -372,6 +395,7 @@ function normalizeApiBase(value) {
 
 export {
   MAX_NAME_COUNT,
+  MAX_OWN_WORDS_LENGTH,
   MAX_NAME_LENGTH,
   describeCompany,
   describeFeeling,
@@ -386,6 +410,7 @@ export {
   parseMemoirList,
   parseMusicTrack,
   parseNames,
+  parseOwnWords,
   parseRewriteText,
   parseSection,
   themes,

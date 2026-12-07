@@ -19,10 +19,12 @@ import {
   type SectionRewrite,
   type SectionField,
   addMemoirName,
+  cleanOwnWordsForSave,
   removeMemoirName,
   updateMemoir,
   updateMemoirDay,
   updateMemoirFeeling,
+  updateMemoirOwnWords,
   updateMemoirSealedUntil,
   updateMemoirSection,
   upsertMemoirInArchive,
@@ -196,6 +198,10 @@ function App() {
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
+  // The person's own line. Kept on the new memoir; never part of a request to the AI.
+  const [ownWords, setOwnWords] = useState('')
+  // A field the Editor should put the cursor in when it opens (from "Add your own words" in the Reader).
+  const [editorFocus, setEditorFocus] = useState<'ownWords' | null>(null)
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   // The date the person typed. While it is null the date follows the photos.
@@ -276,7 +282,7 @@ function App() {
   // A draft is saved only while it is the very same object as its archive entry.
   const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = hasUnsavedComposeWork({
-    draft, assets, notes, musicCue, musicTrack, typedDay: dayDateOverride,
+    draft, assets, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride,
   })
 
   // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
@@ -626,6 +632,7 @@ function App() {
         tone,
         theme: DEFAULT_THEME,
         notes,
+        ownWords,
         musicCue,
         musicTrack,
         dayDate: submittedDay,
@@ -703,7 +710,7 @@ function App() {
     // Persist a snapshot. Edits made while storage is writing must not be overwritten,
     // so the live draft is only replaced if it is still the one that was saved.
     const savedFrom = source
-    const nextSavedDraft = updateMemoir(savedFrom, {})
+    const nextSavedDraft = updateMemoir(cleanOwnWordsForSave(savedFrom), {})
     const session = draftSessionRef.current
 
     try {
@@ -846,6 +853,7 @@ function App() {
 
     setAssets([])
     setNotes('')
+    setOwnWords('')
     setMusicCue('')
     setMusicTrack(null)
     setDayDateOverride(null)
@@ -1435,6 +1443,7 @@ function App() {
             assets={assets}
             tone={tone}
             notes={notes}
+            ownWords={ownWords}
             musicCue={musicCue}
             musicTrack={musicTrack}
             dayDate={composeDay}
@@ -1454,6 +1463,7 @@ function App() {
             onReorderAsset={reorderAsset}
             onToneChange={setTone}
             onNotesChange={setNotes}
+            onOwnWordsChange={setOwnWords}
             onMusicCueChange={setMusicCue}
             onMusicTrackChange={setMusicTrack}
             onDayDateChange={setDayDateOverride}
@@ -1489,6 +1499,9 @@ function App() {
               onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
               onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
               onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }), { key: 'notes' })}
+              onOwnWordsChange={(text) => editDraft((live) => updateMemoirOwnWords(live, text), { key: 'ownWords' })}
+              focusField={editorFocus}
+              onFocusHandled={() => setEditorFocus(null)}
               onMusicCueChange={(nextCue, followUp) =>
                 editDraft((live) => updateMemoir(live, { musicCue: nextCue }), followUp ? { join: true } : { key: 'musicCue' })
               }
@@ -1514,7 +1527,8 @@ function App() {
             onOpenCinema={openCinema}
             onCloseCinema={closeCurrentOverlay}
             onBack={goToLibrary}
-            onEdit={() => navigateTo('editor', draft.id)}
+            onEdit={() => { setEditorFocus(null); navigateTo('editor', draft.id) }}
+            onAddOwnWords={() => { setEditorFocus('ownWords'); navigateTo('editor', draft.id) }}
             onSave={persistMemoir}
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}

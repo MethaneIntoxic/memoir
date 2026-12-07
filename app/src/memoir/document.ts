@@ -2,6 +2,7 @@ import { describeSealProblem, sealDay } from './capsule.ts'
 import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
+import { parseOwnWords, typedOwnWords } from './own-words.ts'
 import { addName, removeName, type NameKind } from './people-places.ts'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 import { parseMemoir } from './validation.ts'
@@ -11,6 +12,8 @@ type CreateMemoirDraftInput = {
   tone: Tone
   theme: Theme
   notes: string
+  /** The person's own line about the day. Kept on the memoir; never part of what is sent to the AI. */
+  ownWords?: string
   musicCue: string
   accentColor?: string
   musicTrack?: MemoirMusicTrack | null
@@ -30,6 +33,7 @@ export function createMemoirDraft({
   tone,
   theme,
   notes,
+  ownWords,
   musicCue,
   accentColor,
   musicTrack,
@@ -38,12 +42,14 @@ export function createMemoirDraft({
 }: CreateMemoirDraftInput): Memoir {
   const timestamp = nowIso()
   const day = normalizeDay(dayDate)
+  const words = parseOwnWords(ownWords)
 
   return {
     id: createId(),
     createdAt: timestamp,
     updatedAt: timestamp,
     ...(day ? { dayDate: day } : {}),
+    ...(words ? { ownWords: words } : {}),
     title: payload.title,
     summary: payload.summary,
     quote: payload.quote,
@@ -91,6 +97,31 @@ export function updateMemoirFeeling(memoir: Memoir, feeling: Feeling | null): Me
   const rest = { ...memoir }
   delete rest.feeling
   return { ...rest, ...(next ? { feeling: next } : {}), updatedAt: nowIso() }
+}
+
+/**
+ * Sets the person's own words while they type: the text as typed (see typedOwnWords), or no field at all
+ * when there is nothing but blanks. The same memoir comes back when nothing changes, so a repeated
+ * entry is not an edit.
+ */
+export function updateMemoirOwnWords(memoir: Memoir, text: string): Memoir {
+  const next = typedOwnWords(text)
+  if ((next ?? undefined) === memoir.ownWords) return memoir
+  const rest = { ...memoir }
+  delete rest.ownWords
+  return { ...rest, ...(next ? { ownWords: next } : {}), updatedAt: nowIso() }
+}
+
+/**
+ * The memoir as it is stored: the person's own words trimmed and capped (typing leaves the ends alone),
+ * and dropped when empty. The same memoir comes back when they are already clean.
+ */
+export function cleanOwnWordsForSave(memoir: Memoir): Memoir {
+  const clean = parseOwnWords(memoir.ownWords) ?? undefined
+  if (clean === memoir.ownWords) return memoir
+  const rest = { ...memoir }
+  delete rest.ownWords
+  return { ...rest, ...(clean ? { ownWords: clean } : {}) }
 }
 
 /** Sets one list of names, leaving the field out (not empty) when there are none. */
@@ -256,6 +287,7 @@ export function hasUnsavedComposeWork(input: {
   draft: Memoir | null
   assets: readonly Asset[]
   notes: string
+  ownWords?: string
   musicCue: string
   musicTrack: MemoirMusicTrack | null
   typedDay: string | null
@@ -263,6 +295,7 @@ export function hasUnsavedComposeWork(input: {
   return input.draft === null
     && (input.assets.length > 0
       || input.notes.trim().length > 0
+      || (input.ownWords ?? '').trim().length > 0
       || input.musicCue.trim().length > 0
       || input.musicTrack !== null
       || input.typedDay !== null)
