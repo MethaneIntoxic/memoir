@@ -2,6 +2,7 @@ import { describeSealProblem, sealDay } from './capsule.ts'
 import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
+import { addName, mergeNameLists, removeName, type NameKind } from './people-places.ts'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
 import { parseMemoir } from './validation.ts'
 
@@ -90,6 +91,30 @@ export function updateMemoirFeeling(memoir: Memoir, feeling: Feeling | null): Me
   const rest = { ...memoir }
   delete rest.feeling
   return { ...rest, ...(next ? { feeling: next } : {}), updatedAt: nowIso() }
+}
+
+/** Sets one list of names, leaving the field out (not empty) when there are none. */
+function withNames(memoir: Memoir, kind: NameKind, names: string[]): Memoir {
+  const rest = { ...memoir }
+  delete rest[kind]
+  return { ...rest, ...(names.length ? { [kind]: names } : {}), updatedAt: nowIso() }
+}
+
+/**
+ * Adds a person or a place to the day. The same memoir comes back when the name is empty, already
+ * there (ignoring case) or the list is full, so a rejected entry is not an edit.
+ */
+export function addMemoirName(memoir: Memoir, kind: NameKind, name: string): Memoir {
+  const current = memoir[kind] ?? []
+  const next = addName(current, name)
+  return next.length === current.length ? memoir : withNames(memoir, kind, next)
+}
+
+/** Takes a person or a place off the day. The same memoir comes back when it was not there. */
+export function removeMemoirName(memoir: Memoir, kind: NameKind, name: string): Memoir {
+  const current = memoir[kind] ?? []
+  const next = removeName(current, name)
+  return next.length === current.length ? memoir : withNames(memoir, kind, next)
 }
 
 /**
@@ -206,6 +231,13 @@ export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Me
   const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
   // A field the draft cleared is absent, not present as undefined.
   for (const field of changes) if (merged[field] === undefined) delete (merged as Partial<Memoir>)[field]
+  // Names are lists, so edits from two tabs are merged name by name: neither tab's added name is lost.
+  for (const kind of ['people', 'places'] as const) {
+    if (!changes.includes(kind)) continue
+    const names = mergeNameLists(base[kind], draft[kind], stored[kind])
+    if (names.length) merged[kind] = names
+    else delete merged[kind]
+  }
   const assetIds = new Set(merged.assets.map(({ id }) => id))
   if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
     merged.assets = draft.assets

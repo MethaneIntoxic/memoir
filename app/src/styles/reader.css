@@ -68,6 +68,15 @@
   font-variant-numeric: tabular-nums;
 }
 
+.reader-company {
+  margin-top: var(--space-1);
+}
+
+.reader-company .link-btn {
+  color: inherit;
+  font: inherit;
+}
+
 .reader-summary,
 .reader-note p,
 .reader-song,

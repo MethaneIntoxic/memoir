@@ -249,3 +249,38 @@
   font-size: var(--text-sm);
   font-weight: 600;
 }
+
+.names-add {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.names-add .input {
+  flex: 1 1 200px;
+  max-width: 24rem;
+  min-width: 0;
+}
+
+.names-list {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--rule);
+}
+
+.names-list > li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: 44px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.names-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

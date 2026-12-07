@@ -6,7 +6,9 @@ import { focusAfterHistoryMove, historyShortcut, type HistoryButton, type Histor
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack } from '../types.ts'
+import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
+import { NamesField } from './NamesField.tsx'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -28,6 +30,10 @@ type EditorScreenProps = {
   /** Called only with a real day that is not after today. */
   onDayChange: (day: string) => void
   onFeelingChange: (feeling: Feeling | null) => void
+  /** Names already used in the library (people, places), offered while typing. */
+  nameSuggestions: Record<NameKind, readonly string[]>
+  onAddName: (kind: NameKind, name: string) => void
+  onRemoveName: (kind: NameKind, name: string) => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
@@ -95,7 +101,7 @@ const ChapterFields = memo(function ChapterFields({
 
 export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
-  history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, onTitleChange,
+  history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -260,6 +266,10 @@ export function EditorScreen({
           {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
         </div>
         <FeelingPicker variant="field" feeling={draft.feeling} onChange={onFeelingChange} />
+        <NamesField label="People" names={ownNames(draft, 'people')} suggestions={nameSuggestions.people}
+          onAdd={(name) => onAddName('people', name)} onRemove={(name) => onRemoveName('people', name)} />
+        <NamesField label="Places" names={ownNames(draft, 'places')} suggestions={nameSuggestions.places}
+          onAdd={(name) => onAddName('places', name)} onRemove={(name) => onRemoveName('places', name)} />
         <label className="field">
           <span className="label">Title</span>
           <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />

@@ -50,6 +50,76 @@ function describeFeeling(value) {
   return feeling ? `Felt ${feeling}` : ''
 }
 
+// People and places the person typed for a day. Plain text, never looked up and never a location.
+const MAX_NAME_LENGTH = 60
+const MAX_NAME_COUNT = 20
+
+/**
+ * What makes two names the same: composed (NFC) and case-folded, so "José" typed two ways, "Straße" and
+ * "STRASSE", and "İzmir" and "izmir" are each one name. Used to dedupe, filter, count and merge.
+ */
+function nameKey(name) {
+  return String(name ?? '')
+    .normalize('NFC')
+    .replace(/\u0130/g, 'i')
+    .toLowerCase()
+    .replace(/\u00df/g, 'ss')
+    .replace(/\u1e9e/g, 'ss')
+}
+
+const graphemes = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null
+
+/**
+ * Cuts text to `limit` characters as a person sees them (a flag, an emoji with a skin tone or a joined
+ * family is one), never in the middle of one. Without Intl.Segmenter it cuts by code points.
+ * A hard limit on UTF-16 units keeps a pathological pile of combining marks small.
+ */
+function cutName(text, limit) {
+  const parts = graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : Array.from(text)
+  let out = ''
+  let count = 0
+  for (const part of parts) {
+    if (count >= limit || out.length + part.length > limit * 4) break
+    out += part
+    count += 1
+  }
+  return out
+}
+
+/**
+ * Cleans one list of names: only text entries, trimmed, inner whitespace collapsed to single spaces,
+ * empty ones dropped, each cut to MAX_NAME_LENGTH, repeats (ignoring case) dropped keeping the first
+ * spelling, and at most MAX_NAME_COUNT kept. Returns null (not an empty list) when nothing is left,
+ * so a memoir with no names carries no field.
+ */
+function parseNames(value) {
+  if (!Array.isArray(value)) return null
+  const seen = new Set()
+  const names = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const name = cutName(entry.normalize('NFC').replace(/\s+/g, ' ').trim(), MAX_NAME_LENGTH).trim()
+    if (!name) continue
+    const key = nameKey(name)
+    if (seen.has(key)) continue
+    seen.add(key)
+    names.push(name)
+    if (names.length >= MAX_NAME_COUNT) break
+  }
+  return names.length ? names : null
+}
+
+/** "With Mum, Sam · In Tokyo" for a memoir's people and places, or '' when it has neither. */
+function describeCompany(memoir) {
+  const people = parseNames(memoir?.people)
+  const places = parseNames(memoir?.places)
+  return [people ? `With ${people.join(', ')}` : '', places ? `In ${places.join(', ')}` : '']
+    .filter(Boolean)
+    .join(' · ')
+}
+
 function parseHexColor(value) {
   if (typeof value !== 'string') return null
   const trimmed = value.trim()
@@ -227,6 +297,9 @@ function parseMemoir(value) {
   const feeling = parseFeeling(value.feeling)
   // A capsule date is any real day, including one in the future. An unusable one is dropped; the memoir is then not sealed.
   const sealedUntil = normalizeDay(value.sealedUntil)
+  // Names of people and places are cleaned; a list that is not a list of text is dropped.
+  const people = parseNames(value.people)
+  const places = parseNames(value.places)
 
   if (
     !id ||
@@ -268,6 +341,8 @@ function parseMemoir(value) {
     ...(dayDate ? { dayDate } : {}),
     ...(feeling ? { feeling } : {}),
     ...(sealedUntil ? { sealedUntil } : {}),
+    ...(people ? { people } : {}),
+    ...(places ? { places } : {}),
     title,
     summary,
     quote,
@@ -330,9 +405,13 @@ function normalizeApiBase(value) {
 }
 
 export {
+  MAX_NAME_COUNT,
+  MAX_NAME_LENGTH,
+  describeCompany,
   describeFeeling,
   feelings,
   isRecord,
+  nameKey,
   normalizeApiBase,
   parseAsset,
   parseDiagnostics,
@@ -341,6 +420,7 @@ export {
   parseMemoir,
   parseMemoirList,
   parseMusicTrack,
+  parseNames,
   parseRewriteText,
   parseSection,
   themes,

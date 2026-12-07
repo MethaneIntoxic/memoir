@@ -1,5 +1,6 @@
 import { feelings, parseFeeling, todayDay } from '../../../packages/memoir-core/index.mjs'
 import { isSealed } from './capsule.ts'
+import { filterByName, nameMatchesText, type NameFilter } from './people-places.ts'
 import type { Feeling, Memoir } from './types.ts'
 
 export { feelings }
@@ -34,32 +35,36 @@ export function filterByFeeling<T extends Pick<Memoir, 'feeling' | 'sealedUntil'
 }
 
 /**
- * The memoirs whose title, summary or note contains the text (ignoring case). Blank text keeps them all.
- * A sealed memoir never matches text: its words are hidden until it opens.
+ * The memoirs whose title, summary, note, people or places contain the text (ignoring case). Blank text
+ * keeps them all. A sealed memoir never matches text: its words and names are hidden until it opens.
  */
-export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'>>(
+export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places'>>>(
   memoirs: ReadonlyArray<T>,
   query: string,
   today: string = todayDay(),
 ): T[] {
   const needle = query.trim().toLowerCase()
   if (!needle) return [...memoirs]
+  // Names fold the raw text themselves (lower-casing first would turn "İ" into two characters).
+  const rawQuery = query.trim()
   return memoirs.filter((memoir) =>
     !isSealed(memoir, today)
     && (memoir.title.toLowerCase().includes(needle)
       || memoir.summary.toLowerCase().includes(needle)
-      || memoir.notes.toLowerCase().includes(needle)),
+      || memoir.notes.toLowerCase().includes(needle)
+      || nameMatchesText(memoir, rawQuery, today)),
   )
 }
 
-/** The Library list: search and feeling filter together. */
-export function filterLibrary<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'feeling' | 'sealedUntil'>>(
+/** The Library list: search, feeling filter and person or place filter together. */
+export function filterLibrary<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'feeling' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places'>>>(
   memoirs: ReadonlyArray<T>,
   query: string,
   feeling: string,
   today: string = todayDay(),
+  name: NameFilter | null = null,
 ): T[] {
-  return filterByFeeling(filterBySearch(memoirs, query, today), feeling, today)
+  return filterByName(filterByFeeling(filterBySearch(memoirs, query, today), feeling, today), name, today)
 }
 
 /** "felt good" for screen readers, or '' when no feeling is set. */

@@ -1,4 +1,4 @@
-﻿import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+﻿import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
 import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
@@ -7,6 +7,7 @@ import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
+import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { SealDialog } from './SealDialog.tsx'
 import { BackIcon, CheckIcon } from './icons.tsx'
@@ -29,11 +30,41 @@ type ReaderScreenProps = {
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
   onFeelingChange: (feeling: Feeling | null) => void
+  /** Opens the Library filtered to this person or place. */
+  onBrowseName: (filter: NameFilter) => void
+  /** The names the saved, open library has. A name outside it (only in an unsaved edit) is not a link. */
+  browsableNames: Record<NameKind, readonly string[]>
   /** Seals the memoir until this day and saves it. */
   onSeal: (day: string) => void
   /** Opens a sealed memoir early (after the person has confirmed) and saves it. */
   onUnseal: () => void
   onToast?: (message: string, isError?: boolean) => void
+}
+
+/** "With Mum, Sam · In Tokyo": each name opens the Library filtered to it. Nothing when there are no names. */
+function ReaderCompany({ draft, today, onBrowseName, browsableNames }: Pick<ReaderScreenProps, 'draft' | 'today' | 'onBrowseName' | 'browsableNames'>) {
+  const groups = ([['people', 'With'], ['places', 'In']] as const)
+    .map(([kind, lead]) => ({ kind, lead, names: namesOf(draft, kind, today) }))
+    .filter((group) => group.names.length > 0)
+  if (groups.length === 0) return null
+  return (
+    <p className="reader-meta reader-company">
+      {groups.map((group, groupIndex) => (
+        <Fragment key={group.kind}>
+          {groupIndex > 0 ? ' · ' : null}
+          {group.lead}{' '}
+          {group.names.map((name, index) => (
+            <Fragment key={name}>
+              {index > 0 ? ', ' : null}
+              {browsableNames[group.kind].some((known) => nameKey(known) === nameKey(name)) ? (
+                <button type="button" className="link-btn" aria-label={`Show days ${group.kind === 'places' ? 'in' : 'with'} ${name}`} onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
+              ) : name}
+            </Fragment>
+          ))}
+        </Fragment>
+      ))}
+    </p>
+  )
 }
 
 /** A sealed memoir shows only its day, its colour and when it opens. Nothing of what is inside. */
@@ -70,7 +101,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onSeal, onToast,
+  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -171,6 +202,7 @@ function OpenReader({
           {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
           <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
+          <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
           <p className="reader-summary">{draft.summary}</p>
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>
