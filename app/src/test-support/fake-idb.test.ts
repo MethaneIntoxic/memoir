@@ -121,7 +121,12 @@ test('crashBeforeCommit loses the commit, aborts running transactions and fails 
   fake.crashBeforeCommit(2)
 
   assert.equal(await put(client, 'archive', 'one', 'a'), 'complete')
-  assert.equal(await put(library, 'memoirs', { id: 'm1' }), 'abort:AbortError')
+  // The page is gone: the write never reports anything, so wait for the crash instead.
+  let heard = false
+  void put(library, 'memoirs', { id: 'm1' }).then(() => { heard = true })
+  await fake.whenCrashed()
+  await fake.whenIdle()
+  assert.equal(heard, false)
   assert.equal(fake.crashed, true)
   assert.deepEqual(fake.view('client', 'archive').keys(), ['a'])
   assert.equal(fake.view('library', 'memoirs').size, 0)
@@ -142,7 +147,11 @@ test('crashAfterCommit keeps the data but the page never hears the commit, count
 
   assert.equal(await put(client, 'archive', 'one', 'a'), 'complete')
   assert.equal(await put(library, 'memoirs', { id: 'm1' }), 'complete')
-  assert.equal(await put(client, 'archive', 'two', 'b'), 'abort:AbortError')
+  let heard = false
+  void put(client, 'archive', 'two', 'b').then(() => { heard = true })
+  await fake.whenCrashed()
+  await fake.whenIdle()
+  assert.equal(heard, false, 'the page must not learn that the third commit landed')
   assert.equal(fake.writeCommits - before, 3)
   assert.deepEqual(fake.view('client', 'archive').keys(), ['a', 'b'])
   assert.equal(fake.crashed, true)
@@ -151,13 +160,13 @@ test('crashAfterCommit keeps the data but the page never hears the commit, count
 test('a crash sweep over a two-database write visits every commit point', async () => {
   // The migration's pattern: write the new library, then the old record, as two transactions in two databases.
   const run = async (fake: FakeIdb) => {
-    try {
+    // After a crash the page hears nothing, so a run that crashes simply never finishes: wait for either.
+    const finished = (async () => {
       const { client, library } = await twoDatabases(fake)
       await put(library, 'memoirs', { id: 'm1' })
       await put(client, 'archive', 'sentinel', 'record')
-    } catch {
-      // A crash while a database was being created: the sweep only looks at what is left on disk.
-    }
+    })()
+    await Promise.race([finished, fake.whenCrashed()])
   }
   const dry = createFakeIdb()
   await run(dry)
@@ -407,8 +416,9 @@ test('fake navigator.locks: exclusive and shared modes, ifAvailable, steal, abor
 
   const victim = locks.request('v', () => new Promise(() => {}))
   await new Promise((resolve) => setImmediate(resolve))
+  const victimOutcome = assert.rejects(victim, { name: 'AbortError' })
   assert.equal(await locks.request('v', { steal: true }, () => 'stolen'), 'stolen')
-  await assert.rejects(victim, { name: 'AbortError' })
+  await victimOutcome
   assert.deepEqual(locks.heldNames(), [])
 })
 
@@ -443,4 +453,280 @@ test('fake localStorage records writes and can refuse setItem', () => {
   const { setItem } = local
   setItem('c', '3')
   assert.equal(local.getItem('c'), '3')
+})
+
+// --- quota is enforced when the transaction commits, as in Chrome
+
+test('by default a quota failure shows up at commit: every put succeeds, the transaction aborts, no store changes', async () => {
+  const fake = createFakeIdb()
+  const db = await open(fake, 'two', 1, (upgrade) => {
+    upgrade.createObjectStore('a')
+    upgrade.createObjectStore('b')
+  })
+  fake.quotaBytes = 100
+  const tx = db.transaction(['a', 'b'], 'readwrite')
+  const results: string[] = []
+  for (const [store, key] of [['a', 'k1'], ['b', 'k2'], ['a', 'k3']] as const) {
+    const request = tx.objectStore(store).put('x'.repeat(60), key)
+    request.onsuccess = () => results.push('ok')
+    request.onerror = () => results.push(`error ${request.error?.name}`)
+  }
+  assert.equal(await outcome(tx), 'abort:QuotaExceededError')
+  assert.deepEqual(results, ['ok', 'ok', 'ok'])
+  assert.equal(fake.view('two', 'a').size, 0)
+  assert.equal(fake.view('two', 'b').size, 0)
+})
+
+test('quotaAtCommit = false gives the per-put failure that Firefox shows', async () => {
+  const fake = createFakeIdb()
+  const db = await open(fake, 'one', 1, (upgrade) => { upgrade.createObjectStore('a') })
+  fake.quotaBytes = 100
+  fake.quotaAtCommit = false
+  const tx = db.transaction('a', 'readwrite')
+  const results: string[] = []
+  for (const key of ['k1', 'k2']) {
+    const request = tx.objectStore('a').put('x'.repeat(60), key)
+    request.onsuccess = () => results.push('ok')
+    request.onerror = () => results.push(`error ${request.error?.name}`)
+  }
+  assert.equal(await outcome(tx), 'abort:QuotaExceededError')
+  assert.deepEqual(results, ['ok', 'error QuotaExceededError'])
+})
+
+test('quotaFull fails the commit of a transaction that stored something, and lets a pure delete through', async () => {
+  const fake = createFakeIdb()
+  const { client } = await twoDatabases(fake)
+  await put(client, 'archive', 'keep', 'k')
+  fake.quotaFull = true
+  const tx = client.transaction('archive', 'readwrite')
+  const request = tx.objectStore('archive').put('more', 'm')
+  let succeeded = false
+  request.onsuccess = () => { succeeded = true }
+  assert.equal(await outcome(tx), 'abort:QuotaExceededError')
+  assert.equal(succeeded, true)
+  const del = client.transaction('archive', 'readwrite')
+  del.objectStore('archive').delete('k')
+  assert.equal(await outcome(del), 'complete')
+})
+
+test('failCommit fails the nth write commit of a database and leaves the others alone', async () => {
+  const fake = createFakeIdb()
+  const { client, library } = await twoDatabases(fake)
+  const rule = fake.failCommit({ db: 'library', nth: 2, error: 'QuotaExceededError' })
+  assert.equal(await put(client, 'archive', 'x', 'k'), 'complete')
+  assert.equal(await put(library, 'memoirs', { id: 'a' }), 'complete')
+  assert.equal(await put(library, 'memoirs', { id: 'b' }), 'abort:QuotaExceededError')
+  assert.equal(await put(library, 'memoirs', { id: 'c' }), 'complete')
+  assert.deepEqual(fake.view('library', 'memoirs').keys(), ['a', 'c'])
+  assert.equal(rule.fired, 1)
+})
+
+// --- a transaction is inactive across anything that waits for another task
+
+test('a transaction cannot wait for estimate(), a lock or a timer, and can wait for promises', async (t) => {
+  const { idb, navigator } = createFakeBrowser()
+  t.after(installFakeNavigator(navigator))
+  const db = await open(idb, 'waits', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  const probe = async (wait: () => Promise<unknown>) => {
+    const tx = db.transaction('s', 'readwrite')
+    const store = tx.objectStore('s')
+    const done = outcome(tx)
+    const result = await new Promise<string>((resolve) => {
+      store.put(1, 'k').onsuccess = async () => {
+        await wait()
+        try {
+          store.put(2, 'k2')
+          resolve('still active')
+        } catch (error) {
+          resolve((error as DOMException).name)
+        }
+      }
+    })
+    await done
+    return result
+  }
+  assert.equal(await probe(() => Promise.resolve().then(() => Promise.resolve())), 'still active')
+  assert.equal(await probe(() => globalThis.navigator.storage.estimate()), 'TransactionInactiveError')
+  assert.equal(await probe(() => globalThis.navigator.locks.request('x', () => 1)), 'TransactionInactiveError')
+  assert.equal(await probe(() => new Promise((resolve) => setTimeout(resolve, 0))), 'TransactionInactiveError')
+})
+
+test('a transaction left unused across an await on another transaction commits by itself', async () => {
+  const fake = createFakeIdb()
+  const db = await open(fake, 'idle', 1, (upgrade) => {
+    upgrade.createObjectStore('a')
+    upgrade.createObjectStore('b')
+  })
+  const idle = db.transaction('a', 'readwrite')
+  const store = idle.objectStore('a')
+  const done = outcome(idle)
+  await ask(db.transaction('b').objectStore('b').get('k'))
+  assert.throws(() => store.put(1, 'k'), { name: 'TransactionInactiveError' })
+  assert.throws(() => idle.objectStore('a'), { name: 'InvalidStateError' })
+  assert.equal(await done, 'complete')
+})
+
+test('locks are granted in a later task, and an ifAvailable miss is reported after request() returns', async () => {
+  const locks = new FakeLocks()
+  const order: string[] = []
+  const granted = locks.request('a', () => { order.push('callback') })
+  order.push('request returned')
+  await granted
+  assert.deepEqual(order, ['request returned', 'callback'])
+
+  const holder = locks.request('b', () => new Promise<void>((resolve) => setTimeout(resolve, 5)))
+  const missed = locks.request('b', { ifAvailable: true }, (lock) => { order.push(`ifAvailable ${lock}`) })
+  order.push('miss returned')
+  await Promise.all([holder, missed])
+  assert.deepEqual(order.slice(2), ['miss returned', 'ifAvailable null'])
+})
+
+// --- a crash takes the whole page with it
+
+test('a crash stops localStorage writes and cancels locks, and restart gives back what was persisted and fresh locks', async () => {
+  const browser = createFakeBrowser({ localStorage: { before: '1' } })
+  const { idb, localStorage } = browser
+  const db = await open(idb, 'c', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  const heldLocks = browser.locks
+  const holder = heldLocks.request('lib', () => new Promise(() => {}))
+  const waiting = heldLocks.request('lib', () => 'never')
+  const holderOutcome = assert.rejects(holder, { name: 'AbortError' })
+  const waitingOutcome = assert.rejects(waiting, { name: 'AbortError' })
+  await new Promise((resolve) => setImmediate(resolve))
+
+  localStorage.setItem('during', '2')
+  idb.crashBeforeCommit(1)
+  void put(db, 's', 'x', 'k')
+  await idb.whenCrashed()
+  localStorage.setItem('after-crash', '3')
+  localStorage.removeItem('before')
+  await Promise.all([holderOutcome, waitingOutcome])
+  await assert.rejects(heldLocks.request('lib', () => 1), { name: 'AbortError' })
+  assert.deepEqual(localStorage.dropped, ['set after-crash', 'remove before'])
+
+  browser.restart()
+  assert.notEqual(browser.locks, heldLocks)
+  assert.deepEqual(browser.locks.heldNames(), [])
+  assert.equal(await browser.locks.request('lib', () => 'free'), 'free')
+  assert.deepEqual([...localStorage.data], [['before', '1'], ['during', '2']])
+  localStorage.setItem('again', '4')
+  assert.equal(localStorage.getItem('again'), '4')
+})
+
+test('after a crash-after-commit the page hears nothing, not even an abort', async () => {
+  const fake = createFakeIdb()
+  const { client } = await twoDatabases(fake)
+  fake.crashAfterCommit(1)
+  const events: string[] = []
+  const tx = client.transaction('archive', 'readwrite')
+  tx.oncomplete = () => events.push('complete')
+  tx.onabort = () => events.push('abort')
+  tx.onerror = () => events.push('error')
+  tx.objectStore('archive').put('x', 'k')
+  await fake.whenCrashed()
+  await fake.whenIdle()
+  assert.deepEqual(events, [])
+  assert.deepEqual(fake.view('client', 'archive').keys(), ['k'])
+})
+
+test('crashDropsUnflushed loses commits made since the last strict one', async () => {
+  const fake = createFakeIdb()
+  fake.crashDropsUnflushed = true
+  const db = await open(fake, 'd', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  const write = async (key: string, durability: IDBTransactionDurability) => {
+    const tx = db.transaction('s', 'readwrite', { durability })
+    tx.objectStore('s').put(key, key)
+    await outcome(tx)
+  }
+  await write('relaxed-1', 'relaxed')
+  await write('strict-1', 'strict')
+  await write('relaxed-2', 'relaxed')
+  await write('default-1', 'default')
+  assert.equal(fake.view('d', 's').size, 4)
+  fake.crash()
+  assert.deepEqual(fake.view('d', 's').keys(), ['relaxed-1', 'strict-1'])
+})
+
+test('restart resets the counters, rules and crash plans, and keeps data and plain knobs', async () => {
+  const fake = createFakeIdb()
+  const { client } = await twoDatabases(fake)
+  await put(client, 'archive', 'x', 'k')
+  fake.failOn({ op: 'put' })
+  fake.failCommit()
+  fake.quotaBytes = 1_000_000
+  fake.crashAfterCommit(5)
+  assert.ok(fake.writeCommits > 0)
+  assert.ok(fake.transactions > 0)
+  fake.restart()
+  assert.equal(fake.writeCommits, 0)
+  assert.equal(fake.transactions, 0)
+  assert.equal(fake.quotaBytes, 1_000_000)
+  const db = await open(fake, 'client', 1)
+  assert.equal(await put(db, 'archive', 'y', 'k2'), 'complete')
+  assert.deepEqual(fake.view('client', 'archive').keys(), ['k', 'k2'])
+})
+
+// --- sizes and estimates
+
+test('Blob sizes count, and File keeps its name and lastModified through the clone', async () => {
+  const fake = createFakeIdb()
+  const db = await open(fake, 'blobs', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  const tx = db.transaction('s', 'readwrite')
+  tx.objectStore('s').put(new File(['x'.repeat(500)], 'a.jpg', { type: 'image/jpeg', lastModified: 42 }), 'file')
+  await outcome(tx)
+  assert.ok(fake.usageBytes() >= 500)
+  const read = db.transaction('s')
+  const file = await ask(read.objectStore('s').get('file')) as File
+  assert.equal(file.name, 'a.jpg')
+  assert.equal(file.lastModified, 42)
+  assert.equal(file.size, 500)
+})
+
+test('deleted bytes stay counted until compact(), the estimate can be frozen, and its quota follows quotaBytes', async () => {
+  const { idb, storage } = createFakeBrowser()
+  idb.deferReclaim = true
+  const db = await open(idb, 'e', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  await put(db, 's', 'x'.repeat(1_000), 'k')
+  const full = idb.usageBytes()
+  const tx = db.transaction('s', 'readwrite')
+  tx.objectStore('s').delete('k')
+  await outcome(tx)
+  assert.equal(idb.view('e', 's').size, 0)
+  assert.equal(idb.usageBytes(), full, 'a browser keeps counting the deleted data for a while')
+  idb.compact()
+  assert.ok(idb.usageBytes() < 100)
+
+  await put(db, 's', 'y'.repeat(1_000), 'k2')
+  storage.freeze()
+  const frozen = (await storage.estimate()).usage
+  await put(db, 's', 'z'.repeat(1_000), 'k3')
+  assert.equal((await storage.estimate()).usage, frozen, 'a stale estimate does not move')
+  storage.thaw()
+  assert.ok((await storage.estimate()).usage > frozen)
+
+  idb.quotaBytes = 123_456
+  assert.equal((await storage.estimate()).quota, 123_456)
+})
+
+test('whenIdle throws when a handler threw, unless told to allow it', async () => {
+  const fake = createFakeIdb()
+  const { client } = await twoDatabases(fake)
+  const tx = client.transaction('archive', 'readwrite')
+  tx.objectStore('archive').put('v', 'k').onsuccess = () => { throw new Error('boom') }
+  await outcome(tx)
+  await assert.rejects(fake.whenIdle(), /escaped an event handler.*boom/)
+  await fake.whenIdle({ allowUncaught: true })
+})
+
+test('a transaction that called commit() takes no more requests', async () => {
+  const fake = createFakeIdb()
+  const { client } = await twoDatabases(fake)
+  const tx = client.transaction('archive', 'readwrite')
+  const store = tx.objectStore('archive')
+  store.put('before', 'a')
+  tx.commit()
+  assert.throws(() => store.put('after', 'b'), { name: 'TransactionInactiveError' })
+  assert.throws(() => tx.abort(), { name: 'InvalidStateError' })
+  assert.equal(await outcome(tx), 'complete')
+  assert.deepEqual(fake.view('client', 'archive').keys(), ['a'])
 })

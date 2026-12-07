@@ -7,9 +7,11 @@
 //   node scripts/idb-conformance-chrome.mjs            # compare the fake with Chrome, exit 1 on a difference
 //   node scripts/idb-conformance-chrome.mjs --json     # print Chrome's observations
 //   node scripts/idb-conformance-chrome.mjs --also-library   # also compare fake-indexeddb with Chrome
+//   node scripts/idb-conformance-chrome.mjs --write-golden    # record Chrome's observations in
+//                                       src/test-support/idb-conformance.chrome.golden.json, which `npm test` checks the fake against
 //
 // The cases file has no imports, so its types are stripped and the source is loaded into the page as a module.
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { stripTypeScriptTypes } from 'node:module'
 import path from 'node:path'
@@ -28,9 +30,10 @@ const browser = await chromium.launch()
 let chrome
 try {
   const page = await browser.newPage()
-  // IndexedDB needs a real origin, so serve a blank page from a made-up one.
-  await page.route('http://idb-conformance.test/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>idb</title>' }))
-  await page.goto('http://idb-conformance.test/')
+  // IndexedDB needs a real origin, and `navigator.locks`, `navigator.storage` and `crypto.subtle` need a secure
+  // one, so serve a blank page from a made-up https origin.
+  await page.route('https://idb-conformance.test/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>idb</title>' }))
+  await page.goto('https://idb-conformance.test/')
   chrome = await page.evaluate(async (code) => {
     const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
     const { conformanceCases } = await import(url)
@@ -52,7 +55,7 @@ try {
       })
       try {
         results[name] = JSON.parse(JSON.stringify(await Promise.race([
-          run({ indexedDB: wrapped, IDBKeyRange }),
+          run({ indexedDB: wrapped, IDBKeyRange, navigator }),
           new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000)),
         ])))
       } catch (error) {
@@ -66,9 +69,15 @@ try {
 }
 
 if (args.includes('--json')) console.log(JSON.stringify(chrome, null, 2))
+if (args.includes('--write-golden')) {
+  const target = path.join(appDir, 'src/test-support/idb-conformance.chrome.golden.json')
+  writeFileSync(target, `${JSON.stringify(chrome, null, 2)}\n`)
+  console.log(`wrote ${target}`)
+}
 
-const { createFakeIdb } = await import(pathToFileURL(path.join(appDir, 'src/test-support/fake-idb.ts')).href)
+const { createFakeIdb, createFakeNavigator, installBrowserLikeAsync } = await import(pathToFileURL(path.join(appDir, 'src/test-support/fake-idb.ts')).href)
 const { conformanceCases } = await import(pathToFileURL(casesFile).href)
+installBrowserLikeAsync() // Node settles Blob reads and digest() in other turns than Chrome; see fake-navigator.ts
 const withTimeout = (promise) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000))])
 const observe = async (run, env) => {
   try {
@@ -84,15 +93,17 @@ if (args.includes('--also-library')) library = await import('fake-indexeddb')
 let differences = 0
 for (const { name, run } of conformanceCases) {
   const fake = createFakeIdb()
-  const ours = await observe(run, { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange })
+  const ours = await observe(run, { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange, navigator: createFakeNavigator() })
   const targets = [['in-house fake', ours]]
-  if (library) targets.push(['fake-indexeddb', await observe(run, { indexedDB: new library.IDBFactory(), IDBKeyRange: library.IDBKeyRange })])
+  if (library) targets.push(['fake-indexeddb', await observe(run, { indexedDB: new library.IDBFactory(), IDBKeyRange: library.IDBKeyRange, navigator: createFakeNavigator() })])
   for (const [label, observed] of targets) {
     try {
       assert.deepEqual(observed, chrome[name])
       console.log(`same      ${label}: ${name}`)
     } catch {
-      differences += 1
+      // Only the in-house fake is held to Chrome. fake-indexeddb is reported for information (see libraryDiffers
+      // in fake-idb.conformance.test.ts for the known ones).
+      if (label === 'in-house fake') differences += 1
       console.log(`DIFFERENT ${label}: ${name}`)
       const a = observed
       const b = chrome[name]

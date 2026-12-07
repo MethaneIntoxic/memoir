@@ -1,27 +1,43 @@
-// Runs the structural cases in idb-conformance-cases.ts against the in-house fake and `fake-indexeddb`
-// and requires identical observations (docs/19, 5.1). The Chrome leg is scripts/idb-conformance-chrome.mjs,
-// which needs a browser and so is not part of `npm test`.
+// Runs the structural cases in idb-conformance-cases.ts against the in-house fake and `fake-indexeddb`.
+//  - The in-house fake must match what real Chrome did: the observations are committed in
+//    idb-conformance.chrome.golden.json, written by `node scripts/idb-conformance-chrome.mjs --write-golden`
+//    (docs/19, 5.1: "Anything the in-house fake does differently from Chrome is a bug in the fake").
+//  - `fake-indexeddb` is compared with the in-house fake, case by case, except where it is known to differ
+//    from Chrome (listed below with the reason).
+// The Chrome leg itself needs a browser and so is not part of `npm test`.
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { readFileSync } from 'node:fs'
+import test, { after, before } from 'node:test'
 import { IDBFactory as LibraryFactory, IDBKeyRange as LibraryKeyRange } from 'fake-indexeddb'
-import { createFakeIdb } from './fake-idb.ts'
-import { conformanceCases, type ConformanceEnv } from './idb-conformance-cases.ts'
+import { createFakeIdb, createFakeNavigator, installBrowserLikeAsync } from './fake-idb.ts'
+import { conformanceCases, type ConformanceCase, type ConformanceEnv } from './idb-conformance-cases.ts'
 
-const implementations: Array<{ name: string; make: () => ConformanceEnv }> = [
-  {
-    name: 'in-house fake',
-    make: () => {
-      const fake = createFakeIdb()
-      return { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange }
-    },
-  },
-  {
-    name: 'fake-indexeddb',
-    make: () => ({ indexedDB: new LibraryFactory(), IDBKeyRange: LibraryKeyRange as unknown as typeof IDBKeyRange }),
-  },
-]
+const golden = JSON.parse(readFileSync(new URL('./idb-conformance.chrome.golden.json', import.meta.url), 'utf8')) as Record<string, unknown>
 
-async function observe(make: () => ConformanceEnv, run: (env: ConformanceEnv) => Promise<unknown>) {
+/** Cases where `fake-indexeddb` is known to differ from Chrome, so it is not held to the in-house fake's result. */
+const libraryDiffers: Record<string, string> = {
+  // fake-indexeddb schedules everything on its own queue, so a transaction survives a wait on any other task.
+  // Chrome (and the in-house fake) make it inactive. Code that passes against fake-indexeddb can still fail in Chrome.
+  'a transaction stays usable through microtasks and not through other tasks': 'fake-indexeddb is more lenient than Chrome',
+  // fake-indexeddb hands a File back as a plain Blob, losing its name and lastModified.
+  'Blob and File values keep their size, type, name and contents': 'fake-indexeddb loses File',
+}
+
+// Node settles Blob reads and crypto.subtle.digest in a different turn than Chrome does; make them behave like Chrome's.
+let restoreAsync: () => void = () => {}
+before(() => { restoreAsync = installBrowserLikeAsync() })
+after(() => restoreAsync())
+
+function inHouse(): ConformanceEnv {
+  const fake = createFakeIdb()
+  return { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange, navigator: createFakeNavigator() as ConformanceEnv['navigator'] }
+}
+
+function library(): ConformanceEnv {
+  return { indexedDB: new LibraryFactory(), IDBKeyRange: LibraryKeyRange as unknown as typeof IDBKeyRange, navigator: createFakeNavigator() as ConformanceEnv['navigator'] }
+}
+
+async function observe(make: () => ConformanceEnv, run: ConformanceCase['run']) {
   try {
     return JSON.parse(JSON.stringify(await run(make()))) as unknown
   } catch (error) {
@@ -29,9 +45,23 @@ async function observe(make: () => ConformanceEnv, run: (env: ConformanceEnv) =>
   }
 }
 
-for (const { name, run } of conformanceCases) {
+function threw(observation: unknown): boolean {
+  return typeof observation === 'object' && observation !== null && 'thrown' in observation
+}
+
+test('the golden file has exactly the cases that exist', () => {
+  assert.deepEqual(Object.keys(golden).sort(), conformanceCases.map(({ name }) => name).sort(), 'regenerate it with: node scripts/idb-conformance-chrome.mjs --write-golden')
+})
+
+for (const { name, run, expectsThrow } of conformanceCases) {
   test(`conformance: ${name}`, async () => {
-    const [ours, library] = await Promise.all(implementations.map((implementation) => observe(implementation.make, run)))
-    assert.deepEqual(ours, library)
+    const ours = await observe(inHouse, run)
+    assert.equal(threw(ours), expectsThrow === true, `the case ${expectsThrow ? 'should have' : 'must not have'} thrown: ${JSON.stringify(ours)}`)
+    assert.deepEqual(ours, golden[name], 'the in-house fake differs from Chrome')
+
+    if (name in libraryDiffers) return
+    const other = await observe(library, run)
+    assert.equal(threw(other), expectsThrow === true, `fake-indexeddb threw: ${JSON.stringify(other)}`)
+    assert.deepEqual(other, ours, 'fake-indexeddb differs from the in-house fake')
   })
 }

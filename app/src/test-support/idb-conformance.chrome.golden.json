@@ -1,0 +1,1571 @@
+{
+  "upgrade lifecycle, versions and the created-now signal": [
+    "upgradeneeded 0->1",
+    "version in upgrade 1",
+    "stores in upgrade a,b",
+    "upgrade transaction complete",
+    "success 1 a,b",
+    "reopened 1",
+    "no version given: 1",
+    "lower version: VersionError",
+    "upgradeneeded 1->4",
+    "stores after delete a",
+    "upgraded 4 a"
+  ],
+  "key paths, out-of-line keys and key generators": {
+    "inlineKey": "k1",
+    "dottedKey": 7,
+    "compoundKey": [
+      1,
+      "two"
+    ],
+    "outlineKey": "out1",
+    "autoKeys": [
+      1,
+      2,
+      10,
+      11,
+      5.5,
+      12,
+      "text",
+      13
+    ],
+    "autoPathKeys": [
+      1,
+      20,
+      21
+    ],
+    "autoPathValues": [
+      {
+        "v": "a",
+        "id": 1
+      },
+      {
+        "id": 20,
+        "v": "b"
+      },
+      {
+        "v": "c",
+        "id": 21
+      }
+    ],
+    "autoDotted": [
+      1,
+      2
+    ],
+    "autoDottedValues": [
+      {
+        "v": "a",
+        "n": {
+          "id": 1
+        }
+      },
+      {
+        "n": {
+          "id": 2
+        },
+        "v": "b"
+      }
+    ],
+    "done": "complete",
+    "sync": {
+      "inlineMissingKey": "DataError",
+      "inlineInvalidKey": "DataError",
+      "inlineNaNKey": "DataError",
+      "inlineWithExplicitKey": "DataError",
+      "outlineNoKey": "DataError",
+      "outlineNullKey": "DataError",
+      "outlineObjectKey": "DataError",
+      "outlineBooleanKey": "DataError",
+      "outlineSparseArrayKey": "DataError",
+      "compoundPartial": "DataError",
+      "autoPathNotObject": "DataError",
+      "getUndefined": "DataError",
+      "getNull": "DataError",
+      "deleteUndefined": "DataError"
+    },
+    "duplicateAdd": "ConstraintError",
+    "duplicateAbort": "abort:ConstraintError",
+    "inline": {
+      "keys": [
+        "k1"
+      ],
+      "values": [
+        {
+          "id": "k1",
+          "v": 1
+        }
+      ]
+    },
+    "compound": {
+      "keys": [
+        [
+          1,
+          "two"
+        ]
+      ],
+      "values": [
+        {
+          "x": 1,
+          "y": "two",
+          "v": 3
+        }
+      ]
+    },
+    "auto": {
+      "keys": [
+        1,
+        2,
+        5.5,
+        10,
+        11,
+        12,
+        13,
+        "text"
+      ],
+      "values": [
+        "a",
+        "b",
+        "e",
+        "c",
+        "d",
+        "f",
+        "h",
+        "g"
+      ]
+    }
+  },
+  "key order across types, and invalid keys": {
+    "order": [
+      {
+        "number": "-Infinity"
+      },
+      -1,
+      0,
+      2.5,
+      3,
+      {
+        "number": "Infinity"
+      },
+      {
+        "date": -1
+      },
+      {
+        "date": 0
+      },
+      {
+        "date": 5
+      },
+      "",
+      "B",
+      "a",
+      "ab",
+      "b",
+      "é",
+      "𐀀",
+      "￿",
+      {
+        "buffer": []
+      },
+      {
+        "buffer": [
+          1
+        ]
+      },
+      {
+        "buffer": [
+          1,
+          2
+        ]
+      },
+      {
+        "buffer": [
+          255
+        ]
+      },
+      [],
+      [
+        0,
+        "z"
+      ],
+      [
+        1
+      ],
+      [
+        1,
+        2
+      ],
+      [
+        {
+          "date": 3
+        }
+      ],
+      [
+        "a"
+      ],
+      [
+        {
+          "buffer": [
+            1
+          ]
+        }
+      ],
+      [
+        [
+          1
+        ]
+      ]
+    ],
+    "values": [
+      6,
+      1,
+      4,
+      2,
+      0,
+      5,
+      17,
+      16,
+      15,
+      9,
+      10,
+      8,
+      11,
+      7,
+      12,
+      13,
+      14,
+      20,
+      19,
+      18,
+      21,
+      25,
+      24,
+      22,
+      23,
+      28,
+      26,
+      29,
+      27
+    ],
+    "cmp": [
+      -1,
+      0,
+      1,
+      1,
+      -1,
+      -1,
+      1
+    ],
+    "cmpInvalid": "DataError",
+    "getUndefinedKeyType": 4
+  },
+  "indexes: ordering, multiEntry, unique, compound, maintenance": {
+    "names": [
+      "byAge",
+      "byFull",
+      "byName",
+      "byTag",
+      "byTagArray"
+    ],
+    "byAge": [
+      2,
+      6,
+      1,
+      3,
+      4,
+      5
+    ],
+    "byAgeKeys": [
+      2,
+      6,
+      1,
+      3,
+      4,
+      5
+    ],
+    "byAge30": [
+      1,
+      3
+    ],
+    "byAgeGet30": 1,
+    "byAgeGetKey30": 1,
+    "byAgeMissing": {
+      "undefined": true
+    },
+    "byAgeCount": 6,
+    "byAgeRange": [
+      1,
+      3
+    ],
+    "byAgeLimit": [
+      2,
+      6,
+      1
+    ],
+    "byTagA": [
+      1,
+      5
+    ],
+    "byTagAll": [
+      1,
+      5,
+      1,
+      2,
+      4,
+      5,
+      6
+    ],
+    "byTagCount": 7,
+    "byTagArray": [
+      4,
+      3,
+      1,
+      2,
+      5,
+      6
+    ],
+    "byName": [
+      1,
+      2,
+      3,
+      5,
+      6
+    ],
+    "byFull": [
+      1,
+      3,
+      6,
+      2
+    ],
+    "byFullGet": 3,
+    "meta": {
+      "keyPath": [
+        "last",
+        "first"
+      ],
+      "unique": true,
+      "multiEntry": true,
+      "source": "people",
+      "missing": "NotFoundError"
+    },
+    "uniqueViolation": "ConstraintError",
+    "uniqueAbort": "abort:ConstraintError",
+    "sameRecordKeepsUniqueName": 3,
+    "afterEdit": {
+      "byAge": [
+        8,
+        6,
+        3,
+        1,
+        4,
+        5
+      ],
+      "byTag": [
+        5,
+        4,
+        5,
+        1,
+        6
+      ],
+      "byName": [
+        8,
+        1,
+        3,
+        5,
+        6
+      ]
+    }
+  },
+  "key ranges, getAll, getAllKeys, count and delete by range": {
+    "bound": [
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "boundOpenUpper": [
+      3,
+      4,
+      5,
+      6
+    ],
+    "boundOpenBoth": [
+      4,
+      5,
+      6
+    ],
+    "lower": [
+      8,
+      9,
+      10
+    ],
+    "lowerOpen": [
+      9,
+      10
+    ],
+    "upper": [
+      1,
+      2
+    ],
+    "upperOpen": [
+      1
+    ],
+    "only": [
+      "v5"
+    ],
+    "limit": [
+      "v1",
+      "v2",
+      "v3"
+    ],
+    "limitRange": [
+      4,
+      5
+    ],
+    "nullQuery": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "zeroCount": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "count": [
+      10,
+      1,
+      3,
+      0
+    ],
+    "get": [
+      "v4",
+      {
+        "undefined": true
+      },
+      {
+        "undefined": true
+      }
+    ],
+    "stringRange": [
+      "b",
+      "c",
+      "ca"
+    ],
+    "prefix": [
+      "c",
+      "ca",
+      "cb"
+    ],
+    "rangeProps": {
+      "lower": 1,
+      "upper": 3,
+      "lowerOpen": true,
+      "upperOpen": false,
+      "includes": [
+        false,
+        true,
+        true,
+        false
+      ]
+    },
+    "badRanges": [
+      "DataError",
+      "DataError",
+      "no throw",
+      "DataError",
+      "DataError",
+      "TypeError"
+    ],
+    "afterDelete": [
+      1,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "afterClear": 0
+  },
+  "cursors: directions, ranges, continue, advance, key cursors": {
+    "index next": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "b",
+        5,
+        5
+      ],
+      [
+        "c",
+        4,
+        4
+      ],
+      [
+        "c",
+        8,
+        8
+      ]
+    ],
+    "index next range": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "b",
+        5,
+        5
+      ]
+    ],
+    "index next open range": [
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "b",
+        5,
+        5
+      ]
+    ],
+    "store next": [
+      [
+        3,
+        3,
+        3
+      ],
+      [
+        4,
+        4,
+        4
+      ],
+      [
+        5,
+        5,
+        5
+      ],
+      [
+        6,
+        6,
+        6
+      ],
+      [
+        7,
+        7,
+        7
+      ],
+      [
+        8,
+        8,
+        8
+      ]
+    ],
+    "index nextunique": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "c",
+        4,
+        4
+      ]
+    ],
+    "index nextunique range": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "b",
+        2,
+        2
+      ]
+    ],
+    "index nextunique open range": [
+      [
+        "b",
+        2,
+        2
+      ]
+    ],
+    "store nextunique": [
+      [
+        3,
+        3,
+        3
+      ],
+      [
+        4,
+        4,
+        4
+      ],
+      [
+        5,
+        5,
+        5
+      ],
+      [
+        6,
+        6,
+        6
+      ],
+      [
+        7,
+        7,
+        7
+      ],
+      [
+        8,
+        8,
+        8
+      ]
+    ],
+    "index prev": [
+      [
+        "c",
+        8,
+        8
+      ],
+      [
+        "c",
+        4,
+        4
+      ],
+      [
+        "b",
+        5,
+        5
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "index prev range": [
+      [
+        "b",
+        5,
+        5
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "index prev open range": [
+      [
+        "b",
+        5,
+        5
+      ],
+      [
+        "b",
+        2,
+        2
+      ]
+    ],
+    "store prev": [
+      [
+        8,
+        8,
+        8
+      ],
+      [
+        7,
+        7,
+        7
+      ],
+      [
+        6,
+        6,
+        6
+      ],
+      [
+        5,
+        5,
+        5
+      ],
+      [
+        4,
+        4,
+        4
+      ],
+      [
+        3,
+        3,
+        3
+      ]
+    ],
+    "index prevunique": [
+      [
+        "c",
+        4,
+        4
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "index prevunique range": [
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "index prevunique open range": [
+      [
+        "b",
+        2,
+        2
+      ]
+    ],
+    "store prevunique": [
+      [
+        8,
+        8,
+        8
+      ],
+      [
+        7,
+        7,
+        7
+      ],
+      [
+        6,
+        6,
+        6
+      ],
+      [
+        5,
+        5,
+        5
+      ],
+      [
+        4,
+        4,
+        4
+      ],
+      [
+        3,
+        3,
+        3
+      ]
+    ],
+    "keyOnly": [
+      [
+        "a",
+        1,
+        "key-only"
+      ],
+      [
+        "a",
+        3,
+        "key-only"
+      ],
+      [
+        "a",
+        6,
+        "key-only"
+      ],
+      [
+        "b",
+        2,
+        "key-only"
+      ],
+      [
+        "b",
+        5,
+        "key-only"
+      ],
+      [
+        "c",
+        4,
+        "key-only"
+      ],
+      [
+        "c",
+        8,
+        "key-only"
+      ]
+    ],
+    "storeKeyOnlyPrev": [
+      [
+        3,
+        3,
+        "key-only"
+      ],
+      [
+        2,
+        2,
+        "key-only"
+      ],
+      [
+        1,
+        1,
+        "key-only"
+      ]
+    ],
+    "emptyRange": [],
+    "continueKey": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "c",
+        4,
+        4
+      ],
+      [
+        "c",
+        8,
+        8
+      ]
+    ],
+    "continueKeyPrev": [
+      [
+        "c",
+        8,
+        8
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "advance": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "c",
+        8,
+        8
+      ]
+    ],
+    "advancePrev": [
+      [
+        8,
+        8,
+        8
+      ],
+      [
+        6,
+        6,
+        6
+      ],
+      [
+        4,
+        4,
+        4
+      ],
+      [
+        2,
+        2,
+        2
+      ]
+    ],
+    "continuePrimaryKey": [
+      [
+        "a",
+        1,
+        1
+      ],
+      [
+        "b",
+        5,
+        5
+      ],
+      [
+        "c",
+        4,
+        4
+      ],
+      [
+        "c",
+        8,
+        8
+      ]
+    ],
+    "continuePrimaryKeyPrev": [
+      [
+        "c",
+        8,
+        8
+      ],
+      [
+        "b",
+        2,
+        2
+      ],
+      [
+        "a",
+        6,
+        6
+      ],
+      [
+        "a",
+        3,
+        3
+      ],
+      [
+        "a",
+        1,
+        1
+      ]
+    ],
+    "errors": {
+      "first": [
+        "DataError",
+        "TypeError",
+        "ReadOnlyError",
+        "ReadOnlyError"
+      ],
+      "second": "InvalidStateError"
+    }
+  },
+  "cursor writes while iterating": {
+    "visited": [
+      1,
+      2,
+      3,
+      4,
+      6,
+      9
+    ],
+    "keyMismatch": "DataError",
+    "after": [
+      {
+        "id": 1,
+        "n": 10
+      },
+      {
+        "id": 2,
+        "n": 21
+      },
+      {
+        "id": 4,
+        "n": 40
+      },
+      {
+        "id": 6,
+        "n": 60
+      },
+      {
+        "id": 9,
+        "n": 90
+      }
+    ],
+    "byN": [
+      1,
+      2,
+      4,
+      6,
+      9
+    ],
+    "done": "complete"
+  },
+  "transactions: atomicity, abort, request errors and preventDefault": {
+    "explicitAbort": "abort:none",
+    "explicitAbortThen": [
+      "InvalidStateError",
+      "InvalidStateError"
+    ],
+    "afterExplicitAbort": [
+      {
+        "keys": [],
+        "values": []
+      },
+      {
+        "keys": [],
+        "values": []
+      }
+    ],
+    "requestErrorLog": [
+      "first ok",
+      "second error ConstraintError",
+      "tx error null",
+      "db error",
+      "third error AbortError",
+      "tx error ConstraintError",
+      "db error",
+      "tx abort ConstraintError",
+      "db abort"
+    ],
+    "afterRequestError": [
+      {
+        "keys": [],
+        "values": []
+      },
+      {
+        "keys": [],
+        "values": []
+      }
+    ],
+    "preventDefaultOutcome": "complete",
+    "preventDefaultLog": [],
+    "afterPreventDefault": [
+      {
+        "keys": [
+          1
+        ],
+        "values": [
+          {
+            "id": 1
+          }
+        ]
+      },
+      {
+        "keys": [
+          4
+        ],
+        "values": [
+          {
+            "id": 4
+          }
+        ]
+      }
+    ],
+    "stopPropagationOutcome": "abort:ConstraintError",
+    "stopPropagationLog": [
+      "stopped at request"
+    ],
+    "handledAtTransaction": "complete",
+    "handledAtTransactionLog": [
+      "handled at transaction"
+    ],
+    "throwingHandler": "abort:AbortError",
+    "afterThrowingHandler": {
+      "keys": [
+        1
+      ],
+      "values": [
+        {
+          "id": 1
+        }
+      ]
+    }
+  },
+  "transactions: modes, scope, inactivity and auto-commit": {
+    "noStores": "InvalidAccessError",
+    "missingStore": "NotFoundError",
+    "missingInList": "NotFoundError",
+    "badMode": "TypeError",
+    "defaultMode": "readonly",
+    "names": [
+      "a",
+      "b"
+    ],
+    "readOnlyPut": "ReadOnlyError",
+    "readOnlyDelete": "ReadOnlyError",
+    "readOnlyClear": "ReadOnlyError",
+    "outOfScope": "NotFoundError",
+    "dbBack": true,
+    "finishedObjectStore": "InvalidStateError",
+    "putAfterGap": "TransactionInactiveError",
+    "getAfterGap": "TransactionInactiveError",
+    "emptyOutcome": "complete",
+    "putInMicrotask": "no throw",
+    "chainedOutcome": "complete",
+    "stored": {
+      "keys": [
+        1,
+        2
+      ],
+      "values": [
+        "one",
+        "two"
+      ]
+    },
+    "closeWaits": "complete",
+    "afterClose": "InvalidStateError",
+    "persisted": {
+      "keys": [
+        1,
+        2,
+        3
+      ],
+      "values": [
+        "one",
+        "two",
+        "three"
+      ]
+    }
+  },
+  "transactions: ordering of overlapping transactions": {
+    "results": [
+      "seed",
+      "written",
+      "written",
+      "written",
+      "k"
+    ],
+    "log": [
+      "writer reads its own write: written"
+    ],
+    "final": {
+      "keys": [
+        "k"
+      ],
+      "values": [
+        "written+second"
+      ]
+    }
+  },
+  "structured clone: values come out as copies": {
+    "functionValue": "DataCloneError",
+    "symbolValue": "DataCloneError",
+    "classInstance": "no throw",
+    "stored": {
+      "nested": {
+        "list": [
+          1,
+          {
+            "deep": true
+          }
+        ],
+        "date": {
+          "date": 1234
+        },
+        "nothing": null,
+        "missing": {
+          "undefined": true
+        },
+        "nan": {
+          "nan": true
+        },
+        "neg0": 0,
+        "big": "123"
+      },
+      "map": {
+        "map": [
+          [
+            "k",
+            {
+              "a": 1
+            }
+          ],
+          [
+            2,
+            [
+              3
+            ]
+          ]
+        ]
+      },
+      "set": {
+        "set": [
+          1,
+          "two"
+        ]
+      },
+      "typed": {
+        "view": "Uint8Array",
+        "bytes": [
+          1,
+          2,
+          3
+        ]
+      },
+      "float": {
+        "view": "Float64Array",
+        "bytes": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          248,
+          63,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          192
+        ]
+      },
+      "buffer": {
+        "buffer": [
+          9,
+          8
+        ]
+      },
+      "string": "plain",
+      "bool": false,
+      "nul": null,
+      "undef": {
+        "undefined": true
+      },
+      "regexp": {},
+      "sparse": [
+        1,
+        null,
+        null
+      ]
+    },
+    "mutableAfterEdit": {
+      "inner": {
+        "count": 1
+      }
+    },
+    "readsAreCopies": {
+      "inner": {
+        "count": 1
+      }
+    },
+    "classAsPlain": {
+      "x": 1
+    }
+  },
+  "versionchange, blocked and deleteDatabase": [
+    "first versionchange 1->2",
+    "second upgrade 1->2",
+    "second open 2 s,t",
+    "first closed: InvalidStateError",
+    "stubborn versionchange 2->3",
+    "blocked 2->3",
+    "third upgrade 2->3",
+    "third open 3",
+    "sibling versionchange",
+    "deleted {\"old\":3,\"new\":null,\"result\":{\"undefined\":true}}",
+    "databases ",
+    "fresh upgrade 0->1 no stores"
+  ],
+  "an aborted or failing upgrade leaves the database as it was": {
+    "abortedNew": "AbortError",
+    "listedAfterAbort": [],
+    "retryOldVersion": 0,
+    "retryStores": [],
+    "abortedOld": "AbortError",
+    "versionAfter": 1,
+    "storesAfter": [
+      "s"
+    ],
+    "valueAfter": {
+      "keys": [
+        "k"
+      ],
+      "values": [
+        "kept"
+      ]
+    },
+    "throwInUpgrade": "AbortError"
+  },
+  "schema changes: createIndex on existing data, errors outside an upgrade": {
+    "createStoreOutside": "InvalidStateError",
+    "createIndexOutside": "InvalidStateError",
+    "deleteStoreOutside": "InvalidStateError",
+    "duplicateIndex": "ConstraintError",
+    "duplicateStore": "ConstraintError",
+    "deleteMissingStore": "NotFoundError",
+    "deleteMissingIndex": "NotFoundError",
+    "autoIncrementEmptyPath": "InvalidAccessError",
+    "autoIncrementArrayPath": "InvalidAccessError",
+    "multiEntryArrayPath": "InvalidAccessError",
+    "indexNamesInUpgrade": [
+      "byTag",
+      "byTags"
+    ],
+    "tempName": "temp",
+    "indexNamesAfterDelete": [
+      "byTag",
+      "byTags"
+    ],
+    "byTag": [
+      1,
+      3
+    ],
+    "byTags": [
+      1,
+      1,
+      2
+    ],
+    "storeProps": {
+      "keyPath": "k",
+      "auto": true,
+      "rowsKeyPath": "id",
+      "names": [
+        "other",
+        "rows"
+      ]
+    },
+    "uniqueAbortError": "ConstraintError",
+    "uniqueIndexOnDuplicates": "AbortError",
+    "versionAfterFailedUpgrade": 2
+  },
+  "several databases are independent": {
+    "doneA": "complete",
+    "doneB": "abort:none",
+    "a": {
+      "keys": [
+        "k"
+      ],
+      "values": [
+        "in a"
+      ]
+    },
+    "b": {
+      "keys": [],
+      "values": []
+    },
+    "versions": [
+      1,
+      7
+    ],
+    "keyPaths": [
+      null,
+      "id"
+    ],
+    "listed": [
+      "multi-a@1",
+      "multi-b@7"
+    ],
+    "afterDelete": [
+      "multi-b@7"
+    ],
+    "survivor": {
+      "keys": [],
+      "values": []
+    }
+  },
+  "store properties, delete, clear and counts": {
+    "s": {
+      "name": "s",
+      "keyPath": [
+        "a",
+        "b"
+      ],
+      "auto": false,
+      "indexes": [
+        "m",
+        "z"
+      ],
+      "hasTransaction": true
+    },
+    "t": {
+      "keyPath": null,
+      "auto": true
+    },
+    "count": 9,
+    "deleteReturns": {
+      "undefined": true
+    },
+    "deleteMissing": {
+      "undefined": true
+    },
+    "getDeleted": {
+      "undefined": true
+    },
+    "zCount": 2,
+    "mCount": 4,
+    "clearReturns": {
+      "undefined": true
+    },
+    "afterClear": [
+      0,
+      0
+    ],
+    "overwritten": [
+      "y"
+    ],
+    "generatorSurvivesClear": 2
+  },
+  "a transaction stays usable through microtasks and not through other tasks": {
+    "a resolved promise": "no throw / complete",
+    "several chained microtasks": "no throw / complete",
+    "queueMicrotask": "no throw / complete",
+    "a request on the same transaction": "no throw / complete",
+    "setTimeout 0": "TransactionInactiveError / complete",
+    "setTimeout 5": "TransactionInactiveError / complete",
+    "storage.estimate()": "TransactionInactiveError / complete",
+    "storage.persisted()": "TransactionInactiveError / complete",
+    "locks.request": "TransactionInactiveError / complete",
+    "locks.request ifAvailable": "TransactionInactiveError / complete",
+    "blob.arrayBuffer()": "TransactionInactiveError / complete",
+    "blob.text()": "TransactionInactiveError / complete",
+    "crypto.subtle.digest": "no throw / complete",
+    "a request on another transaction": "TransactionInactiveError / complete"
+  },
+  "a transaction created and then left alone across an await commits by itself": {
+    "putOnStoreOfIdleTransaction": "TransactionInactiveError",
+    "objectStoreOfIdleTransaction": "InvalidStateError",
+    "idleOutcome": "complete",
+    "putAfterTimer": "TransactionInactiveError",
+    "timedOutcome": "complete"
+  },
+  "commit() ends the transaction once its requests are done": {
+    "putAfterCommit": "TransactionInactiveError",
+    "getAfterCommit": "TransactionInactiveError",
+    "commitAgain": "InvalidStateError",
+    "abortAfterCommit": "InvalidStateError",
+    "pendingRequest": "a",
+    "outcome": "complete",
+    "stored": {
+      "keys": [
+        "a"
+      ],
+      "values": [
+        "before"
+      ]
+    },
+    "commitFinished": "InvalidStateError",
+    "readonlyOutcome": "complete"
+  },
+  "Blob and File values keep their size, type, name and contents": {
+    "shapes": [
+      {
+        "blob": 5,
+        "type": "text/plain"
+      },
+      {
+        "file": "photo.jpg",
+        "lastModified": 1234,
+        "size": 2,
+        "type": "image/jpeg"
+      },
+      {
+        "file": "nested.txt",
+        "lastModified": 5,
+        "size": 1,
+        "type": ""
+      }
+    ],
+    "isFile": [
+      false,
+      true,
+      true
+    ],
+    "contents": [
+      "hello",
+      "xy",
+      "n"
+    ]
+  }
+}

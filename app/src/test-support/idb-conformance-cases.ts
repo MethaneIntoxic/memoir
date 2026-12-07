@@ -9,10 +9,14 @@
 export type ConformanceEnv = {
   indexedDB: IDBFactory
   IDBKeyRange: typeof IDBKeyRange
+  /** The page's `navigator` (or a fake of it) for cases that wait on `estimate()` or a lock inside a transaction. */
+  navigator: { locks?: LockManager; storage?: StorageManager }
 }
 
 export type ConformanceCase = {
   name: string
+  /** True when the observation is expected to be `{ thrown }`; any other case that throws is a failure. */
+  expectsThrow?: boolean
   run: (env: ConformanceEnv) => Promise<unknown>
 }
 
@@ -68,6 +72,8 @@ function show(value: unknown): unknown {
   if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
   if (typeof value === 'number') return Number.isNaN(value) ? { nan: true } : Number.isFinite(value) ? value : { number: String(value) }
   if (value instanceof Date) return { date: value.getTime() }
+  if (value instanceof File) return { file: value.name, lastModified: value.lastModified, size: value.size, type: value.type }
+  if (value instanceof Blob) return { blob: value.size, type: value.type }
   if (value instanceof ArrayBuffer) return { buffer: [...new Uint8Array(value)] }
   if (ArrayBuffer.isView(value)) return { view: value.constructor.name, bytes: [...new Uint8Array(value.buffer, value.byteOffset, value.byteLength)] }
   if (value instanceof Map) return { map: [...value].map(([key, entry]) => [show(key), show(entry)]) }
@@ -1005,6 +1011,141 @@ export const conformanceCases: ConformanceCase[] = [
       await request(t.clear())
       out.generatorSurvivesClear = show(await request(t.put('b')))
       await ended(tx)
+      db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'a transaction stays usable through microtasks and not through other tasks',
+    async run(env) {
+      const db = await openDb(env, 'inactive', 1, (upgradeDb) => {
+        upgradeDb.createObjectStore('s')
+        upgradeDb.createObjectStore('other')
+      })
+      const probes: Record<string, () => Promise<unknown>> = {
+        'a resolved promise': () => Promise.resolve(),
+        'several chained microtasks': async () => {
+          await Promise.resolve()
+          await Promise.resolve()
+          await Promise.resolve()
+        },
+        'queueMicrotask': () => new Promise<void>((resolve) => queueMicrotask(resolve)),
+        'a request on the same transaction': () => Promise.resolve('handled below'),
+        'setTimeout 0': () => sleep(0),
+        'setTimeout 5': () => sleep(5),
+        'storage.estimate()': () => (env.navigator.storage ? env.navigator.storage.estimate() : Promise.resolve()),
+        'storage.persisted()': () => (env.navigator.storage ? env.navigator.storage.persisted() : Promise.resolve()),
+        'locks.request': () => (env.navigator.locks ? env.navigator.locks.request('conformance-lock', () => 'held') : Promise.resolve()),
+        'locks.request ifAvailable': () => (env.navigator.locks ? env.navigator.locks.request('conformance-lock-2', { ifAvailable: true }, () => 'held') : Promise.resolve()),
+        'blob.arrayBuffer()': () => new Blob(['abc']).arrayBuffer(),
+        'blob.text()': () => new Blob(['abc']).text(),
+        'crypto.subtle.digest': () => crypto.subtle.digest('SHA-256', new Uint8Array([1, 2, 3])),
+        'a request on another transaction': () => request(db.transaction('other').objectStore('other').get('k')),
+      }
+      const out: Record<string, string> = {}
+      for (const [name, wait] of Object.entries(probes)) {
+        const tx = db.transaction('s', 'readwrite')
+        const store = tx.objectStore('s')
+        const done = ended(tx)
+        const touch = await new Promise<string>((resolve) => {
+          const first = store.put(1, 'k')
+          first.onsuccess = async () => {
+            if (name === 'a request on the same transaction') {
+              await request(store.get('k'))
+            } else {
+              await wait()
+            }
+            resolve(throws(() => store.put(2, 'k2')))
+          }
+        })
+        out[name] = `${touch} / ${await done}`
+      }
+      db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'a transaction created and then left alone across an await commits by itself',
+    async run(env) {
+      const db = await openDb(env, 'unused', 1, (upgradeDb) => {
+        upgradeDb.createObjectStore('a')
+        upgradeDb.createObjectStore('b')
+      })
+      const out: Record<string, unknown> = {}
+      const idle = db.transaction('a', 'readwrite')
+      const idleStore = idle.objectStore('a')
+      const idleDone = ended(idle)
+      await request(db.transaction('b').objectStore('b').get('k'))
+      out.putOnStoreOfIdleTransaction = throws(() => idleStore.put(1, 'k'))
+      out.objectStoreOfIdleTransaction = throws(() => idle.objectStore('a'))
+      out.idleOutcome = await idleDone
+
+      const timed = db.transaction('a', 'readwrite')
+      const timedStore = timed.objectStore('a')
+      const timedDone = ended(timed)
+      await sleep(0)
+      out.putAfterTimer = throws(() => timedStore.put(1, 'k'))
+      out.timedOutcome = await timedDone
+      db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'commit() ends the transaction once its requests are done',
+    async run(env) {
+      const db = await openDb(env, 'commit', 1, (upgradeDb) => {
+        upgradeDb.createObjectStore('s')
+      })
+      const out: Record<string, unknown> = {}
+      const tx = db.transaction('s', 'readwrite')
+      const store = tx.objectStore('s')
+      const done = ended(tx)
+      const pending = request(store.put('before', 'a'))
+      tx.commit()
+      out.putAfterCommit = throws(() => store.put('after', 'b'))
+      out.getAfterCommit = throws(() => store.get('a'))
+      out.commitAgain = throws(() => tx.commit())
+      out.abortAfterCommit = throws(() => tx.abort())
+      out.pendingRequest = show(await pending)
+      out.outcome = await done
+      out.stored = await allOf(db, 's')
+
+      const finished = db.transaction('s', 'readwrite')
+      await ended(finished)
+      out.commitFinished = throws(() => finished.commit())
+
+      const readonly = db.transaction('s', 'readonly')
+      const readonlyDone = ended(readonly)
+      readonly.commit()
+      out.readonlyOutcome = await readonlyDone
+      db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'Blob and File values keep their size, type, name and contents',
+    async run(env) {
+      const db = await openDb(env, 'blobs', 1, (upgradeDb) => {
+        upgradeDb.createObjectStore('s')
+      })
+      const out: Record<string, unknown> = {}
+      const tx = db.transaction('s', 'readwrite')
+      const store = tx.objectStore('s')
+      const done = ended(tx)
+      store.put(new Blob(['hello'], { type: 'text/plain' }), 'blob')
+      store.put(new File(['xy'], 'photo.jpg', { type: 'image/jpeg', lastModified: 1234 }), 'file')
+      store.put({ nested: [new File(['n'], 'nested.txt', { lastModified: 5 })] }, 'nested')
+      const blob = await request(store.get('blob')) as Blob
+      const file = await request(store.get('file')) as File
+      const nested = await request(store.get('nested')) as { nested: File[] }
+      out.shapes = show([blob, file, nested.nested[0]])
+      out.isFile = [blob instanceof File, file instanceof File, nested.nested[0] instanceof File]
+      await done
+      out.contents = [await blob.text(), await file.text(), await nested.nested[0].text()]
       db.close()
       return out
     },

@@ -12,14 +12,20 @@
 //  - cursors in all four directions, `continue(key)`, `continuePrimaryKey`, `advance`, `update`, `delete`
 //  - structured-clone semantics (values are copied in and out)
 //  - real transaction atomicity: writes are staged in a copy and dropped on abort, overlapping read-write
-//    transactions run one after another, a request error aborts unless `preventDefault()` is called, a
-//    transaction is only usable inside its callbacks (a macrotask gap makes it inactive), idle transactions
-//    commit by themselves
+//    transactions run one after another, a request error aborts unless `preventDefault()` is called
+//  - a transaction is only usable inside its callbacks and the microtasks that follow them. Awaiting anything
+//    that resolves in a later task (setTimeout, `estimate()`, `navigator.locks`, `blob.arrayBuffer()`,
+//    `crypto.subtle.digest()`, a request on another transaction) makes it inactive, as in Chrome, so code that
+//    does that fails here with TransactionInactiveError exactly as it would in a browser
+//  - idle transactions commit by themselves; `tx.commit()` is honoured
 //
 // Failure knobs (2b) are plain fields and methods on the `FakeIdb` object:
 //  - `failOpen`, `failReadKey`, `failNextWrite`, `abortNextWrite`
-//  - `quotaBytes` / `quotaFull` (QuotaExceededError), `maxValueBytes` with `maxValueThrows`
-//  - `crashBeforeCommit(n)` / `crashAfterCommit(n)`, counted across every database, then `restart()`
+//  - `quotaBytes` / `quotaFull` (QuotaExceededError, enforced when the transaction commits, as in Chrome; set
+//    `quotaAtCommit = false` for the per-put failure Firefox shows), `maxValueBytes` with `maxValueThrows`
+//  - `failCommit({db, nth, error})`
+//  - `crashBeforeCommit(n)` / `crashAfterCommit(n)`, counted across every database, then `restart()`. A crash
+//    delivers nothing more to the page: no events, no localStorage writes, no locks (see createFakeBrowser)
 //  - `dropConnection()` (fires `close`), `sendVersionChange()`
 //  - `failOn(rule)` for the nth request of a kind
 // Opening a database at a lower version than it holds fails with VersionError by itself, as in browsers
@@ -27,7 +33,7 @@
 //
 // Nothing here touches globals. Hand `fake.indexedDB` to the code under test.
 
-import { FakeStorageManager, createFakeNavigator } from './fake-navigator.ts'
+import { FakeLocalStorage, FakeLocks, FakeStorageManager, createFakeNavigator } from './fake-navigator.ts'
 
 export * from './fake-navigator.ts'
 
@@ -173,8 +179,55 @@ function injectKey(value: unknown, keyPath: string, key: unknown): void {
   current[last] = key
 }
 
+function collectFiles(value: unknown, seen: Set<unknown>, out: File[]): void {
+  if (typeof value !== 'object' || value === null || seen.has(value)) return
+  seen.add(value)
+  if (typeof File !== 'undefined' && value instanceof File) {
+    out.push(value)
+  } else if (value instanceof Map) {
+    for (const [key, entry] of value) {
+      collectFiles(key, seen, out)
+      collectFiles(entry, seen, out)
+    }
+  } else if (value instanceof Set || Array.isArray(value)) {
+    for (const entry of value) collectFiles(entry, seen, out)
+  } else if (!(value instanceof Blob) && !isBinary(value) && !(value instanceof Date)) {
+    for (const entry of Object.values(value)) collectFiles(entry, seen, out)
+  }
+}
+
+/** Puts `File` back where the original had one: Node's structuredClone turns a File into a plain Blob. */
+function restoreFiles(original: unknown, cloned: unknown, seen: Set<unknown>): unknown {
+  if (typeof original !== 'object' || original === null || typeof cloned !== 'object' || cloned === null) return cloned
+  if (typeof File !== 'undefined' && original instanceof File) {
+    return new File([cloned as Blob], original.name, { type: original.type, lastModified: original.lastModified })
+  }
+  if (seen.has(cloned)) return cloned
+  seen.add(cloned)
+  if (original instanceof Map && cloned instanceof Map) {
+    const originalEntries = [...original]
+    const clonedEntries = [...cloned]
+    cloned.clear()
+    clonedEntries.forEach(([key, entry], at) => cloned.set(restoreFiles(originalEntries[at][0], key, seen), restoreFiles(originalEntries[at][1], entry, seen)))
+  } else if (original instanceof Set && cloned instanceof Set) {
+    const originalEntries = [...original]
+    const clonedEntries = [...cloned]
+    cloned.clear()
+    clonedEntries.forEach((entry, at) => cloned.add(restoreFiles(originalEntries[at], entry, seen)))
+  } else if (!(cloned instanceof Blob) && !isBinary(cloned) && !(cloned instanceof Date)) {
+    const target = cloned as Dict
+    for (const key of Object.keys(target)) target[key] = restoreFiles((original as Dict)[key], target[key], seen)
+  }
+  return cloned
+}
+
+/** structuredClone, but a File keeps its name and lastModified, as it does in a browser. */
 function copy<T>(value: T): T {
-  return structuredClone(value)
+  const cloned = structuredClone(value)
+  if (typeof File === 'undefined') return cloned
+  const files: File[] = []
+  collectFiles(value, new Set(), files)
+  return files.length === 0 ? cloned : (restoreFiles(value, cloned, new Set()) as T)
 }
 
 /** Rough serialized size in bytes: strings count their length, so test thresholds are easy to reason about. */
@@ -188,6 +241,7 @@ export function sizeOf(value: unknown, seen: Set<unknown> = new Set()): number {
       if (seen.has(value)) return 0
       if (value instanceof Date) return 8
       if (isBinary(value)) return value.byteLength
+      if (value instanceof Blob) return value.size + value.type.length
       seen.add(value)
       let total = 0
       if (value instanceof Map) {
@@ -614,6 +668,15 @@ export type FailRule = {
 
 export type FailHook = (info: RequestInfo) => string | Error | null | undefined | false | void
 
+export type CommitRule = {
+  db?: string
+  mode?: 'readwrite' | 'versionchange'
+  /** Fail the nth matching write commit (1 is the first). Default 1. */
+  nth?: number
+  count?: number
+  error?: string | Error
+}
+
 export type FailHandle = {
   remove(): void
   /** Requests that matched the rule so far. */
@@ -667,6 +730,8 @@ class FakeRequest extends FakeTarget {
 }
 
 class FakeOpenRequest extends FakeRequest {
+  /** The crash count when the request was made. A request that was running when the page crashed hears nothing. */
+  epoch = 0
   onupgradeneeded: ((event: FakeEvent) => void) | null = null
   onblocked: ((event: FakeEvent) => void) | null = null
 }
@@ -681,6 +746,8 @@ class DbState {
   connections = new Set<FakeConnection>()
   transactions: FakeTransaction[] = []
   queue: Promise<void> = Promise.resolve()
+  /** What a strict commit last made durable, for `crashDropsUnflushed`. */
+  flushed: { version: number; stores: Map<string, StoreState> } | null = null
   private waiters: Array<() => void> = []
 
   constructor(name: string) {
@@ -739,6 +806,10 @@ class FakeTransaction extends FakeTarget {
   started = false
   /** Requests may be placed only while this is true: inside a callback of this transaction, or right after creating it. */
   active = true
+  /** `commit()` was called: no more requests may be placed, and the transaction commits when its queue drains. */
+  committing = false
+  /** A put, add or cursor update ran: the commit is subject to the quota. */
+  stored = false
   /** A commit or an abort has begun. */
   ended = false
   aborted = false
@@ -761,10 +832,17 @@ class FakeTransaction extends FakeTarget {
       // Every other connection is closed by now, so the version change owns all stores from the start.
       for (const [name, state] of this.database.stores) this.work.set(name, state)
     }
-    later(() => {
-      this.active = false
-      this.fake.pump(this.database)
-    })
+    this.scheduleDeactivate()
+    later(() => this.fake.pump(this.database))
+  }
+
+  /**
+   * A transaction stays usable through the microtasks that follow the code that created it or the callback
+   * that ran, and stops being usable once they have all run (a promise continuation on the same chain still
+   * works; anything that waits for another task does not).
+   */
+  private scheduleDeactivate(): void {
+    queueMicrotask(() => process.nextTick(() => { this.active = false }))
   }
 
   get objectStoreNames(): DomStringList {
@@ -783,19 +861,20 @@ class FakeTransaction extends FakeTarget {
   }
 
   abort(): void {
-    if (this.ended) throw dom('InvalidStateError', 'The transaction has already been committed or aborted.')
+    if (this.ended || this.committing) throw dom('InvalidStateError', 'The transaction has already been committed or aborted.')
     this.abortWith(null)
   }
 
   commit(): void {
-    if (this.ended || !this.active) throw dom('InvalidStateError', 'The transaction is not active.')
-    // Idle transactions commit on their own; an explicit commit only has to be allowed.
+    if (this.ended || !this.active || this.committing) throw dom('InvalidStateError', 'The transaction is not active.')
+    // Requests already placed still run, nothing new may be placed, and the commit follows when the queue is empty.
+    this.committing = true
   }
 
   // --- used by the object store, index and cursor wrappers
 
   assertActive(): void {
-    if (this.ended || !this.active) throw dom('TransactionInactiveError', 'The transaction is inactive or has finished.')
+    if (this.ended || !this.active || this.committing) throw dom('TransactionInactiveError', 'The transaction is inactive or has finished.')
   }
 
   assertWritable(): void {
@@ -881,6 +960,7 @@ class FakeTransaction extends FakeTarget {
         this.abortWith(dom('AbortError', 'An exception was thrown in a success handler.'))
       }
     }
+    this.scheduleDeactivate()
   }
 
   /** Delivers an error event up request, transaction and connection. Returns it, and whether a handler threw. */
@@ -905,6 +985,7 @@ class FakeTransaction extends FakeTarget {
     const { event, threw } = this.deliverError(request)
     if (threw) this.abortWith(dom('AbortError', 'An exception was thrown in an error handler.'))
     else if (!event.defaultPrevented) this.abortWith(error)
+    this.scheduleDeactivate()
   }
 
   abortWith(error: DOMException | Error | null): void {
@@ -917,12 +998,14 @@ class FakeTransaction extends FakeTarget {
   }
 
   private finishAbort(): void {
+    // A page that crashed hears nothing: the transaction is cleaned up, but no event reaches the code under test.
+    const silent = this.fake.crashed
     for (const op of this.queue.splice(0)) {
       const error = dom('AbortError', 'The transaction was aborted.')
       op.request.setOutcome(undefined, error)
-      this.deliverError(op.request)
+      if (!silent) this.deliverError(op.request)
     }
-    this.dispatchBubbling(new FakeEvent('abort', { bubbles: true }))
+    if (!silent) this.dispatchBubbling(new FakeEvent('abort', { bubbles: true }))
     this.finalize()
   }
 
@@ -945,16 +1028,10 @@ class FakeTransaction extends FakeTarget {
     const writes = this.mode !== 'readonly'
 
     if (writes) {
-      if (this.mode === 'readwrite' && fake.abortNextWrite) {
-        fake.abortNextWrite = false
+      const failure = this.commitFailure()
+      if (failure !== undefined) {
         this.aborted = true
-        this.error = null
-        this.finishAbortSoon()
-        return
-      }
-      if (fake.quotaBytes !== null && fake.quotaAtCommit && fake.usageBytes() > fake.quotaBytes) {
-        this.aborted = true
-        this.error = dom('QuotaExceededError', 'The quota has been exceeded.')
+        this.error = failure
         this.finishAbortSoon()
         return
       }
@@ -973,7 +1050,7 @@ class FakeTransaction extends FakeTarget {
 
     if (writes && fake.crashAfter !== null && (fake.crashAfter -= 1) === 0) {
       fake.crashAfter = null
-      // The data is on disk, but the page never hears about it.
+      // The data is on disk, but the page is gone and never hears about it.
       this.aborted = true
       this.error = crashError()
       fake.crash()
@@ -985,6 +1062,22 @@ class FakeTransaction extends FakeTarget {
     this.finalize()
   }
 
+  /** Why this commit must fail, or undefined when it may go ahead. `null` is a plain abort with no error. */
+  private commitFailure(): DOMException | Error | null | undefined {
+    const fake = this.fake
+    if (this.mode === 'readwrite' && fake.abortNextWrite) {
+      fake.abortNextWrite = false
+      return null
+    }
+    const injected = fake.commitRuleFailure(this)
+    if (injected) return injected
+    if (fake.quotaAtCommit && this.stored) {
+      const over = fake.quotaFull || (fake.quotaBytes !== null && this.delta() > 0 && fake.usageBytes() > fake.quotaBytes)
+      if (over) return dom('QuotaExceededError', 'The quota has been exceeded.')
+    }
+    return undefined
+  }
+
   private finishAbortSoon(): void {
     this.active = false
     later(() => this.finishAbort())
@@ -992,15 +1085,20 @@ class FakeTransaction extends FakeTarget {
 
   private apply(): void {
     const db = this.database
+    const freed = -this.delta()
+    if (freed > 0 && this.fake.deferReclaim) this.fake.garbageBytes += freed
+    db.flushed ??= { version: db.version, stores: new Map(db.stores) }
     if (this.mode === 'versionchange') {
       db.stores = new Map(this.work)
       db.version = this.newVersion
-      return
+    } else {
+      for (const name of this.owned) {
+        const state = this.work.get(name)
+        if (state && db.stores.has(name)) db.stores.set(name, state)
+      }
     }
-    for (const name of this.owned) {
-      const state = this.work.get(name)
-      if (state && db.stores.has(name)) db.stores.set(name, state)
-    }
+    // A strict commit is on disk when it returns; anything committed since may be lost with the power.
+    if (this.durability === 'strict') db.flushed = { version: db.version, stores: new Map(db.stores) }
   }
 
   finalize(): void {
@@ -1360,6 +1458,7 @@ class FakeObjectStore {
 /** The shared tail of put, add and cursor.update. Runs when the request executes. */
 function storeRecord(tx: FakeTransaction, storeName: string, value: unknown, explicitKey: unknown, overwrite: boolean): unknown {
   const state = tx.writable(storeName)
+  tx.stored = true
   let key = explicitKey
   if (state.keyPath !== null) {
     const found = evaluateKeyPath(value, state.keyPath)
@@ -1681,6 +1780,7 @@ class FakeFactory {
     }
     const request = new FakeOpenRequest()
     const fake = this.fake
+    request.epoch = fake.epoch
     const db = fake.dbState(String(name))
     fake.pendingOpens += 1
     db.queue = db.queue
@@ -1694,6 +1794,7 @@ class FakeFactory {
   deleteDatabase(name: string): FakeOpenRequest {
     const request = new FakeOpenRequest()
     const fake = this.fake
+    request.epoch = fake.epoch
     const db = fake.dbState(String(name))
     fake.pendingOpens += 1
     db.queue = db.queue
@@ -1838,12 +1939,21 @@ export class FakeIdb {
   maxValueBytes: number | null = null
   /** Chrome often refuses an oversized value in `put()` itself, with a synchronous `DataError`. */
   maxValueThrows = false
-  /** Like a full disk: every write that stores data is refused with `QuotaExceededError`. Deletes still work. */
+  /** Like a full disk: a transaction that stores data is refused with `QuotaExceededError`. Deletes still work. */
   quotaFull = false
-  /** Total bytes the fake may hold across all databases. The put that crosses it fails with `QuotaExceededError`. */
+  /** Total bytes the fake may hold across all databases. A transaction that leaves it over this fails with `QuotaExceededError`. */
   quotaBytes: number | null = null
-  /** With `quotaBytes`: fail the commit (as Chrome often does) instead of the put request. */
-  quotaAtCommit = false
+  /**
+   * Where quota failures show up. True (the default, and what Chrome does): every put succeeds and the
+   * transaction aborts at commit with QuotaExceededError, leaving every store unchanged. False (Firefox
+   * style): the put that crosses the limit fails with a request error.
+   */
+  quotaAtCommit = true
+  /** Keep the bytes of deleted data counted in `usageBytes()` until `compact()`, as browsers do for a while. */
+  deferReclaim = false
+  garbageBytes = 0
+  /** A crash also loses commits that were not `durability: 'strict'` since the last strict one. */
+  crashDropsUnflushed = false
 
   // --- state and counters
 
@@ -1852,6 +1962,8 @@ export class FakeIdb {
   /** Read-write and version-change transactions that reached their commit point, across every database. */
   writeCommits = 0
   crashed = false
+  /** Counts crashes. Requests made before a crash hear nothing afterwards. */
+  epoch = 0
   /** Errors thrown by event handlers, which a browser would only log. A test can assert this stays empty. */
   uncaught: unknown[] = []
   pendingOpens = 0
@@ -1861,7 +1973,11 @@ export class FakeIdb {
 
   private readonly databases = new Map<string, DbState>()
   private readonly rules: ActiveRule[] = []
+  private readonly commitRules: Array<{ rule: CommitRule; handle: { matches: number; fired: number } }> = []
   private readonly requestCounts = new Map<string, number>()
+  private crashListeners: Array<() => void> = []
+  private restartListeners: Array<() => void> = []
+  private crashWaiters: Array<() => void> = []
   readonly measure: (value: unknown) => number
 
   constructor(options: FakeIdbOptions = {}) {
@@ -1922,14 +2038,14 @@ export class FakeIdb {
     return [...this.databases.values()].filter((db) => dbName === undefined || db.name === dbName).reduce((sum, db) => sum + db.connections.size, 0)
   }
 
-  /** Committed bytes in every database plus what running read-write transactions have staged. This is what `estimate()` reports as usage. */
+  /** Committed bytes in every database plus what running read-write transactions have staged (and deleted bytes not yet compacted). This is what `estimate()` reports as usage. */
   usageBytes(): number {
     let total = 0
     for (const db of this.databases.values()) {
       for (const state of db.stores.values()) total += state.bytes
       for (const tx of db.transactions) if (tx.started && !tx.aborted) total += tx.delta()
     }
-    return total
+    return total + this.garbageBytes
   }
 
   snapshot(): FakeIdbSnapshot {
@@ -1967,13 +2083,38 @@ export class FakeIdb {
   }
 
   /** Resolves once every transaction and open request has finished. Rejects if something is stuck (a blocked open). */
-  async whenIdle(): Promise<void> {
+  async whenIdle({ allowUncaught = false } = {}): Promise<void> {
     for (let turn = 0; turn < 5_000; turn += 1) {
       await nextTick()
       const busy = this.pendingOpens > 0 || [...this.databases.values()].some((db) => db.transactions.length > 0)
-      if (!busy) return
+      if (!busy) {
+        if (!allowUncaught && this.uncaught.length > 0) {
+          throw new Error(`fake-idb: ${this.uncaught.length} exception(s) escaped an event handler; first: ${String(this.uncaught[0])} (pass { allowUncaught: true } if expected)`, { cause: this.uncaught[0] })
+        }
+        return
+      }
     }
     throw new Error('fake-idb: still busy after 5000 turns (a blocked open or a transaction that never ends?)')
+  }
+
+  /** Resolves when the page crashes. After a crash the code under test hears nothing, so a test waits here instead of on it. */
+  whenCrashed(): Promise<void> {
+    if (this.crashed) return Promise.resolve()
+    return new Promise((resolve) => this.crashWaiters.push(resolve))
+  }
+
+  /** Runs when the page crashes or restarts: how the browser fakes (localStorage, locks) follow along. */
+  onCrash(listener: () => void): void {
+    this.crashListeners.push(listener)
+  }
+
+  onRestart(listener: () => void): void {
+    this.restartListeners.push(listener)
+  }
+
+  /** Forget bytes that deleted data still occupies. */
+  compact(): void {
+    this.garbageBytes = 0
   }
 
   // --- failure knobs that are methods
@@ -1995,9 +2136,14 @@ export class FakeIdb {
     this.crashAfter = n
   }
 
-  /** Called by a crash point. Aborts every running transaction and closes every connection without events. */
+  /**
+   * Called by a crash point (or directly by a test). Aborts every running transaction and closes every
+   * connection, all without events: the page is gone and hears nothing more. New calls fail until `restart()`.
+   */
   crash(): void {
+    if (this.crashed) return
     this.crashed = true
+    this.epoch += 1
     this.crashBefore = null
     this.crashAfter = null
     for (const db of this.databases.values()) {
@@ -2008,14 +2154,31 @@ export class FakeIdb {
         db.connections.delete(connection)
       }
       db.connectionClosed()
+      if (this.crashDropsUnflushed && db.flushed) {
+        db.version = db.flushed.version
+        db.stores = new Map(db.flushed.stores)
+      }
     }
+    for (const listener of this.crashListeners) listener()
+    const waiters = this.crashWaiters
+    this.crashWaiters = []
+    for (const resolve of waiters) resolve()
   }
 
-  /** The app starts again on the same data: crash flags, counters and connections are cleared, stored data stays. */
+  /**
+   * The app starts again on the same data, as a new process: the crash is over, connections are gone, and the
+   * counters (`writeCommits`, `transactions`, request counts), `failOn` and `failCommit` rules and crash plans
+   * start from zero. Stored data stays, and so do the plain knobs such as `quotaBytes` and `failOpen`.
+   */
   restart(): void {
     this.crashed = false
     this.crashBefore = null
     this.crashAfter = null
+    this.writeCommits = 0
+    this.transactions = 0
+    this.requestCounts.clear()
+    this.rules.length = 0
+    this.commitRules.length = 0
     for (const db of this.databases.values()) {
       for (const connection of [...db.connections]) {
         connection.closePending = true
@@ -2023,7 +2186,9 @@ export class FakeIdb {
         db.connections.delete(connection)
       }
       db.connectionClosed()
+      db.flushed = null
     }
+    for (const listener of this.restartListeners) listener()
   }
 
   /** Safari closing connections after the page was in the background: aborts running transactions and fires `close`. */
@@ -2075,7 +2240,42 @@ export class FakeIdb {
     }
   }
 
+  /**
+   * Makes the commit of the nth matching write transaction fail with the given error: the transaction aborts,
+   * its writes are dropped, and the page sees an `abort` event with `tx.error` set. Matches by database,
+   * transaction mode and count, like `failOn`.
+   */
+  failCommit(rule: CommitRule = {}): FailHandle {
+    const handle = { matches: 0, fired: 0 }
+    const active = { rule, handle }
+    this.commitRules.push(active)
+    return {
+      remove: () => {
+        const at = this.commitRules.indexOf(active)
+        if (at >= 0) this.commitRules.splice(at, 1)
+      },
+      get matches() { return handle.matches },
+      get fired() { return handle.fired },
+    }
+  }
+
   // --- internals used by the classes above
+
+  commitRuleFailure(tx: FakeTransaction): DOMException | Error | null {
+    for (const { rule, handle } of this.commitRules) {
+      if (rule.db !== undefined && rule.db !== tx.connection.name) continue
+      if (rule.mode !== undefined && rule.mode !== tx.mode) continue
+      handle.matches += 1
+      const nth = rule.nth ?? 1
+      const count = rule.count ?? 1
+      if (handle.matches >= nth && handle.matches < nth + count) {
+        handle.fired += 1
+        const error = rule.error ?? 'UnknownError'
+        return typeof error === 'string' ? dom(error, `Injected ${error} (failCommit)`) : error
+      }
+    }
+    return null
+  }
 
   dbState(name: string): DbState {
     let db = this.databases.get(name)
@@ -2122,7 +2322,7 @@ export class FakeIdb {
       this.failNextWrite = false
       return new Error('Write failed')
     }
-    if (op.stores && this.quotaFull) return dom('QuotaExceededError', 'The quota has been exceeded.')
+    if (op.stores && this.quotaFull && !this.quotaAtCommit) return dom('QuotaExceededError', 'The quota has been exceeded.')
     if (op.stores && this.maxValueBytes !== null && op.size > this.maxValueBytes) {
       return dom('UnknownError', `The serialized keys and/or value are too large (size=${op.size} bytes, max=${this.maxValueBytes} bytes).`)
     }
@@ -2150,6 +2350,7 @@ export class FakeIdb {
   }
 
   async processOpen(request: FakeOpenRequest, db: DbState, requested: number | undefined): Promise<void> {
+    if (request.epoch !== this.epoch) return
     if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
     if (this.shouldFailOpen(db.name)) return this.failRequest(request, dom('UnknownError', 'Internal error opening backing store for indexedDB.open.'))
     const oldVersion = db.version
@@ -2165,6 +2366,7 @@ export class FakeIdb {
     }
 
     await this.closeOthers(db, request, oldVersion, newVersion)
+    if (request.epoch !== this.epoch) return
     if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
 
     const connection = new FakeConnection(this, db, newVersion)
@@ -2180,6 +2382,7 @@ export class FakeIdb {
       tx.abortWith(dom('AbortError', 'An exception was thrown in an upgradeneeded handler.'))
     }
     await tx.done
+    if (request.epoch !== this.epoch) return
     request.transaction = null
     if (tx.aborted) {
       connection.closePending = true
@@ -2198,9 +2401,11 @@ export class FakeIdb {
   }
 
   async processDelete(request: FakeOpenRequest, db: DbState): Promise<void> {
+    if (request.epoch !== this.epoch) return
     if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
     const oldVersion = db.version
     await this.closeOthers(db, request, oldVersion, null)
+    if (request.epoch !== this.epoch) return
     if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
     db.version = 0
     db.stores = new Map()
@@ -2254,9 +2459,32 @@ export function createFakeIdb(options: FakeIdbOptions = {}): FakeIdb {
   return new FakeIdb(options)
 }
 
-/** A fake IndexedDB plus a navigator whose `storage.estimate()` reports that fake's byte count. */
-export function createFakeBrowser(options: { locks?: boolean; estimate?: boolean } = {}) {
+/**
+ * Everything the page owns, so that a crash takes it all with it: the fake IndexedDB, `localStorage` and
+ * `navigator.locks`. On a crash, later `localStorage` writes are dropped and locks are cancelled; on
+ * `restart()` there are fresh locks with no holders, and `localStorage` holds what it held when the page died.
+ * `estimate()` reports the fake database's byte count against `quotaBytes` (when set).
+ */
+export function createFakeBrowser(options: { locks?: boolean; estimate?: boolean; localStorage?: Record<string, string> } = {}) {
   const idb = createFakeIdb()
-  const navigator = createFakeNavigator({ ...options, usage: () => idb.usageBytes() })
-  return { idb, navigator, storage: navigator.parts.storage as FakeStorageManager, locks: navigator.parts.locks }
+  const navigator = createFakeNavigator({ ...options, usage: () => idb.usageBytes(), quota: () => idb.quotaBytes })
+  const localStorage = new FakeLocalStorage(options.localStorage)
+  idb.onCrash(() => {
+    localStorage.crash()
+    navigator.parts.locks.crash()
+  })
+  idb.onRestart(() => {
+    localStorage.restart()
+    const fresh = new FakeLocks()
+    navigator.parts.locks = fresh
+    if (navigator.locks) navigator.locks = fresh
+  })
+  return {
+    idb,
+    navigator,
+    localStorage,
+    storage: navigator.parts.storage as FakeStorageManager,
+    get locks(): FakeLocks { return navigator.parts.locks },
+    restart: () => idb.restart(),
+  }
 }

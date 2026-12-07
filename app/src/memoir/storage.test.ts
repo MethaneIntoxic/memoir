@@ -4,7 +4,7 @@ import { readArchiveWithUnsavedMemoir, runLibraryBackup, runLibraryRestore } fro
 import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { classifySaveError } from './save-problem.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
-import { FakeLocalStorage, createFakeIdb, createFakeNavigator, installFakeNavigator } from '../test-support/fake-idb.ts'
+import { FakeLocalStorage, createFakeBrowser, createFakeIdb, createFakeNavigator, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { Memoir } from './types.ts'
 
 const archiveKey = 'memoir.archive.v2'
@@ -717,4 +717,38 @@ test('the backup file made after a failed save holds the unsaved edit as well as
   const result = await runLibraryRestore({ file: new Blob([file as unknown as BlobPart]), update: async (transform) => (restored = transform([])) })
   assert.equal(result.ok, true)
   assert.deepEqual(restored.map(({ title }) => title).sort(), ['Edited while the library was full', other.title].sort())
+})
+
+test('a first run creates the database through upgradeneeded and saves into it', async () => {
+  const fake = createFakeIdb()
+  installLocalStorage({}, fake.indexedDB)
+  const memoir = createSampleMemoir()
+
+  assert.deepEqual(await readArchive(), [])
+  assert.deepEqual(fake.databaseNames(), [clientDatabase])
+  assert.equal(fake.version(clientDatabase), 1)
+  assert.deepEqual(fake.storeNames(clientDatabase), [archiveStore])
+
+  await writeArchive([memoir])
+  assert.deepEqual(await readArchive(), [memoir])
+  assert.equal(fake.view(clientDatabase, archiveStore).has(recordKey), true)
+})
+
+test('after a crash the Delete all fallback to localStorage is lost with the page, and the library is still there', async () => {
+  const browser = createFakeBrowser({ localStorage: { [archiveKey]: '[]' } })
+  const { idb, localStorage } = browser
+  const memoir = createSampleMemoir()
+  idb.defineDatabase({ name: clientDatabase, version: 1, stores: [{ name: archiveStore, records: [{ key: recordKey, value: structuredClone([memoir]) }] }] })
+  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: localStorage as unknown as Storage, indexedDB: idb.indexedDB }
+
+  idb.crash()
+  // IndexedDB cannot open, so Delete all takes its deferred path: a marker and the removal of the local copies. The page
+  // that did this is gone, so none of it reaches the disk.
+  await clearArchiveStorage()
+  assert.ok(localStorage.dropped.some((entry) => entry.startsWith('set memoir.archive.pending-clear')))
+
+  browser.restart()
+  assert.equal(localStorage.getItem(archiveKey), '[]')
+  assert.equal(localStorage.getItem('memoir.archive.pending-clear'), null)
+  assert.deepEqual((await readArchive()).map(({ id }) => id), [memoir.id])
 })

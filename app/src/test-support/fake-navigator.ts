@@ -1,9 +1,31 @@
+import { createHash } from 'node:crypto'
+
 // Test doubles for the browser pieces that sit next to IndexedDB: `navigator.locks`,
 // `navigator.storage.estimate()` and `localStorage`. They live apart from fake-idb.ts so a test can
 // have any one of them absent or failing on its own (docs/19, 5.1: "locks absent and present;
 // estimate absent; quota and usage numbers; setItem throwing").
 //
 // Like the IndexedDB fake, none of these are installed globally unless a test asks for it.
+//
+// Everything here answers in a later task, never in a microtask, like the real thing: code that awaits
+// `estimate()` or a lock inside an IndexedDB transaction finds the transaction inactive here, as in Chrome.
+
+/** Runs `run` in a later task. */
+function macrotask(run: () => void): void {
+  setImmediate(run)
+}
+
+function inLaterTask<T>(produce: () => T): Promise<T> {
+  return new Promise((resolve, reject) => {
+    macrotask(() => {
+      try {
+        resolve(produce())
+      } catch (error) {
+        reject(error)
+      }
+    })
+  })
+}
 
 // ---------------------------------------------------------------------------------------------
 // navigator.locks
@@ -41,6 +63,7 @@ type WaitingLock = {
  */
 export class FakeLocks {
   private held: HeldLock[] = []
+  private dead = false
   private waiting: WaitingLock[] = []
   /** How many locks have ever been granted. Handy for "took the lock exactly once" assertions. */
   grants = 0
@@ -77,6 +100,10 @@ export class FakeLocks {
         reject(signal.reason)
         return
       }
+      if (this.dead) {
+        reject(new DOMException('The page is gone.', 'AbortError'))
+        return
+      }
 
       const broken = () => reject(new DOMException("Lock broken by another request with the 'steal' option.", 'AbortError'))
       const run = async (lock: { name: string; mode: FakeLockMode } | null, release: () => void) => {
@@ -90,7 +117,8 @@ export class FakeLocks {
       }
 
       if (options.ifAvailable && !this.grantable(name, mode)) {
-        void run(null, () => {})
+        // The callback hears "not available" in a later task, after request() has returned.
+        macrotask(() => void run(null, () => {}))
         return
       }
 
@@ -125,9 +153,20 @@ export class FakeLocks {
     })
   }
 
+  /** The page crashed: every lock is gone, held ones as if stolen, waiting requests rejected, new ones refused. */
+  crash(): void {
+    this.dead = true
+    const held = this.held
+    const waiting = this.waiting
+    this.held = []
+    this.waiting = []
+    for (const lock of held) lock.steal()
+    for (const entry of waiting) entry.cancel(new DOMException('The page is gone.', 'AbortError'))
+  }
+
   query(): Promise<{ held: FakeLockInfo[]; pending: FakeLockInfo[] }> {
     const info = (entry: { name: string; mode: FakeLockMode }): FakeLockInfo => ({ name: entry.name, mode: entry.mode, clientId: 'fake-client' })
-    return Promise.resolve({ held: this.held.map(info), pending: this.waiting.map(info) })
+    return inLaterTask(() => ({ held: this.held.map(info), pending: this.waiting.map(info) }))
   }
 
   /** Names of the locks held right now. */
@@ -158,7 +197,7 @@ export class FakeLocks {
       },
     }
     this.held.push(held)
-    void Promise.resolve().then(() => run({ name, mode }, held.release))
+    macrotask(() => void run({ name, mode }, held.release))
   }
 
   private drain() {
@@ -192,6 +231,10 @@ export type FakeEstimate = { usage: number; quota: number }
  */
 export class FakeStorageManager {
   quota = 10 * 1024 * 1024 * 1024
+  /** When it returns a number, that is the quota (so `estimate()` follows the fake database's `quotaBytes`). */
+  followQuota: () => number | null = () => null
+  /** Report this usage instead of the live number, like a browser whose estimate lags behind the writes. */
+  frozenUsage: number | null = null
   /** Bytes of usage that did not come from the fake database (caches, the platform's own files). */
   usageOffset = 0
   failing = false
@@ -205,14 +248,29 @@ export class FakeStorageManager {
     this.usage = usage
   }
 
-  estimate = (): Promise<FakeEstimate> => {
-    this.estimateCalls += 1
-    if (this.failing) return Promise.reject(new DOMException('The estimate could not be read.', 'UnknownError'))
-    return Promise.resolve({ usage: this.usageOffset + this.usage(), quota: this.quota, ...this.override })
+  /** From now on `estimate()` reports today's usage however much is written or deleted. `thaw()` ends it. */
+  freeze(): void {
+    this.frozenUsage = this.usageOffset + this.usage()
   }
 
-  persist = (): Promise<boolean> => Promise.resolve(this.persistGranted)
-  persisted = (): Promise<boolean> => Promise.resolve(this.persistGranted)
+  thaw(): void {
+    this.frozenUsage = null
+  }
+
+  estimate = (): Promise<FakeEstimate> => {
+    this.estimateCalls += 1
+    return inLaterTask(() => {
+      if (this.failing) throw new DOMException('The estimate could not be read.', 'UnknownError')
+      return {
+        usage: this.frozenUsage ?? this.usageOffset + this.usage(),
+        quota: this.followQuota() ?? this.quota,
+        ...this.override,
+      }
+    })
+  }
+
+  persist = (): Promise<boolean> => inLaterTask(() => this.persistGranted)
+  persisted = (): Promise<boolean> => inLaterTask(() => this.persistGranted)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -225,6 +283,8 @@ export type FakeNavigatorOptions = {
   estimate?: boolean
   /** Source of the usage number for `estimate()`, normally `() => fake.usageBytes()`. */
   usage?: () => number
+  /** Source of the quota for `estimate()` when it has one, normally `() => fake.quotaBytes`. */
+  quota?: () => number | null
 }
 
 export type FakeNavigator = {
@@ -237,6 +297,7 @@ export type FakeNavigator = {
 export function createFakeNavigator(options: FakeNavigatorOptions = {}): FakeNavigator {
   const locks = new FakeLocks()
   const storage = new FakeStorageManager(options.usage)
+  if (options.quota) storage.followQuota = options.quota
   const navigator: FakeNavigator = { parts: { locks, storage } }
   if (options.locks !== false) navigator.locks = locks
   navigator.storage = options.estimate === false
@@ -267,6 +328,9 @@ export class FakeLocalStorage {
   readonly writes: string[] = []
   failSetItem: boolean | ((key: string) => boolean) = false
   failRemoveItem = false
+  /** Writes made after a crash, which the page never got to persist. */
+  readonly dropped: string[] = []
+  private dead = false
 
   constructor(initial: Record<string, string> = {}) {
     this.data = new Map(Object.entries(initial))
@@ -282,6 +346,10 @@ export class FakeLocalStorage {
   getItem = (key: string): string | null => this.data.get(key) ?? null
 
   setItem = (key: string, value: string): void => {
+    if (this.dead) {
+      this.dropped.push(`set ${key}`)
+      return
+    }
     const fails = typeof this.failSetItem === 'function' ? this.failSetItem(key) : this.failSetItem
     if (fails) throw new DOMException(`Failed to execute 'setItem' on 'Storage': Setting the value of '${key}' exceeded the quota.`, 'QuotaExceededError')
     this.writes.push(`set ${key}`)
@@ -289,13 +357,75 @@ export class FakeLocalStorage {
   }
 
   removeItem = (key: string): void => {
+    if (this.dead) {
+      this.dropped.push(`remove ${key}`)
+      return
+    }
     if (this.failRemoveItem) throw new DOMException('Storage is unavailable.', 'SecurityError')
     this.writes.push(`remove ${key}`)
     this.data.delete(key)
   }
 
+  /** The page crashed: nothing it writes from here on reaches the disk. What was stored before stays. */
+  crash(): void {
+    this.dead = true
+  }
+
+  /** The page starts again and sees what had been stored before the crash. */
+  restart(): void {
+    this.dead = false
+  }
+
   clear = (): void => {
+    if (this.dead) {
+      this.dropped.push('clear')
+      return
+    }
     this.writes.push('clear')
     this.data.clear()
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Node's async APIs, made to settle the way a browser's do
+
+/**
+ * Two promises that settle in a different kind of turn in Node than in Chrome, which matters for an
+ * IndexedDB transaction (it stays usable only through microtasks):
+ *  - `blob.arrayBuffer()` and `blob.text()` settle in a later task in Chrome, but Node settles them within
+ *    the same turn, so code that awaits a Blob read inside a transaction would pass in tests and break in
+ *    Chrome.
+ *  - `crypto.subtle.digest()` keeps a Chrome transaction alive, but Node answers from its thread pool in a
+ *    later task, so code that hashes inside a transaction would fail in tests and work in Chrome.
+ * This patches both, until the returned function is called. The conformance suite runs with it installed.
+ */
+export function installBrowserLikeAsync(): () => void {
+  const blobProto = Blob.prototype as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
+  const originals = new Map<string, (...args: unknown[]) => Promise<unknown>>()
+  for (const method of ['arrayBuffer', 'text', 'bytes'] as const) {
+    const original = blobProto[method]
+    if (typeof original !== 'function') continue
+    originals.set(method, original)
+    blobProto[method] = function (this: Blob, ...args: unknown[]) {
+      return inLaterTask(() => undefined).then(() => original.apply(this, args))
+    }
+  }
+
+  const subtle = globalThis.crypto?.subtle
+  const originalDigest = subtle?.digest
+  if (subtle && originalDigest) {
+    const algorithms: Record<string, string> = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' }
+    subtle.digest = ((algorithm: AlgorithmIdentifier, data: BufferSource) => {
+      const name = algorithms[(typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase()]
+      if (!name) return originalDigest.call(subtle, algorithm, data)
+      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
+      const hash = createHash(name).update(bytes).digest()
+      return Promise.resolve(hash.buffer.slice(hash.byteOffset, hash.byteOffset + hash.byteLength))
+    }) as typeof subtle.digest
+  }
+
+  return () => {
+    for (const [method, original] of originals) blobProto[method] = original
+    if (subtle && originalDigest) subtle.digest = originalDigest
   }
 }
