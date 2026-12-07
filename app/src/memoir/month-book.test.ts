@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { NEUTRAL_DAY, type DayColour } from './day-colour.ts'
 import { renderMemoirHtml } from './export.ts'
+import { buildYear } from './year.ts'
 import {
   BOOK_PHOTO_LONGEST_SIDE,
   MONTH_BOOK_EMPTY,
   bookPhotoSize,
   buildMonthBook,
   buildMonthBookFileName,
+  dayLeaderIds,
   countDays,
   formatMonthBookHeading,
   normalizeMonth,
@@ -169,8 +171,24 @@ test('the cover shows the month, the number of days and the day colours in date 
   assert.equal(book.dayCount, 3, 'two memoirs on one day are one day')
   assert.match(book.html, /<h1 class="book-title">November 2026<\/h1>/)
   assert.match(book.html, /<p class="meta">3 days<\/p>/)
-  // 3 Nov (a), 14 Nov (b), 25 Nov (first memoir written that day: c). One block per day.
-  assert.deepEqual(coverStrip(book.html), [FILLS.a, FILLS.b, FILLS.c])
+  // 3 Nov (a), 14 Nov (b), 25 Nov (the newest written that day, d, as the Year view shows). One block per day.
+  assert.deepEqual(coverStrip(book.html), [FILLS.a, FILLS.b, FILLS.d])
+})
+
+test('the cover strip takes the colour of each day from the memoir the Year view shows for that day', () => {
+  const memoirs = [
+    makeMemoir('a', '2026-11-25T08:00:00.000Z', '2026-11-25'),
+    makeMemoir('b', '2026-11-25T21:00:00.000Z', '2026-11-25'),
+    makeMemoir('c', '2026-11-25T14:00:00.000Z', '2026-11-25'),
+    makeMemoir('d', '2026-11-26T09:00:00.000Z', '2026-11-26'),
+  ]
+  const november = buildYear(memoirs, 2026, 'en-GB')[10]
+  const shownByYearView = november?.days.filter((entry) => entry.memoirs.length > 0).map((entry) => entry.memoirs[0]?.id)
+
+  assert.deepEqual(shownByYearView, ['b', 'd'])
+  assert.deepEqual([...dayLeaderIds(selectMonthMemoirs(memoirs, '2026-11'))].sort(), ['b', 'd'])
+  const book = buildMonthBook({ memoirs, month: '2026-11', dayColour: (memoir) => colour(FILLS[memoir.id] as string) })
+  assert.deepEqual(coverStrip(book.html), [FILLS.b, FILLS.d])
 })
 
 test('the cover counts a single day in the singular', () => {

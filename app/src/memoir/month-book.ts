@@ -6,6 +6,7 @@ import {
   renderMemoirPageStyles,
 } from '../../../packages/memoir-core/index.mjs'
 import { NEUTRAL_DAY, type DayColour } from './day-colour.ts'
+import { compareMemoirsNewestFirst } from './day-date.ts'
 import type { Memoir } from './types.ts'
 
 /** A month written as YYYY-MM. */
@@ -82,6 +83,19 @@ export function selectMonthMemoirs(memoirs: ReadonlyArray<Memoir>, month: MonthK
     .sort(compareOldestFirst)
 }
 
+/**
+ * For each day, the id of the memoir the Year view shows for it: the first of that day in the
+ * Year view's own order (newest written first). The cover strip uses these colours.
+ */
+export function dayLeaderIds(memoirs: ReadonlyArray<Memoir>): Set<string> {
+  const leaders = new Map<string, Memoir>()
+  for (const memoir of [...memoirs].sort(compareMemoirsNewestFirst)) {
+    const day = memoirDay(memoir)
+    if (!leaders.has(day)) leaders.set(day, memoir)
+  }
+  return new Set([...leaders.values()].map((memoir) => memoir.id))
+}
+
 /** How many separate days a list of memoirs covers. */
 export function countDays(memoirs: ReadonlyArray<Memoir>): number {
   return new Set(memoirs.map((memoir) => memoirDay(memoir))).size
@@ -147,6 +161,8 @@ export type MonthBookDay = {
   day: string
   /** The day's colour for the cover strip. */
   fill: string
+  /** True for the memoir the cover strip takes this day's colour from (see dayLeaderIds). */
+  leader?: boolean
   /** Markup from renderMonthBookDay. */
   markup: string
 }
@@ -157,10 +173,15 @@ export function renderMonthBookDocument(month: MonthKey, days: ReadonlyArray<Mon
   if (!valid || days.length === 0) throw new Error(MONTH_BOOK_EMPTY)
 
   const heading = escapeHtml(formatMonthBookHeading(valid))
-  // One block per calendar day, in date order. A day with two memoirs shows its first.
+  // One block per calendar day, in date order, in the colour the Year view shows for that day.
   const seen = new Set<string>()
-  const strip = days
-    .filter((entry) => !seen.has(entry.day) && seen.add(entry.day))
+  const leaderOf = new Map<string, MonthBookDay>()
+  for (const entry of days) {
+    seen.add(entry.day)
+    if (entry.leader || !leaderOf.has(entry.day)) leaderOf.set(entry.day, entry)
+  }
+  const strip = [...seen]
+    .map((day) => leaderOf.get(day) as MonthBookDay)
     .map((entry) => `<span style="background:${safeHex(entry.fill, NEUTRAL_DAY.fill)}"></span>`)
     .join('')
 
@@ -208,11 +229,13 @@ export function buildMonthBook(input: {
   const selected = month ? selectMonthMemoirs(input.memoirs, month) : []
   if (!month || selected.length === 0) throw new Error(MONTH_BOOK_EMPTY)
 
+  const leaders = dayLeaderIds(selected)
   const days = selected.map((memoir, index): MonthBookDay => {
     const colour = input.dayColour(memoir)
     return {
       day: memoirDay(memoir),
       fill: colour.fill,
+      leader: leaders.has(memoir.id),
       markup: renderMonthBookDay(memoir, colour, { includeStamp: input.includeStamp === true && index === selected.length - 1 }),
     }
   })

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
 import type { Memoir } from '../types.ts'
+import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from './icons.tsx'
 import { useDayColours } from './useDayColour.ts'
@@ -17,6 +18,7 @@ type YearViewProps = {
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
   onShowList: () => void
+  includeExportStamp?: boolean
 }
 
 const dayNumber = new Intl.NumberFormat(undefined, { useGrouping: false })
@@ -26,7 +28,7 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
   const colours = useDayColours(memoirs)
   const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
@@ -53,6 +55,12 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
       yearHeading: formatYearHeading(activeYear),
     }
   }, [memoirs, chooserYear, selectedYear, today])
+
+  // A month gets a book only when the book has something to print, not merely a dated record.
+  const bookMonths = useMemo(
+    () => new Set(months.filter((month) => selectMonthMemoirs(memoirs, month.key).length > 0).map((month) => month.key)),
+    [memoirs, months],
+  )
 
   const chosenDayEntry = useMemo(() => {
     if (!chosenDay) return null
@@ -167,7 +175,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
             <section key={month.key} className="year-month" aria-labelledby={monthHeadingId}>
               <div className="year-month-head">
                 <h3 id={monthHeadingId} className="year-month-name">{month.name}</h3>
-                {month.days.some((entry) => entry.memoirs.length > 0) ? (
+                {bookMonths.has(month.key) ? (
                   <button
                     type="button"
                     className="link-btn year-month-book"
@@ -251,7 +259,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
 
       {bookMonth ? (
         <Suspense fallback={null}>
-          <MonthBookDialog month={bookMonth} memoirs={memoirs} onClose={closeMonthBook} />
+          <MonthBookDialog month={bookMonth} memoirs={memoirs} includeStamp={includeExportStamp} onClose={closeMonthBook} />
         </Suspense>
       ) : null}
 

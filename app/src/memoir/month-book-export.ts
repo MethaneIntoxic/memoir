@@ -7,6 +7,7 @@ import {
   MONTH_BOOK_EMPTY,
   bookPhotoSize,
   buildMonthBookFileName,
+  dayLeaderIds,
   formatMonthBookHeading,
   normalizeMonth,
   renderMonthBookDay,
@@ -43,9 +44,21 @@ function throwIfCancelled(signal: AbortSignal | undefined) {
   if (signal?.aborted) throw cancelled()
 }
 
-/** Lets the page paint and answer clicks between days. */
+/**
+ * Lets the page paint and answer clicks between days. Not a timer: the print window is a new tab, which
+ * hides this one, and browsers slow timers in a hidden tab to about one a second.
+ */
 function nextTask(): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, 0))
+  const scheduler = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler
+  if (typeof scheduler?.yield === 'function') return scheduler.yield()
+  return new Promise((resolve) => {
+    const channel = new MessageChannel()
+    channel.port1.onmessage = () => {
+      channel.port1.close()
+      resolve()
+    }
+    channel.port2.postMessage(null)
+  })
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -109,6 +122,7 @@ export async function renderMonthBookPage(
   const selected = valid ? selectMonthMemoirs(memoirs, valid) : []
   if (!valid || selected.length === 0) throw new Error(MONTH_BOOK_EMPTY)
 
+  const leaders = dayLeaderIds(selected)
   const days: MonthBookDay[] = []
   options.onProgress?.(0, selected.length)
   for (const [index, memoir] of selected.entries()) {
@@ -123,6 +137,7 @@ export async function renderMonthBookPage(
     days.push({
       day: memoirDay(memoir),
       fill: day.fill,
+      leader: leaders.has(memoir.id),
       markup: renderMonthBookDay({ ...memoir, assets }, day, {
         includeStamp: options.includeStamp === true && index === selected.length - 1,
       }),
@@ -133,7 +148,8 @@ export async function renderMonthBookPage(
   throwIfCancelled(options.signal)
 
   const html = renderMonthBookDocument(valid, days)
-  if (isNativeMobile() && html.length > MONTH_BOOK_NATIVE_LIMIT) throw new Error(MONTH_BOOK_TOO_LARGE)
+  // The phone share bridges count bytes, not characters.
+  if (isNativeMobile() && new Blob([html]).size > MONTH_BOOK_NATIVE_LIMIT) throw new Error(MONTH_BOOK_TOO_LARGE)
   return { html, fileName: buildMonthBookFileName(valid), title: formatMonthBookHeading(valid) }
 }
 

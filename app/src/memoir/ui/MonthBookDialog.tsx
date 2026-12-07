@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type Ref } from 'react'
 import { isNativeMobile } from '../../platform/export-adapter.ts'
 import { SHARE_SHEET_FILE_NOTE } from '../backup-flow.ts'
 import {
@@ -21,6 +21,8 @@ import { XIcon } from './icons.tsx'
 type MonthBookDialogProps = {
   month: MonthKey
   memoirs: ReadonlyArray<Memoir>
+  /** Add the small "Made with Memoir" line at the end, as the single exports do when it is switched on. */
+  includeStamp?: boolean
   onClose: () => void
 }
 
@@ -37,6 +39,9 @@ function friendlyBookError(error: unknown): string {
   if (message === MONTH_BOOK_TOO_LARGE) {
     return 'This month has too many photos for one file on this device. Your memoirs are safe.'
   }
+  if (message === 'native-export-file-too-large') {
+    return friendlyBookError(new Error(MONTH_BOOK_TOO_LARGE))
+  }
   if (message.startsWith('native-export-')) {
     return 'The share sheet could not open. Your memoirs are safe. Please try again.'
   }
@@ -49,13 +54,14 @@ type BookOptionProps = {
   busyTitle: string
   active: boolean
   disabled: boolean
+  buttonRef?: Ref<HTMLButtonElement>
   onClick: () => void
 }
 
-function BookOption({ title, description, busyTitle, active, disabled, onClick }: BookOptionProps) {
+function BookOption({ title, description, busyTitle, active, disabled, buttonRef, onClick }: BookOptionProps) {
   return (
     <li>
-      <button type="button" className="share-option" onClick={onClick} disabled={disabled}>
+      <button ref={buttonRef} type="button" className="share-option" onClick={onClick} disabled={disabled}>
         <span className="share-option-copy">
           <strong>{active ? busyTitle : title}</strong>
           <span className="hint">{description}</span>
@@ -66,11 +72,15 @@ function BookOption({ title, description, busyTitle, active, disabled, onClick }
   )
 }
 
-export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProps) {
+export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose }: MonthBookDialogProps) {
   const idPrefix = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const cancelRef = useRef<HTMLButtonElement>(null)
+  const webRef = useRef<HTMLButtonElement>(null)
+  const printRef = useRef<HTMLButtonElement>(null)
+  const lastActionRef = useRef<BookAction | null>(null)
   const [busyAction, setBusyAction] = useState<BookAction | null>(null)
   const [progress, setProgress] = useState({ done: 0, total: 0 })
   const [message, setMessage] = useState('')
@@ -92,6 +102,18 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
       if (dialog.open) dialog.close()
     }
   }, [])
+
+  // The option that was pressed is disabled while work runs, so focus moves to Cancel and then back.
+  useEffect(() => {
+    if (busyAction) {
+      lastActionRef.current = busyAction
+      cancelRef.current?.focus()
+      return
+    }
+    const last = lastActionRef.current
+    lastActionRef.current = null
+    if (last) (last === 'web' ? webRef : printRef).current?.focus()
+  }, [busyAction])
 
   function cancelWork() {
     abortRef.current?.abort()
@@ -130,7 +152,7 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
 
   function saveWebPage() {
     void run('web', async (options) => {
-      await exportMonthBookHtml(memoirs, month, options)
+      await exportMonthBookHtml(memoirs, month, { ...options, includeStamp })
       return nativeMobile ? SHARE_SHEET_FILE_NOTE : 'Web page saved.'
     })
   }
@@ -138,7 +160,7 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
   function printBook() {
     // The window has to open inside this click, so the call starts here and builds the page after.
     void run('print', async (options) => {
-      const opened = await openMonthBookPrintPreview(memoirs, month, options)
+      const opened = await openMonthBookPrintPreview(memoirs, month, { ...options, includeStamp })
       if (!opened) throw new Error('print-preview-blocked')
       return nativeMobile ? SHARE_SHEET_FILE_NOTE : 'Print dialog opened.'
     })
@@ -185,6 +207,7 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
               busyTitle={`Making your book… ${progress.done} of ${progress.total}`}
               active={busyAction === 'web'}
               disabled={busy}
+              buttonRef={webRef}
               onClick={saveWebPage}
             />
             <BookOption
@@ -193,6 +216,7 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
               busyTitle={`Making your book… ${progress.done} of ${progress.total}`}
               active={busyAction === 'print'}
               disabled={busy}
+              buttonRef={printRef}
               onClick={printBook}
             />
           </ul>
@@ -201,7 +225,7 @@ export function MonthBookDialog({ month, memoirs, onClose }: MonthBookDialogProp
 
       {busy ? (
         <footer className="dialog-footer share-dialog-footer">
-          <button type="button" className="btn btn-secondary btn-sm" onClick={cancelWork}>Cancel</button>
+          <button ref={cancelRef} type="button" className="btn btn-secondary btn-sm" onClick={cancelWork}>Cancel</button>
         </footer>
       ) : null}
 
