@@ -85,6 +85,21 @@
   line-height: 1.45;
 }
 
+.settings-protect {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink);
+  font-size: var(--text-md);
+}
+
+.settings-password {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: min(100%, 360px);
+}
+
 .settings-actions {
   display: flex;
   flex-wrap: wrap;
@@ -161,6 +176,10 @@
     border-bottom: 0;
     border-top: 2px solid var(--rule-heavy);
   }
+}
+
+.unlock-dialog .field-error {
+  margin-top: var(--space-2);
 }
 
 .settings-backup-notice {

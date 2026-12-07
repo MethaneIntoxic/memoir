@@ -8,6 +8,7 @@ import {
   type RenamedMemoir,
   type SkippedMemoir,
 } from './library-backup.ts'
+import { inspectLockedBackup, isLockedBackup, LOCKED_BACKUP_EXTENSION, LOCKED_BACKUP_MIME, lockBackup, unlockBackup } from './backup-lock.ts'
 import { createId } from './ids.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
 import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
@@ -47,6 +48,10 @@ export type BackupInput = {
   readArchive?: () => Promise<ArchiveReport>
   /** Defaults to the real backup writer. */
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
+  /** When set, the file is encrypted with this password before it is handed over. */
+  password?: string
+  /** Encrypts the finished backup. Defaults to the real thing; tests pass one with fewer iterations. */
+  lock?: (content: Uint8Array, password: string) => Promise<Blob>
   /** Hands the file to a download or opens the phone share sheet. */
   deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
   /** Remembers the time of a download. */
@@ -74,20 +79,31 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     return { ok: false, error: 'There is nothing to back up yet.' }
   }
 
-  let created: LibraryBackupResult
+  let skipped: SkippedMemoir[]
   let content: Uint8Array
   try {
     const create = input.create ?? ((memoirs, at) => createLibraryBackup(memoirs, at))
-    created = await create(archive.memoirs, now)
-    content = new Uint8Array(await created.blob.arrayBuffer())
+    // Only one whole copy of the file is kept at a time: the plain ZIP is let go once it is encrypted.
+    let file: Blob
+    {
+      const created = await create(archive.memoirs, now)
+      skipped = created.skipped
+      file = created.blob
+    }
+    if (input.password) {
+      const plain = new Uint8Array(await file.arrayBuffer())
+      file = await (input.lock ?? lockBackup)(plain, input.password)
+    }
+    content = new Uint8Array(await file.arrayBuffer())
   } catch (error) {
     return { ok: false, error: describeBackupError(error) }
   }
 
-  const fileName = buildLibraryBackupFileName(now)
+  const fileName = input.password ? buildLockedBackupFileName(now) : buildLibraryBackupFileName(now)
+  const mimeType = input.password ? LOCKED_BACKUP_MIME : LIBRARY_BACKUP_MIME
   let shareSheet: boolean
   try {
-    shareSheet = await input.deliver(fileName, content, LIBRARY_BACKUP_MIME) === 'share-sheet'
+    shareSheet = await input.deliver(fileName, content, mimeType) === 'share-sheet'
   } catch (error) {
     // The file never left, so the last backup time stays as it was.
     return { ok: false, error: describeBackupError(error) }
@@ -97,12 +113,17 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   return {
     ok: true,
     fileName,
-    savedCount: Math.max(0, archive.memoirs.length - created.skipped.length),
-    skipped: created.skipped,
+    savedCount: Math.max(0, archive.memoirs.length - skipped.length),
+    skipped,
     unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
   }
+}
+
+/** memoir-library-YYYY-MM-DD.memoir-locked, named like the plain backup so the two sort together. */
+export function buildLockedBackupFileName(now: Date): string {
+  return buildLibraryBackupFileName(now).replace(/\.zip$/, LOCKED_BACKUP_EXTENSION)
 }
 
 function plural(count: number, one: string, many: string): string {
@@ -166,11 +187,26 @@ export type RestoreOutcome =
       renamed: RenamedMemoir[]
       wrote: boolean
     }
-  | { ok: false; error: string }
+  /** `cancelled` is set when the person chose not to enter the password; there is nothing to report. */
+  | { ok: false; error: string; cancelled?: true }
+
+export type PasswordRequest = {
+  /** True after a password that did not open the backup, so the prompt can say so. */
+  retry: boolean
+}
+
+export const WRONG_BACKUP_PASSWORD = "That password doesn't open this backup."
+const LOCKED_BACKUP_UNSUPPORTED = "This backup is protected with a password and can't be opened here."
+const LOCKED_BACKUP_DAMAGED = "This backup file is damaged or isn't a valid Memoir library backup. Nothing was changed."
 
 export type RestoreInput = {
   file: Blob
   signal?: AbortSignal
+  /**
+   * Asks the person for the password of a protected backup, or null if they cancel. Called again after
+   * every wrong password. Without it, a protected file cannot be restored.
+   */
+  askPassword?: (request: PasswordRequest) => Promise<string | null>
   /** Merges with the current library and commits in the same transaction. */
   update: (transform: ArchiveTransform) => Promise<Memoir[]>
   read?: typeof readLibraryBackup
@@ -185,7 +221,20 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
   try {
-    const backup = await read(input.file)
+    let source: Blob = input.file
+    let locked: boolean
+    try {
+      locked = await isLockedBackup(input.file)
+    } catch {
+      // A file that cannot be read at all is reported like any other damaged file.
+      return { ok: false, error: LOCKED_BACKUP_DAMAGED }
+    }
+    if (locked) {
+      const opened = await openLockedBackup(input)
+      if (!opened.ok) return opened.outcome
+      source = opened.blob
+    }
+    const backup = await read(source)
     input.signal?.throwIfAborted()
     if (!backup.ok) return { ok: false, error: backup.error }
 
@@ -210,6 +259,36 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     unchanged: merged.unchanged,
     renamed: merged.renamed ?? [],
     wrote: merged.added + merged.updated > 0,
+  }
+}
+
+type OpenedBackup = { ok: true; blob: Blob } | { ok: false; outcome: RestoreOutcome }
+
+/**
+ * Turns a protected file back into the plain backup ZIP. The header is checked before the person is
+ * asked for anything. A wrong password asks again until they get it right or cancel; nothing is
+ * kept from an attempt.
+ */
+async function openLockedBackup(input: RestoreInput): Promise<OpenedBackup> {
+  const fail = (error: string, cancelled = false): OpenedBackup => ({ ok: false, outcome: { ok: false, error, ...(cancelled ? { cancelled: true as const } : {}) } })
+  try {
+    if (!(await inspectLockedBackup(input.file)).ok) return fail(LOCKED_BACKUP_DAMAGED)
+  } catch {
+    return fail(LOCKED_BACKUP_DAMAGED)
+  }
+  const askPassword = input.askPassword
+  if (!askPassword) return fail(LOCKED_BACKUP_UNSUPPORTED)
+
+  for (let retry = false; ; retry = true) {
+    input.signal?.throwIfAborted()
+    const password = await askPassword({ retry })
+    input.signal?.throwIfAborted()
+    if (password === null) return fail('Nothing was restored.', true)
+    const unlocked = await unlockBackup(input.file, password)
+    input.signal?.throwIfAborted()
+    if (unlocked.ok) return { ok: true, blob: unlocked.blob }
+    // Only a failed decryption is a wrong password. A file that cannot be read ends the loop.
+    if (unlocked.reason !== 'cannot-open') return fail(LOCKED_BACKUP_DAMAGED)
   }
 }
 
