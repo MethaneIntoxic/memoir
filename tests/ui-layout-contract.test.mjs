@@ -168,7 +168,7 @@ test('the editor has undo and redo, wired the way the history module expects', a
   // Every draft change goes through setDraft, which records edits and keeps history across saves.
   assert.match(app, /editHistory\.record\(prev, live, edit\)/)
   assert.match(app, /editHistory\.replace\(prev, live\)/)
-  assert.match(app, /editHistory\.rebase\(savedFrom, saved\)/)
+  assert.match(app, /editHistory\.rebase\((options\.replaces \?\? )?savedFrom, saved\)/)
   // A rewrite that was running when the person moved through history is dropped.
   assert.match(app, /rewriteMayLand\(startedAt, editHistory\.epoch\(\)\)/)
   // The history is never written to storage.

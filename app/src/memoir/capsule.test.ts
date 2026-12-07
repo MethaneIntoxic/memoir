@@ -24,7 +24,7 @@ import { exportMemoirHtml, exportPortableMemoir, MEMOIR_SEALED, openMemoirPrintP
 import { filterByFeeling, filterBySearch, filterLibrary, hasAnyFeeling, sharedFeelingPhrase } from './feeling.ts'
 import { createLibraryBackup, mergeLibrary, readLibraryBackup } from './library-backup.ts'
 import { buildMonthBook, selectMonthMemoirs } from './month-book.ts'
-import { createArchiveStore, parseArchiveMemoirs } from './storage.ts'
+import { createArchiveStore, parseArchiveMemoirs, parseArchiveReport } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 import { parseMemoir, parseMemoirList } from './validation.ts'
@@ -476,4 +476,50 @@ test('a day square says a shared feeling only from open memoirs', () => {
   assert.equal(sharedFeelingPhrase([sealed, open], '2026-12-07'), '')
   assert.equal(sharedFeelingPhrase([open], '2026-12-07'), 'felt good')
   assert.equal(sharedFeelingPhrase([sealed, open], '2999-01-01'), 'felt good')
+})
+
+test('an invalid seal day says "real date"; a past or present day says "after today"', () => {
+  assert.equal(describeSealProblem('275760-09-13', '2026-12-07'), 'Choose a real date.')
+  assert.equal(describeSealProblem('12345-01-01', '2026-12-07'), 'Choose a real date.')
+  assert.equal(describeSealProblem('2027-02-30', '2026-12-07'), 'Choose a real date.')
+  assert.equal(describeSealProblem('', '2026-12-07'), 'Choose a real date.')
+  assert.equal(describeSealProblem('2026-12-07', '2026-12-07'), 'Choose a date after today.')
+})
+
+test('the seal dialog warns that unsaved changes are saved too, still as one line', () => {
+  const noop = () => {}
+  const plain = renderToStaticMarkup(createElement(SealDialog, { today: '2026-12-07', onSeal: noop, onCancel: noop }))
+  const unsaved = renderToStaticMarkup(createElement(SealDialog, { today: '2026-12-07', hasUnsavedChanges: true, onSeal: noop, onCancel: noop }))
+  assert.match(plain, /You won&#x27;t be able to read it until then\./)
+  assert.match(unsaved, /Your changes will be saved, and you won&#x27;t be able to read it until then\./)
+  assert.match(unsaved, /^<dialog /, 'a native dialog, so focus stays inside')
+})
+
+test('backup messages name a sealed memoir by its seal, never by its title', async () => {
+  const bad = { ...make('bad', { ...SECRET, sealedUntil: '2999-01-01' }), musicTrack: { kind: 'link', name: 'x', url: 'ftp://nope' } }
+  const result = await createLibraryBackup([bad as unknown as Memoir, make('fine')], NOW)
+  assert.equal(result.skipped.length, 1)
+  assert.match(result.skipped[0]!.title, /^Sealed until .*2999/)
+  assert.equal(JSON.stringify(result.skipped).includes('Secret harbour'), false)
+
+  // Once the day has come it is named normally.
+  const open = { ...bad, sealedUntil: '2000-01-01' }
+  const openResult = await createLibraryBackup([open as unknown as Memoir, make('fine')], NOW)
+  assert.equal(openResult.skipped[0]?.title, SECRET.title)
+
+  // Two different memoirs sharing an id: the one added under a new id is named by its seal.
+  const first = make('twin', { title: 'First' })
+  const second = make('twin', { ...SECRET, sealedUntil: '2999-01-01', createdAt: '2020-01-01T00:00:00.000Z' })
+  const merged = mergeLibrary([], [first, second])
+  assert.equal(merged.renamed.length, 1)
+  assert.match(merged.renamed[0]!.title, /^Sealed until /)
+})
+
+test('a damaged stored record that is sealed is reported by its seal, not its title', () => {
+  const damaged = { id: 'broken', title: 'Secret harbour trip', sealedUntil: '2999-01-01', assets: 'nope' }
+  const open = { id: 'broken2', title: 'Plain title', assets: 'nope' }
+  const { unreadable } = parseArchiveReport(createArchiveStore([damaged as unknown as Memoir, open as unknown as Memoir]))
+  assert.equal(unreadable.length, 2)
+  assert.match(unreadable[0]!.title ?? '', /^Sealed until /)
+  assert.equal(unreadable[1]!.title, 'Plain title')
 })

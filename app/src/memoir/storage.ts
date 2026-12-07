@@ -1,3 +1,4 @@
+import { sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 import type { Memoir } from './types.ts'
 import { normalizeApiBase, parseMemoir } from './validation.ts'
@@ -99,9 +100,11 @@ function describeUnreadable(record: unknown): UnreadableArchiveRecord {
     return { id: null, title: null }
   }
 
+  // A sealed record keeps its title to itself, even in a message about damage.
+  const sealed = sealedLine(record as { sealedUntil?: string })
   return {
     id: typeof record.id === 'string' && record.id ? record.id : null,
-    title: typeof record.title === 'string' && record.title.trim() ? record.title : null,
+    title: sealed || (typeof record.title === 'string' && record.title.trim() ? record.title : null),
   }
 }
 

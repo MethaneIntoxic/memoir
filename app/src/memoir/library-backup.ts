@@ -1,4 +1,5 @@
 import { PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
+import { memoirName, sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 
 /*
@@ -397,6 +398,9 @@ export function buildLibraryBackupFileName(now: Date | string | number = new Dat
 
 function memoirTitle(raw: unknown, index: number): string {
   if (isRecord(raw)) {
+    // A sealed memoir is named by its seal in messages, never by its title.
+    const sealed = sealedLine(raw as { sealedUntil?: string })
+    if (sealed) return sealed
     if (typeof raw.title === 'string' && raw.title.trim()) {
       return raw.title.trim()
     }
@@ -979,7 +983,7 @@ async function readLibraryBackupOrThrow(
     if (raw.musicTrack !== undefined && raw.musicTrack !== null) {
       const rawKind = isRecord(raw.musicTrack) ? raw.musicTrack.kind : undefined
       if (!parsed.musicTrack || parsed.musicTrack.kind !== rawKind) {
-        throw new BackupError(`The soundtrack of "${parsed.title || parsed.id}" couldn't be read, so nothing was restored.`)
+        throw new BackupError(`The soundtrack of "${memoirName(parsed) || parsed.id}" couldn't be read, so nothing was restored.`)
       }
     }
     // Bytes only ever become an image or audio data URL.
@@ -1099,7 +1103,7 @@ export function mergeLibrary(
   const addUnderNewId = (candidate: Memoir): void => {
     const newId = freshId()
     merged.push({ ...candidate, id: newId })
-    renamed.push({ title: candidate.title, id: candidate.id, newId })
+    renamed.push({ title: memoirName(candidate), id: candidate.id, newId })
     added += 1
   }
 
