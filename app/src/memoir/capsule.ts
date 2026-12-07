@@ -29,10 +29,11 @@ export function tomorrowDay(today: string = todayDay()): string {
   return new Date(Date.UTC(year, month - 1, date + 1)).toISOString().slice(0, 10)
 }
 
-/** Why a day cannot be a seal day, or null when it can: it must be a real day after today. */
+/** Why a day cannot be a seal day, or null when it can: it must be a real day (four-digit year) after today. */
 export function describeSealProblem(value: string, today: string = todayDay()): string | null {
   const day = normalizeDay(value)
-  if (!day || day < tomorrowDay(today)) return 'Choose a date after today.'
+  if (!day) return 'Choose a real date.'
+  if (day < tomorrowDay(today)) return 'Choose a date after today.'
   return null
 }
 
@@ -45,6 +46,15 @@ export function formatSealDate(day: string, locale?: string): string {
 export function describeSeal(memoir: Pick<Memoir, 'sealedUntil'>, locale?: string): string {
   const until = formatSealDate(sealDay(memoir), locale)
   return until ? `Sealed until ${until}` : ''
+}
+
+/** "Sealed until 14 June 2027" while the memoir is sealed, else ''. For messages that would otherwise name it by title. */
+export function sealedLine(
+  memoir: Pick<Memoir, 'sealedUntil'>,
+  today: string = todayDay(),
+  locale?: string,
+): string {
+  return isSealed(memoir, today) ? describeSeal(memoir, locale) : ''
 }
 
 /** What names a memoir to people and screen readers: its title, or the seal line while it is sealed. */

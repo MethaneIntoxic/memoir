@@ -394,3 +394,31 @@
 .seal-dialog .dialog-body {
   font-size: var(--text-sm);
 }
+
+/* The seal dialog is a native modal dialog, like the Year view day chooser. */
+.dialog.seal-dialog {
+  position: fixed;
+  inset: 0;
+  width: min(calc(100% - 2 * var(--gutter)), 480px);
+  max-width: none;
+  margin: auto;
+  height: fit-content;
+  animation: none;
+}
+
+.seal-dialog::backdrop {
+  background: rgb(20 18 16 / 45%);
+}
+
+@media (prefers-color-scheme: dark) {
+  .seal-dialog::backdrop {
+    background: rgb(0 0 0 / 72%);
+  }
+}
+
+@media (max-width: 719px) {
+  .dialog.seal-dialog {
+    inset-block-start: auto;
+    width: 100%;
+  }
+}
