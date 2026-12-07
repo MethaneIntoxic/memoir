@@ -84,7 +84,7 @@ import {
 } from './memoir/storage-health.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
-import { describeSeal, formatSealDate, isSealed, memoirName } from './memoir/capsule.ts'
+import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
@@ -702,9 +702,17 @@ function App() {
     return persistDraft(draft)
   }
 
-  async function persistDraft(source: Memoir | null) {
+  /**
+   * Saves `source`. `replaces` is the draft on screen that `source` was made from, when the screen
+   * should only take the saved copy once the save has worked (sealing and opening early).
+   * `message` replaces "Saved to your library". Returns whether the save worked.
+   */
+  async function persistDraft(
+    source: Memoir | null,
+    options: { replaces?: Memoir; message?: string } = {},
+  ): Promise<boolean> {
     if (!source) {
-      return
+      return false
     }
 
     // Persist a snapshot. Edits made while storage is writing must not be overwritten,
@@ -722,20 +730,22 @@ function App() {
         const saved = stored.find(({ id }) => id === nextSavedDraft.id)
         if (saved) {
           // Undo goes back to the stored copy, not the object that was handed to storage.
-          editHistory.rebase(savedFrom, saved)
+          editHistory.rebase(options.replaces ?? savedFrom, saved)
           // A later edit still shows the pre-merge text. Use that snapshot as its base.
           session.base = savedFrom
           const live = draftRef.current
-          const next = resolveDraftAfterSave(live, savedFrom, saved)
+          const next = resolveDraftAfterSave(live, options.replaces ?? savedFrom, saved)
           if (next !== live) setDraft(next, saved)
         }
       })
-      setStage('Saved to your library')
-      showToast('Saved to your library')
+      setStage(options.message ?? 'Saved to your library')
+      showToast(options.message ?? 'Saved to your library')
       askForPersistentStorage()
+      return true
     } catch {
       setStage('Save failed')
       showToast("Couldn't save. Your browser may be out of storage space.", true)
+      return false
     }
   }
 
@@ -795,7 +805,7 @@ function App() {
     }
     const sealedNow = isSealed(target, todayDay())
     const askText = sealedNow
-      ? `Delete the memoir ${describeSeal(target).toLowerCase()} from this device?`
+      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))} from this device?`
       : `Delete "${target.title}" from this device?`
     if (!window.confirm(askText)) {
       return
@@ -1051,6 +1061,13 @@ function App() {
         showToast(message)
         return
       }
+      // A memoir sealed while the rewrite ran stays untouched.
+      if (draftRef.current && isSealed(draftRef.current, todayDay())) {
+        const message = 'Rewrite cancelled.'
+        setStage(message)
+        showToast(message)
+        return
+      }
       const rewritten = applySectionRewrite(draftRef.current, request, text)
       if (!rewritten) {
         const message = "The text changed, so the rewrite wasn't used."
@@ -1075,21 +1092,32 @@ function App() {
     editDraft((live) => updateMemoir(live, { theme: 'photo-chroma', accentColor: hex }))
   }
 
-  // Sealing and opening early save at once: a seal that is not saved would hide nothing after a reload.
-  function sealDraft(day: string) {
+  // Focus has nowhere to stay when the Reader swaps between open and sealed, so it goes to the heading.
+  function focusReaderHeading() {
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.reader-screen h1')?.focus())
+  }
+
+  // Sealing and opening early save first and change the screen only once the save has worked, so the
+  // draft is never sealed or opened in memory alone. If the save fails the draft stays as it was.
+  async function sealDraft(day: string) {
     if (!draft) return
     const sealed = updateMemoirSealedUntil(draft, day)
     if (sealed === draft) return
-    setDraft((live) => (live && live.id === draft.id ? updateMemoirSealedUntil(live, day) : live), null)
-    showToast(`Sealed until ${formatSealDate(day)}`)
-    void persistDraft(draftRef.current)
+    if (await persistDraft(sealed, { replaces: draft, message: `Sealed until ${formatSealDate(day)}` })) {
+      focusReaderHeading()
+    }
   }
 
-  function unsealDraft() {
+  async function unsealDraft() {
     if (!draft || !window.confirm('Open it now?')) return
-    setDraft((live) => (live && live.id === draft.id ? updateMemoirSealedUntil(live, null) : live), null)
-    showToast('Opened')
-    void persistDraft(draftRef.current)
+    const opened = updateMemoirSealedUntil(draft, null)
+    if (await persistDraft(opened, { replaces: draft, message: 'Opened' })) {
+      // Back and Forward entries made while it was sealed must not lead into the editor or the slideshow.
+      routerRef.current?.replace({ view: 'reader', memoirId: opened.id })
+      setView('reader')
+      setOverlay(null)
+      focusReaderHeading()
+    }
   }
 
   function browseByName(filter: NameFilter) {
@@ -1534,8 +1562,8 @@ function App() {
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
             onBrowseName={browseByName}
-            onSeal={sealDraft}
-            onUnseal={unsealDraft}
+            onSeal={(day) => void sealDraft(day)}
+            onUnseal={() => void unsealDraft()}
             onToast={showToast}
           />
         ) : null}

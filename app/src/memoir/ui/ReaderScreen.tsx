@@ -82,7 +82,7 @@ function SealedReader({ draft, onBack, onUnseal }: Pick<ReaderScreenProps, 'draf
       <article>
         <header className="reader-cover">
           {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
-          <h1>{describeSeal(draft)}</h1>
+          <h1 tabIndex={-1}>{describeSeal(draft)}</h1>
         </header>
         <div className="reader-sealed-actions">
           <button type="button" className="btn btn-secondary" onClick={onUnseal}>Open it now</button>
@@ -200,7 +200,7 @@ function OpenReader({
       <article>
         <header className="reader-cover">
           {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
-          <h1>{draft.title}</h1>
+          <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} />
           <p className="reader-summary">{draft.summary}</p>
@@ -313,6 +313,7 @@ function OpenReader({
       {sealing ? (
         <SealDialog
           today={today}
+          hasUnsavedChanges={!isSaved}
           onSeal={(day) => { setSealing(false); onSeal(day) }}
           onCancel={() => { setSealing(false); window.requestAnimationFrame(() => sealOpenerRef.current?.focus()) }}
         />
