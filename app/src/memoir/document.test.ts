@@ -10,6 +10,7 @@ import {
   resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
   resolveDraftAfterSave,
+  settleCapsule,
   rewriteButtonState,
   updateMemoirDay,
   updateMemoirSection,
@@ -231,4 +232,18 @@ test('saving a memoir that is not in the archive adds it first', () => {
   const stored = createSampleMemoir()
   const added = { ...createSampleMemoir(), id: 'new' }
   assert.deepEqual(upsertMemoirInArchive([stored], added), [added, stored])
+})
+
+test('settleCapsule drops the seal, keeps the day as capsuleOpenedOn and changes nothing else', () => {
+  const sealed = { ...parseMemoir(createSampleMemoir())!, sealedUntil: '2000-01-01' }
+  const opened = settleCapsule(sealed)
+  assert.equal('sealedUntil' in opened, false)
+  assert.equal(opened.capsuleOpenedOn, '2000-01-01')
+  assert.equal(opened.updatedAt, sealed.updatedAt)
+  const { sealedUntil: _day, ...rest } = sealed
+  void _day
+  assert.deepEqual(opened, { ...rest, capsuleOpenedOn: '2000-01-01' })
+  assert.equal(settleCapsule({ ...sealed, capsuleOpenedOn: '1999-05-05' }).capsuleOpenedOn, '1999-05-05')
+  const plain = parseMemoir(createSampleMemoir())!
+  assert.equal(settleCapsule(plain), plain)
 })

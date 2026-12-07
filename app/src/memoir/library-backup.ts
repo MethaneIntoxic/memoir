@@ -1,4 +1,4 @@
-import { carriesSeal, carriesUnreadableSeal, normalizeDay, PORTABLE_MEMOIR_FORMAT, parseMemoir, todayDay, type Memoir } from '../../../packages/memoir-core/index.mjs'
+import { carriesSeal, carriesUnreadableSeal, normalizeDay, PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
 import { memoirName, sealDay, sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 import { SEAL_AWARE } from './stored-records.ts'
@@ -514,15 +514,10 @@ function packageMemoir(raw: unknown, number: string): PackagedMemoir {
   }
 
   const memoirPath = `${MEMOIR_DIR}${number}.json`
-  // A memoir that is still sealed is written as the envelope, with the photos replaced inside it, so that no
-  // older reader can open it as a plain memoir. One whose day has come is written plain, with the day as
-  // `capsuleOpenedOn`, so a library with no sealed memoir left stays a version 1 file (docs/19 3.10).
-  const sealDayAhead = SEAL_AWARE && parsed.sealedUntil !== undefined && parsed.sealedUntil > todayDay()
-  if (SEAL_AWARE && parsed.sealedUntil !== undefined && !sealDayAhead) {
-    delete memoirJson.sealedUntil
-    memoirJson.capsuleOpenedOn = parsed.capsuleOpenedOn ?? parsed.sealedUntil
-  }
-  const sealed = sealDayAhead
+  // A memoir that still has a seal is written as the envelope, with the photos replaced inside it, so that no
+  // older reader can open it as a plain memoir, whatever the day: the backup never settles a capsule. One that
+  // was settled (it carries `capsuleOpenedOn`, no seal) is plain, so a library with none left is version 1.
+  const sealed = SEAL_AWARE && parsed.sealedUntil !== undefined
   const fileJson: Record<string, unknown> = sealed
     ? {
         id: parsed.id,

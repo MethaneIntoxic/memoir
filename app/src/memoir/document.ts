@@ -168,6 +168,19 @@ export function updateMemoirSealedUntil(memoir: Memoir, day: string | null, now:
   return { ...rest, sealedUntil: day, updatedAt: nowIso() }
 }
 
+/**
+ * A memoir whose seal day has come, as it is stored once it has been opened: the seal is gone and the day
+ * it opened on is `capsuleOpenedOn`. Nothing else changes, not even `updatedAt`. The same memoir comes back
+ * when there is no seal.
+ */
+export function settleCapsule(memoir: Memoir): Memoir {
+  const day = sealDay(memoir)
+  if (!day) return memoir
+  const rest = { ...memoir }
+  delete rest.sealedUntil
+  return { ...rest, capsuleOpenedOn: sealDay({ sealedUntil: memoir.capsuleOpenedOn }) || day }
+}
+
 export function updateMemoirSection(memoir: Memoir, sectionId: string, field: SectionField, value: string): Memoir {
   const hasTarget = memoir.sections.some((section) => section.id === sectionId)
   if (!hasTarget) {

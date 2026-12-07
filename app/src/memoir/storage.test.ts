@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { afterEach } from 'node:test'
 import { clashesWithSealedMemoir, readArchiveWithUnsavedMemoir, runLibraryBackup, runLibraryRestore } from './backup-flow.ts'
-import { upsertMemoirInArchive } from './document.ts'
+import { settleCapsule, upsertMemoirInArchive } from './document.ts'
 import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { classifySaveError } from './save-problem.ts'
 import { BUILD, describeUnreadableRecord, KNOWN_MEMOIR_FIELDS, splitStoredRecords, toStoredRecords } from './stored-records.ts'
@@ -1097,32 +1097,58 @@ test('importing or restoring a plain copy over a stored sealed memoir leaves the
   })
   assert.ok(outcome.ok)
   assert.equal(outcome.added, 1)
-  assert.equal(outcome.sealedSkipped, 1)
+  assert.equal(outcome.keptSealed, 1)
+  assert.equal(outcome.sealedSkipped, undefined)
   const after = savedRecords(env.read()) as Array<Record<string, unknown>>
   assert.deepEqual(after.find(({ id }) => id === 'sealed'), envelope)
   assert.equal(after.length, 2)
 })
 
-test('a memoir whose seal day has come is stored plain with capsuleOpenedOn on the next write of the library', async () => {
+test('a memoir whose seal day has come stays an envelope when another memoir is written, and is stored plain when that memoir is edited', async () => {
   const lapsed = envelopeRecord({ title: 'Lapsed', sealedUntil: '2000-01-01' }, 'lapsed')
   const lapsedPlain = recordWithLaterFields({ sealedUntil: '2000-01-01' }, 'lapsed-plain')
   const { env, indexedDB } = memoryIndexedDb([lapsed, lapsedPlain, envelopeRecord({ sealedUntil: '2999-01-01' }, 'ahead')])
   installLocalStorage({}, indexedDB)
 
+  // A write of the array that only carries the lapsed ones leaves them sealed: the clock may be wrong.
   await updateArchive((memoirs) => memoirs.map((memoir) => (memoir.id === 'ahead' ? { ...memoir, title: 'Touched' } : memoir)))
   const [first, second, third] = savedRecords(env.read()) as Array<Record<string, unknown>>
-  for (const record of [first, second]) {
-    assert.equal('sealed' in record, false)
-    assert.equal('sealedUntil' in record, false)
-    assert.equal(record.capsuleOpenedOn, '2000-01-01')
-  }
-  assert.equal(first.title, 'Lapsed')
-  assert.equal(second.feeling, 'a word from a later build')
-  assert.equal('sealed' in third, true, 'one still ahead stays an envelope')
-  // A step 2 build reads both of the opened ones, and none are sealed any more.
-  assert.deepEqual(splitStoredRecords([first, second], false).items.map(({ memoir }) => memoir.id), ['lapsed', 'lapsed-plain'])
+  assert.deepEqual(first, lapsed, 'an envelope past its day is carried exactly as stored')
+  assert.equal('sealed' in second, true, 'a plain record with a seal becomes an envelope, content unchanged')
+  assert.equal(second.feeling, undefined)
+  assert.equal('capsuleOpenedOn' in second, false)
+  assert.equal('sealed' in third, true)
+  assert.deepEqual(splitStoredRecords([first, second], false).items, [], 'a step 2 build still fails closed on them')
+
+  // Editing that very memoir on or after its day writes it plain, with the day as capsuleOpenedOn.
+  await updateArchive((memoirs) => memoirs.map((memoir) => (memoir.id === 'lapsed' ? { ...memoir, title: 'Edited' } : memoir)))
+  const [opened, stillSealed] = savedRecords(env.read()) as Array<Record<string, unknown>>
+  assert.equal('sealed' in opened, false)
+  assert.equal('sealedUntil' in opened, false)
+  assert.equal(opened.capsuleOpenedOn, '2000-01-01')
+  assert.equal(opened.title, 'Edited')
+  assert.equal('sealed' in stillSealed, true)
+  assert.deepEqual(splitStoredRecords([opened], false).items.map(({ memoir }) => memoir.id), ['lapsed'])
   const shown = await readArchiveWithReport()
   assert.equal(shown.memoirs.find(({ id }) => id === 'lapsed')?.capsuleOpenedOn, '2000-01-01')
+})
+
+test('opening a capsule in the Reader on or after its day settles it through the normal save path, and only that memoir', async () => {
+  const lapsed = envelopeRecord({ title: 'Lapsed', sealedUntil: '2000-01-01', future: 1 }, 'lapsed')
+  const other = envelopeRecord({ title: 'Other', sealedUntil: '2000-02-02' }, 'other')
+  const { env, indexedDB } = memoryIndexedDb([lapsed, other])
+  installLocalStorage({}, indexedDB)
+
+  // The Reader's write (App.tsx): settle the memoir that was opened, leave every other one alone.
+  await updateArchive((memoirs) => memoirs.map((memoir) => (memoir.id === 'lapsed' ? settleCapsule(memoir) : memoir)))
+  const [opened, untouched] = savedRecords(env.read()) as Array<Record<string, unknown>>
+  assert.equal('sealed' in opened, false)
+  assert.equal('sealedUntil' in opened, false)
+  assert.equal(opened.capsuleOpenedOn, '2000-01-01')
+  assert.equal(opened.title, 'Lapsed')
+  assert.equal(opened.future, 1, 'fields a later build added are kept')
+  assert.equal(opened.updatedAt, (lapsed as Record<string, unknown>).updatedAt, 'settling is not an edit')
+  assert.deepEqual(untouched, other, 'the other capsule is carried exactly as stored')
 })
 
 test('a fallback copied into IndexedDB goes through the same seal rules, and no plain seal date survives', async () => {
@@ -1139,7 +1165,6 @@ test('a fallback copied into IndexedDB goes through the same seal rules, and no 
 
   const [wroteAhead, wroteLapsed, wroteBroken] = savedRecords(env.read()) as Array<Record<string, unknown>>
   assert.deepEqual(Object.keys(wroteAhead).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
-  assert.equal('sealedUntil' in wroteLapsed, false)
-  assert.equal(wroteLapsed.capsuleOpenedOn, '2000-01-01')
+  assert.deepEqual(Object.keys(wroteLapsed).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'], 'a lapsed seal is carried as an envelope too')
   assert.deepEqual(wroteBroken, broken, 'an unreadable record is copied verbatim')
 })

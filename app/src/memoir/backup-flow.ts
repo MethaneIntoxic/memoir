@@ -242,6 +242,8 @@ export type RestoreOutcome =
       sealedSkipped?: number
       /** Sealed memoirs in the file that were damaged and left out. Only present when above zero. */
       unreadableSkipped?: number
+      /** Copies in the file left out because the stored memoir with that id is sealed here. Only present when above zero. */
+      keptSealed?: number
     }
   /** `cancelled` is set when the person chose not to enter the password; there is nothing to report. */
   | { ok: false; error: string; cancelled?: true }
@@ -280,6 +282,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   let live: Memoir[] | undefined
   let sealedSkipped = 0
   let unreadableSkipped = 0
+  let keptSealed = 0
   try {
     let source: Blob = input.file
     let locked: boolean
@@ -307,8 +310,16 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
       // build may have backed up is never restored (docs/19 3.10).
       // A copy with no seal over a stored sealed memoir would undo the seal as well, so it is left out too.
       const addable = backup.memoirs.filter(({ id }) => id !== NOTICE_MEMOIR_ID)
-      const incoming = addable.filter((memoir) => !clashesWithSealedMemoir(memoir, current, context, true))
-      sealedSkipped = (backup.skippedSealed ?? 0) + addable.length - incoming.length
+      let hidden = 0
+      let kept = 0
+      const incoming = addable.filter((memoir) => {
+        const clash = sealedClashKind(memoir, current, context, true)
+        if (clash === 'hidden') hidden += 1
+        if (clash === 'kept') kept += 1
+        return clash === null
+      })
+      sealedSkipped = (backup.skippedSealed ?? 0) + hidden
+      keptSealed = kept
       unreadableSkipped = backup.skippedUnreadable ?? 0
       merged = merge(current, incoming, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : current
@@ -333,6 +344,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     wrote: merged.added + merged.updated > 0,
     ...(sealedSkipped > 0 ? { sealedSkipped } : {}),
     ...(unreadableSkipped > 0 ? { unreadableSkipped } : {}),
+    ...(keptSealed > 0 ? { keptSealed } : {}),
   }
 }
 
@@ -415,6 +427,9 @@ export function describeRestoreOutcome(outcome: RestoreOutcome): BackupMessage {
   if (outcome.sealedSkipped) {
     details.push({ text: describeSealedSkipped(outcome.sealedSkipped), items: [] })
   }
+  if (outcome.keptSealed) {
+    details.push({ text: describeKeptSealed(outcome.keptSealed), items: [] })
+  }
   if (outcome.unreadableSkipped) {
     details.push({ text: describeUnreadableSkipped(outcome.unreadableSkipped), items: [] })
   }
@@ -422,19 +437,36 @@ export function describeRestoreOutcome(outcome: RestoreOutcome): BackupMessage {
 }
 
 /**
- * True when adding `memoir` would undo a seal: a sealed record that is hidden has its id, or a memoir that
- * is stored with a seal (still sealed, or its day not yet written plain) has its id. With `unsealedOnly` a
- * copy that carries a seal of its own is not a clash (a restore merges it by date).
+ * What adding `memoir` would undo, if anything. `hidden`: a sealed record this build cannot read has its id.
+ * `kept`: a memoir stored here with a seal (still sealed, or its day not yet settled) has its id. With
+ * `unsealedOnly` a copy that carries a seal of its own is not a clash with a `kept` one (a restore merges it
+ * by date).
  */
+export function sealedClashKind(
+  memoir: Memoir,
+  current: readonly Memoir[],
+  context?: { sealedIds: ReadonlySet<string> },
+  unsealedOnly = false,
+): 'hidden' | 'kept' | null {
+  if (context?.sealedIds.has(memoir.id)) return 'hidden'
+  if (unsealedOnly && sealDay(memoir) !== '') return null
+  return current.some((stored) => stored.id === memoir.id && sealDay(stored) !== '') ? 'kept' : null
+}
+
 export function clashesWithSealedMemoir(
   memoir: Memoir,
   current: readonly Memoir[],
   context?: { sealedIds: ReadonlySet<string> },
   unsealedOnly = false,
 ): boolean {
-  if (context?.sealedIds.has(memoir.id)) return true
-  if (unsealedOnly && sealDay(memoir) !== '') return false
-  return current.some((stored) => stored.id === memoir.id && sealDay(stored) !== '')
+  return sealedClashKind(memoir, current, context, unsealedOnly) !== null
+}
+
+/** Says that copies were not restored or imported because the memoir stored here is sealed. Never names one. */
+export function describeKeptSealed(count: number): string {
+  return count === 1
+    ? "1 memoir was kept sealed here, so the copy in this backup wasn't restored. Open it first to restore that copy."
+    : `${count} memoirs were kept sealed here, so the copies in this backup weren't restored. Open them first to restore those copies.`
 }
 
 /** Says that sealed memoirs were left out because their file entry was damaged. Never names one. */

@@ -1321,10 +1321,10 @@ test('a sealed memoir round-trips out of the envelope as a plain memoir, with it
   const result = await readLibraryBackup(await backup(memoirs, NOW))
   assert.ok(result.ok)
   assert.equal('skippedSealed' in result, false)
-  // The one whose day has come is written plain, with the day as capsuleOpenedOn, and reads back that way.
-  const { sealedUntil: _past, ...opened } = parseMemoir(memoirs[2])!
-  void _past
-  assert.deepEqual(result.memoirs, [parseMemoir(memoirs[0]), parseMemoir(memoirs[1]), { ...opened, capsuleOpenedOn: '2000-01-01' }])
+  // The one whose day has come is still written as an envelope: a backup never settles a capsule.
+  assert.deepEqual(result.memoirs, [parseMemoir(memoirs[0]), parseMemoir(memoirs[1]), parseMemoir(memoirs[2])])
+  assert.equal(result.memoirs[2].sealedUntil, '2000-01-01')
+  assert.equal('capsuleOpenedOn' in result.memoirs[2], false)
   assert.equal(result.memoirs.every((memoir) => !('sealed' in memoir)), true)
   assert.equal(result.memoirs[1].sealedUntil, SEALED_DAY)
 })
@@ -1416,8 +1416,8 @@ test('mergeLibrary still refuses an incoming envelope, and takes a plain memoir 
   assert.equal(merged.memoirs[1].sealedUntil, SEALED_DAY)
 })
 
-test('a library whose sealed memoirs have all opened is a version 1 file again, and the day is kept as capsuleOpenedOn', async () => {
-  const opened = sealedMemoir('opened', { sealedUntil: '2000-01-01' })
+test('a library whose capsules have all been opened is a version 1 file again; an unsettled envelope past its day keeps version 2', async () => {
+  const opened = makeMemoir('opened', { capsuleOpenedOn: '2000-01-01' })
   const alreadyPlain = makeMemoir('plain', { capsuleOpenedOn: '2001-02-03' })
   const { manifest, file } = await unpack(await backup([opened, alreadyPlain], NOW))
   assert.equal(manifest.version, 1)
@@ -1426,7 +1426,12 @@ test('a library whose sealed memoirs have all opened is a version 1 file again, 
   assert.equal('sealedUntil' in json, false)
   assert.equal(json.capsuleOpenedOn, '2000-01-01')
   assert.equal(file('memoirs/000002.json').capsuleOpenedOn, '2001-02-03')
-  // One that is still sealed brings the version 2 back.
+  // A capsule whose day has come but that was never opened is written as the envelope it is stored as.
+  const past = await unpack(await backup([opened, sealedMemoir('past', { sealedUntil: '2000-01-01' })], NOW))
+  assert.equal(past.manifest.version, 2)
+  assert.equal('sealed' in past.file('memoirs/000002.json'), true)
+  assert.equal('capsuleOpenedOn' in past.file('memoirs/000002.json'), false)
+  // And one still ahead does the same.
   const { manifest: mixed } = await unpack(await backup([opened, sealedMemoir('closed')], NOW))
   assert.equal(mixed.version, 2)
 })

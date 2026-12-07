@@ -655,21 +655,21 @@ function expectOpened(record: Raw, day = DAY) {
   assert.equal(readStoredRecord(record)?.memoir.capsuleOpenedOn, day)
 }
 
-test('once the seal day has come, any write of the record stores it plain with capsuleOpenedOn', () => {
+test('once the seal day has come, an edit of the record stores it plain with capsuleOpenedOn; a write that only carries it does not', () => {
   const envelope = sealedRaw({ feeling: 'a word from a later build', future: 1 })
   const plainPast = rawRecord({ sealedUntil: DAY, future: 2 }, 'plain-past')
   const items = read([envelope, plainPast, rawRecord({}, 'other')])
   const memoirs = items.map(({ memoir }) => memoir)
 
-  // Carried untouched: the content stays, the day moves, and nothing is stamped.
-  const carried = toStoredRecords([...memoirs], items, 'edit', true, AFTER) as Raw[]
-  expectOpened(carried[0])
-  expectOpened(carried[1])
-  assert.equal(carried[0].feeling, 'a word from a later build')
-  assert.equal(carried[0].future, 1)
-  assert.equal(carried[1].future, 2)
-  assert.equal('_w' in carried[0], false)
-  assert.equal(carried[2], items[2].raw)
+  // Carried untouched, even long past its day (a clock that is wrong must not open it): the envelope is
+  // written back as it was, and a plain record with a seal becomes an envelope with the same content.
+  for (const mode of ['edit', 'replace'] as const) {
+    const carried = toStoredRecords([...memoirs], items, mode, true, AFTER) as Raw[]
+    assert.equal(carried[0], envelope)
+    assert.ok('sealed' in carried[1] && !('capsuleOpenedOn' in carried[1]))
+    assert.equal(readStoredRecord(carried[1])?.memoir.sealedUntil, DAY)
+    assert.equal(carried[2], items[2].raw)
+  }
 
   // Edited: the same, and the edit is stamped.
   const edited = toStoredRecords(memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })), items, 'edit', true, AFTER) as Raw[]
@@ -679,22 +679,25 @@ test('once the seal day has come, any write of the record stores it plain with c
   assert.equal(edited[0].future, 1)
   assert.deepEqual(edited[0]._w, stamp())
 
-  // The day itself counts as passed; the day before does not.
-  expectOpened(toStoredRecords([...memoirs], items, 'edit', true, DAY)[0] as Raw)
-  const ahead = toStoredRecords([...memoirs], items, 'edit', true, '2030-12-31') as Raw[]
-  assert.equal(ahead[0], envelope)
-  assert.ok('sealed' in ahead[1], 'a plain record whose day is still ahead is upgraded')
+  // The day itself counts as passed for an edit; the day before does not.
+  const editedOne = (today: string) => toStoredRecords(memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })), items, 'edit', true, today) as Raw[]
+  expectOpened(editedOne(DAY)[0])
+  assert.ok('sealed' in editedOne('2030-12-31')[0])
+
+  // A replacement (a restore) writes the seal as it came, whatever the day.
+  const replaced = toStoredRecords(memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })), items, 'replace', true, AFTER) as Raw[]
+  assert.ok('sealed' in replaced[0] && !('capsuleOpenedOn' in replaced[0]))
+  assert.ok('sealed' in replaced[1])
 })
 
-test('a new or restored memoir whose seal day has come is written plain with capsuleOpenedOn', () => {
+test('a new memoir saved on or after its seal day is written plain; a restored or fresh one keeps its envelope', () => {
   const memoir = { ...createSampleMemoir(), id: 'late', sealedUntil: DAY }
-  for (const mode of ['edit', 'replace'] as const) {
-    const items = read([])
-    const [stored] = toStoredRecords([memoir], items, mode, true, AFTER) as Raw[]
-    expectOpened(stored)
-  }
-  const [storable] = toStorableMemoirs([memoir], true, AFTER) as Raw[]
-  expectOpened(storable)
+  const [saved] = toStoredRecords([memoir], read([]), 'edit', true, AFTER) as Raw[]
+  expectOpened(saved)
+  const [restored] = toStoredRecords([memoir], read([]), 'replace', true, AFTER) as Raw[]
+  assert.ok('sealed' in restored && !('capsuleOpenedOn' in restored))
+  const [storable] = toStorableMemoirs([memoir], true) as Raw[]
+  assert.ok('sealed' in storable)
   // A capsule opened earlier keeps the day it opened on.
   const [again] = toStoredRecords([{ ...memoir, capsuleOpenedOn: '2031-03-03' }], [], 'edit', true, AFTER) as Raw[]
   assert.equal(again.capsuleOpenedOn, '2031-03-03')
@@ -731,10 +734,9 @@ test('a fallback copied into the library is carried through the same rules (carr
   const broken = rawRecord({ sealedUntil: DAY, assets: 'broken' }, 'broken')
   const source = [sealedPlain, broken, rawRecord({}, 'c')]
   const { items } = splitStoredRecords(source)
-  const [first, second, third] = carryStoredItems(source, items, true, '2030-01-01') as Raw[]
+  const [first, second, third] = carryStoredItems(source, items, true) as Raw[]
   assert.ok('sealed' in first)
+  assert.equal(readStoredRecord(first)?.memoir.sealedUntil, DAY, 'a seal day that has come stays a seal')
   assert.equal(second, broken, 'an unreadable record stays verbatim')
   assert.equal(third, source[2])
-  const [opened] = carryStoredItems(source, items, true, AFTER) as Raw[]
-  expectOpened(opened)
 })

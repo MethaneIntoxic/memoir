@@ -346,9 +346,11 @@ function wrapSealed(body: Record<string, unknown>, outer?: Record<string, unknow
 }
 
 /**
- * A memoir whose seal day has come is written plain (docs/19 3.10): the day moves from `sealedUntil` to
- * `capsuleOpenedOn`, so older builds, which cannot show an envelope, show it again and a backup that holds
- * it needs no manifest version 2. A seal in the future is left alone. Changes `body` and returns it.
+ * A memoir whose seal day has come is written plain when it is edited (docs/19 3.10): the day moves from
+ * `sealedUntil` to `capsuleOpenedOn`, so older builds, which cannot show an envelope, show it again and a
+ * backup that holds it needs no manifest version 2. A seal in the future is left alone. Only an edit or
+ * save of that memoir settles it, never a write that merely carries the record: a clock that is wrong must
+ * not open a capsule for good. Changes `body` and returns it.
  */
 function settleSeal(body: Record<string, unknown>, today: string): Record<string, unknown> {
   const until = normalizeDay(body.sealedUntil)
@@ -376,22 +378,12 @@ function finishRecord(body: Record<string, unknown>, raw: unknown, sealAware: bo
 }
 
 /**
- * A record that is carried untouched is written back as it was, except for the seal:
- * - a plain record with a seal still ahead (written before the envelope existed) becomes an envelope with
- *   unchanged content;
- * - a record, plain or envelope, whose seal day has come is written plain with `capsuleOpenedOn`.
+ * A record that is carried untouched is written back exactly as it was, an envelope included, whatever
+ * the day. The one change: a plain record with a valid `sealedUntil` (written before the envelope existed)
+ * becomes an envelope with unchanged content, so no plain seal date survives a write.
  */
-function carryRecord(raw: unknown, sealAware: boolean, today: string): unknown {
-  if (!sealAware || !isRecord(raw)) return raw
-  if (has(raw, 'sealed')) {
-    const inner = unwrapStoredRecord(raw)
-    if (inner === raw || !isRecord(inner)) return raw
-    const until = normalizeDay(inner.sealedUntil)
-    return until !== null && until <= today ? settleSeal({ ...inner }, today) : raw
-  }
-  const until = normalizeDay(raw.sealedUntil)
-  if (until === null) return raw
-  if (until <= today) return settleSeal({ ...raw }, today)
+function carryRecord(raw: unknown, sealAware: boolean): unknown {
+  if (!sealAware || !isRecord(raw) || has(raw, 'sealed') || normalizeDay(raw.sealedUntil) === null) return raw
   return wrapSealed({ ...raw }) ?? raw
 }
 
@@ -465,9 +457,12 @@ export function toStoredRecords(
     if (item) claimed.add(item)
   }
 
+  // Only an edit or a save settles a capsule whose day has come. A replacement (a restore, a re-import)
+  // writes the seal as it came, so a clock that is wrong cannot open a capsule by restoring it.
+  const settleOn = derivedFrom === 'edit' ? today : ''
   return next.map((memoir) => {
     const same = byIdentity.get(memoir)
-    if (same) return carryRecord(same.raw, sealAware, today)
+    if (same) return carryRecord(same.raw, sealAware)
 
     const paired = firstById.get(memoir.id)
     if (paired && !claimed.has(paired) && derivedFrom === 'replace') {
@@ -475,30 +470,24 @@ export function toStoredRecords(
       // record, with whatever a later build added to it, stays exactly as it was.
       if (sameValue(memoir, paired.memoir)) {
         claimed.add(paired)
-        return carryRecord(paired.raw, sealAware, today)
+        return carryRecord(paired.raw, sealAware)
       }
-      return toStoredRecord(memoir, memoir, undefined, sealAware, today)
+      return toStoredRecord(memoir, memoir, undefined, sealAware, settleOn)
     }
     if (paired && !claimed.has(paired)) {
       claimed.add(paired)
-      return toStoredRecord(memoir, paired.memoir, paired.raw, sealAware, today)
+      return toStoredRecord(memoir, paired.memoir, paired.raw, sealAware, settleOn)
     }
-    return toStoredRecord(memoir, memoir, undefined, sealAware, today)
+    return toStoredRecord(memoir, memoir, undefined, sealAware, settleOn)
   })
 }
 
 /**
  * The stored form of memoirs that are not read from anywhere (a fresh library, test fixtures): sealed ones
- * become envelopes, ones whose seal day has come are written plain with `capsuleOpenedOn`. Nothing is
- * stamped. A memoir that cannot be wrapped is returned as it is.
+ * become envelopes. Nothing is stamped. A memoir that cannot be wrapped is returned as it is.
  */
-export function toStorableMemoirs(memoirs: readonly Memoir[], sealAware: boolean = SEAL_AWARE, today: string = todayDay()): unknown[] {
-  return memoirs.map((memoir) => {
-    if (!sealAware) return memoir
-    const until = normalizeDay(memoir.sealedUntil)
-    if (until !== null && until <= today) return settleSeal({ ...memoir }, today)
-    return wrapSealed({ ...memoir }) ?? memoir
-  })
+export function toStorableMemoirs(memoirs: readonly Memoir[], sealAware: boolean = SEAL_AWARE): unknown[] {
+  return memoirs.map((memoir) => (sealAware ? wrapSealed({ ...memoir }) ?? memoir : memoir))
 }
 
 /**
@@ -509,8 +498,7 @@ export function carryStoredItems(
   source: readonly unknown[],
   items: readonly StoredMemoir[],
   sealAware: boolean = SEAL_AWARE,
-  today: string = todayDay(),
 ): unknown[] {
   const readable = new Set(items.map(({ raw }) => raw))
-  return source.map((record) => (readable.has(record) ? carryRecord(record, sealAware, today) : record))
+  return source.map((record) => (readable.has(record) ? carryRecord(record, sealAware) : record))
 }

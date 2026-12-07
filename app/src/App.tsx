@@ -25,6 +25,7 @@ import {
   updateMemoirDay,
   updateMemoirFeeling,
   updateMemoirOwnWords,
+  settleCapsule,
   updateMemoirSealedUntil,
   updateMemoirSection,
   upsertMemoirInArchive,
@@ -56,8 +57,9 @@ import {
   describeFileExport,
   describeRestoreOutcome,
   readArchiveWithUnsavedMemoir,
-  clashesWithSealedMemoir,
+  describeKeptSealed,
   describeSealedSkipped,
+  sealedClashKind,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -739,6 +741,27 @@ function App() {
     }
   }, [draftId])
 
+  // A capsule whose day has come is written plain when the person opens it in the Reader (docs/19 3.10).
+  // Nothing else settles it except an edit of that memoir: not a backup, a restore, or a write of another
+  // memoir. The day is read again inside the write, so a day that is no longer past leaves it sealed.
+  const settledCapsuleRef = useRef('')
+  useEffect(() => {
+    if (view !== 'reader' || !draft || !archiveReady) return
+    if (sealDay(draft) === '' || isSealed(draft, today)) return
+    const key = `${draft.id}@${draft.updatedAt}`
+    if (settledCapsuleRef.current === key) return
+    settledCapsuleRef.current = key
+    const memoirId = draft.id
+    void queueArchive(() => commitArchive((current) => {
+      const live = current.find(({ id }) => id === memoirId)
+      if (!live || sealDay(live) === '' || isSealed(live, todayDay())) return current
+      return current.map((memoir) => (memoir === live ? settleCapsule(live) : memoir))
+    })).catch(() => {
+      settledCapsuleRef.current = ''
+    })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, draft, archiveReady, today])
+
   // After a successful file backup the way forward is the Done button.
   const saveProblemSucceeded = saveProblem?.result?.isError === false
   useEffect(() => {
@@ -1071,14 +1094,14 @@ function App() {
 
         let saved = false
         let importFailure: SaveProblemKind = 'other'
-        let sealedClash = false
+        let sealedClash: 'hidden' | 'kept' | null = null
         try {
           await commitArchive((current, context) => {
             // A sealed memoir, hidden or shown, has this id: replacing it would quietly undo the seal.
-            sealedClash = clashesWithSealedMemoir(importedMemoir, current, context)
+            sealedClash = sealedClashKind(importedMemoir, current, context)
             return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
           }, signal, 'replace')
-          saved = !sealedClash
+          saved = sealedClash === null
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
@@ -1086,7 +1109,7 @@ function App() {
         }
 
         if (sealedClash) {
-          const message = describeSealedSkipped(1)
+          const message = sealedClash === 'kept' ? describeKeptSealed(1) : describeSealedSkipped(1)
           setStage(message)
           showToast(message, true)
           return
