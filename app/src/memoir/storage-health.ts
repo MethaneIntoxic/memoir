@@ -1,4 +1,6 @@
 export const LAST_BACKUP_STORAGE_KEY = 'memoir.last-backup.v1'
+/** When the person last dismissed a backup reminder. Shared by every backup reminder. */
+export const BACKUP_SNOOZE_STORAGE_KEY = 'memoir.backup-snooze.v1'
 
 export type StorageManagerLike = {
   persist?: () => Promise<boolean>
@@ -187,6 +189,48 @@ export function writeLastBackupAt(
   const iso = date.toISOString()
   try {
     store.setItem(LAST_BACKUP_STORAGE_KEY, iso)
+    return iso
+  } catch {
+    return null
+  }
+}
+
+/** When a backup reminder was last dismissed, or null if never or unreadable. */
+export function readBackupSnoozedAt(
+  storage?: KeyValueStorageLike | null,
+  now: Date | string | number = new Date(),
+): string | null {
+  const store = storage !== undefined ? storage : getLocalStorage()
+  if (!store) {
+    return null
+  }
+
+  try {
+    const raw = store.getItem(BACKUP_SNOOZE_STORAGE_KEY)
+    if (!raw) {
+      return null
+    }
+    const ms = parseStoredIso(raw)
+    const nowMs = (toValidDate(now) ?? new Date()).getTime()
+    return ms === null || ms > nowMs + CLOCK_SKEW_MS ? null : raw
+  } catch {
+    return null
+  }
+}
+
+export function writeBackupSnoozedAt(
+  at: Date | string | number = new Date(),
+  storage?: KeyValueStorageLike | null,
+): string | null {
+  const date = toValidDate(at)
+  const store = storage !== undefined ? storage : getLocalStorage()
+  if (!date || !store) {
+    return null
+  }
+
+  const iso = date.toISOString()
+  try {
+    store.setItem(BACKUP_SNOOZE_STORAGE_KEY, iso)
     return iso
   } catch {
     return null

@@ -53,6 +53,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  readArchiveWithUnsavedMemoir,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -78,10 +79,22 @@ import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import {
   formatLastBackup,
+  readBackupSnoozedAt,
   readLastBackupAt,
   requestPersistentStorage,
+  writeBackupSnoozedAt,
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
+import {
+  BACKUP_NUDGE_MESSAGE,
+  classifySaveError,
+  describeSaveFailureLine,
+  describeSaveProblem,
+  estimateArchiveBytes,
+  shouldNudgeBackup,
+  type SaveProblemKind,
+} from './memoir/save-problem.ts'
+import { NoticeBar } from './memoir/ui/NoticeBar.tsx'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { collectNames, ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
 import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.ts'
@@ -263,6 +276,10 @@ function App() {
   const [isBackingUp, setIsBackingUp] = useState(false)
   const [isRestoringBackup, setIsRestoringBackup] = useState(false)
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
+  // A save that failed because the library is too large or the device is full. The edit stays on screen.
+  const [saveProblem, setSaveProblem] = useState<{ kind: Exclude<SaveProblemKind, 'other'>; memoir: Memoir; result: BackupNotice | null } | null>(null)
+  const [backupSnoozedAt, setBackupSnoozedAt] = useState<string | null>(() => readBackupSnoozedAt())
+  const libraryBytes = useMemo(() => estimateArchiveBytes(memoirs), [memoirs])
   const [passwordPrompt, setPasswordPrompt] = useState<{ retry: boolean; answer: (password: string | null) => void } | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
@@ -745,10 +762,17 @@ function App() {
       setStage(options.message ?? 'Saved to your library')
       showToast(options.message ?? 'Saved to your library')
       askForPersistentStorage()
+      setSaveProblem(null)
       return true
-    } catch {
+    } catch (error) {
       setStage('Save failed')
-      showToast("Couldn't save. Your browser may be out of storage space.", true)
+      const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(memoirsRef.current) })
+      if (kind === 'other') {
+        showToast("Couldn't save. Your browser may be out of storage space.", true)
+      } else {
+        // The edit is still on screen. Offer a way to keep it that does not depend on this storage.
+        setSaveProblem({ kind, memoir: nextSavedDraft, result: null })
+      }
       return false
     }
   }
@@ -983,12 +1007,14 @@ function App() {
         if (live.isGenerating) cancelGeneration()
 
         let saved = false
+        let importFailure: SaveProblemKind = 'other'
         try {
           await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
           saved = true
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
+          importFailure = classifySaveError(error, { libraryBytes: estimateArchiveBytes(memoirsRef.current) })
         }
 
         // Opening the import must not replace a draft edited during the write.
@@ -1008,7 +1034,13 @@ function App() {
           askForPersistentStorage()
         } else if (canOpen) {
           setStage('Memoir opened, not saved')
-          showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
+          if (importFailure === 'other') {
+            showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
+          } else {
+            setSaveProblem({ kind: importFailure, memoir: importedMemoir, result: null })
+          }
+        } else if (importFailure !== 'other') {
+          showToast(`${describeSaveFailureLine(importFailure, '')} This memoir wasn't added.`, true)
         } else {
           setStage('Import failed')
           showToast("Couldn't save this memoir. Try importing it again.", true)
@@ -1329,6 +1361,31 @@ function App() {
   // The evening reminder: phone apps only; elsewhere this does nothing.
   useEffect(() => startReminderService(() => openFromReminderRef.current()), [])
 
+  /**
+   * Runs a backup and reports how it went. `include` adds a memoir that could not be saved, so the
+   * file holds the edit too. Returns null when a backup or restore is already running.
+   */
+  async function performBackup(options: { password?: string; include?: Memoir } = {}): Promise<BackupNotice | null> {
+    if (isBackingUp || isRestoringBackup) return null
+    setIsBackingUp(true)
+    try {
+      const outcome = await runLibraryBackup({
+        password: options.password,
+        ...(options.include ? { readArchive: readArchiveWithUnsavedMemoir(options.include) } : {}),
+        deliver: deliverBinaryFile,
+        recordBackup: (at) => writeLastBackupAt(at),
+      })
+      if (outcome.ok && outcome.recordedAt) {
+        setLastBackupAt(outcome.recordedAt)
+      }
+      const message = describeBackupOutcome(outcome)
+      setStage(message.message)
+      return message
+    } finally {
+      setIsBackingUp(false)
+    }
+  }
+
   /** Returns false when the backup did not start, so the person's password stays in the form. */
   function handleBackupLibrary(password?: string): boolean {
     if (isBackingUp || isRestoringBackup) return false
@@ -1336,26 +1393,38 @@ function App() {
       setBackupNotice({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
       return false
     }
-    setIsBackingUp(true)
     setBackupNotice(null)
-    void (async () => {
-      try {
-        const outcome = await runLibraryBackup({
-          password,
-          deliver: deliverBinaryFile,
-          recordBackup: (at) => writeLastBackupAt(at),
-        })
-        if (outcome.ok && outcome.recordedAt) {
-          setLastBackupAt(outcome.recordedAt)
-        }
-        const message = describeBackupOutcome(outcome)
-        setBackupNotice(message)
-        setStage(message.message)
-      } finally {
-        setIsBackingUp(false)
-      }
-    })()
+    void performBackup({ password }).then((message) => setBackupNotice(message))
     return true
+  }
+
+  /** The way out of a failed save: the library plus this edit, in a file. */
+  async function saveProblemToFile() {
+    const problem = saveProblem
+    if (!problem || isBackingUp || isRestoringBackup) return
+    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
+      setSaveProblem({ ...problem, result: { message: "Your library isn't ready yet. Try again in a moment.", isError: true } })
+      return
+    }
+    setSaveProblem({ ...problem, result: null })
+    const message = await performBackup({ include: problem.memoir })
+    if (message) setSaveProblem((current) => current && { ...current, result: message })
+  }
+
+  /** The quiet nudge on the Library screen. The result goes to a toast, since the bar goes away. */
+  async function backupFromNudge() {
+    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
+      showToast("Your library isn't ready yet. Try again in a moment.", true)
+      return
+    }
+    const message = await performBackup()
+    if (message) showToast(message.message, message.isError)
+  }
+
+  function dismissBackupNudge() {
+    const at = writeBackupSnoozedAt()
+    // If the time can't be kept, hide it for this visit only.
+    setBackupSnoozedAt(at ?? new Date().toISOString())
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1440,6 +1509,44 @@ function App() {
         onCreate={startNewMemoir}
         onSettings={() => navigateTo('settings')}
       >
+        {saveProblem ? (
+          <NoticeBar
+            alert={saveProblem.result?.isError !== false}
+            label="Save problem"
+            title={describeSaveProblem(saveProblem.kind).title}
+            actions={
+              <>
+                {saveProblem.result?.isError === false ? null : (
+                  <button type="button" className="btn btn-primary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void saveProblemToFile()}>
+                    {isBackingUp ? 'Saving…' : 'Save to a file'}
+                  </button>
+                )}
+                <button type="button" className="btn btn-quiet btn-sm" onClick={() => setSaveProblem(null)}>
+                  {saveProblem.result?.isError === false ? 'Done' : 'Not now'}
+                </button>
+              </>
+            }
+          >
+            {saveProblem.result ? saveProblem.result.message : describeSaveProblem(saveProblem.kind).body}
+          </NoticeBar>
+        ) : null}
+        {view === 'archive' && archiveReady && !saveProblem && shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }) ? (
+          <NoticeBar
+            label="Backup suggestion"
+            actions={
+              <>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void backupFromNudge()}>
+                  Back up
+                </button>
+                <button type="button" className="btn btn-quiet btn-sm" onClick={dismissBackupNudge}>
+                  Not now
+                </button>
+              </>
+            }
+          >
+            {BACKUP_NUDGE_MESSAGE}
+          </NoticeBar>
+        ) : null}
         {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
             <p>

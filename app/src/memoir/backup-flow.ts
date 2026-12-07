@@ -9,7 +9,9 @@ import {
   type SkippedMemoir,
 } from './library-backup.ts'
 import { inspectLockedBackup, isLockedBackup, LOCKED_BACKUP_EXTENSION, LOCKED_BACKUP_MIME, lockBackup, unlockBackup } from './backup-lock.ts'
+import { upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
+import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
 import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
 import type { Memoir } from './types.ts'
@@ -64,6 +66,20 @@ export function describeBackupError(error: unknown): string {
     return 'The library is too large to back up in one file on this phone.'
   }
   return "Couldn't save the backup file. Your memoirs weren't changed."
+}
+
+/**
+ * A reader for `runLibraryBackup` that adds one memoir that could not be saved, so a backup made after
+ * a failed save still holds the edit. Without it the file would only have what was stored before.
+ */
+export function readArchiveWithUnsavedMemoir(
+  memoir: Memoir,
+  read: () => Promise<ArchiveReport> = () => readArchiveWithReport({ strict: true }),
+): () => Promise<ArchiveReport> {
+  return async () => {
+    const report = await read()
+    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, memoir) }
+  }
 }
 
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
@@ -220,6 +236,8 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
+  // The library the failed write saw, to tell a too-large library from a full device.
+  let live: Memoir[] | undefined
   try {
     let source: Blob = input.file
     let locked: boolean
@@ -238,15 +256,19 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     input.signal?.throwIfAborted()
     if (!backup.ok) return { ok: false, error: backup.error }
 
-    memoirs = await input.update((live) => {
+    memoirs = await input.update((current) => {
+      live = current
       input.signal?.throwIfAborted()
       let suffix = 0
-      merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
-      return merged.added + merged.updated > 0 ? merged.memoirs : live
+      merged = merge(current, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
+      return merged.added + merged.updated > 0 ? merged.memoirs : current
     })
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
     if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
+    const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
+    if (kind === 'too-large') return { ok: false, error: 'Your library is too large to save here, so nothing was restored. Nothing was changed.' }
+    if (kind === 'quota') return { ok: false, error: "There isn't enough room on this device to restore this. Nothing was changed." }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
   if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
