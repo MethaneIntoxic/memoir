@@ -23,6 +23,7 @@ import {
   updateMemoirSection,
   upsertMemoirInArchive,
 } from './memoir/document.ts'
+import { rewriteMayLand, type EditMeta } from './memoir/edit-history.ts'
 import {
   exportInstagramSlides,
   exportMemoirDiagnostics,
@@ -82,6 +83,7 @@ import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
+import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
@@ -194,11 +196,20 @@ function App() {
   const [draft, renderDraft] = useState<Memoir | null>(null)
   const draftRef = useRef<Memoir | null>(null)
   const draftSessionRef = useRef<{ base: Memoir | null }>({ base: null })
-  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null), base: Memoir | null = null) => {
-    draftRef.current = typeof next === 'function' ? next(draftRef.current) : next
+  // Undo history of the open editor, in memory only. Every change to the draft goes through setDraft:
+  // an `edit` becomes a history step, anything else (a save, a refresh from the archive) keeps the
+  // history and swaps the draft's object inside it.
+  const { state: historyState, controls: editHistory } = useEditHistory()
+  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null), base: Memoir | null = null, edit?: EditMeta) => {
+    const prev = draftRef.current
+    draftRef.current = typeof next === 'function' ? next(prev) : next
     if (typeof next !== 'function' || !draftRef.current) draftSessionRef.current = { base }
     renderDraft(draftRef.current)
-  }, [])
+    const live = draftRef.current
+    if (live === prev) return
+    if (edit && prev && live) editHistory.record(prev, live, edit)
+    else editHistory.replace(prev, live)
+  }, [editHistory])
   const [apiBase, setApiBase] = useState(() => readApiBase())
   // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
   const [healthResult, setHealthResult] = useState<{ apiBase: string; runtimeKind: string; text: string } | null>(null)
@@ -332,6 +343,13 @@ function App() {
   useEffect(() => {
     writeApiBase(resolvedApiBase)
   }, [resolvedApiBase])
+
+  // The history belongs to one visit to the editor: it starts from the draft as the editor opened it.
+  const editorDraftId = view === 'editor' ? draftId : null
+  useEffect(() => {
+    if (editorDraftId !== null && draftRef.current) editHistory.open(draftRef.current)
+    else editHistory.close()
+  }, [editorDraftId, editHistory])
 
   useEffect(() => {
     if (!hasUnsavedDraft && !hasUnsavedCompose) return
@@ -669,6 +687,8 @@ function App() {
         })
         const saved = stored.find(({ id }) => id === nextSavedDraft.id)
         if (saved) {
+          // Undo goes back to the stored copy, not the object that was handed to storage.
+          editHistory.rebase(savedFrom, saved)
           // A later edit still shows the pre-merge text. Use that snapshot as its base.
           session.base = savedFrom
           const live = draftRef.current
@@ -760,12 +780,20 @@ function App() {
     }
   }
 
-  function editDraft(edit: (live: Memoir) => Memoir) {
-    setDraft((live) => live && live.id === draft?.id ? edit(live) : live)
+  // `meta.key` names the field being typed in, so a burst of typing is one undo step.
+  function editDraft(edit: (live: Memoir) => Memoir, meta: EditMeta = {}) {
+    setDraft((live) => live && live.id === draft?.id ? edit(live) : live, null, meta)
   }
 
   function moveSection(sectionId: string, direction: -1 | 1) {
     editDraft((live) => moveMemoirSection(live, sectionId, direction))
+  }
+
+  function moveThroughHistory(move: (live: Memoir | null) => Memoir | null) {
+    const next = move(draftRef.current)
+    if (!next) return
+    draftRef.current = next
+    renderDraft(next)
   }
 
   function startNewMemoir() {
@@ -943,6 +971,7 @@ function App() {
     }
 
     const request: SectionRewrite = { memoirId: draft.id, sectionId, field, original: target[field] }
+    const startedAt = editHistory.epoch()
     rewritePending.current = true
     setBusyRewrite(request)
     try {
@@ -962,6 +991,13 @@ function App() {
         throw new Error('Section rewrite returned invalid text')
       }
 
+      // Undo, redo or "first draft" while this was running cancels it: its result is not applied.
+      if (!rewriteMayLand(startedAt, editHistory.epoch())) {
+        const message = 'Rewrite cancelled.'
+        setStage(message)
+        showToast(message)
+        return
+      }
       const rewritten = applySectionRewrite(draftRef.current, request, text)
       if (!rewritten) {
         const message = "The text changed, so the rewrite wasn't used."
@@ -969,7 +1005,7 @@ function App() {
         showToast(message)
         return
       }
-      setDraft(() => rewritten)
+      setDraft(() => rewritten, null, {})
       setStage('Rewritten')
       showToast(field === 'caption' ? 'Caption rewritten' : 'Text rewritten')
     } catch (error) {
@@ -1341,16 +1377,23 @@ function App() {
               rewriteBlockedNote={rewriteLimitNote}
               rewriteSiteNote={rewriteSiteNote}
               onDone={() => navigateTo('reader', draft.id)}
-              onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day))}
-              onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }))}
-              onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }))}
-              onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }))}
-              onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }))}
-              onMusicCueChange={(nextCue) => editDraft((live) => updateMemoir(live, { musicCue: nextCue }))}
-              onMusicTrackChange={(nextTrack) =>
-                editDraft((live) => updateMemoir(live, { musicTrack: nextTrack ?? undefined }))
+              history={historyState}
+              onUndo={() => moveThroughHistory(editHistory.undo)}
+              onRedo={() => moveThroughHistory(editHistory.redo)}
+              onRestoreFirstDraft={() => moveThroughHistory(editHistory.restoreFirst)}
+              onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day), { key: 'day' })}
+              onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
+              onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
+              onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
+              onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }), { key: 'notes' })}
+              onMusicCueChange={(nextCue, followUp) =>
+                editDraft((live) => updateMemoir(live, { musicCue: nextCue }), followUp ? { join: true } : { key: 'musicCue' })
               }
-              onSectionChange={(sectionId, field, value) => editDraft((live) => updateMemoirSection(live, sectionId, field, value))}
+              onMusicTrackChange={(nextTrack, followUp) =>
+                editDraft((live) => updateMemoir(live, { musicTrack: nextTrack ?? undefined }), followUp ? { join: true } : {})
+              }
+              onSectionChange={(sectionId, field, value) =>
+                editDraft((live) => updateMemoirSection(live, sectionId, field, value), { key: `${sectionId}:${field}` })}
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
               onSave={persistMemoir}

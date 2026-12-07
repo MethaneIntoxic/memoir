@@ -104,3 +104,23 @@ test('the interface speaks plainly: no film-lab costume vocabulary in visible co
     }
   }
 })
+
+test('the editor has undo and redo, wired the way the history module expects', async () => {
+  const [app, editor, history] = await Promise.all([read('App.tsx'), read('memoir/ui/EditorScreen.tsx'), read('memoir/edit-history.ts')])
+
+  // Keyboard: one document listener, decided by historyShortcut, which leaves text fields to the browser.
+  assert.match(editor, /historyShortcut\(/)
+  assert.match(editor, /document\.addEventListener\('keydown', handleShortcut\)/)
+  assert.match(editor, /document\.removeEventListener\('keydown', handleShortcut\)/)
+  // The only primary button in the editor is still Save.
+  assert.equal(editor.match(/btn btn-primary/g)?.length, 1)
+
+  // Every draft change goes through setDraft, which records edits and keeps history across saves.
+  assert.match(app, /editHistory\.record\(prev, live, edit\)/)
+  assert.match(app, /editHistory\.replace\(prev, live\)/)
+  assert.match(app, /editHistory\.rebase\(savedFrom, saved\)/)
+  // A rewrite that was running when the person moved through history is dropped.
+  assert.match(app, /rewriteMayLand\(startedAt, editHistory\.epoch\(\)\)/)
+  // The history is never written to storage.
+  assert.doesNotMatch(history, /localStorage|indexedDB|sessionStorage/)
+})

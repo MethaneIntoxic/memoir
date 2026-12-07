@@ -2,6 +2,7 @@ import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useSta
 import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
+import { historyShortcut, type HistoryState } from '../edit-history.ts'
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
@@ -17,6 +18,11 @@ type EditorScreenProps = {
   /** Why rewriting is not possible now (the daily rewrite limit), or null. Unknown usage is null. */
   rewriteBlockedNote?: string | null
   rewriteSiteNote?: string | null
+  /** What the Undo, Redo and Restore first draft buttons can do now. */
+  history: HistoryState
+  onUndo: () => void
+  onRedo: () => void
+  onRestoreFirstDraft: () => void
   onDone: () => void
   /** Called only with a real day that is not after today. */
   onDayChange: (day: string) => void
@@ -24,8 +30,9 @@ type EditorScreenProps = {
   onSummaryChange: (summary: string) => void
   onQuoteChange: (quote: string) => void
   onNotesChange: (notes: string) => void
-  onMusicCueChange: (musicCue: string) => void
-  onMusicTrackChange: (track: MemoirMusicTrack | null) => void
+  /** `followUp` marks a change the editor makes to its own previous change, which then counts as the same undo step. */
+  onMusicCueChange: (musicCue: string, followUp?: boolean) => void
+  onMusicTrackChange: (track: MemoirMusicTrack | null, followUp?: boolean) => void
   onSectionChange: (sectionId: string, field: SectionField, value: string) => void
   onRewriteSection: (sectionId: string, field: SectionField) => void
   onMoveSection: (sectionId: string, direction: -1 | 1) => void
@@ -85,7 +92,8 @@ const ChapterFields = memo(function ChapterFields({
 })
 
 export function EditorScreen({
-  draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null, onDone, onDayChange, onTitleChange,
+  draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
+  history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
@@ -105,6 +113,7 @@ export function EditorScreen({
   useLayoutEffect(() => {
     if (pendingDay !== null) onDayChange(pendingDay)
   }, [pendingDay, onDayChange])
+  const [historyNote, setHistoryNote] = useState('')
   const noteId = useId()
   const songId = useId()
   const audioErrorId = useId()
@@ -135,11 +144,30 @@ export function EditorScreen({
     // Each callback writes from the current draft. Apply the follow-up after that draft commits.
     if (update === 'cue' && draft.musicTrack?.kind !== 'audio') {
       const track = detectMusicLink(draft.musicCue) ? buildMusicTrackFromInput(draft.musicCue) : null
-      if (track || draft.musicTrack?.kind === 'link') onMusicTrackChange(track)
+      if (track || draft.musicTrack?.kind === 'link') onMusicTrackChange(track, true)
     } else if (update === 'attachment' && !draft.musicCue.trim() && draft.musicTrack?.kind === 'audio') {
-      onMusicCueChange(draft.musicTrack.name)
+      onMusicCueChange(draft.musicTrack.name, true)
     }
   }, [draft.musicCue, draft.musicTrack, onMusicCueChange, onMusicTrackChange])
+
+  function undo() { onUndo(); setHistoryNote('Undone') }
+  function redo() { onRedo(); setHistoryNote('Redone') }
+  function restoreFirstDraft() { onRestoreFirstDraft(); setHistoryNote('Back to the first draft') }
+
+  // Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z, Ctrl + Y. Inside a text field the browser's own undo is left alone.
+  const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented) return
+    const action = historyShortcut(event, event.target instanceof HTMLElement ? event.target : null)
+    if (action === 'undo' && history.canUndo) undo()
+    else if (action === 'redo' && history.canRedo) redo()
+    else return
+    event.preventDefault()
+  })
+
+  useEffect(() => {
+    document.addEventListener('keydown', handleShortcut)
+    return () => document.removeEventListener('keydown', handleShortcut)
+  }, [])
 
   function handleMusicInput(value: string) {
     setAudioError('')
@@ -164,6 +192,18 @@ export function EditorScreen({
         <p className="hint" role="status">
           {hasUnsavedChanges ? 'Unsaved changes' : 'All changes saved'}
         </p>
+        <div className="row editor-history" role="group" aria-label="Edit history">
+          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canUndo} aria-keyshortcuts="Control+Z Meta+Z" onClick={undo}>
+            Undo
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canRedo} aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y" onClick={redo}>
+            Redo
+          </button>
+          <button type="button" className="btn btn-quiet btn-sm" disabled={!history.canRestoreFirst} onClick={restoreFirstDraft}>
+            Restore first draft
+          </button>
+          <span className="sr-only" role="status">{historyNote}</span>
+        </div>
         <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} onClick={onSave}>
           Save
         </button>
