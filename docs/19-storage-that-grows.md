@@ -578,9 +578,9 @@ runs. This keeps a device that still alternates with an old build or tab from mi
 
 **Rollback script.** The undo in docs 18 is a one-statement PowerShell command. Replace it (in the
 `deploy/step-1` branch's copy and in `master`) with `npm run rollback:web -- <versionId>` which reads
-`release-floor.json` (`{ "floorVersionId": "...", "since": "..." }`), runs `npx wrangler deployments list`,
+`release-floor.json` (`{ "floorVersionId": "...", "floorCreatedOn": "...", "since": "..." }`), looks up the target's creation time (see "As built (RF)" below),
 and refuses (with the message "This version is older than the rollback floor. Older versions cannot show
-your library safely.") any target listed before the floor. The file is committed with release 3, with the
+your library safely.") any target created before the floor. The file is committed with release 3, with the
 floor at step 2 plus P1a, because from the feature batch on a rollback to a build without P1a would strip
 fields and open seals; release 5 raises it to A. **Residual risk the script cannot cover:** the packaged
 desktop app runs from `file://` with a fixed user-data folder, so an old portable or installed exe started
@@ -588,14 +588,34 @@ against the same profile runs old code against new data. That is the same situat
 old code sees only what it can read, and the imports collect what it writes), but it is not stoppable by a
 web rollback script. Native stores cannot roll back at all.
 
-**As built (RF).** `scripts/rollback-web.mjs` and `release-floor.json` at the repo root. Usage:
-`npm run rollback:web -- <versionId> [--dry-run] [--deployments-file <path>]`. `--dry-run` runs every check and
-prints the pinned `wrangler rollback` command without running it; `--deployments-file` reads a saved
-`wrangler deployments list` output (for the 5.4 rehearsal) and always implies a dry run. A version's age is
-the position of its **first** deployment, so a version a past rollback re-deployed still counts as old. The
-script refuses when the floor is unset (`floorVersionId: null`, the state until release 3 fills it in), is
-malformed, or is not in the list, and when the target is not in the list. It does not deploy; the real
-rollback is the pinned `wrangler rollback`, which still asks for confirmation.
+**As built (RF).** `scripts/rollback-web.mjs` and `release-floor.json` at the repo root. This differs from the
+sketch above in one way: it does **not** judge age from `wrangler deployments list`. That list shows only the 10
+newest deployments, and every rollback and every secret change adds one, so the floor would fall out of the
+window (every rollback refused) and a re-deployed old version would look newer than the floor. Age is the
+version's own creation time instead.
+
+- Usage: `npm run rollback:web -- <versionId> [--dry-run] [--version-file <path>] [--floor-file <path>]`.
+- `release-floor.json` is `{ "floorVersionId", "floorCreatedOn", "floorName", "since", "note" }`.
+  `floorCreatedOn` is the floor version's `metadata.created_on` (from `npx wrangler@4.170.0 versions view <id>
+  --json`), written down when the floor is set. A floor with either value missing refuses everything.
+- The script looks up the target with `versions view <id> --json`, and refuses it if it was created before the
+  floor, if its creation time cannot be read, or if the details are for another version. The floor version
+  itself is allowed.
+- Before the lookup it compares the floor with the one on `origin/master` (`git fetch origin master`, then
+  `git show origin/master:release-floor.json`). A newer floor there is a refusal ("update this checkout"); if
+  git cannot answer, it warns and goes on.
+- `--dry-run` runs every check and prints the pinned `wrangler rollback` command without running it.
+  `--version-file` reads a saved `versions view --json` output instead of asking Cloudflare, and implies a dry
+  run. `--floor-file` uses another floor file, so the 5.4 rehearsal can test a set floor; it is allowed only with
+  `--dry-run` or `--version-file`, and skips the origin comparison.
+- The real rollback is the pinned `wrangler rollback <id>`, which still asks for confirmation. Wrangler exits
+  0 when the confirmation is declined, so the script only says to check its output for "has been deployed".
+- **Before release 3 there is no floor** (`floorVersionId: null`) and the script refuses everything with a
+  pointer to the docs 18 rollback (`npx wrangler@4.170.0 rollback <id>`). Docs 18 keeps its own rollback command
+  until release 3; the docs 18 edit on `deploy/step-1` happens at release 3.
+- **Do not change secrets while a below-floor build is live.** A secret change creates a new version that
+  copies the code of whatever is live, so the below-floor code would get a new creation time and pass the check.
+  The same goes for any other way of creating a version from live code.
 
 What can ship together: P1a and S1 with step 2; P1b and the sealed envelope with the feature batch; the new
 fake IDB and the new store code with each other (not wired until A); the UI refactor with C. What must

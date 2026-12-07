@@ -1,175 +1,193 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { FLOOR_REFUSAL, checkFloor, parseDeployments, rollbackWeb } from '../scripts/rollback-web.mjs'
+import { FLOOR_REFUSAL, checkFloor, compareWithOrigin, parseVersion, rollbackWeb } from '../scripts/rollback-web.mjs'
 
-const V1 = '11111111-1111-4111-8111-111111111111' // step 1
-const V2 = '22222222-2222-4222-8222-222222222222' // step 2 without P1a
-const V3 = '33333333-3333-4333-8333-333333333333' // step 2 plus P1a (the floor)
-const V4 = '44444444-4444-4444-8444-444444444444' // feature batch
-const V5 = '55555555-5555-4555-8555-555555555555' // A
+const fixturePath = (name) => fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url))
+const fixture = (name) => readFileSync(fixturePath(name), 'utf8')
+
+const BEFORE = '22222222-2222-4222-8222-222222222222' // step 2 without P1a
+const FLOOR_ID = '33333333-3333-4333-8333-333333333333' // step 2 plus P1a
+const AFTER = '44444444-4444-4444-8444-444444444444' // feature batch
 const UNKNOWN = '99999999-9999-4999-8999-999999999999'
 
-function textBlock(created, ...ids) {
-  const [first, ...rest] = ids.map((id) => `(${Math.round(100 / ids.length)}%) ${id}`)
-  return [
-    `Created:     ${created}`,
-    'Author:      someone@example.com',
-    'Source:      Upload',
-    `Version(s):  ${first}`,
-    ...rest.map((line) => `             ${line}`),
-    '                 Created:  2026-01-01T00:00:00.000Z',
-    '                 Tag:      -',
-    '                 Message:  -',
-    '',
-  ].join('\n')
+const versions = {
+  [BEFORE]: fixture('version-before-floor.json'),
+  [FLOOR_ID]: fixture('version-at-floor.json'),
+  [AFTER]: fixture('version-after-floor.json'),
 }
+const FLOOR = JSON.parse(fixture('floor-set.json'))
+const NEWER_FLOOR = { ...FLOOR, floorVersionId: '55555555-5555-4555-8555-555555555555', floorCreatedOn: '2026-12-05T08:00:00.000Z' }
 
-const listText = [
-  textBlock('2026-10-01T10:00:00.000Z', V1),
-  textBlock('2026-11-01T10:00:00.000Z', V2),
-  textBlock('2026-11-20T10:00:00.000Z', V3),
-  textBlock('2026-12-01T10:00:00.000Z', V4),
-].join('\n')
-
-const FLOOR = { floorVersionId: V3, floorName: 'step 2 plus P1a', since: '2026-11-20' }
-
-function harness({ floor = FLOOR, listing = listText, listStatus = 0, rollbackStatus = 0, files = {} } = {}) {
+function harness({ floor = FLOOR, origin = floor, viewStatus = 0, views = versions, rollbackStatus = 0 } = {}) {
   const calls = []
   const out = []
   const err = []
+  const files = new Map([['floor.json', JSON.stringify(floor)]])
   const run = (command, args) => {
     calls.push([command, ...args])
-    if (args.includes('list')) return { status: listStatus, stdout: listing }
+    if (command === 'git') {
+      if (args[0] === 'fetch') return { status: 0, stdout: '' }
+      // `git show origin/master:release-floor.json`
+      return origin === null ? { status: 128, stdout: '' } : { status: 0, stdout: JSON.stringify(origin) }
+    }
+    if (args.includes('view')) {
+      const id = args[args.indexOf('view') + 1]
+      return { status: viewStatus, stdout: views[id] ?? '' }
+    }
     return { status: rollbackStatus, stdout: '' }
   }
   const readText = (path) => {
-    if (path === 'floor.json') return JSON.stringify(floor)
-    if (path in files) return files[path]
-    throw new Error(`no such file ${path}`)
+    if (files.has(path)) return files.get(path)
+    return readFileSync(path, 'utf8')
   }
   const go = (args) => {
     const code = rollbackWeb(args, { run, readText, floorPath: 'floor.json', report: (m) => err.push(m), say: (m) => out.push(m) })
-    return { code, calls, out, err }
+    return { code, out, err }
   }
   const rollbacks = () => calls.filter((call) => call.includes('rollback'))
-  return { go, calls, out, err, rollbacks }
+  return { go, calls, out, err, rollbacks, files }
 }
 
-test('parses the text form of wrangler deployments list, oldest first', () => {
-  const deployments = parseDeployments(listText)
-  assert.deepEqual(deployments.map((d) => d.versionIds), [[V1], [V2], [V3], [V4]])
+test('parseVersion reads the real versions view --json shape', () => {
+  assert.deepEqual(parseVersion(versions[FLOOR_ID]), { id: FLOOR_ID, createdOn: Date.parse('2026-11-20T10:03:41.118Z') })
 })
 
-test('parses a split deployment and the JSON form', () => {
-  const split = parseDeployments(textBlock('2026-11-01T10:00:00.000Z', V1, V2))
-  assert.deepEqual(split[0].versionIds, [V1, V2])
-  const json = parseDeployments(JSON.stringify([
-    { id: 'd1', created_on: '2026-11-01T10:00:00Z', versions: [{ version_id: V2, percentage: 100 }] },
-    { id: 'd2', created_on: '2026-11-20T10:00:00Z', versions: [{ version_id: V3, percentage: 100 }] },
-  ]))
-  assert.deepEqual(json.map((d) => d.versionIds), [[V2], [V3]])
+test('parseVersion tolerates colour codes and text around the JSON', () => {
+  const noisy = `\u001b[90m ⛅️ wrangler 4.170.0\u001b[0m\n-------------------\n${versions[AFTER].replace('"id"', '\u001b[32m"id"\u001b[0m')}\n`
+  assert.equal(parseVersion(noisy)?.id, AFTER)
 })
 
-test('sorts by time when the list comes newest first', () => {
-  const reversed = [
-    textBlock('2026-12-01T10:00:00.000Z', V4),
-    textBlock('2026-11-20T10:00:00.000Z', V3),
-    textBlock('2026-11-01T10:00:00.000Z', V2),
-  ].join('\n')
-  assert.deepEqual(parseDeployments(reversed).map((d) => d.versionIds[0]), [V2, V3, V4])
+test('parseVersion returns null for anything it cannot trust', () => {
+  assert.equal(parseVersion(''), null)
+  assert.equal(parseVersion('not json {'), null)
+  assert.equal(parseVersion(JSON.stringify({ id: AFTER })), null) // no created_on
+  assert.equal(parseVersion(JSON.stringify({ id: 'x', metadata: { created_on: '2026-01-01T00:00:00Z' } })), null)
+  assert.equal(parseVersion(JSON.stringify({ id: AFTER, metadata: { created_on: 'yesterday' } })), null)
 })
 
-test('refuses a target listed before the floor, with the plain-words message', () => {
+test('refuses a version created before the floor, with the plain-words message', () => {
   const h = harness()
-  const { code, err } = h.go([V2])
+  const { code, err } = h.go([BEFORE])
   assert.equal(code, 1)
   assert.equal(err[0], FLOOR_REFUSAL)
   assert.equal(err[0], 'This version is older than the rollback floor. Older versions cannot show your library safely.')
   assert.equal(h.rollbacks().length, 0)
-  assert.equal(h.go([V1]).code, 1)
 })
 
-test('allows the floor itself and anything after it (dry run)', () => {
-  for (const target of [V3, V4]) {
+test('allows the floor itself and anything created after it (dry run)', () => {
+  for (const target of [FLOOR_ID, AFTER]) {
     const h = harness()
     const { code, out } = h.go([target, '--dry-run'])
     assert.equal(code, 0)
-    assert.match(out[0], /Dry run/)
-    assert.match(out[0], new RegExp(`rollback ${target}`))
+    assert.match(out.at(-1), /Dry run/)
+    assert.match(out.at(-1), new RegExp(`rollback ${target}`))
+    assert.match(out.at(-1), new RegExp(`${FLOOR_ID} \\(step 2 plus P1a\\)`)) // success message names the floor
     assert.equal(h.rollbacks().length, 0)
   }
 })
 
-test('dry run lists deployments but never rolls back, even when it passes', () => {
+test('age is the version creation time, so a deployments list that forgot the floor cannot matter', () => {
+  // Nothing in the decision reads the deployments list at all.
   const h = harness()
-  h.go([V4, '--dry-run'])
-  assert.deepEqual(h.calls.map((c) => c.includes('list')), [true])
+  h.go([BEFORE, '--dry-run'])
+  assert.equal(h.calls.some((call) => call.includes('deployments')), false)
 })
 
-test('without --dry-run an allowed target runs exactly one pinned rollback', () => {
+test('a version created before the floor stays refused however it was deployed since', () => {
+  // Models "X deploys, then F, then X is re-deployed (maybe as part of a split)": the version record
+  // still says X was created first, so X is refused.
   const h = harness()
-  const { code } = h.go([V4])
+  assert.equal(h.go([BEFORE, '--dry-run']).code, 1)
+  const split = checkFloor({ floor: FLOOR, target: parseVersion(versions[BEFORE]) })
+  assert.equal(split.ok, false)
+  assert.equal(split.reason, 'below-floor')
+})
+
+test('dry run looks the version up but never rolls back, even when it passes', () => {
+  const h = harness()
+  h.go([AFTER, '--dry-run'])
+  assert.equal(h.calls.filter((c) => c[0] === 'npx').length, 1)
+  assert.deepEqual(h.calls.find((c) => c[0] === 'npx'), ['npx', '--yes', 'wrangler@4.170.0', 'versions', 'view', AFTER, '--json'])
+})
+
+test('tells the person wrangler may ask for a login before looking up', () => {
+  const h = harness()
+  const { out } = h.go([AFTER, '--dry-run'])
+  assert.match(out[0], /may ask you to log in/)
+})
+
+test('without --dry-run an allowed target runs exactly one pinned rollback and does not claim success', () => {
+  const h = harness()
+  const { code, out } = h.go([AFTER])
   assert.equal(code, 0)
-  assert.deepEqual(h.rollbacks(), [['npx', '--yes', 'wrangler@4.170.0', 'rollback', V4]])
+  assert.deepEqual(h.rollbacks(), [['npx', '--yes', 'wrangler@4.170.0', 'rollback', AFTER]])
+  assert.match(out.at(-1), /has been deployed/)
+  assert.match(out.at(-1), /Check the output above/)
+  assert.doesNotMatch(out.at(-1), /^Rolled back/)
 })
 
 test('a failed rollback command is reported', () => {
   const h = harness({ rollbackStatus: 1 })
-  const { code, err } = h.go([V4])
+  const { code, err } = h.go([AFTER])
   assert.equal(code, 1)
   assert.match(err[0], /rollback command failed/)
 })
 
 test('accepts an upper-case version id', () => {
-  const h = harness()
-  assert.equal(h.go([V4.toUpperCase(), '--dry-run']).code, 0)
+  assert.equal(harness().go([AFTER.toUpperCase(), '--dry-run']).code, 0)
 })
 
-test('a version that was rolled back to later still counts from its first deployment', () => {
-  const list = [
-    textBlock('2026-10-01T10:00:00.000Z', V1),
-    textBlock('2026-11-20T10:00:00.000Z', V3),
-    textBlock('2026-12-01T10:00:00.000Z', V1), // an earlier rollback re-deployed step 1
-  ].join('\n')
-  const h = harness({ listing: list })
-  assert.equal(h.go([V1, '--dry-run']).code, 1)
-})
-
-test('refuses everything when the floor is not set, missing from the list, or malformed', () => {
-  const unset = harness({ floor: { floorVersionId: null } })
-  const a = unset.go([V4, '--dry-run'])
-  assert.equal(a.code, 1)
-  assert.match(a.err[0], /floor is not set/)
-
-  const missing = harness({ floor: { floorVersionId: UNKNOWN } })
-  const b = missing.go([V4, '--dry-run'])
-  assert.equal(b.code, 1)
-  assert.match(b.err[0], /floor version is not in the deployments list/)
-
-  const bad = harness({ floor: { floorVersionId: 'not-an-id' } })
-  assert.equal(bad.go([V4, '--dry-run']).code, 1)
-  assert.equal(bad.rollbacks().length, 0)
-})
-
-test('refuses a target that is not in the deployments list', () => {
-  const h = harness()
-  const { code, err } = h.go([UNKNOWN, '--dry-run'])
+test('fails closed when the floor is unset, with a pointer to docs 18', () => {
+  const h = harness({ floor: { floorVersionId: null, floorCreatedOn: null } })
+  const { code, err } = h.go([AFTER, '--dry-run'])
   assert.equal(code, 1)
-  assert.match(err[0], /not in the deployments list/)
+  assert.match(err[0], /floor is not set/)
+  assert.match(err.join('\n'), /Before release 3 there is no floor, so use the rollback in docs\/18: npx wrangler@4\.170\.0 rollback <id>/)
+  assert.equal(h.calls.some((c) => c[0] === 'npx'), false)
 })
 
-test('stops when the list cannot be fetched or is empty', () => {
-  assert.equal(harness({ listStatus: 1 }).go([V4]).code, 1)
-  const empty = harness({ listing: 'nothing here' })
-  assert.equal(empty.go([V4]).code, 1)
-  assert.equal(empty.rollbacks().length, 0)
+test('fails closed when the floor has an id but no creation time, or a bad id', () => {
+  for (const floor of [
+    { floorVersionId: FLOOR_ID },
+    { floorVersionId: FLOOR_ID, floorCreatedOn: 'soon' },
+    { floorVersionId: 'not-an-id', floorCreatedOn: '2026-11-20T10:03:41Z' },
+  ]) {
+    const h = harness({ floor })
+    const { code, err } = h.go([AFTER, '--dry-run'])
+    assert.equal(code, 1)
+    assert.match(err[0], /floorVersionId .* and a floorCreatedOn/)
+    assert.equal(h.rollbacks().length, 0)
+  }
+})
+
+test('fails closed when the version time is unknown or unreadable', () => {
+  assert.equal(harness({ views: { [AFTER]: '' } }).go([AFTER]).code, 1)
+  assert.equal(harness({ views: { [AFTER]: JSON.stringify({ id: AFTER }) } }).go([AFTER]).code, 1)
+  assert.equal(harness({ viewStatus: 1 }).go([AFTER]).code, 1)
+  const unknown = harness()
+  assert.equal(unknown.go([UNKNOWN]).code, 1)
+  assert.equal(unknown.rollbacks().length, 0)
+})
+
+test('refuses details that belong to a different version than the one asked for', () => {
+  const h = harness({ views: { [AFTER]: versions[FLOOR_ID] } })
+  assert.equal(h.go([AFTER]).code, 1)
+  assert.equal(h.rollbacks().length, 0)
 })
 
 test('rejects bad arguments before any command runs', () => {
-  for (const args of [[], ['not-a-version'], [V4, V3], [V4, '--force'], [V4, '--deployments-file']]) {
+  for (const args of [
+    [],
+    ['not-a-version'],
+    [AFTER, FLOOR_ID],
+    [AFTER, '--force'],
+    [AFTER, '--version-file'],
+    [AFTER, '--floor-file', 'x.json'], // a floor file without a dry run
+  ]) {
     const h = harness()
     const { code } = h.go(args)
     assert.equal(code, 1, JSON.stringify(args))
@@ -177,43 +195,95 @@ test('rejects bad arguments before any command runs', () => {
   }
 })
 
-test('--deployments-file reads a saved list, never calls wrangler, and implies a dry run', () => {
-  const h = harness({ files: { 'saved.txt': listText } })
-  const ok = h.go([V4, '--deployments-file', 'saved.txt'])
+test('--version-file reads a saved version, never calls wrangler, and implies a dry run', () => {
+  const h = harness()
+  const ok = h.go([AFTER, '--version-file', fixturePath('version-after-floor.json')])
   assert.equal(ok.code, 0)
-  assert.match(ok.out[0], /Dry run/)
-  assert.equal(h.calls.length, 0)
-  assert.equal(h.go([V2, '--deployments-file', 'saved.txt']).code, 1)
-  assert.equal(h.go([V4, '--deployments-file', 'missing.txt']).code, 1)
-  assert.equal(h.calls.length, 0)
+  assert.match(ok.out.at(-1), /Dry run/)
+  assert.equal(h.calls.some((c) => c[0] === 'npx'), false)
+  assert.equal(h.go([BEFORE, '--version-file', fixturePath('version-before-floor.json')]).code, 1)
+  assert.equal(h.go([AFTER, '--version-file', fixturePath('missing.json')]).code, 1)
+  assert.equal(h.rollbacks().length, 0)
 })
 
-test('checkFloor treats two versions of one split deployment as the same age', () => {
-  const deployments = parseDeployments(textBlock('2026-11-20T10:00:00.000Z', V3, V4))
-  assert.deepEqual(checkFloor({ floor: FLOOR, target: V4, deployments }), { ok: true })
+test('--floor-file lets a rehearsal use a set floor, and skips the origin comparison', () => {
+  const h = harness({ floor: { floorVersionId: null }, origin: NEWER_FLOOR })
+  const args = ['--version-file', fixturePath('version-before-floor.json'), '--floor-file', fixturePath('floor-set.json')]
+  assert.equal(h.go([BEFORE, ...args]).code, 1)
+  assert.equal(h.err[0], FLOOR_REFUSAL)
+  assert.equal(h.go([AFTER, '--dry-run', '--floor-file', fixturePath('floor-set.json'), '--version-file', fixturePath('version-after-floor.json')]).code, 0)
+  assert.equal(h.calls.some((c) => c[0] === 'git'), false)
+})
+
+test('refuses when origin/master has a newer floor than this checkout', () => {
+  const h = harness({ origin: NEWER_FLOOR })
+  const { code, err } = h.go([AFTER, '--dry-run'])
+  assert.equal(code, 1)
+  assert.match(err[0], /origin\/master has a newer rollback floor/)
+  assert.equal(h.calls.some((c) => c[0] === 'npx'), false)
+  assert.ok(h.calls.some((c) => c[0] === 'git' && c[1] === 'fetch' && c.includes('master')))
+})
+
+test('an unset local floor is refused as stale when origin/master already has one', () => {
+  const h = harness({ floor: { floorVersionId: null, floorCreatedOn: null }, origin: FLOOR })
+  assert.match(h.go([AFTER, '--dry-run']).err[0], /origin\/master has a newer rollback floor/)
+})
+
+test('proceeds when origin/master has the same or an older floor', () => {
+  assert.equal(harness({ origin: FLOOR }).go([AFTER, '--dry-run']).code, 0)
+  const older = { ...FLOOR, floorVersionId: BEFORE, floorCreatedOn: '2026-11-01T10:00:12Z' }
+  assert.equal(harness({ origin: older }).go([AFTER, '--dry-run']).code, 0)
+})
+
+test('warns, but proceeds, when origin/master cannot be read', () => {
+  const h = harness({ origin: null }) // git show fails
+  const { code, err } = h.go([AFTER, '--dry-run'])
+  assert.equal(code, 0)
+  assert.match(err[0], /could not compare/)
+})
+
+test('compareWithOrigin answers same, newer-on-origin or unknown', () => {
+  assert.equal(compareWithOrigin(FLOOR, JSON.stringify(FLOOR)), 'same')
+  assert.equal(compareWithOrigin(FLOOR, JSON.stringify(NEWER_FLOOR)), 'newer-on-origin')
+  assert.equal(compareWithOrigin(FLOOR, JSON.stringify({ floorVersionId: null })), 'same')
+  assert.equal(compareWithOrigin(FLOOR, 'garbage'), 'unknown')
+  assert.equal(compareWithOrigin(FLOOR, JSON.stringify({ floorVersionId: BEFORE })), 'unknown')
 })
 
 test('the committed release-floor.json has the documented shape and fails closed until set', async () => {
   const floor = JSON.parse(await readFile(new URL('../release-floor.json', import.meta.url), 'utf8'))
-  assert.ok('floorVersionId' in floor)
-  assert.ok('since' in floor)
+  for (const key of ['floorVersionId', 'floorCreatedOn', 'floorName', 'since']) assert.ok(key in floor, key)
   assert.equal(floor.floorName, 'step 2 plus P1a')
-  if (floor.floorVersionId !== null) assert.match(floor.floorVersionId, /^[0-9a-f-]{36}$/i)
-  const verdict = checkFloor({ floor: { floorVersionId: null }, target: V4, deployments: parseDeployments(listText) })
+  if (floor.floorVersionId !== null) {
+    assert.match(floor.floorVersionId, /^[0-9a-f-]{36}$/i)
+    assert.equal(Number.isNaN(Date.parse(floor.floorCreatedOn)), false)
+  }
+  const verdict = checkFloor({ floor: { floorVersionId: null }, target: parseVersion(versions[AFTER]) })
   assert.equal(verdict.ok, false)
 })
 
-test('the command line wires up: usage error and a saved list, with no Cloudflare access', () => {
+test('the command line wires up: usage error and a saved version, with no Cloudflare access', () => {
   const script = fileURLToPath(new URL('../scripts/rollback-web.mjs', import.meta.url))
   const bad = spawnSync(process.execPath, [script], { encoding: 'utf8' })
   assert.equal(bad.status, 1)
   assert.match(bad.stderr, /Usage: npm run rollback:web/)
-  const saved = spawnSync(process.execPath, [script, V4, '--deployments-file', fileURLToPath(new URL('./fixtures/deployments-list.txt', import.meta.url))], { encoding: 'utf8' })
-  assert.equal(saved.status, 1) // the committed floor is not set yet, so it refuses
-  assert.match(saved.stderr, /floor is not set|floor version is not in/)
+  const rehearsal = spawnSync(
+    process.execPath,
+    [script, BEFORE, '--version-file', fixturePath('version-before-floor.json'), '--floor-file', fixturePath('floor-set.json')],
+    { encoding: 'utf8' },
+  )
+  assert.equal(rehearsal.status, 1)
+  assert.match(rehearsal.stderr, /older than the rollback floor/)
+  const allowed = spawnSync(
+    process.execPath,
+    [script, AFTER, '--version-file', fixturePath('version-after-floor.json'), '--floor-file', fixturePath('floor-set.json')],
+    { encoding: 'utf8' },
+  )
+  assert.equal(allowed.status, 0)
+  assert.match(allowed.stdout, /Dry run/)
 })
 
-test('package.json exposes rollback:web and keeps deploying out of it', async () => {
+test('package.json exposes rollback:web and the script never deploys', async () => {
   const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.scripts['rollback:web'], 'node scripts/rollback-web.mjs')
   const script = await readFile(new URL('../scripts/rollback-web.mjs', import.meta.url), 'utf8')

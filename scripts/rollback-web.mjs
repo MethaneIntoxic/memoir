@@ -4,12 +4,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // Web rollback with a floor. See docs/19-storage-that-grows.md, section 3.8.
 //
-//   npm run rollback:web -- <versionId> [--dry-run] [--deployments-file <path>]
+//   npm run rollback:web -- <versionId> [--dry-run] [--version-file <path>] [--floor-file <path>]
 //
-// The floor is the oldest web build that can still show the library safely. Any version that was first
-// deployed before the floor is refused. --dry-run runs every check and prints the command it would run,
-// but never rolls back. --deployments-file reads a saved `wrangler deployments list` output instead of
-// asking Cloudflare, and always implies --dry-run.
+// The floor is the oldest web build that can still show the library safely. A version is refused when it
+// was CREATED before the floor version. Age comes from the version's own creation time (`wrangler versions
+// view <id> --json`, metadata.created_on), not from the deployments list: that list shows only the 10
+// newest deployments, and a rollback or a secret change adds a deployment, so the floor would fall out of it.
+//
+// --dry-run runs every check and prints the command it would run, but never rolls back.
+// --version-file reads a saved `versions view --json` output instead of asking Cloudflare (offline
+//   rehearsal) and always implies --dry-run.
+// --floor-file uses another floor file for a rehearsal. Only allowed with --dry-run or --version-file.
 
 export const WRANGLER = 'wrangler@4.170.0'
 export const FLOOR_REFUSAL =
@@ -17,113 +22,100 @@ export const FLOOR_REFUSAL =
 
 const cwd = fileURLToPath(new URL('../', import.meta.url))
 const defaultFloorPath = fileURLToPath(new URL('../release-floor.json', import.meta.url))
+const FLOOR_IN_GIT = 'release-floor.json'
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const VERSION_ID = new RegExp(`^${UUID}$`, 'i')
-const USAGE = 'Usage: npm run rollback:web -- <versionId> [--dry-run] [--deployments-file <path>]'
+const USAGE =
+  'Usage: npm run rollback:web -- <versionId> [--dry-run] [--version-file <path>] [--floor-file <path>]'
+// Matches colour codes such as ESC[90m, which wrangler prints when FORCE_COLOR is set.
+const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
 
-function runCommand(command, args, { capture = false } = {}) {
-  const options = { cwd, encoding: 'utf8', stdio: capture ? ['inherit', 'pipe', 'inherit'] : 'inherit' }
+// capture: collect stdout so it can be parsed. quiet: also hide stderr (used for git probes).
+function runCommand(command, args, { capture = false, quiet = false } = {}) {
+  const options = {
+    cwd,
+    encoding: 'utf8',
+    stdio: capture ? ['inherit', 'pipe', quiet ? 'pipe' : 'inherit'] : 'inherit',
+  }
   if (process.platform === 'win32') {
     return spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', command, ...args], options)
   }
   return spawnSync(command, args, options)
 }
 
-// Turns the output of `wrangler deployments list` into deployments, oldest first. Each deployment is
-// { versionIds: string[], created: number | null }. Reads the JSON form (an array of deployments) and
-// the text form ("Created: ..." then "Version(s):  (100%) <id>").
-export function parseDeployments(output) {
-  const text = String(output ?? '').trim()
-  let deployments = []
-
-  if (text.startsWith('[') || text.startsWith('{')) {
-    let data
-    try {
-      data = JSON.parse(text)
-    } catch {
-      data = null
-    }
-    const list = Array.isArray(data) ? data : Array.isArray(data?.deployments) ? data.deployments : null
-    if (list) {
-      deployments = list.map((entry) => ({
-        versionIds: (entry?.versions ?? [])
-          .map((version) => String(version?.version_id ?? version?.versionId ?? '').toLowerCase())
-          .filter((id) => VERSION_ID.test(id)),
-        created: Date.parse(entry?.created_on ?? entry?.createdOn ?? '') || null,
-      }))
-    }
-  } else {
-    const blocks = text.split(/^(?=Created:)/m).filter((block) => /^Created:/.test(block))
-    const versionPattern = new RegExp(`\\(\\d+%\\)\\s*(${UUID})`, 'gi')
-    deployments = blocks.map((block) => ({
-      versionIds: [...block.matchAll(versionPattern)].map((match) => match[1].toLowerCase()),
-      created: Date.parse(block.match(/^Created:\s*(\S+)/)?.[1] ?? '') || null,
-    }))
-  }
-
-  deployments = deployments.filter((entry) => entry.versionIds.length > 0)
-  // Wrangler lists oldest first. If every deployment carries a time, trust the time instead.
-  if (deployments.length > 1 && deployments.every((entry) => entry.created !== null)) {
-    deployments = deployments
-      .map((entry, index) => ({ entry, index }))
-      .sort((a, b) => a.entry.created - b.entry.created || a.index - b.index)
-      .map(({ entry }) => entry)
-  }
-  return deployments
+function stripAnsi(text) {
+  return String(text ?? '').replace(ANSI, '')
 }
 
-// Position of the first deployment that carried a version. A rollback re-deploys an old version later,
-// so the first appearance is the one that says when the build was made.
-function firstSeen(deployments, versionId) {
-  return deployments.findIndex((entry) => entry.versionIds.includes(versionId))
+function parseTime(value) {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const time = Date.parse(value)
+  return Number.isNaN(time) ? null : time
 }
 
-// Pure check. Returns { ok: true } or { ok: false, reason, lines } where lines explain it in plain words.
-export function checkFloor({ floor, target, deployments }) {
+// Reads the output of `wrangler versions view <id> --json`: { id, metadata: { created_on, ... }, ... }.
+// Tolerates colour codes and any text printed around the JSON object. Returns { id, createdOn } with
+// createdOn in milliseconds, or null when the output has no readable id and creation time.
+export function parseVersion(output) {
+  const text = stripAnsi(output)
+  const start = text.indexOf('{')
+  const end = text.lastIndexOf('}')
+  if (start === -1 || end <= start) return null
+  let data
+  try {
+    data = JSON.parse(text.slice(start, end + 1))
+  } catch {
+    return null
+  }
+  const id = typeof data?.id === 'string' ? data.id.trim().toLowerCase() : ''
+  const createdOn = parseTime(data?.metadata?.created_on)
+  if (!VERSION_ID.test(id) || createdOn === null) return null
+  return { id, createdOn }
+}
+
+// Checks that the floor file is usable. Returns { ok: true, floorId, floorTime } or { ok: false, reason, lines }.
+// Fails closed when the id or the creation time is missing.
+export function validateFloor(floor) {
   const floorId = typeof floor?.floorVersionId === 'string' ? floor.floorVersionId.trim().toLowerCase() : ''
   if (!floorId) {
     return {
       ok: false,
       reason: 'floor-unset',
       lines: [
-        'The rollback floor is not set, so no version can be checked against it.',
-        'release-floor.json needs a floorVersionId: the Cloudflare version id of the oldest build that is safe to roll back to.',
+        'The rollback floor is not set, so this version cannot be checked against it.',
+        'Before release 3 there is no floor, so use the rollback in docs/18: npx wrangler@4.170.0 rollback <id>',
       ],
     }
   }
-  if (!VERSION_ID.test(floorId)) {
+  const floorTime = parseTime(floor.floorCreatedOn)
+  if (!VERSION_ID.test(floorId) || floorTime === null) {
     return {
       ok: false,
       reason: 'floor-invalid',
-      lines: ['The floorVersionId in release-floor.json is not a version id. Fix the file before rolling back.'],
-    }
-  }
-
-  const floorAt = firstSeen(deployments, floorId)
-  if (floorAt === -1) {
-    return {
-      ok: false,
-      reason: 'floor-missing',
       lines: [
-        'The floor version is not in the deployments list, so this version cannot be compared with it.',
-        'Check that release-floor.json has the right version id, and that you are logged in to the right Cloudflare account.',
+        'release-floor.json needs both a floorVersionId (a version id) and a floorCreatedOn (the time that version was created).',
+        'Fix the file before rolling back. Nothing was changed.',
       ],
     }
   }
+  return { ok: true, floorId, floorTime }
+}
 
-  const targetAt = firstSeen(deployments, target)
-  if (targetAt === -1) {
+// Pure check of one target ({ id, createdOn in ms }) against a floor. Returns { ok: true, floorId,
+// floorName } or { ok: false, reason, lines } where lines explain the refusal in plain words.
+export function checkFloor({ floor, target }) {
+  const valid = validateFloor(floor)
+  if (!valid.ok) return valid
+  const { floorId, floorTime } = valid
+  if (!target || !VERSION_ID.test(target.id ?? '') || typeof target.createdOn !== 'number') {
     return {
       ok: false,
       reason: 'target-unknown',
-      lines: [
-        'That version is not in the deployments list for this Worker.',
-        `Run "npx ${WRANGLER} deployments list" and copy a version id from it.`,
-      ],
+      lines: ['Could not tell when that version was created, so it cannot be compared with the floor. Nothing was changed.'],
     }
   }
 
-  if (targetAt < floorAt) {
+  if (target.id !== floorId && target.createdOn < floorTime) {
     const name = floor.floorName ? ` (${floor.floorName})` : ''
     const since = floor.since ? `, set on ${floor.since}` : ''
     return {
@@ -131,24 +123,49 @@ export function checkFloor({ floor, target, deployments }) {
       reason: 'below-floor',
       lines: [
         FLOOR_REFUSAL,
-        `The floor is ${floorId}${name}${since}.`,
-        'Builds before it can lose fields on save and cannot show your library, so the script will not roll back to one.',
-        'Pick a version from the floor or later. Nothing was changed.',
+        `The floor is ${floorId}${name}, created ${floor.floorCreatedOn}${since}. That version was created ${new Date(target.createdOn).toISOString()}.`,
+        'Builds before the floor can lose fields on save and cannot show your library, so the script will not roll back to one.',
+        'Pick a version created at or after the floor. Nothing was changed.',
       ],
     }
   }
-  return { ok: true }
+  return { ok: true, floorId, floorName: floor.floorName ?? '' }
+}
+
+// Compares the local floor with the one on origin/master. Returns 'same', 'newer-on-origin' or 'unknown'.
+// 'unknown' means origin could not be read; the caller warns instead of refusing.
+export function compareWithOrigin(localFloor, originText) {
+  let origin
+  try {
+    origin = JSON.parse(originText)
+  } catch {
+    return 'unknown'
+  }
+  const originId = typeof origin?.floorVersionId === 'string' ? origin.floorVersionId.trim().toLowerCase() : ''
+  const localId = typeof localFloor?.floorVersionId === 'string' ? localFloor.floorVersionId.trim().toLowerCase() : ''
+  if (!originId) return 'same' // origin has no floor yet, so it cannot be newer than ours
+  if (originId === localId) return 'same'
+  const originTime = parseTime(origin.floorCreatedOn)
+  const localTime = parseTime(localFloor?.floorCreatedOn)
+  if (originTime === null) return 'unknown'
+  if (!localId || localTime === null) return 'newer-on-origin'
+  return originTime > localTime ? 'newer-on-origin' : 'same'
 }
 
 function parseArgs(args) {
-  const options = { dryRun: false, deploymentsFile: null, target: null }
+  const options = { dryRun: false, versionFile: null, floorFile: null, target: null }
+  const takeValue = (name, index) => {
+    const value = args[index]
+    return !value || value.startsWith('--') ? { error: `Give a file path after ${name}.` } : { value }
+  }
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]
     if (arg === '--dry-run') options.dryRun = true
-    else if (arg === '--deployments-file') {
-      const value = args[++i]
-      if (!value || value.startsWith('--')) return { error: 'Give a file path after --deployments-file.' }
-      options.deploymentsFile = value
+    else if (arg === '--version-file' || arg === '--floor-file') {
+      const { value, error } = takeValue(arg, ++i)
+      if (error) return { error }
+      if (arg === '--version-file') options.versionFile = value
+      else options.floorFile = value
     } else if (arg.startsWith('--')) return { error: `Unknown option ${arg}.` }
     else if (options.target === null) options.target = arg
     else return { error: 'Give only one version id.' }
@@ -158,8 +175,11 @@ function parseArgs(args) {
     return { error: 'That is not a version id. It looks like 3a5e1c2d-0b7f-4c1e-9d2a-6f8e4b7c1a90.' }
   }
   options.target = options.target.toLowerCase()
-  // A saved list is for rehearsal. It must never lead to a real rollback.
-  if (options.deploymentsFile) options.dryRun = true
+  // A saved version is for rehearsal. It must never lead to a real rollback.
+  if (options.versionFile) options.dryRun = true
+  if (options.floorFile && !options.dryRun) {
+    return { error: '--floor-file is only for rehearsals. Use it with --dry-run or --version-file.' }
+  }
   return { options }
 }
 
@@ -182,40 +202,68 @@ export function rollbackWeb(args, deps = {}) {
 
   let floor
   try {
-    floor = JSON.parse(readText(floorPath))
+    floor = JSON.parse(readText(options.floorFile ?? floorPath))
   } catch {
-    return stop('Could not read release-floor.json. Run this from a Memoir checkout that has the file.')
+    return stop('Could not read the floor file (release-floor.json). Run this from a Memoir checkout that has it.')
   }
 
-  let listing
-  if (options.deploymentsFile) {
+  // The floor comes from this checkout. A stale checkout could hold an old floor, so compare it with
+  // origin/master where git can tell us. A rehearsal floor file is never compared.
+  if (!options.floorFile) {
+    if (!options.versionFile) run('git', ['fetch', 'origin', 'master'], { capture: true, quiet: true })
+    const origin = run('git', ['show', `origin/master:${FLOOR_IN_GIT}`], { capture: true, quiet: true })
+    const state = origin?.status === 0 ? compareWithOrigin(floor, origin.stdout) : 'unknown'
+    if (state === 'newer-on-origin') {
+      return stop(
+        'origin/master has a newer rollback floor than this checkout.',
+        'Update this checkout (git pull) and run the script again. Nothing was changed.',
+      )
+    }
+    if (state === 'unknown' && typeof floor?.floorVersionId === 'string' && floor.floorVersionId) {
+      report('Warning: could not compare this checkout\'s floor with origin/master. Make sure this checkout is up to date.')
+    }
+  }
+
+  // Nothing below needs Cloudflare if the floor itself is unusable.
+  const usable = validateFloor(floor)
+  if (!usable.ok) return stop(...usable.lines)
+
+  let output
+  if (options.versionFile) {
     try {
-      listing = readText(options.deploymentsFile)
+      output = readText(options.versionFile)
     } catch {
-      return stop(`Could not read ${options.deploymentsFile}.`)
+      return stop(`Could not read ${options.versionFile}.`)
     }
   } else {
-    const result = run('npx', ['--yes', WRANGLER, 'deployments', 'list'], { capture: true })
-    if (result.status !== 0) return stop('Could not list the deployments. Nothing was rolled back.')
-    listing = result.stdout
+    say('Looking up the version (wrangler may ask you to log in)...')
+    const result = run('npx', ['--yes', WRANGLER, 'versions', 'view', options.target, '--json'], { capture: true })
+    if (result.status !== 0) return stop('Could not look up that version. Nothing was rolled back.')
+    output = result.stdout
   }
 
-  const deployments = parseDeployments(listing)
-  if (deployments.length === 0) return stop('The deployments list was empty or could not be read. Nothing was rolled back.')
+  const target = parseVersion(output)
+  if (!target) return stop('Could not read the version details. Nothing was rolled back.')
+  if (target.id !== options.target) {
+    return stop('The version details are for a different version than the one you asked for. Nothing was rolled back.')
+  }
 
-  const verdict = checkFloor({ floor, target: options.target, deployments })
+  const verdict = checkFloor({ floor, target })
   if (!verdict.ok) return stop(...verdict.lines)
 
+  const floorLabel = `${verdict.floorId}${verdict.floorName ? ` (${verdict.floorName})` : ''}`
   const command = `npx --yes ${WRANGLER} rollback ${options.target}`
   if (options.dryRun) {
-    say(`Dry run. This version is at or after the rollback floor. Would run: ${command}`)
+    say(`Dry run. This version was created at or after the rollback floor ${floorLabel}. Would run: ${command}`)
     return 0
   }
 
-  say('This version is at or after the rollback floor. Wrangler will now ask you to confirm.')
+  say(`This version was created at or after the rollback floor ${floorLabel}. Wrangler will now ask you to confirm.`)
   if (run('npx', ['--yes', WRANGLER, 'rollback', options.target]).status !== 0) {
-    return stop('The rollback command failed or was not confirmed.')
+    return stop('The rollback command failed.')
   }
+  // Wrangler exits 0 even when the confirmation is declined, so do not claim success here.
+  say('The rollback command has finished. Check the output above for "has been deployed". If it is not there, nothing changed.')
   return 0
 }
 

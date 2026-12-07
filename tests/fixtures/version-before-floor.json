@@ -1,0 +1,32 @@
+{
+  "id": "22222222-2222-4222-8222-222222222222",
+  "number": 7,
+  "metadata": {
+    "author_id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+    "author_email": "someone@example.com",
+    "created_on": "2026-11-01T10:00:12.482913Z",
+    "modified_on": "2026-11-01T10:00:12.482913Z",
+    "source": "wrangler",
+    "has_preview": false
+  },
+  "annotations": {
+    "workers/triggered_by": "upload",
+    "workers/message": "step 2 without P1a"
+  },
+  "resources": {
+    "bindings": [
+      { "name": "AI", "type": "ai" },
+      { "name": "AI_BUDGET", "type": "durable_object_namespace", "class_name": "AiBudget" },
+      { "name": "ASSETS", "type": "assets" }
+    ],
+    "script": {
+      "etag": "9f2d6c1e8a4b7035d1c2e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e",
+      "handlers": ["fetch"],
+      "last_deployed_from": "wrangler"
+    },
+    "script_runtime": {
+      "compatibility_date": "2026-11-26",
+      "usage_model": "standard"
+    }
+  }
+}
