@@ -78,6 +78,10 @@ export type Memoir = {
   feeling?: Feeling
   /** The memoir is sealed until this day (plain YYYY-MM-DD, local, no time zone). Absent or past means open. */
   sealedUntil?: string
+  /** Names of people in the day, typed by the person. Absent when there are none. */
+  people?: string[]
+  /** Names of places in the day, typed by the person. Absent when there are none. */
+  places?: string[]
   title: string
   summary: string
   quote: string
@@ -184,6 +188,8 @@ export const mobileRuntimeManifests: Record<
 export const nativeBridgeContracts: Record<string, string[]>
 export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: string; extension: string; storeUpload: boolean }>
 export const feelings: Feeling[]
+export const MAX_NAME_COUNT: number
+export const MAX_NAME_LENGTH: number
 export const themes: Theme[]
 export const tones: Tone[]
 
@@ -213,7 +219,9 @@ export function renderInstagramFeedSlideFiles(
   options: InstagramFeedSlideExportOptions,
 ): Promise<InstagramFeedSlideFile[]>
 export function normalizeApiBase(value: string): string
+export function describeCompany(memoir: { people?: unknown; places?: unknown } | null | undefined): string
 export function describeFeeling(value: unknown): string
+export function parseNames(value: unknown): string[] | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null
 export function parseMemoir(value: unknown): Memoir | null

@@ -11,6 +11,16 @@ import {
   todayDay,
 } from '../day-date.ts'
 import { feelingLabel, feelings, filterLibrary, hasAnyFeeling, type FeelingFilter } from '../feeling.ts'
+import {
+  collectNames,
+  hasAnyNames,
+  nameFilterValue,
+  nameKey,
+  parseNameFilterValue,
+  type LibraryNames,
+  type NameCount,
+  type NameFilter,
+} from '../people-places.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
 import {
@@ -39,6 +49,10 @@ type ArchiveScreenProps = {
   onDeleteMemoir: (memoirId: string) => void
   onImport: (event: ChangeEvent<HTMLInputElement>) => void
   includeExportStamp?: boolean
+  /** A person or place to start filtered by (from a name in the Reader). Read once when the Library opens. */
+  initialNameFilter?: NameFilter | null
+  /** Called once the initial filter has been taken, so the app does not hand it over again. */
+  onInitialNameFilterTaken?: () => void
 }
 
 const MAX_THUMBS = 4
@@ -248,9 +262,40 @@ function FeelingSelect({ value, onChange }: { value: FeelingFilter; onChange: (v
   )
 }
 
-function noMatchText(query: string, feeling: FeelingFilter): string {
-  if (query && feeling) return `No memoirs match “${query}” with feeling ${feeling}.`
-  if (feeling) return `No memoirs with feeling ${feeling}.`
+function dayCount(entry: NameCount): string {
+  return `${entry.days} ${entry.days === 1 ? 'day' : 'days'}`
+}
+
+/** A select for people and places, each with how many days it is on. Words only; no colour. */
+function NameSelect({ names, value, onChange }: { names: LibraryNames; value: NameFilter | null; onChange: (value: NameFilter | null) => void }) {
+  return (
+    <select
+      className="input library-feeling"
+      value={nameFilterValue(value)}
+      aria-label="Filter by person or place"
+      onChange={(event) => onChange(parseNameFilterValue(event.target.value))}
+    >
+      <option value="">All people and places</option>
+      {names.people.length > 0 ? (
+        <optgroup label="People">
+          {names.people.map((entry) => <option key={entry.name} value={nameFilterValue({ kind: 'people', name: entry.name })}>{entry.name} ({dayCount(entry)})</option>)}
+        </optgroup>
+      ) : null}
+      {names.places.length > 0 ? (
+        <optgroup label="Places">
+          {names.places.map((entry) => <option key={entry.name} value={nameFilterValue({ kind: 'places', name: entry.name })}>{entry.name} ({dayCount(entry)})</option>)}
+        </optgroup>
+      ) : null}
+    </select>
+  )
+}
+
+function noMatchText(query: string, feeling: FeelingFilter, name: NameFilter | null): string {
+  const withName = name ? ` with ${name.name}` : ''
+  if (query && feeling) return `No memoirs match “${query}”${withName} with feeling ${feeling}.`
+  if (query) return `No memoirs match “${query}”${withName}.`
+  if (feeling) return `No memoirs${withName} with feeling ${feeling}.`
+  if (name) return `No memoirs with ${name.name}.`
   return `No memoirs match “${query}”.`
 }
 
@@ -282,9 +327,17 @@ export function ArchiveScreen({
   onDeleteMemoir,
   onImport,
   includeExportStamp,
+  initialNameFilter = null,
+  onInitialNameFilterTaken,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
   const [feelingFilter, setFeelingFilter] = useState<FeelingFilter>('')
+  const [nameFilter, setNameFilter] = useState<NameFilter | null>(initialNameFilter)
+  useEffect(() => {
+    if (initialNameFilter) onInitialNameFilterTaken?.()
+    // Once, when the Library opens.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
   const viewMode = chooserDay ? 'year' : preferredViewMode
   const today = useToday()
@@ -314,10 +367,17 @@ export function ArchiveScreen({
   const feelingsAvailable = hasAnyFeeling(memoirs, today)
   if (!feelingsAvailable && feelingFilter !== '') setFeelingFilter('')
   const activeFeeling: FeelingFilter = feelingsAvailable ? feelingFilter : ''
-  const isFiltering = isSearching || activeFeeling !== ''
+  const names = useMemo(() => collectNames(memoirs, today), [memoirs, today])
+  const namesAvailable = hasAnyNames(memoirs, today)
+  // A name nobody uses any more (the memoir was edited or deleted) filters nothing. The list's own spelling is used.
+  const shownName = useMemo<NameFilter | null>(() => {
+    const found = nameFilter ? names[nameFilter.kind].find((entry) => nameKey(entry.name) === nameKey(nameFilter.name)) : undefined
+    return nameFilter && found ? { kind: nameFilter.kind, name: found.name } : null
+  }, [nameFilter, names])
+  const isFiltering = isSearching || activeFeeling !== '' || shownName !== null
   const visibleMemoirs = useMemo(
-    () => filterLibrary(memoirs, activeQuery, activeFeeling, today).sort(compareMemoirsNewestFirst),
-    [memoirs, activeQuery, activeFeeling, today],
+    () => filterLibrary(memoirs, activeQuery, activeFeeling, today, shownName).sort(compareMemoirsNewestFirst),
+    [memoirs, activeQuery, activeFeeling, today, shownName],
   )
   const groups = useMemo(() => groupByMonth(visibleMemoirs), [visibleMemoirs])
   const onThisDayMemoirs = useMemo(() => entriesOnThisDay(memoirs, today), [memoirs, today])
@@ -380,6 +440,9 @@ export function ArchiveScreen({
           feelingFilter={activeFeeling}
           onClearFeeling={() => setFeelingFilter('')}
           feelingControl={feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
+          nameFilter={shownName}
+          onClearName={() => setNameFilter(null)}
+          nameControl={namesAvailable ? <NameSelect names={names} value={shownName} onChange={setNameFilter} /> : null}
           chooserDay={chooserDay}
           onChooserChange={onChooserChange}
           onOpen={onOpen}
@@ -391,12 +454,13 @@ export function ArchiveScreen({
         />
       ) : (
         <>
-          {searchAvailable || feelingsAvailable ? (
+          {searchAvailable || feelingsAvailable || namesAvailable ? (
             <div className="library-search">
               {searchAvailable ? (
                 <input className="input" type="search" value={query} onChange={(event) => setQuery(event.target.value)} aria-label="Search your memoirs" placeholder="Search your memoirs" />
               ) : null}
               {feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
+              {namesAvailable ? <NameSelect names={names} value={shownName} onChange={setNameFilter} /> : null}
             </div>
           ) : null}
 
@@ -423,9 +487,11 @@ export function ArchiveScreen({
 
           {visibleMemoirs.length === 0 ? (
             <div className="diary library-no-results">
-              <p>{noMatchText(activeQuery, activeFeeling)}</p>
-              <button type="button" className="link-btn" onClick={() => { setQuery(''); setFeelingFilter('') }}>
-                {isSearching && activeFeeling ? 'Clear filters' : isSearching ? 'Clear search' : 'Clear filter'}
+              <p>{noMatchText(activeQuery, activeFeeling, shownName)}</p>
+              <button type="button" className="link-btn" onClick={() => { setQuery(''); setFeelingFilter(''); setNameFilter(null) }}>
+                {[isSearching, activeFeeling !== '', shownName !== null].filter(Boolean).length > 1
+                  ? 'Clear filters'
+                  : isSearching ? 'Clear search' : 'Clear filter'}
               </button>
             </div>
           ) : (

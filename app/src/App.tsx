@@ -18,6 +18,8 @@ import {
   resolveDraftAfterSave,
   type SectionRewrite,
   type SectionField,
+  addMemoirName,
+  removeMemoirName,
   updateMemoir,
   updateMemoirDay,
   updateMemoirFeeling,
@@ -79,6 +81,7 @@ import {
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
 import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
+import { ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
 import { describeSeal, formatSealDate, isSealed, memoirName } from './memoir/capsule.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
@@ -229,7 +232,16 @@ function App() {
   const [clearing, setClearing] = useState(false)
   // The device's day, kept current, so a sealed memoir opens by itself at midnight while the app is open.
   const today = useToday()
+  // A person or place picked in the Reader: the Library opens filtered to it once.
+  const [browseName, setBrowseName] = useState<NameFilter | null>(null)
   const draftSealed = draft !== null && isSealed(draft, today)
+  // Names already used in the library (sealed memoirs add none), minus what this day already has.
+  const draftPeople = draft?.people
+  const draftPlaces = draft?.places
+  const nameSuggestions = useMemo(() => ({
+    people: suggestNames(memoirs, 'people', ownNames({ people: draftPeople }, 'people'), today),
+    places: suggestNames(memoirs, 'places', ownNames({ places: draftPlaces }, 'places'), today),
+  }), [memoirs, draftPeople, draftPlaces, today])
   const shareOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'share'
   const clearConfirmationOpen = view === 'settings' && overlay === 'clear'
   const cinemaOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'cinema'
@@ -1072,6 +1084,11 @@ function App() {
     void persistDraft(draftRef.current)
   }
 
+  function browseByName(filter: NameFilter) {
+    setBrowseName(filter)
+    goToLibrary()
+  }
+
   function updateDraftFeeling(feeling: Feeling | null) {
     editDraft((live) => updateMemoirFeeling(live, feeling))
   }
@@ -1408,6 +1425,8 @@ function App() {
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
             onImport={handlePortableImport}
             includeExportStamp={includeExportStamp}
+            initialNameFilter={browseName}
+            onInitialNameFilterTaken={() => setBrowseName(null)}
           />
         ) : null}
 
@@ -1463,6 +1482,9 @@ function App() {
               onRestoreFirstDraft={() => moveThroughHistory(editHistory.restoreFirst)}
               onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day), { key: 'day' })}
               onFeelingChange={updateDraftFeeling}
+              nameSuggestions={nameSuggestions}
+              onAddName={(kind: NameKind, name) => editDraft((live) => addMemoirName(live, kind, name))}
+              onRemoveName={(kind: NameKind, name) => editDraft((live) => removeMemoirName(live, kind, name))}
               onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
               onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
               onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
@@ -1497,6 +1519,7 @@ function App() {
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
+            onBrowseName={browseByName}
             onSeal={sealDraft}
             onUnseal={unsealDraft}
             onToast={showToast}

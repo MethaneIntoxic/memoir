@@ -386,6 +386,7 @@ function renderReader(draft: Memoir, today: string) {
     onShare: noop,
     onSelectChromaAccent: noop,
     onFeelingChange: noop,
+    onBrowseName: noop,
     onSeal: noop,
     onUnseal: noop,
   }))

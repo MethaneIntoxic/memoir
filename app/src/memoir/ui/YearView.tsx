@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, use
 import { isSealed, memoirName } from '../capsule.ts'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
 import { filterByFeeling, sharedFeelingPhrase, type FeelingFilter } from '../feeling.ts'
+import { filterByName, type NameFilter } from '../people-places.ts'
 import type { Memoir } from '../types.ts'
 import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
@@ -22,6 +23,12 @@ type YearViewProps = {
   feelingControl?: ReactNode
   /** Resets the feeling filter to all feelings. */
   onClearFeeling?: () => void
+  /** Days whose memoirs do not have this person or place are shown empty too. null shows every day. */
+  nameFilter?: NameFilter | null
+  /** The person or place select, placed by the Library next to the feeling select. */
+  nameControl?: ReactNode
+  /** Resets the person or place filter. */
+  onClearName?: () => void
   chooserDay?: string | null
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
@@ -36,7 +43,7 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, feelingFilter = '', feelingControl = null, onClearFeeling, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, feelingFilter = '', feelingControl = null, onClearFeeling, nameFilter = null, nameControl = null, onClearName, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
   const colours = useDayColours(memoirs)
   const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
@@ -58,12 +65,12 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
     const { previous, next } = adjacentYears(years, activeYear)
     return {
       // The years come from every memoir so the filter never makes a year vanish; only the days are filtered.
-      months: years.length > 0 ? buildYear(filterByFeeling(memoirs, feelingFilter, today), activeYear) : [],
+      months: years.length > 0 ? buildYear(filterByName(filterByFeeling(memoirs, feelingFilter, today), nameFilter, today), activeYear) : [],
       previousYear: previous,
       nextYear: next,
       yearHeading: formatYearHeading(activeYear),
     }
-  }, [memoirs, feelingFilter, chooserYear, selectedYear, today])
+  }, [memoirs, feelingFilter, nameFilter, chooserYear, selectedYear, today])
 
   const hasDaysThisYear = months.some((month) => month.days.some((entry) => entry.memoirs.length > 0))
 
@@ -154,7 +161,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
 
   return (
     <div ref={viewRef} className="year-view">
-      {feelingControl ? <div className="library-search year-filter">{feelingControl}</div> : null}
+      {feelingControl || nameControl ? <div className="library-search year-filter">{feelingControl}{nameControl}</div> : null}
       <header className="year-header">
         <h2 ref={headingRef} tabIndex={-1} className="year-title" aria-live="polite">{yearHeading}</h2>
         <div className="year-nav" role="group" aria-label="Change year">
@@ -179,10 +186,18 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
         </div>
       </header>
 
-      {feelingFilter && !hasDaysThisYear ? (
+      {(feelingFilter || nameFilter) && !hasDaysThisYear ? (
         <div className="library-no-results year-no-results">
-          <p>No days with feeling {feelingFilter} this year.</p>
-          {onClearFeeling ? <button type="button" className="link-btn" onClick={onClearFeeling}>Clear filter</button> : null}
+          <p>
+            {feelingFilter && nameFilter
+              ? `No days with ${nameFilter.name} and feeling ${feelingFilter} this year.`
+              : nameFilter ? `No days with ${nameFilter.name} this year.` : `No days with feeling ${feelingFilter} this year.`}
+          </p>
+          {onClearFeeling || onClearName ? (
+            <button type="button" className="link-btn" onClick={() => { onClearFeeling?.(); onClearName?.() }}>
+              {feelingFilter && nameFilter ? 'Clear filters' : 'Clear filter'}
+            </button>
+          ) : null}
         </div>
       ) : null}
 
