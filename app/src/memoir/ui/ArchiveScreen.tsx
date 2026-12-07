@@ -36,6 +36,7 @@ type ArchiveScreenProps = {
   onOpenSampleRoll: () => void
   onDeleteMemoir: (memoirId: string) => void
   onImport: (event: ChangeEvent<HTMLInputElement>) => void
+  includeExportStamp?: boolean
 }
 
 const MAX_THUMBS = 4
@@ -232,6 +233,7 @@ export function ArchiveScreen({
   onOpenSampleRoll,
   onDeleteMemoir,
   onImport,
+  includeExportStamp,
 }: ArchiveScreenProps) {
   const [query, setQuery] = useState('')
   const [preferredViewMode, setViewMode] = useState(() => rememberedViewMode ?? readLibraryViewMode())
@@ -355,6 +357,7 @@ export function ArchiveScreen({
           chooserDay={chooserDay}
           onChooserChange={onChooserChange}
           onOpen={onOpen}
+          includeExportStamp={includeExportStamp}
           onShowList={() => {
             selectViewMode('list')
             listButtonRef.current?.focus()

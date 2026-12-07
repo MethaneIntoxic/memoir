@@ -1,5 +1,5 @@
 import { registerPlugin, type PluginListenerHandle } from '@capacitor/core'
-import { reconcileReminder, type ReminderBridge, type ReminderStorage } from '../memoir/reminder.ts'
+import { reconcileReminder, runReminderOperation, type ReminderBridge, type ReminderStorage } from '../memoir/reminder.ts'
 import { isNativeRuntimePlatform } from './runtime-adapter.ts'
 
 type NativeReminderPlugin = ReminderBridge & {
@@ -35,7 +35,7 @@ export function startReminderService(onOpen: () => void): () => void {
 
   let stopped = false
   let handle: PluginListenerHandle | null = null
-  void reconcileReminder(bridge, getReminderStorage()).catch(() => {})
+  void runReminderOperation(() => reconcileReminder(bridge, getReminderStorage())).catch(() => {})
   MemoirReminder.addListener('reminderOpened', () => {
     if (!stopped) onOpen()
   }).then((added) => {

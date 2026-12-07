@@ -45,18 +45,31 @@ function safeHttpHref(url) {
   }
 }
 
-function renderMemoirHtml(memoir, options = {}) {
-  const includeStamp = options?.includeStamp === true
-  const palette = options?.themePalette
+function dayPaletteValues(palette) {
   const fill = paletteHex(palette?.fill)
   const dayFill = fill ?? '#3a3a38'
-  const dayOnFill = (fill && paletteHex(palette.onFill)) ?? '#ffffff'
-  const dayInk = (fill && paletteHex(palette.ink)) ?? '#3a3a38'
-  const dayInkDark = (fill && paletteHex(palette.inkDark)) ?? '#c9c9c4'
   const swatches = Array.isArray(palette?.swatches) ? palette.swatches.filter(paletteHex) : []
-  const strip = (swatches.length ? swatches : [dayFill])
-    .map((swatch) => `<span style="background:${swatch}"></span>`)
-    .join('')
+  return {
+    dayFill,
+    dayOnFill: (fill && paletteHex(palette.onFill)) ?? '#ffffff',
+    dayInk: (fill && paletteHex(palette.ink)) ?? '#3a3a38',
+    dayInkDark: (fill && paletteHex(palette.inkDark)) ?? '#c9c9c4',
+    strip: (swatches.length ? swatches : [dayFill])
+      .map((swatch) => `<span style="background:${swatch}"></span>`)
+      .join(''),
+  }
+}
+
+/**
+ * The inside of one memoir page: header, quote, note, soundtrack, chapters and the day strip.
+ * renderMemoirHtml wraps it in a page; the month book wraps one per day. headingLevel is the
+ * level of the memoir title (chapters and the note sit one level below).
+ */
+function renderMemoirArticle(memoir, options = {}) {
+  const includeStamp = options?.includeStamp === true
+  const { strip } = dayPaletteValues(options?.themePalette)
+  const titleTag = `h${Math.min(5, Math.max(1, Math.trunc(options?.headingLevel) || 1))}`
+  const subTag = `h${Number(titleTag.slice(1)) + 1}`
   const assetMap = new Map(memoir.assets.map((asset) => [asset.id, asset]))
   const day = memoirDay(memoir)
   const dateText = escapeHtml(formatDayHeading(day))
@@ -86,7 +99,7 @@ function renderMemoirHtml(memoir, options = {}) {
   const noteMarkup = note
     ? `
           <aside class="note">
-            <h2>Your note</h2>
+            <${subTag} class="note-title">Your note</${subTag}>
             <p>${escapeHtml(note)}</p>
           </aside>`
     : ''
@@ -103,7 +116,7 @@ function renderMemoirHtml(memoir, options = {}) {
             <div class="chapter-copy">
               <p class="chapter-number" aria-hidden="true">${index + 1}</p>
               <div>
-                <h2>${caption}</h2>
+                <${subTag} class="chapter-title">${caption}</${subTag}>
                 <p class="chapter-body">${escapeHtml(section.body)}</p>
               </div>
             </div>
@@ -117,13 +130,24 @@ function renderMemoirHtml(memoir, options = {}) {
         <p class="credit">Made with Memoir · <a href="${DEFAULT_STAMP_URL}" target="_blank" rel="noopener noreferrer">${DEFAULT_STAMP_LABEL}</a></p>`
     : ''
 
-  return `<!DOCTYPE html>
-  <html lang="en">
-    <head>
-      <meta charset="utf-8" />
-      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <title>${escapeHtml(memoir.title)}</title>
-      <style>
+  return `<header class="cover">
+          ${dateText ? `<p class="date"><time datetime="${day}">${dateText}</time></p>` : ''}
+          <${titleTag} class="title">${escapeHtml(memoir.title)}</${titleTag}>
+          <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}</p>
+          <p class="summary">${escapeHtml(memoir.summary)}</p>
+        </header>
+        ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${noteMarkup}${soundtrackMarkup}
+        <ol class="chapters" role="list">${sections}
+        </ol>
+        <footer>
+          <div class="day-strip" aria-hidden="true">${strip}</div>${creditMarkup}
+        </footer>`
+}
+
+/** The page styles. `extraCss` is appended after them (the month book adds its own rules). */
+function renderMemoirPageStyles(palette, extraCss = '') {
+  const { dayFill, dayOnFill, dayInk, dayInkDark } = dayPaletteValues(palette)
+  return `
         :root {
           color-scheme: light;
           --paper: #ffffff;
@@ -152,12 +176,12 @@ function renderMemoirHtml(memoir, options = {}) {
         * { box-sizing: border-box; }
         body { margin: 0; background: var(--paper); color: var(--ink); font: 1.0625rem/1.6 var(--font); }
         .memoir-page { max-width: 960px; margin: 0 auto; padding: var(--gutter); overflow-wrap: anywhere; }
-        :is(h1, h2, p, blockquote, figure, ol) { margin: 0; }
+        :is(h1, h2, h3, p, blockquote, figure, ol) { margin: 0; }
         .cover { background: var(--day-fill); color: var(--day-on-fill); padding: var(--gutter); }
         .date, .chapter-number { font-stretch: 62%; font-weight: 900; line-height: .82; }
         .date { font-size: var(--type-date); text-transform: uppercase; }
-        h1 { margin-top: 16px; font-size: var(--type-title); font-stretch: 75%; font-weight: 800; line-height: .98; }
-        .meta, .credit, .note h2, .soundtrack { font-size: .8125rem; font-weight: 600; }
+        .title { margin-top: 16px; font-size: var(--type-title); font-stretch: 75%; font-weight: 800; line-height: .98; }
+        .meta, .credit, .note-title, .soundtrack { font-size: .8125rem; font-weight: 600; }
         .meta { margin-top: 8px; font-variant-numeric: tabular-nums; }
         :is(.summary, blockquote, .note p, .chapter-body) { white-space: pre-line; }
         .summary { margin-top: 16px; }
@@ -169,7 +193,7 @@ function renderMemoirHtml(memoir, options = {}) {
           font-size: 1.375rem;
         }
         .note, .soundtrack { padding-block: 12px; border-top: 1px solid var(--rule); }
-        .note h2 { color: var(--muted); margin-bottom: 4px; }
+        .note-title { color: var(--muted); margin-bottom: 4px; }
         .soundtrack audio { display: block; width: 100%; margin-top: 8px; }
         a { color: inherit; text-underline-offset: .18em; }
         :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
@@ -181,7 +205,7 @@ function renderMemoirHtml(memoir, options = {}) {
         .chapter { padding-block: 24px; border-bottom: 1px solid var(--rule); }
         .chapter-copy { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 16px; }
         .chapter-number { color: var(--day-text); font-size: 4rem; }
-        .chapter h2 { font-size: var(--type-caption); font-stretch: 80%; font-weight: 750; line-height: 1.02; }
+        .chapter-title { font-size: var(--type-caption); font-stretch: 80%; font-weight: 750; line-height: 1.02; }
         .chapter-body { margin-top: 8px; }
         .chapter figure { min-width: 0; margin-top: 16px; }
         .photo { display: block; width: 100%; max-height: 80vh; object-fit: cover; }
@@ -207,10 +231,10 @@ function renderMemoirHtml(memoir, options = {}) {
           .memoir-page { max-width: none; padding: 0; }
           .cover, .day-strip { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
           .date { font-size: 48pt; }
-          h1 { font-size: 24pt; }
-          .chapter h2 { font-size: 17pt; }
+          .title { font-size: 24pt; }
+          .chapter-title { font-size: 17pt; }
           .chapter-number { font-size: 38pt; }
-          :is(.meta, .credit, .note h2, .soundtrack) { font-size: 9pt; }
+          :is(.meta, .credit, .note-title, .soundtrack) { font-size: 9pt; }
           .chapters { margin-top: 6mm; }
           :is(.cover, .chapter, .note, blockquote, footer) { break-inside: avoid; }
           .chapter { padding-block: 4mm; }
@@ -219,22 +243,22 @@ function renderMemoirHtml(memoir, options = {}) {
           .soundtrack audio { display: none; }
           a { display: inline; min-height: 0; text-decoration: none; }
         }
-      </style>
+${extraCss}
+      `
+}
+
+function renderMemoirHtml(memoir, options = {}) {
+  return `<!DOCTYPE html>
+  <html lang="en">
+    <head>
+      <meta charset="utf-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <title>${escapeHtml(memoir.title)}</title>
+      <style>${renderMemoirPageStyles(options?.themePalette)}</style>
     </head>
     <body>
       <main class="memoir-page">
-        <header class="cover">
-          ${dateText ? `<p class="date"><time datetime="${day}">${dateText}</time></p>` : ''}
-          <h1>${escapeHtml(memoir.title)}</h1>
-          <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}</p>
-          <p class="summary">${escapeHtml(memoir.summary)}</p>
-        </header>
-        ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${noteMarkup}${soundtrackMarkup}
-        <ol class="chapters" role="list">${sections}
-        </ol>
-        <footer>
-          <div class="day-strip" aria-hidden="true">${strip}</div>${creditMarkup}
-        </footer>
+        ${renderMemoirArticle(memoir, options)}
       </main>
     </body>
   </html>`
@@ -274,6 +298,8 @@ export {
   buildMemoirFileName,
   buildPortableMemoirFileName,
   escapeHtml,
+  renderMemoirArticle,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
+  renderMemoirPageStyles,
 }

@@ -10,6 +10,7 @@ import {
   parseTimeInput,
   readReminderPrefs,
   reconcileReminder,
+  runReminderOperation,
   writeReminderPrefs,
   type ReminderBridge,
   type ReminderStorage,
@@ -234,4 +235,26 @@ test('on the web and in the desktop app the reminder is absent and no plugin cod
   })
   stop()
   assert.equal(opened, 0)
+})
+
+test('reminder operations never overlap and run in the order asked', async () => {
+  const log: string[] = []
+  const slow = runReminderOperation(async () => {
+    log.push('a start')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    log.push('a end')
+  })
+  const failing = runReminderOperation(async () => {
+    log.push('b start')
+    throw new Error('native-reminder-failed')
+  })
+  const last = runReminderOperation(async () => {
+    log.push('c start')
+    return 'done'
+  })
+
+  await assert.rejects(failing)
+  assert.equal(await last, 'done')
+  await slow
+  assert.deepEqual(log, ['a start', 'a end', 'b start', 'c start'])
 })

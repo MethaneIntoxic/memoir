@@ -132,7 +132,11 @@ against the `--paper-2` track), the stage in words, Cancel.
 ### Edit, Settings, Share
 
 Same chrome: ruled sections, black controls, condensed headings. Edit fields look like the text they edit
-(title in `--type-title`, captions in `--type-caption`). Share lists formats as ruled rows (name + 2–4 word
+(title in `--type-title`, captions in `--type-caption`). The Edit toolbar is Done, the saved line, outlined
+"Undo" and "Redo", a text button "Restore first draft" (the memoir as the editor opened it; it is an undoable
+step, so it asks nothing), and the one primary "Save". The history lives in memory for that visit to the
+editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
+the browser's own undo is left alone. Share lists formats as ruled rows (name + 2–4 word
 description). Settings: ruled sections, privacy sentence, delete-all. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
 
 ## Exports

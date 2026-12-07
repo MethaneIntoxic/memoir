@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   REMINDER_DENIED_MESSAGE,
   REMINDER_FAILED_MESSAGE,
@@ -9,6 +9,7 @@ import {
   parseTimeInput,
   readReminderPrefs,
   reconcileReminder,
+  runReminderOperation,
   type ReminderBridge,
   type ReminderPrefs,
   type ReminderResult,
@@ -25,15 +26,12 @@ export function ReminderSection({ bridge, storage }: ReminderSectionProps) {
   const [prefs, setPrefs] = useState<ReminderPrefs>(() => readReminderPrefs(storage))
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
-  // Changes run one after another, so a quick second change never overtakes the first.
-  const queueRef = useRef<Promise<unknown>>(Promise.resolve())
 
   useEffect(() => {
     let cancelled = false
-    const run = queueRef.current.then(() => reconcileReminder(bridge, storage)).then((reconciled) => {
+    runReminderOperation(() => reconcileReminder(bridge, storage)).then((reconciled) => {
       if (!cancelled) setPrefs(reconciled)
     }).catch(() => {})
-    queueRef.current = run
     return () => {
       cancelled = true
     }
@@ -42,7 +40,8 @@ export function ReminderSection({ bridge, storage }: ReminderSectionProps) {
   function apply(operation: () => Promise<ReminderResult>, showBusy: boolean) {
     if (showBusy) setBusy(true)
     setNotice('')
-    const run = queueRef.current.then(operation).then((result) => {
+    // Changes run one after another (and after the start-up check), so a quick second change never overtakes the first.
+    runReminderOperation(operation).then((result) => {
       setPrefs(result.prefs)
       if (!result.ok) setNotice(result.reason === 'permission-denied' ? REMINDER_DENIED_MESSAGE : REMINDER_FAILED_MESSAGE)
     }).catch(() => {
@@ -50,7 +49,6 @@ export function ReminderSection({ bridge, storage }: ReminderSectionProps) {
     }).finally(() => {
       if (showBusy) setBusy(false)
     })
-    queueRef.current = run
   }
 
   function toggle(next: boolean) {

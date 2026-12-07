@@ -11,7 +11,7 @@
 
 - The reminder is optional and off until the person turns it on in Settings. It is one repeating local notification ("Memoir", "Write today down?") at a time they pick. It contains no memoir content, count or streak.
 - It is made by Memoir's own `MemoirReminder` native plugin (Android `AlarmManager`, iOS `UNCalendarNotificationTrigger`). There is no server, push service, account, token, analytics or network call. The chosen time is stored on the device only (app preference `memoir.pref.reminder`, plus the platform's own alarm/notification store).
-- Android permissions this feature adds, and the only permissions the app requests (`tests/mobile-reminder-contract.test.mjs` enumerates them):
+- Android permissions this feature adds. They are the only permissions the app's own `AndroidManifest.xml` declares (`tests/mobile-reminder-contract.test.mjs` enumerates them; that test reads the source manifest, so libraries can still add permissions of their own, such as AndroidX's internal receiver permission). The built APK is checked by `mobile/scripts/verify-android-apk.mjs`, which fails on `INTERNET`, `ACCESS_NETWORK_STATE`, `SCHEDULE_EXACT_ALARM` and `USE_EXACT_ALARM`:
   - `POST_NOTIFICATIONS`: needed on Android 13 and later to show any notification. It is requested at the moment the person turns the reminder on, never at launch. If they say no, the switch goes back off.
   - `RECEIVE_BOOT_COMPLETED`: lets the app set the next reminder again after the phone restarts, the app is updated, or the clock or time zone changes. The receiver is not exported and does nothing else.
 - No exact-alarm permission is used. The alarm is inexact (`setAndAllowWhileIdle`), so a reminder may arrive a few minutes late. Neither permission can open a network connection.

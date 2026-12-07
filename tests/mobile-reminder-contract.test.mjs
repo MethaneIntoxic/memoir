@@ -8,7 +8,12 @@ const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8')
 const androidMain = '../mobile/android/app/src/main/'
 const javaDirectory = `${androidMain}java/local/memoir/mobile/`
 
-/** Every permission the Android app is allowed to request. Adding one is a decision, so it is listed here. */
+/**
+ * Every permission the app's own AndroidManifest.xml may declare. Adding one is a decision, so it is listed here.
+ * This reads the source manifest, not the merged one: libraries can add permissions of their own (AndroidX adds a
+ * DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION, for instance). The built APK is checked by mobile/scripts/verify-android-apk.mjs,
+ * which rejects INTERNET, ACCESS_NETWORK_STATE and both exact-alarm permissions.
+ */
 const allowedAndroidPermissions = [
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.RECEIVE_BOOT_COMPLETED',
@@ -31,7 +36,7 @@ function declaredPermissions(manifest) {
   })
 }
 
-test('android declares exactly the allowed permissions and removes the network ones', () => {
+test('the app manifest declares exactly the allowed permissions and removes the network ones', () => {
   const permissions = declaredPermissions(read(`${androidMain}AndroidManifest.xml`))
   const added = permissions.filter((permission) => !permission.removed).map((permission) => permission.name).sort()
   const removed = permissions.filter((permission) => permission.removed).map((permission) => permission.name).sort()
@@ -40,11 +45,16 @@ test('android declares exactly the allowed permissions and removes the network o
   assert.deepEqual(removed, removedAndroidPermissions)
 })
 
-test('the reminder asks for no exact alarm, no network and no wake lock', () => {
+test('the app manifest asks for no exact alarm, no network and no wake lock, and the APK verifier enforces the forbidden list', () => {
   const manifest = read(`${androidMain}AndroidManifest.xml`).replace(/<!--[\s\S]*?-->/g, '')
   for (const name of ['SCHEDULE_EXACT_ALARM', 'USE_EXACT_ALARM', 'WAKE_LOCK', 'FOREGROUND_SERVICE', 'ACCESS_NETWORK_STATE', 'INTERNET']) {
     const declaration = new RegExp(`<uses-permission\\b(?![^>]*tools:node="remove")[^>]*android\\.permission\\.${name}"`)
     assert.doesNotMatch(manifest, declaration, `${name} must not be requested`)
+  }
+
+  const verifier = read('../mobile/scripts/verify-android-apk.mjs')
+  for (const name of ['INTERNET', 'ACCESS_NETWORK_STATE', 'SCHEDULE_EXACT_ALARM', 'USE_EXACT_ALARM']) {
+    assert.match(verifier, new RegExp(`'android\\.permission\\.${name}'`))
   }
 
   const scheduler = read(`${javaDirectory}MemoirReminderScheduler.java`)
@@ -86,7 +96,11 @@ test('android registers the reminder plugin and shows plain text', () => {
   assert.match(scheduler, /getString\(R\.string\.app_name\)/)
   assert.match(strings, /<string name="app_name">Memoir<\/string>/)
   assert.match(strings, /<string name="reminder_body">Write today down\?<\/string>/)
-  assert.match(scheduler, /IMPORTANCE_LOW/)
+  assert.match(scheduler, /IMPORTANCE_DEFAULT/)
+  assert.match(scheduler, /channel\.setSound\(null, null\)/)
+  assert.match(scheduler, /channel\.enableVibration\(false\)/)
+  assert.doesNotMatch(scheduler, /IMPORTANCE_LOW/)
+  assert.match(plugin, /FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY/)
   assert.match(scheduler, /FLAG_IMMUTABLE/)
 })
 

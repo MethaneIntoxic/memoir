@@ -132,7 +132,8 @@ final class MemoirReminderScheduler {
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_REMINDER)
-            .setPriority(NotificationCompat.PRIORITY_LOW);
+            // No defaults are set, so before Android 8 (no channels) it makes no sound either.
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT);
         try {
             NotificationManagerCompat.from(context).notify(NOTIFICATION_ID, builder.build());
         } catch (SecurityException ignored) {
@@ -148,12 +149,16 @@ final class MemoirReminderScheduler {
         if (manager == null) {
             return;
         }
-        // Low importance keeps the reminder quiet: no sound, no pop-up over what the person is doing.
+        // Default importance so the reminder is also shown on the lock screen (silent notifications are often
+        // hidden there), with no sound and no vibration so it stays quiet. A channel's importance cannot be
+        // changed by the app after first install.
         NotificationChannel channel = new NotificationChannel(
             CHANNEL_ID,
             context.getString(R.string.reminder_channel_name),
-            NotificationManager.IMPORTANCE_LOW
+            NotificationManager.IMPORTANCE_DEFAULT
         );
+        channel.setSound(null, null);
+        channel.enableVibration(false);
         channel.setShowBadge(false);
         manager.createNotificationChannel(channel);
     }

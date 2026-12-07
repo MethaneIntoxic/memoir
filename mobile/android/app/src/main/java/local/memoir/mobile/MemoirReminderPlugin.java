@@ -82,12 +82,18 @@ public class MemoirReminderPlugin extends Plugin {
     @Override
     protected void handleOnNewIntent(Intent intent) {
         super.handleOnNewIntent(intent);
-        if (intent != null && MemoirReminderScheduler.ACTION_OPEN.equals(intent.getAction())) {
-            // Kept until the page is listening, so a tap that starts the app is not lost.
-            notifyListeners(EVENT_OPENED, new JSObject(), true);
-            // So the same intent is not handled twice if the activity is recreated.
-            intent.setAction(Intent.ACTION_MAIN);
+        if (intent == null || !MemoirReminderScheduler.ACTION_OPEN.equals(intent.getAction())) {
+            return;
         }
+        // The task keeps the intent that started it. When the person returns from Recents after the process
+        // was killed, Android hands it back with this flag; that is not a new tap.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return;
+        }
+        // Kept until the page is listening, so a tap that starts the app is not lost.
+        notifyListeners(EVENT_OPENED, new JSObject(), true);
+        // So the same intent is not handled twice if the activity is recreated.
+        intent.setAction(Intent.ACTION_MAIN);
     }
 
     private JSObject permissionResult() {

@@ -95,6 +95,18 @@ export function writeReminderPrefs(storage: ReminderStorage | null, prefs: Remin
   }
 }
 
+let reminderQueue: Promise<unknown> = Promise.resolve()
+
+/**
+ * Runs reminder work one piece at a time, in the order it was asked for. The start-up check and the Settings
+ * switch share this one queue, so two of them never overlap and a late answer never undoes a later choice.
+ */
+export function runReminderOperation<T>(operation: () => Promise<T>): Promise<T> {
+  const run = reminderQueue.then(operation, operation)
+  reminderQueue = run.catch(() => {})
+  return run
+}
+
 async function quietly(operation: () => Promise<unknown>): Promise<boolean> {
   try {
     await operation()
