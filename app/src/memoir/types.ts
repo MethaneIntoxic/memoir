@@ -1,5 +1,6 @@
 export type {
   Asset,
+  Feeling,
   GenerateMemoirPayload,
   HtmlThemeOverride,
   Memoir,

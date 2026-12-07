@@ -1,4 +1,5 @@
 import { formatDayHeading, memoirDay } from './dates.mjs'
+import { describeFeeling } from './schema.mjs'
 
 function escapeHtml(text) {
   return String(text ?? '')
@@ -75,6 +76,7 @@ function renderMemoirArticle(memoir, options = {}) {
   const dateText = escapeHtml(formatDayHeading(day))
   const count = memoir.sections.length
   const voice = escapeHtml(memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1))
+  const felt = describeFeeling(memoir.feeling)
 
   const track = memoir.musicTrack
   const safeTrackUrl = track?.kind === 'link' ? safeHttpHref(track.url) : ''
@@ -133,7 +135,7 @@ function renderMemoirArticle(memoir, options = {}) {
   return `<header class="cover">
           ${dateText ? `<p class="date"><time datetime="${day}">${dateText}</time></p>` : ''}
           <${titleTag} class="title">${escapeHtml(memoir.title)}</${titleTag}>
-          <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}</p>
+          <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}${felt ? ` · ${felt}` : ''}</p>
           <p class="summary">${escapeHtml(memoir.summary)}</p>
         </header>
         ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${noteMarkup}${soundtrackMarkup}

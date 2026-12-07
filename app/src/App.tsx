@@ -20,6 +20,7 @@ import {
   type SectionField,
   updateMemoir,
   updateMemoirDay,
+  updateMemoirFeeling,
   updateMemoirSection,
   upsertMemoirInArchive,
 } from './memoir/document.ts'
@@ -76,7 +77,7 @@ import {
   requestPersistentStorage,
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
-import type { Asset, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
+import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
@@ -1032,6 +1033,10 @@ function App() {
     editDraft((live) => updateMemoir(live, { theme: 'photo-chroma', accentColor: hex }))
   }
 
+  function updateDraftFeeling(feeling: Feeling | null) {
+    editDraft((live) => updateMemoirFeeling(live, feeling))
+  }
+
   function toggleExportStamp() {
     setIncludeExportStamp((current) => {
       const next = !current
@@ -1418,6 +1423,7 @@ function App() {
               onRedo={() => moveThroughHistory(editHistory.redo)}
               onRestoreFirstDraft={() => moveThroughHistory(editHistory.restoreFirst)}
               onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day), { key: 'day' })}
+              onFeelingChange={updateDraftFeeling}
               onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
               onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
               onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
@@ -1450,6 +1456,7 @@ function App() {
             onSave={persistMemoir}
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
+            onFeelingChange={updateDraftFeeling}
             onToast={showToast}
           />
         ) : null}
