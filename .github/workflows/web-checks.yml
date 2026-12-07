@@ -1,0 +1,107 @@
+name: Web checks
+
+# Everything that does not need a phone or an emulator: the web app's tests, lint and build, the repo's
+# root tests, and the Worker. Native builds live in native-build.yml.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app-tests:
+    name: App tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install app dependencies
+        run: npm ci --prefix app
+      - name: Run app tests
+        run: npm --prefix app test
+
+  app-lint:
+    name: App lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install app dependencies
+        run: npm ci --prefix app
+      - name: Lint app
+        run: npm --prefix app run lint
+
+  app-build:
+    name: App build and Worker dry run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install app dependencies
+        run: npm ci --prefix app
+      - name: Type-check and build app
+        run: npm --prefix app run build
+      # Bundles the Worker and the built assets exactly as a deploy would, then stops. A dry run makes
+      # no Cloudflare API calls, so it needs no token or account id. Keep the version in step with
+      # `deploy:web` and `deploy:web:check` in package.json.
+      - name: Worker deploy dry run
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npx --yes wrangler@4.170.0 deploy --dry-run
+
+  root-tests:
+    name: Root tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      # The root package has no dependencies and these tests read repository files, so there is no
+      # install step. They are static contracts and Node-only logic: none of them needs the Android
+      # SDK, a model file, a built app or network access. The Android, iOS and model checks that do
+      # are in native-build.yml.
+      - name: Run root tests
+        run: npm test
+      # Not in the `npm test` list, but fast and self-contained (a fake model server on localhost).
+      - name: Run writing-eval tests
+        run: node --test tests/writing-eval.test.mjs
+
+  worker-runtime:
+    name: Worker runtime (workerd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      # Starts the real Worker and AiBudget Durable Object in workerd through `wrangler dev --local`
+      # (wrangler is fetched by npx, as the test itself does). The test skips with a message if
+      # wrangler cannot start, so check the log if this job ever finishes suspiciously fast.
+      - name: Run Worker runtime tests
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run test:worker-runtime
