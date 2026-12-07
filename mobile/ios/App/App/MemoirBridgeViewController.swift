@@ -6,5 +6,6 @@ final class MemoirBridgeViewController: CAPBridgeViewController {
         super.capacitorDidLoad()
         bridge?.registerPluginInstance(MemoirRuntimePlugin())
         bridge?.registerPluginInstance(MemoirFilesPlugin())
+        bridge?.registerPluginInstance(MemoirReminderPlugin())
     }
 }

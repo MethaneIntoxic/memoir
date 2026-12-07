@@ -14,6 +14,14 @@
         android:name="android.permission.INTERNET"
         tools:node="remove" />
 
+    <!--
+      The evening reminder is a local, inexact daily notification. POST_NOTIFICATIONS is asked for when
+      the person turns it on (Android 13 and up). RECEIVE_BOOT_COMPLETED sets the alarm again after a restart.
+      No exact-alarm permission is declared and none is needed.
+    -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -38,6 +46,17 @@
             </intent-filter>
 
         </activity>
+
+        <receiver
+            android:name=".MemoirReminderReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

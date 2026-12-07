@@ -137,7 +137,7 @@ Same chrome: ruled sections, black controls, condensed headings. Edit fields loo
 step, so it asks nothing), and the one primary "Save". The history lives in memory for that visit to the
 editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
 the browser's own undo is left alone. Share lists formats as ruled rows (name + 2–4 word
-description). Settings: ruled sections, privacy sentence, delete-all.
+description). Settings: ruled sections, privacy sentence, delete-all. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
 
 ## Exports
 

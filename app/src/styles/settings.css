@@ -93,6 +93,10 @@
   font-size: var(--text-md);
 }
 
+.settings-time {
+  width: min(100%, 12rem);
+}
+
 .settings-password {
   display: flex;
   flex-direction: column;
