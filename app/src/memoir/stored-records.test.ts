@@ -5,6 +5,7 @@ import {
   describeUnreadableRecord,
   KNOWN_MEMOIR_FIELDS,
   readStoredRecord,
+  sealedRecordIds,
   SEAL_AWARE,
   splitStoredRecords,
   toStoredRecords,
@@ -271,4 +272,71 @@ test('what is written reads back as the edited memoir', () => {
   assert.equal(back?.memoir.title, 'Round trip')
   assert.equal(back?.memoir.summary, 'Changed')
   assert.deepEqual(back?.memoir.sections, createSampleMemoir().sections)
+})
+
+test('a repaired section assetId is stored repaired: moving the section keeps the photo it was showing', () => {
+  const [one, two, three] = createSampleMemoir().sections
+  const raw = rawRecord({ sections: [{ ...one, assetId: 'gone', mood: 'quiet' }, { ...two, assetId: 'asset-2' }, { ...three, assetId: 'asset-3' }] })
+  const [item] = read([raw])
+  assert.equal(item.memoir.sections[0].assetId, 'asset-1', 'the orphan id was repaired by position')
+
+  const [stored] = save([raw], ([memoir]) => [{ ...memoir, sections: [memoir.sections[1], memoir.sections[0], memoir.sections[2]] }])
+  const back = readStoredRecord(stored)
+  assert.deepEqual(back?.memoir.sections.map(({ id, assetId }) => [id, assetId]), [
+    [two.id, 'asset-2'],
+    [one.id, 'asset-1'],
+    [three.id, 'asset-3'],
+  ])
+  assert.equal((stored.sections as Raw[])[1].mood, 'quiet', 'unknown keys of the moved section still survive')
+})
+
+test('a repaired section assetId is stored against the edited photos when only the photos changed', () => {
+  const [one, two, three] = createSampleMemoir().sections
+  const raw = rawRecord({ sections: [{ ...one, assetId: 'gone' }, { ...two }, { ...three }] })
+  const [stored] = save([raw], ([memoir]) => [{ ...memoir, assets: [memoir.assets[1], memoir.assets[0], memoir.assets[2]] }])
+  const back = readStoredRecord(stored)
+  assert.equal(back?.memoir.sections[0].assetId, 'asset-1')
+  assert.equal(back?.memoir.assets[0].id, 'asset-2')
+})
+
+test('replace mode keeps the stored record when the replacement is the same memoir (a re-imported file)', () => {
+  const raw = rawRecord({ feeling: 'later', people: ['Ana'], _w: { build: 'old', fields: ['id'] } })
+  const [item] = read([raw])
+  const reimported = parseMemoir(structuredClone(item.memoir))
+  assert.ok(reimported)
+  const [stored] = save([raw], () => [reimported], 'replace')
+  assert.equal(stored, raw)
+})
+
+test('replace mode writes a different version of the memoir as is, with no fields carried over', () => {
+  const raw = rawRecord({ feeling: 'later' })
+  const [item] = read([raw])
+  const newer = { ...item.memoir, title: 'Newer', updatedAt: '2027-01-01T00:00:00.000Z' }
+  const [stored] = save([raw], () => [newer], 'replace')
+  assert.deepEqual(stored, { ...newer, _w: stamp() })
+})
+
+test('replace mode: a same-content memoir cannot claim a record that another output already used', () => {
+  const raw = rawRecord({ feeling: 'later' })
+  const [item] = read([raw])
+  const copy = structuredClone(item.memoir)
+  const stored = toStoredRecords([item.memoir, copy], [item], 'replace')
+  assert.equal(stored[0], raw)
+  assert.deepEqual(stored[1], { ...copy, _w: stamp() })
+})
+
+test('the build id falls back to dev outside a Vite build', () => {
+  assert.equal(BUILD, 'dev')
+})
+
+test('sealedRecordIds lists the ids of unreadable records that carry a seal and nothing else', () => {
+  const ids = sealedRecordIds([
+    rawRecord({ sealedUntil: '2031-01-01' }, 's1'),
+    { id: 's2', sealed: { v: 1 } },
+    { id: 'broken', title: 'x' },
+    { sealedUntil: 'x' },
+    'junk',
+    null,
+  ])
+  assert.deepEqual([...ids].sort(), ['s1', 's2'])
 })

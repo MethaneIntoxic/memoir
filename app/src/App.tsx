@@ -29,6 +29,7 @@ import {
   exportMemoirHtml,
   exportPortableMemoir,
   importPortableMemoirFile,
+  NewerMemoirFileError,
   openMemoirPrintPreview,
   prepareCinemaReelFile,
   prepareContactSheetPosterFile,
@@ -46,6 +47,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  describeSealedSkipped,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -892,12 +894,24 @@ function App() {
         if (live.isGenerating) cancelGeneration()
 
         let saved = false
+        let sealedClash = false
         try {
-          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal, 'replace')
-          saved = true
+          await commitArchive((current, context) => {
+            // A hidden sealed record has this id: a plain copy would quietly undo the seal.
+            sealedClash = context?.sealedIds.has(importedMemoir.id) === true
+            return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
+          }, signal, 'replace')
+          saved = !sealedClash
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
+        }
+
+        if (sealedClash) {
+          const message = describeSealedSkipped(1)
+          setStage(message)
+          showToast(message, true)
+          return
         }
 
         // Opening the import must not replace a draft edited during the write.
@@ -929,6 +943,11 @@ function App() {
         const message = await failure.describe('imported')
         setStage(message)
         showToast(message, true)
+        return
+      }
+      if (error instanceof NewerMemoirFileError) {
+        setStage(error.message)
+        showToast(error.message, true)
         return
       }
       setStage(error instanceof Error ? error.message : 'Import failed')

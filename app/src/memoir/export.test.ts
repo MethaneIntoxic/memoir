@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { buildPortableMemoirArchive } from '../../../packages/memoir-core/index.mjs'
+import { decodeZip, encodeZip } from '../../../packages/memoir-core/zip-store.mjs'
 import {
   buildMemoirDiagnosticsExport,
+  importPortableMemoirFile,
+  NewerMemoirFileError,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
 } from './export.ts'
@@ -42,4 +46,22 @@ test('diagnostics export stays pure and excludes raw image data', () => {
   assert.equal('dataUrl' in payload.assets[0], false)
   assert.match(json, /"storage": "browser-indexeddb"/)
   assert.equal(json.includes('data:image/jpeg'), false)
+})
+
+test('importing a .memoir file that carries a seal is refused with a calm message', async () => {
+  const archive = buildPortableMemoirArchive(createSampleMemoir())
+  const entries = [...decodeZip(archive)].map(([path, content]) => ({
+    path,
+    content: path === 'memoir.json'
+      ? new TextEncoder().encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(content)), sealedUntil: '2031-01-01' }))
+      : content,
+  }))
+
+  await assert.rejects(
+    importPortableMemoirFile(new File([encodeZip(entries) as BlobPart], 'sealed.memoir')),
+    (error: unknown) => error instanceof NewerMemoirFileError
+      && error.message === "This memoir was made with a newer version of Memoir and can't be opened here.",
+  )
+  const opened = await importPortableMemoirFile(new File([archive as BlobPart], 'plain.memoir'))
+  assert.equal(opened.id, createSampleMemoir().id)
 })

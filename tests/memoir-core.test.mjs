@@ -4,13 +4,16 @@ import test from 'node:test'
 import {
   buildMemoirDiagnosticsExport,
   buildPortableMemoirArchive,
+  carriesSeal,
   mobileRuntimeManifests,
   nativeBridgeContracts,
   parseGenerateMemoirPayload,
   parseMemoir,
   parsePortableMemoirArchive,
+  PORTABLE_MEMOIR_NEWER_VERSION,
   releaseArtifacts,
 } from '../packages/memoir-core/index.mjs'
+import { decodeZip, encodeZip } from '../packages/memoir-core/zip-store.mjs'
 import { handleRequest, resetGenerationJobs, resetServerRuntimeOverrides, setServerRuntimeOverrides } from '../server/server.mjs'
 
 function createSampleMemoir() {
@@ -106,6 +109,36 @@ test('portable memoir archive round-trips a memoir with manifest, export metadat
   assert.equal(parsed.memoir.title, memoir.title)
   assert.equal(parsed.memoir.assets[1].dataUrl, memoir.assets[1].dataUrl)
   assert.equal(parsed.memoir.sections[2].caption, memoir.sections[2].caption)
+})
+
+test('.memoir export and import still drop fields they do not know (unknown data is not passed through)', () => {
+  const memoir = { ...createSampleMemoir(), feeling: 'a word from a later build', _w: { build: 'x', fields: [] } }
+  const parsed = parsePortableMemoirArchive(buildPortableMemoirArchive(memoir))
+
+  assert.deepEqual(parsed.memoir, parseMemoir(createSampleMemoir()))
+  assert.equal('feeling' in parsed.memoir, false)
+  assert.equal('_w' in parsed.memoir, false)
+})
+
+test('a .memoir file whose memoir carries a seal is refused, never opened as plain content', () => {
+  const archive = buildPortableMemoirArchive(createSampleMemoir())
+  for (const seal of [{ sealedUntil: '2031-01-01' }, { sealed: { v: 1, memoir: {} } }, { sealedUntil: null }]) {
+    const entries = [...decodeZip(archive)].map(([path, content]) => ({
+      path,
+      content: path === 'memoir.json' ? new TextEncoder().encode(JSON.stringify({ ...JSON.parse(new TextDecoder().decode(content)), ...seal })) : content,
+    }))
+    assert.throws(() => parsePortableMemoirArchive(encodeZip(entries)), { message: PORTABLE_MEMOIR_NEWER_VERSION })
+  }
+  assert.ok(parsePortableMemoirArchive(archive))
+})
+
+test('carriesSeal is true only for a record with a sealed or sealedUntil key', () => {
+  assert.equal(carriesSeal({ sealed: 1 }), true)
+  assert.equal(carriesSeal({ sealedUntil: undefined }), true)
+  assert.equal(carriesSeal(createSampleMemoir()), false)
+  assert.equal(carriesSeal(null), false)
+  assert.equal(carriesSeal('sealed'), false)
+  assert.equal(carriesSeal([]), false)
 })
 
 test('a soundtrack link that loads once loads again, even when normalising makes it longer', () => {

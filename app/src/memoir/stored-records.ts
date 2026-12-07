@@ -1,6 +1,5 @@
-import pkg from '../../package.json' with { type: 'json' }
 import type { Memoir } from './types.ts'
-import { parseMemoir } from './validation.ts'
+import { carriesSeal, parseMemoir } from './validation.ts'
 
 /**
  * The storage path's view of a stored record (docs/19, 3.9).
@@ -17,8 +16,11 @@ import { parseMemoir } from './validation.ts'
  */
 export const SEAL_AWARE: boolean = false
 
-/** The package version, written into every record this build edits and into the envelope as `w` (docs/19 3.8). */
-export const BUILD: string = pkg.version
+/**
+ * The build id, written into every record this build edits and into the envelope as `w` (docs/19 3.8).
+ * Vite defines `__MEMOIR_BUILD__` (git short sha, else the package version). Node tests have no define.
+ */
+export const BUILD: string = typeof __MEMOIR_BUILD__ === 'undefined' ? 'dev' : __MEMOIR_BUILD__
 
 /** Every top-level field of `Memoir`. The record type makes the compiler reject a missing or extra key. */
 const memoirFields: Record<keyof Memoir, true> = {
@@ -62,11 +64,6 @@ function has(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key)
 }
 
-/** True for a record that carries a seal (a `sealed` key or a top-level `sealedUntil` key). */
-function carriesSeal(value: unknown): boolean {
-  return isRecord(value) && (has(value, 'sealed') || has(value, 'sealedUntil'))
-}
-
 /**
  * Reads one stored record. Returns `null` when it cannot be shown as a memoir.
  *
@@ -90,6 +87,15 @@ export function splitStoredRecords(records: readonly unknown[]): { items: Stored
     else unreadable.push(record)
   }
   return { items, unreadable }
+}
+
+/** The ids of the unreadable records that carry a seal. Restores and imports must not add a plain copy of these. */
+export function sealedRecordIds(unreadable: readonly unknown[]): Set<string> {
+  const ids = new Set<string>()
+  for (const record of unreadable) {
+    if (isRecord(record) && carriesSeal(record) && typeof record.id === 'string') ids.add(record.id)
+  }
+  return ids
 }
 
 /** The id and title that may be shown for a record that could not be read. A sealed record shows neither title. */
@@ -166,6 +172,7 @@ function mergeList(
   raw: unknown,
   known: readonly string[],
   sameIdentity: (edited: Record<string, unknown>, baseline: Record<string, unknown>) => boolean,
+  finish: (merged: Record<string, unknown>, edited: Record<string, unknown>) => Record<string, unknown> = (merged) => merged,
 ): unknown {
   if (!Array.isArray(edited) || !Array.isArray(baseline) || !Array.isArray(raw) || raw.length !== baseline.length) return edited
   if (hasRepeatedId(edited) || hasRepeatedId(baseline) || hasRepeatedId(raw)) return edited
@@ -179,7 +186,7 @@ function mergeList(
     const before = index === undefined ? undefined : baseline[index]
     const stored = index === undefined ? undefined : raw[index]
     if (!isRecord(before) || !isRecord(stored) || !sameIdentity(entry, before)) return entry
-    return mergeObject(entry, before, stored, known)
+    return finish(mergeObject(entry, before, stored, known), entry)
   })
 }
 
@@ -188,7 +195,9 @@ function mergeMemoirField(field: string, edited: unknown, baseline: unknown, raw
     case 'assets':
       return mergeList(edited, baseline, raw, assetFields, (left, right) => left.dataUrl === right.dataUrl)
     case 'sections':
-      return mergeList(edited, baseline, raw, sectionFields, () => true)
+      // parseMemoir repairs an orphan assetId by position, so the repaired value is what was shown and
+      // what must be stored: a stale raw id would be repaired against a different position next time.
+      return mergeList(edited, baseline, raw, sectionFields, () => true, (merged, entry) => ({ ...merged, assetId: entry.assetId }))
     case 'musicTrack':
       if (isRecord(edited) && isRecord(baseline) && isRecord(raw)
         && edited.kind === baseline.kind && edited.url === baseline.url && edited.dataUrl === baseline.dataUrl) {
@@ -215,6 +224,10 @@ export function toStoredRecord(edited: Memoir, baseline: Memoir, raw: unknown): 
     KNOWN_MEMOIR_FIELDS,
     mergeMemoirField,
   )
+  // Sections whose assetId was repaired against the old photos must be stored against the edited ones.
+  if (!sameValue(edited.assets, baseline.assets) && sameValue(edited.sections, baseline.sections)) {
+    merged.sections = mergeMemoirField('sections', edited.sections, baseline.sections, raw.sections)
+  }
   return { ...merged, _w: stamp }
 }
 
@@ -247,7 +260,16 @@ export function toStoredRecords(next: readonly Memoir[], items: readonly StoredM
     const same = byIdentity.get(memoir)
     if (same) return same.raw
 
-    const paired = derivedFrom === 'edit' ? firstById.get(memoir.id) : undefined
+    const paired = firstById.get(memoir.id)
+    if (paired && !claimed.has(paired) && derivedFrom === 'replace') {
+      // A replacement that is the same memoir (a re-imported file) changes nothing, so the stored
+      // record, with whatever a later build added to it, stays exactly as it was.
+      if (sameValue(memoir, paired.memoir)) {
+        claimed.add(paired)
+        return paired.raw
+      }
+      return toStoredRecord(memoir, memoir, undefined)
+    }
     if (paired && !claimed.has(paired)) {
       claimed.add(paired)
       return toStoredRecord(memoir, paired.memoir, paired.raw)

@@ -165,6 +165,8 @@ export type RestoreOutcome =
       /** Memoirs added under a new id because their own id belonged to a different memoir. */
       renamed: RenamedMemoir[]
       wrote: boolean
+      /** Memoirs left out because a newer version of Memoir sealed them. Only present when above zero. */
+      sealedSkipped?: number
     }
   | { ok: false; error: string }
 
@@ -184,15 +186,20 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
+  let sealedSkipped = 0
   try {
     const backup = await read(input.file)
     input.signal?.throwIfAborted()
     if (!backup.ok) return { ok: false, error: backup.error }
 
-    memoirs = await input.update((live) => {
+    memoirs = await input.update((live, context) => {
       input.signal?.throwIfAborted()
       let suffix = 0
-      merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
+      // A hidden sealed record is not in `live`, so the merge cannot see it. A plain copy with the same id
+      // would quietly undo the seal, so those memoirs are left out.
+      const incoming = backup.memoirs.filter(({ id }) => !context?.sealedIds.has(id))
+      sealedSkipped = (backup.skippedSealed ?? 0) + backup.memoirs.length - incoming.length
+      merged = merge(live, incoming, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : live
     })
   } catch (error) {
@@ -210,6 +217,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     unchanged: merged.unchanged,
     renamed: merged.renamed ?? [],
     wrote: merged.added + merged.updated > 0,
+    ...(sealedSkipped > 0 ? { sealedSkipped } : {}),
   }
 }
 
@@ -251,18 +259,23 @@ export function describeRestoreOutcome(outcome: RestoreOutcome): BackupMessage {
     return { message: outcome.error, isError: true }
   }
   const message = `Restored: ${outcome.added} added, ${outcome.updated} updated, ${outcome.unchanged} unchanged.`
-  if (outcome.renamed.length === 0) {
-    return { message, isError: false }
-  }
-  const count = outcome.renamed.length
-  return {
-    message,
-    isError: false,
-    details: [{
+  const details: BackupMessage['details'] = []
+  if (outcome.renamed.length > 0) {
+    const count = outcome.renamed.length
+    details.push({
       text: `${count} ${plural(count, 'memoir was', 'memoirs were')} added under a new id because its id was already used by a different memoir:`,
       items: outcome.renamed.map((entry) => entry.title || 'Untitled memoir'),
-    }],
+    })
   }
+  if (outcome.sealedSkipped) {
+    details.push({ text: describeSealedSkipped(outcome.sealedSkipped), items: [] })
+  }
+  return details.length ? { message, isError: false, details } : { message, isError: false }
+}
+
+/** Says that memoirs were left out because a newer build sealed them. Never names one. */
+export function describeSealedSkipped(count: number): string {
+  return `${count} ${plural(count, 'memoir was', 'memoirs were')} skipped because a newer version of Memoir has sealed ${plural(count, 'it', 'them')}.`
 }
 
 /* ---------- one write at a time ---------- */

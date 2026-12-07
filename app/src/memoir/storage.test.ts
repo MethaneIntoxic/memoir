@@ -846,3 +846,35 @@ test('a library written by this build is read in full by a build that has no pas
   assert.deepEqual(older.memoirs.map(({ title }) => title), ['Edited a', 'Edited b'])
   assert.deepEqual(older.unreadable, [])
 })
+
+test('S1: a transform is told which ids belong to hidden sealed records, on both storage paths', async () => {
+  const sealed = recordWithLaterFields({ sealedUntil: '2031-01-01' }, 'sealed')
+  const good = createSampleMemoir()
+
+  const { indexedDB } = memoryIndexedDb([sealed, good, { id: 'broken' }])
+  installLocalStorage({}, indexedDB)
+  let seen: string[] = []
+  await updateArchive((memoirs, context) => {
+    seen = [...(context?.sealedIds ?? [])]
+    return memoirs
+  })
+  assert.deepEqual(seen, ['sealed'])
+
+  installLocalStorage({ [archiveKey]: JSON.stringify({ version: 2, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [sealed, good] }) })
+  seen = []
+  await updateArchive((memoirs, context) => {
+    seen = [...(context?.sealedIds ?? [])]
+    return memoirs
+  })
+  assert.deepEqual(seen, ['sealed'])
+})
+
+test('the local fallback envelope carries the build tag too', async () => {
+  const local = installLocalStorage({})
+
+  await updateArchive(() => [createSampleMemoir()])
+
+  const saved = JSON.parse(local.data.get(archiveKey)!) as { version: number; w: string }
+  assert.equal(saved.version, 2)
+  assert.equal(saved.w, BUILD)
+})
