@@ -375,6 +375,7 @@ export function ArchiveScreen({
           rememberYear={rememberYear}
           takeReturnDay={takeReturnDay}
           feelingFilter={activeFeeling}
+          onClearFeeling={() => setFeelingFilter('')}
           feelingControl={feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
           chooserDay={chooserDay}
           onChooserChange={onChooserChange}

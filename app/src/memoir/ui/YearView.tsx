@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
-import { feelingPhrase, filterByFeeling, type FeelingFilter } from '../feeling.ts'
+import { filterByFeeling, sharedFeelingPhrase, type FeelingFilter } from '../feeling.ts'
 import type { Memoir } from '../types.ts'
 import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
@@ -19,6 +19,8 @@ type YearViewProps = {
   feelingFilter?: FeelingFilter
   /** The feeling select, placed by the Library so it sits with its other filters. */
   feelingControl?: ReactNode
+  /** Resets the feeling filter to all feelings. */
+  onClearFeeling?: () => void
   chooserDay?: string | null
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
@@ -33,7 +35,7 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, feelingFilter = '', feelingControl = null, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, feelingFilter = '', feelingControl = null, onClearFeeling, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
   const colours = useDayColours(memoirs)
   const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
@@ -61,6 +63,8 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
       yearHeading: formatYearHeading(activeYear),
     }
   }, [memoirs, feelingFilter, chooserYear, selectedYear, today])
+
+  const hasDaysThisYear = months.some((month) => month.days.some((entry) => entry.memoirs.length > 0))
 
   // A month gets a book only when the book has something to print, not merely a dated record.
   const bookMonths = useMemo(
@@ -174,6 +178,13 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
         </div>
       </header>
 
+      {feelingFilter && !hasDaysThisYear ? (
+        <div className="library-no-results year-no-results">
+          <p>No days with feeling {feelingFilter} this year.</p>
+          {onClearFeeling ? <button type="button" className="link-btn" onClick={onClearFeeling}>Clear filter</button> : null}
+        </div>
+      ) : null}
+
       <div className="year-months">
         {months.map((month) => {
           const monthHeadingId = `${idPrefix}-month-${month.key}`
@@ -219,7 +230,8 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
                   const colour = colours.get(firstMemoir.id) ?? NEUTRAL_DAY
                   const dateLabel = formatYearDay(entry.day)
                   const isMultiple = entry.memoirs.length > 1
-                  const felt = feelingPhrase(firstMemoir.feeling)
+                  // Several memoirs share one square: say the feeling only when they all agree.
+                  const felt = sharedFeelingPhrase(entry.memoirs)
                   const label = (isMultiple
                     ? `${firstMemoir.title} and ${entry.memoirs.length - 1} more, ${dateLabel}`
                     : `${firstMemoir.title}, ${dateLabel}`) + (felt ? `, ${felt}` : '')

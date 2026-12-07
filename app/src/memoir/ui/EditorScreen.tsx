@@ -259,7 +259,7 @@ export function EditorScreen({
           />
           {dayProblem ? <p className="field-error" id={dayErrorId}>{dayProblem}</p> : null}
         </div>
-        <FeelingPicker feeling={draft.feeling} onChange={onFeelingChange} />
+        <FeelingPicker variant="field" feeling={draft.feeling} onChange={onFeelingChange} />
         <label className="field">
           <span className="label">Title</span>
           <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />
