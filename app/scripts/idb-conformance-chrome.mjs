@@ -1,0 +1,110 @@
+#!/usr/bin/env node
+// Runs the IndexedDB conformance cases (src/test-support/idb-conformance-cases.ts) in headless Chromium and
+// compares every observation with the in-house fake's (docs/19, 5.1: "Anything the in-house fake does
+// differently from Chrome is a bug in the fake"). Needs Playwright with a Chromium build, so it is not part
+// of `npm test`:
+//
+//   node scripts/idb-conformance-chrome.mjs            # compare the fake with Chrome, exit 1 on a difference
+//   node scripts/idb-conformance-chrome.mjs --json     # print Chrome's observations
+//   node scripts/idb-conformance-chrome.mjs --also-library   # also compare fake-indexeddb with Chrome
+//
+// The cases file has no imports, so its types are stripped and the source is loaded into the page as a module.
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { stripTypeScriptTypes } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import assert from 'node:assert/strict'
+
+const require = createRequire(import.meta.url)
+const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const casesFile = path.join(appDir, 'src/test-support/idb-conformance-cases.ts')
+const args = process.argv.slice(2)
+
+const { chromium } = require('playwright')
+const source = stripTypeScriptTypes(readFileSync(casesFile, 'utf8'))
+
+const browser = await chromium.launch()
+let chrome
+try {
+  const page = await browser.newPage()
+  // IndexedDB needs a real origin, so serve a blank page from a made-up one.
+  await page.route('http://idb-conformance.test/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>idb</title>' }))
+  await page.goto('http://idb-conformance.test/')
+  chrome = await page.evaluate(async (code) => {
+    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+    const { conformanceCases } = await import(url)
+    const results = {}
+    let counter = 0
+    for (const { name, run } of conformanceCases) {
+      // The cases pick fixed database names, so give each case its own namespace by wrapping the factory.
+      const prefix = `c${counter++}:`
+      const real = indexedDB
+      const wrapped = new Proxy(real, {
+        get(target, key) {
+          if (key === 'open' || key === 'deleteDatabase') return (dbName, ...rest) => target[key](prefix + dbName, ...rest)
+          if (key === 'databases') {
+            return async () => (await target.databases()).filter((info) => info.name.startsWith(prefix)).map((info) => ({ ...info, name: info.name.slice(prefix.length) }))
+          }
+          const value = target[key]
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+      try {
+        results[name] = JSON.parse(JSON.stringify(await Promise.race([
+          run({ indexedDB: wrapped, IDBKeyRange }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000)),
+        ])))
+      } catch (error) {
+        results[name] = { thrown: String(error) }
+      }
+    }
+    return results
+  }, source)
+} finally {
+  await browser.close()
+}
+
+if (args.includes('--json')) console.log(JSON.stringify(chrome, null, 2))
+
+const { createFakeIdb } = await import(pathToFileURL(path.join(appDir, 'src/test-support/fake-idb.ts')).href)
+const { conformanceCases } = await import(pathToFileURL(casesFile).href)
+const withTimeout = (promise) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000))])
+const observe = async (run, env) => {
+  try {
+    return JSON.parse(JSON.stringify(await withTimeout(run(env))))
+  } catch (error) {
+    return { thrown: String(error) }
+  }
+}
+
+let library = null
+if (args.includes('--also-library')) library = await import('fake-indexeddb')
+
+let differences = 0
+for (const { name, run } of conformanceCases) {
+  const fake = createFakeIdb()
+  const ours = await observe(run, { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange })
+  const targets = [['in-house fake', ours]]
+  if (library) targets.push(['fake-indexeddb', await observe(run, { indexedDB: new library.IDBFactory(), IDBKeyRange: library.IDBKeyRange })])
+  for (const [label, observed] of targets) {
+    try {
+      assert.deepEqual(observed, chrome[name])
+      console.log(`same      ${label}: ${name}`)
+    } catch {
+      differences += 1
+      console.log(`DIFFERENT ${label}: ${name}`)
+      const a = observed
+      const b = chrome[name]
+      if (a && b && typeof a === 'object' && typeof b === 'object') {
+        for (const key of new Set([...Object.keys(a), ...Object.keys(b)])) {
+          if (JSON.stringify(a[key]) !== JSON.stringify(b[key])) {
+            console.log(`  ${key}\n    ${label}: ${JSON.stringify(a[key])}\n    chrome:  ${JSON.stringify(b[key])}`)
+          }
+        }
+      }
+    }
+  }
+}
+console.log(differences === 0 ? 'No differences from Chrome.' : `${differences} difference(s) from Chrome.`)
+process.exit(differences === 0 ? 0 : 1)
