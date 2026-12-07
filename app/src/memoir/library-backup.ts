@@ -1,5 +1,5 @@
-import { carriesSeal, carriesUnreadableSeal, normalizeDay, PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
-import { memoirName, sealedLine } from './capsule.ts'
+import { carriesSeal, carriesUnreadableSeal, normalizeDay, PORTABLE_MEMOIR_FORMAT, parseMemoir, todayDay, type Memoir } from '../../../packages/memoir-core/index.mjs'
+import { memoirName, sealDay, sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 import { SEAL_AWARE } from './stored-records.ts'
 
@@ -67,6 +67,8 @@ export type LibraryBackupReadResult =
       memoirs: Memoir[]
       /** Records left out because they carry a seal this build cannot read. Only present when above zero. */
       skippedSealed?: number
+      /** Sealed envelopes that are damaged (they do not match the memoir inside). Only present when above zero. */
+      skippedUnreadable?: number
     }
   | {
       ok: false
@@ -512,9 +514,15 @@ function packageMemoir(raw: unknown, number: string): PackagedMemoir {
   }
 
   const memoirPath = `${MEMOIR_DIR}${number}.json`
-  // A memoir with a seal is written as the envelope, with the photos replaced inside it, so that no
-  // older reader can open it as a plain memoir (docs/19 3.10).
-  const sealed = SEAL_AWARE && parsed.sealedUntil !== undefined
+  // A memoir that is still sealed is written as the envelope, with the photos replaced inside it, so that no
+  // older reader can open it as a plain memoir. One whose day has come is written plain, with the day as
+  // `capsuleOpenedOn`, so a library with no sealed memoir left stays a version 1 file (docs/19 3.10).
+  const sealDayAhead = SEAL_AWARE && parsed.sealedUntil !== undefined && parsed.sealedUntil > todayDay()
+  if (SEAL_AWARE && parsed.sealedUntil !== undefined && !sealDayAhead) {
+    delete memoirJson.sealedUntil
+    memoirJson.capsuleOpenedOn = parsed.capsuleOpenedOn ?? parsed.sealedUntil
+  }
+  const sealed = sealDayAhead
   const fileJson: Record<string, unknown> = sealed
     ? {
         id: parsed.id,
@@ -580,7 +588,8 @@ export async function createLibraryBackup(
   for (let index = 0; index < memoirs.length; index += 1) {
     const raw: unknown = memoirs[index]
     // A memoir that is sealed is named by its seal, never by its title. A record whose seal cannot be read is not named at all.
-    const title = SEAL_AWARE ? (carriesUnreadableSeal(raw) ? `Memoir ${index + 1}` : memoirTitle(raw, index)) : carriesSeal(raw) ? `Memoir ${index + 1}` : memoirTitle(raw, index)
+    let title = memoirTitle(raw, index)
+    if (SEAL_AWARE ? carriesUnreadableSeal(raw) : carriesSeal(raw)) title = `Memoir ${index + 1}`
     let packaged: PackagedMemoir
     try {
       packaged = packageMemoir(raw, pad(pieces.length + 1, 6))
@@ -888,7 +897,7 @@ function describeMemoirBlobs(json: Record<string, unknown>): BlobTarget[] {
 async function readLibraryBackupOrThrow(
   file: Blob,
   limits?: LibraryBackupLimits,
-): Promise<{ createdAt: string; memoirs: Memoir[]; skippedSealed: number }> {
+): Promise<{ createdAt: string; memoirs: Memoir[]; skippedSealed: number; skippedUnreadable: number }> {
   const resolved = resolveLimits(limits)
   const size = file.size
   if (size === 0) {
@@ -956,6 +965,7 @@ async function readLibraryBackupOrThrow(
   const memoirs: Memoir[] = []
   const usedBlobs = new Set<string>()
   let skippedSealed = 0
+  let skippedUnreadable = 0
 
   for (const item of manifest.memoirs) {
     const memoirEntry = byPath.get(item.path)
@@ -971,17 +981,22 @@ async function readLibraryBackupOrThrow(
 
     // The memoir itself: the envelope's `sealed.memoir` when the file is an envelope, else the file.
     const envelope = SEAL_AWARE && Object.hasOwn(raw, 'sealed') ? raw : null
+    const sealedPart = envelope && isRecord(envelope.sealed) ? envelope.sealed : null
     const body: Record<string, unknown> | null = envelope
-      ? (isRecord(envelope.sealed) && envelope.sealed.v === 1 && isRecord(envelope.sealed.memoir) ? envelope.sealed.memoir : null)
+      ? (sealedPart && sealedPart.v === 1 && isRecord(sealedPart.memoir) ? sealedPart.memoir : null)
       : raw
-    // A record that carries a seal this build cannot read (a newer envelope, or a day it cannot interpret)
-    // is skipped, never opened as plain content.
-    const unreadableSeal = body === null
-      || (SEAL_AWARE
-        ? !envelope && Object.hasOwn(raw, 'sealedUntil') && normalizeDay(raw.sealedUntil) === null
-        : carriesSeal(raw))
-    if (unreadableSeal) {
-      skippedSealed += 1
+    // A record that carries a seal this build cannot read is skipped, never opened as plain content. A later
+    // envelope format, or a day this build cannot interpret, is one a newer Memoir wrote; an envelope that is
+    // not shaped like one is damaged.
+    let leftOut: 'newer' | 'damaged' | null = null
+    if (envelope) {
+      if (body === null) leftOut = typeof sealedPart?.v === 'number' && sealedPart.v > 1 ? 'newer' : 'damaged'
+    } else if (SEAL_AWARE ? Object.hasOwn(raw, 'sealedUntil') && normalizeDay(raw.sealedUntil) === null : carriesSeal(raw)) {
+      leftOut = 'newer'
+    }
+    if (leftOut !== null || body === null) {
+      if (leftOut === 'damaged') skippedUnreadable += 1
+      else skippedSealed += 1
       for (const blob of item.blobs) usedBlobs.add(blob)
       continue
     }
@@ -1030,18 +1045,21 @@ async function readLibraryBackupOrThrow(
     }
 
     const parsed = parseMemoir(candidate)
-    if (!parsed || parsed.id !== item.id || parsed.assets.length !== assets.length) {
-      throw new BackupError(MSG_DAMAGED)
-    }
     // The envelope is checked against the memoir inside it, then dropped: from here on it is a plain memoir.
+    // One that does not match is damaged and left out, never opened.
     if (envelope && (
-      parsed.createdAt !== envelope.createdAt
+      !parsed
+      || parsed.id !== envelope.id
+      || parsed.createdAt !== envelope.createdAt
       || parsed.updatedAt !== envelope.updatedAt
       || parsed.sealedUntil === undefined
       || parsed.sealedUntil !== envelope.sealedUntil
     )) {
-      skippedSealed += 1
+      skippedUnreadable += 1
       continue
+    }
+    if (!parsed || parsed.id !== item.id || parsed.assets.length !== assets.length) {
+      throw new BackupError(MSG_DAMAGED)
     }
     // A soundtrack that was in the file must still be there after parsing, never silently dropped.
     if (body.musicTrack !== undefined && body.musicTrack !== null) {
@@ -1060,7 +1078,7 @@ async function readLibraryBackupOrThrow(
     memoirs.push(parsed)
   }
 
-  return { createdAt: manifest.createdAt, memoirs, skippedSealed }
+  return { createdAt: manifest.createdAt, memoirs, skippedSealed, skippedUnreadable }
 }
 
 export async function readLibraryBackup(file: Blob, limits?: LibraryBackupLimits): Promise<LibraryBackupReadResult> {
@@ -1071,6 +1089,7 @@ export async function readLibraryBackup(file: Blob, limits?: LibraryBackupLimits
       createdAt: result.createdAt,
       memoirs: result.memoirs,
       ...(result.skippedSealed > 0 ? { skippedSealed: result.skippedSealed } : {}),
+      ...(result.skippedUnreadable > 0 ? { skippedUnreadable: result.skippedUnreadable } : {}),
     }
   } catch (error) {
     return { ok: false, error: error instanceof BackupError ? error.message : MSG_DAMAGED }
@@ -1197,7 +1216,9 @@ export function mergeLibrary(
     } else if (indexes.some((index) => sameContent(merged[index], candidate))) {
       unchanged += 1
     } else if (indexes.length === 1) {
-      if (isIncomingNewer(merged[indexes[0]].updatedAt, candidate.updatedAt)) {
+      // A copy with no seal never replaces a sealed memoir that is stored: that would quietly undo the seal.
+      const wouldUnseal = sealDay(merged[indexes[0]]) !== '' && sealDay(candidate) === ''
+      if (!wouldUnseal && isIncomingNewer(merged[indexes[0]].updatedAt, candidate.updatedAt)) {
         merged[indexes[0]] = candidate
         updated += 1
       } else {

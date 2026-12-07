@@ -7,6 +7,7 @@ import {
   exportPortableMemoir,
   importPortableMemoirFile,
   MEMOIR_SEALED,
+  memoirForPortableFile,
   NewerMemoirFileError,
   NoticeMemoirFileError,
   NOTICE_MEMOIR_FILE_MESSAGE,
@@ -97,4 +98,20 @@ test('the .memoir export check: a sealed memoir is refused before anything is bu
   const json = JSON.parse(new TextDecoder().decode(built.get('memoir.json'))) as Record<string, unknown>
   assert.equal('sealed' in json, false)
   assert.equal(json.title, 'Secret harbour')
+})
+
+test('a .memoir file of an open memoir carries capsuleOpenedOn and no sealedUntil, and imports back as open', async () => {
+  const opened = { ...createSampleMemoir(), sealedUntil: '2000-01-01' }
+  const file = memoirForPortableFile(opened)
+  assert.equal('sealedUntil' in file, false)
+  assert.equal(file.capsuleOpenedOn, '2000-01-01')
+  const plain = createSampleMemoir()
+  assert.equal(memoirForPortableFile(plain), plain)
+
+  const json = JSON.parse(new TextDecoder().decode(new Map(decodeZip(buildPortableMemoirArchive(file))).get('memoir.json'))) as Record<string, unknown>
+  assert.equal('sealedUntil' in json, false)
+  assert.equal(json.capsuleOpenedOn, '2000-01-01')
+  const back = await importPortableMemoirFile(new File([buildPortableMemoirArchive(file) as BlobPart], 'open.memoir'))
+  assert.equal(back.sealedUntil, undefined)
+  assert.equal(back.capsuleOpenedOn, '2000-01-01')
 })

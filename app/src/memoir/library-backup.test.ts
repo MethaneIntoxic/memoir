@@ -1321,7 +1321,10 @@ test('a sealed memoir round-trips out of the envelope as a plain memoir, with it
   const result = await readLibraryBackup(await backup(memoirs, NOW))
   assert.ok(result.ok)
   assert.equal('skippedSealed' in result, false)
-  assert.deepEqual(result.memoirs, memoirs.map((memoir) => parseMemoir(memoir)))
+  // The one whose day has come is written plain, with the day as capsuleOpenedOn, and reads back that way.
+  const { sealedUntil: _past, ...opened } = parseMemoir(memoirs[2])!
+  void _past
+  assert.deepEqual(result.memoirs, [parseMemoir(memoirs[0]), parseMemoir(memoirs[1]), { ...opened, capsuleOpenedOn: '2000-01-01' }])
   assert.equal(result.memoirs.every((memoir) => !('sealed' in memoir)), true)
   assert.equal(result.memoirs[1].sealedUntil, SEALED_DAY)
 })
@@ -1376,7 +1379,9 @@ test('an envelope that does not match the memoir inside it is skipped and counte
   const result = await readLibraryBackup(tampered)
   assert.ok(result.ok)
   assert.deepEqual(result.memoirs.map(({ id }) => id), ['d'])
-  assert.equal(result.skippedSealed, 3)
+  // A damaged envelope is counted on its own, not as one a newer Memoir sealed.
+  assert.equal(result.skippedUnreadable, 3)
+  assert.equal('skippedSealed' in result, false)
 })
 
 test('an envelope whose photo is missing from the file is a damaged backup, not a skipped record', async () => {
@@ -1409,4 +1414,42 @@ test('mergeLibrary still refuses an incoming envelope, and takes a plain memoir 
   const merged = mergeLibrary(existing, [sealedMemoir('b')])
   assert.deepEqual(merged.memoirs.map(({ id }) => id), ['a', 'b'])
   assert.equal(merged.memoirs[1].sealedUntil, SEALED_DAY)
+})
+
+test('a library whose sealed memoirs have all opened is a version 1 file again, and the day is kept as capsuleOpenedOn', async () => {
+  const opened = sealedMemoir('opened', { sealedUntil: '2000-01-01' })
+  const alreadyPlain = makeMemoir('plain', { capsuleOpenedOn: '2001-02-03' })
+  const { manifest, file } = await unpack(await backup([opened, alreadyPlain], NOW))
+  assert.equal(manifest.version, 1)
+  const json = file('memoirs/000001.json')
+  assert.equal('sealed' in json, false)
+  assert.equal('sealedUntil' in json, false)
+  assert.equal(json.capsuleOpenedOn, '2000-01-01')
+  assert.equal(file('memoirs/000002.json').capsuleOpenedOn, '2001-02-03')
+  // One that is still sealed brings the version 2 back.
+  const { manifest: mixed } = await unpack(await backup([opened, sealedMemoir('closed')], NOW))
+  assert.equal(mixed.version, 2)
+})
+
+test('an envelope whose inner memoir has another id is damaged: counted on its own, never restored', async () => {
+  const blob = await backup([sealedMemoir('a'), makeMemoir('b')], NOW)
+  const tampered = await tamper(blob, ({ json, setJson }) => {
+    const envelope = json('memoirs/000001.json') as { sealed: { memoir: Json } }
+    setJson('memoirs/000001.json', { ...envelope, sealed: { v: 1, memoir: { ...envelope.sealed.memoir, id: 'another' } } })
+  })
+  const result = await readLibraryBackup(tampered)
+  assert.ok(result.ok)
+  assert.deepEqual(result.memoirs.map(({ id }) => id), ['b'])
+  assert.equal(result.skippedUnreadable, 1)
+})
+
+test('mergeLibrary does not let a copy with no seal replace a stored sealed memoir, however new', () => {
+  const stored = sealedMemoir('a', { updatedAt: '2026-01-01T00:00:00.000Z' })
+  const copy = makeMemoir('a', { title: 'Newer and open', updatedAt: '2027-01-01T00:00:00.000Z' })
+  const merged = mergeLibrary([stored], [copy])
+  assert.equal(merged.updated, 0)
+  assert.equal(merged.unchanged, 1)
+  assert.equal(merged.memoirs[0], stored)
+  const sealedCopy = sealedMemoir('a', { title: 'Newer and sealed', updatedAt: '2027-01-01T00:00:00.000Z' })
+  assert.equal(mergeLibrary([stored], [sealedCopy]).updated, 1)
 })

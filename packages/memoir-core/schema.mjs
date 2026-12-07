@@ -317,6 +317,8 @@ function parseMemoir(value) {
   const feeling = parseFeeling(value.feeling)
   // A capsule date is any real day, including one in the future. An unusable one is dropped; the memoir is then not sealed.
   const sealedUntil = normalizeDay(value.sealedUntil)
+  // The day a time capsule opened, kept after the seal is gone from the stored record (docs/19 3.10).
+  const capsuleOpenedOn = normalizeDay(value.capsuleOpenedOn)
   // Names of people and places are cleaned; a list that is not a list of text is dropped.
   const people = parseNames(value.people)
   const places = parseNames(value.places)
@@ -363,6 +365,7 @@ function parseMemoir(value) {
     ...(dayDate ? { dayDate } : {}),
     ...(feeling ? { feeling } : {}),
     ...(sealedUntil ? { sealedUntil } : {}),
+    ...(capsuleOpenedOn ? { capsuleOpenedOn } : {}),
     ...(people ? { people } : {}),
     ...(places ? { places } : {}),
     ...(ownWords ? { ownWords } : {}),

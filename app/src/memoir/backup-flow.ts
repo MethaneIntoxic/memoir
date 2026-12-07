@@ -9,6 +9,7 @@ import {
   type SkippedMemoir,
 } from './library-backup.ts'
 import { inspectLockedBackup, isLockedBackup, LOCKED_BACKUP_EXTENSION, LOCKED_BACKUP_MIME, lockBackup, unlockBackup } from './backup-lock.ts'
+import { sealDay } from './capsule.ts'
 import { mergeDraftForSave, upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
 import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
@@ -239,6 +240,8 @@ export type RestoreOutcome =
       wrote: boolean
       /** Memoirs left out because a newer version of Memoir sealed them. Only present when above zero. */
       sealedSkipped?: number
+      /** Sealed memoirs in the file that were damaged and left out. Only present when above zero. */
+      unreadableSkipped?: number
     }
   /** `cancelled` is set when the person chose not to enter the password; there is nothing to report. */
   | { ok: false; error: string; cancelled?: true }
@@ -276,6 +279,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   // The library the failed write saw, to tell a too-large library from a full device.
   let live: Memoir[] | undefined
   let sealedSkipped = 0
+  let unreadableSkipped = 0
   try {
     let source: Blob = input.file
     let locked: boolean
@@ -301,9 +305,11 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
       // A hidden sealed record is not in `live`, so the merge cannot see it. A plain copy with the same id
       // would quietly undo the seal, so those memoirs are left out. The reserved notice memoir an older
       // build may have backed up is never restored (docs/19 3.10).
+      // A copy with no seal over a stored sealed memoir would undo the seal as well, so it is left out too.
       const addable = backup.memoirs.filter(({ id }) => id !== NOTICE_MEMOIR_ID)
-      const incoming = addable.filter(({ id }) => !context?.sealedIds.has(id))
+      const incoming = addable.filter((memoir) => !clashesWithSealedMemoir(memoir, current, context, true))
       sealedSkipped = (backup.skippedSealed ?? 0) + addable.length - incoming.length
+      unreadableSkipped = backup.skippedUnreadable ?? 0
       merged = merge(current, incoming, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : current
     })
@@ -326,6 +332,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     renamed: merged.renamed ?? [],
     wrote: merged.added + merged.updated > 0,
     ...(sealedSkipped > 0 ? { sealedSkipped } : {}),
+    ...(unreadableSkipped > 0 ? { unreadableSkipped } : {}),
   }
 }
 
@@ -408,7 +415,31 @@ export function describeRestoreOutcome(outcome: RestoreOutcome): BackupMessage {
   if (outcome.sealedSkipped) {
     details.push({ text: describeSealedSkipped(outcome.sealedSkipped), items: [] })
   }
+  if (outcome.unreadableSkipped) {
+    details.push({ text: describeUnreadableSkipped(outcome.unreadableSkipped), items: [] })
+  }
   return details.length ? { message, isError: false, details } : { message, isError: false }
+}
+
+/**
+ * True when adding `memoir` would undo a seal: a sealed record that is hidden has its id, or a memoir that
+ * is stored with a seal (still sealed, or its day not yet written plain) has its id. With `unsealedOnly` a
+ * copy that carries a seal of its own is not a clash (a restore merges it by date).
+ */
+export function clashesWithSealedMemoir(
+  memoir: Memoir,
+  current: readonly Memoir[],
+  context?: { sealedIds: ReadonlySet<string> },
+  unsealedOnly = false,
+): boolean {
+  if (context?.sealedIds.has(memoir.id)) return true
+  if (unsealedOnly && sealDay(memoir) !== '') return false
+  return current.some((stored) => stored.id === memoir.id && sealDay(stored) !== '')
+}
+
+/** Says that sealed memoirs were left out because their file entry was damaged. Never names one. */
+export function describeUnreadableSkipped(count: number): string {
+  return `${count} sealed ${plural(count, 'memoir', 'memoirs')} in this backup couldn't be read, so ${plural(count, 'it was', 'they were')} left out.`
 }
 
 /** Says that memoirs were left out because a newer build sealed them. Never names one. */

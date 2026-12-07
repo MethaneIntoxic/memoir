@@ -56,6 +56,7 @@ import {
   describeFileExport,
   describeRestoreOutcome,
   readArchiveWithUnsavedMemoir,
+  clashesWithSealedMemoir,
   describeSealedSkipped,
   runLibraryBackup,
   runLibraryRestore,
@@ -1073,8 +1074,8 @@ function App() {
         let sealedClash = false
         try {
           await commitArchive((current, context) => {
-            // A hidden sealed record has this id: a plain copy would quietly undo the seal.
-            sealedClash = context?.sealedIds.has(importedMemoir.id) === true
+            // A sealed memoir, hidden or shown, has this id: replacing it would quietly undo the seal.
+            sealedClash = clashesWithSealedMemoir(importedMemoir, current, context)
             return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
           }, signal, 'replace')
           saved = !sealedClash

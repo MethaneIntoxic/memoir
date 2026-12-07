@@ -7,6 +7,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  clashesWithSealedMemoir,
   describeSealedSkipped,
   runLibraryBackup,
   runLibraryRestore,
@@ -467,4 +468,37 @@ test('a library backup with a sealed memoir restores it sealed', async () => {
   const outcome = await runLibraryRestore({ file: new Blob([file as unknown as BlobPart]), update: async (transform) => (restored = transform([])) })
   assert.ok(outcome.ok)
   assert.deepEqual(restored.map(({ id, sealedUntil }) => [id, sealedUntil]), [['sealed', '2031-01-01'], ['open', undefined]])
+})
+
+test('a copy with no seal never replaces a sealed memoir that is stored, in an import or a restore', () => {
+  const stored = { ...memoir('a', 'Secret'), sealedUntil: '2999-01-01' }
+  const open = memoir('a', 'Open copy', '2030-01-01T00:00:00.000Z')
+  assert.equal(clashesWithSealedMemoir(open, [stored]), true)
+  assert.equal(clashesWithSealedMemoir(open, [memoir('a')]), false)
+  assert.equal(clashesWithSealedMemoir(memoir('b'), [stored]), false)
+  assert.equal(clashesWithSealedMemoir(open, [], { sealedIds: new Set(['a']) }), true)
+  // A restore merges a copy that carries its own seal by date, an import does not.
+  const sealedCopy = { ...open, sealedUntil: '2999-06-01' }
+  assert.equal(clashesWithSealedMemoir(sealedCopy, [stored]), true)
+  assert.equal(clashesWithSealedMemoir(sealedCopy, [stored], undefined, true), false)
+})
+
+test('a restore leaves a stored sealed memoir alone when the backup holds an open copy, and says so without a title', async () => {
+  const stored = { ...memoir('a', 'Secret'), sealedUntil: '2999-01-01' }
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a', 'Open copy', '2030-01-01T00:00:00.000Z'), memoir('b')], skippedUnreadable: 2 }),
+    update: async (transform) => transform([stored], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id).sort(), ['a', 'b'])
+  assert.equal(outcome.memoirs.find(({ id }) => id === 'a'), stored)
+  assert.equal(outcome.sealedSkipped, 1)
+  assert.equal(outcome.unreadableSkipped, 2)
+  const message = describeRestoreOutcome(outcome)
+  assert.deepEqual(message.details?.map(({ text }) => text), [
+    '1 memoir was skipped because a newer version of Memoir has sealed it.',
+    "2 sealed memoirs in this backup couldn't be read, so they were left out.",
+  ])
+  assert.equal(JSON.stringify(message).includes('Open copy'), false)
 })

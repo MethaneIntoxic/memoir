@@ -22,6 +22,20 @@ export function isSealed(memoir: Pick<Memoir, 'sealedUntil'> | null | undefined,
   return (normalizeDay(today) ?? todayDay()) < until
 }
 
+/**
+ * The day this memoir's time capsule opened, or '' when it never was one or is still sealed. A memoir whose seal
+ * day has come is stored with `capsuleOpenedOn` instead of `sealedUntil`, until then it still has `sealedUntil`,
+ * so anything that shows a past capsule reads both.
+ */
+export function openedCapsuleDay(
+  memoir: Pick<Memoir, 'sealedUntil' | 'capsuleOpenedOn'> | null | undefined,
+  today: string = todayDay(),
+): string {
+  if (!memoir) return ''
+  if (memoir.sealedUntil !== undefined && !isSealed(memoir, today)) return sealDay(memoir)
+  return memoir.sealedUntil === undefined ? normalizeDay(memoir.capsuleOpenedOn) ?? '' : ''
+}
+
 /** The day after `today`: the earliest day a memoir can be sealed until. */
 export function tomorrowDay(today: string = todayDay()): string {
   const day = normalizeDay(today) ?? todayDay()

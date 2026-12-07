@@ -78,6 +78,8 @@ export type Memoir = {
   feeling?: Feeling
   /** The memoir is sealed until this day (plain YYYY-MM-DD, local, no time zone). Absent or past means open. */
   sealedUntil?: string
+  /** The day a time capsule opened (YYYY-MM-DD). Set when a memoir whose seal day has passed is stored plain, or when it is opened early. */
+  capsuleOpenedOn?: string
   /** Names of people in the day, typed by the person. Absent when there are none. */
   people?: string[]
   /** Names of places in the day, typed by the person. Absent when there are none. */

@@ -770,9 +770,16 @@ Further effects, accepted:
 
 *Rules.*
 
-- **When.** Any memoir with a valid `sealedUntil` is stored as an envelope, whether the day is in the
-  future or has passed. It stays an envelope until the person clears the seal, which writes it plainly.
-  New builds unwrap on read always; whether it is *shown* is still decided by `isSealed(memoir, today)`.
+- **When.** A memoir whose `sealedUntil` day is still ahead of the writer's today is stored as an envelope.
+  Once the day has come, the next write of the record (edited or carried) stores it **plain**, and the day
+  moves from `sealedUntil` to a new known field `capsuleOpenedOn` (same `YYYY-MM-DD`; "Open it now" sets it
+  to that day). Why: an envelope is invisible to every older build and to every manifest-1 reader, so a
+  memoir that had already opened would stay hidden there for good, and any backup holding one would need
+  manifest version 2; `capsuleOpenedOn` is an unknown field that older builds pass through, and the UI still
+  shows the memoir as a past time capsule. Clearing the seal early writes plainly too. New builds unwrap on
+  read always; whether it is *shown* is still decided by `isSealed(memoir, today)`. A restore or `.memoir`
+  import of a copy that carries no seal never replaces a stored sealed memoir (it would undo the seal), and
+  a `.memoir` file of an open memoir carries `capsuleOpenedOn`, not `sealedUntil`.
 - **Validation (read).** `sealed.v === 1`; `parseMemoir(sealed.memoir)` is non-null; its `id`, `createdAt`,
   `updatedAt` and `sealedUntil` equal the top-level ones. Anything else is unreadable and kept verbatim.
   Fails closed.
@@ -783,7 +790,7 @@ Further effects, accepted:
 
 *Backup layout.* A library backup stores `memoirs/<n>.json`; today that file is the parsed memoir with each
 photo's `dataUrl` replaced by `file` and `mimeType` pointing at a blob entry. For a memoir with a valid
-`sealedUntil` the file is the **envelope**, with the same replacement applied *inside* `sealed.memoir`:
+`sealedUntil` still ahead the file is the **envelope**, with the same replacement applied *inside* `sealed.memoir`:
 
 ```json
 { "id": "…", "createdAt": "…", "updatedAt": "…", "sealedUntil": "2031-01-01",
@@ -801,6 +808,7 @@ present, the blobs are put back as data URLs, then the envelope is validated and
 against plain.
 
 - **Manifest version.** A file that contains an envelope sets `version: 2`; a file without one stays `1`.
+  A memoir whose seal day has come is written plain (with `capsuleOpenedOn`), so it does not count.
   Today's readers refuse version 2 ("made with a different version of Memoir and can't be restored here"),
   which is the fail-closed behaviour. **New readers accept 1 and 2 and refuse anything above 2.**
 - **The reserved notice id** (3.6) is **dropped** by restore and by `.memoir` import in new builds: a

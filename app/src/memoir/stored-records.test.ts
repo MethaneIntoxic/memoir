@@ -3,6 +3,7 @@ import test from 'node:test'
 import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
 import {
   BUILD,
+  carryStoredItems,
   describeUnreadableRecord,
   KNOWN_MEMOIR_FIELDS,
   NOTICE_MEMOIR_ID,
@@ -14,6 +15,8 @@ import {
   toStoredRecords,
   unwrapStoredRecord,
 } from './stored-records.ts'
+import { openedCapsuleDay } from './capsule.ts'
+import { updateMemoirSealedUntil } from './document.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 import { parseMemoir } from './validation.ts'
@@ -49,6 +52,7 @@ test('KNOWN_MEMOIR_FIELDS lists exactly the top-level fields of a fully populate
     dayDate: '2026-04-24',
     feeling: 'good',
     sealedUntil: '2031-01-01',
+    capsuleOpenedOn: '2026-01-01',
     people: ['Mum'],
     places: ['Tokyo'],
     ownWords: 'A line of my own.',
@@ -636,4 +640,101 @@ test('the notice memoir id is reserved', () => {
   assert.equal(typeof NOTICE_MEMOIR_ID, 'string')
   assert.ok(NOTICE_MEMOIR_ID.length > 0)
   assert.equal(createSampleMemoir().id === NOTICE_MEMOIR_ID, false)
+})
+
+/* ---------- a seal whose day has come is written plain, with capsuleOpenedOn ---------- */
+
+const AFTER = '2032-01-01' // the writer's today, after DAY
+
+function expectOpened(record: Raw, day = DAY) {
+  assert.equal('sealed' in record, false)
+  assert.equal('sealedUntil' in record, false)
+  assert.equal(record.capsuleOpenedOn, day)
+  assert.ok(parseMemoir(record), 'every build can read it')
+  assert.ok(readStoredRecord(record, false), 'so can the step 2 form, which has no seal support')
+  assert.equal(readStoredRecord(record)?.memoir.capsuleOpenedOn, day)
+}
+
+test('once the seal day has come, any write of the record stores it plain with capsuleOpenedOn', () => {
+  const envelope = sealedRaw({ feeling: 'a word from a later build', future: 1 })
+  const plainPast = rawRecord({ sealedUntil: DAY, future: 2 }, 'plain-past')
+  const items = read([envelope, plainPast, rawRecord({}, 'other')])
+  const memoirs = items.map(({ memoir }) => memoir)
+
+  // Carried untouched: the content stays, the day moves, and nothing is stamped.
+  const carried = toStoredRecords([...memoirs], items, 'edit', true, AFTER) as Raw[]
+  expectOpened(carried[0])
+  expectOpened(carried[1])
+  assert.equal(carried[0].feeling, 'a word from a later build')
+  assert.equal(carried[0].future, 1)
+  assert.equal(carried[1].future, 2)
+  assert.equal('_w' in carried[0], false)
+  assert.equal(carried[2], items[2].raw)
+
+  // Edited: the same, and the edit is stamped.
+  const edited = toStoredRecords(memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })), items, 'edit', true, AFTER) as Raw[]
+  expectOpened(edited[0])
+  expectOpened(edited[1])
+  assert.equal(edited[0].title, 'Edited')
+  assert.equal(edited[0].future, 1)
+  assert.deepEqual(edited[0]._w, stamp())
+
+  // The day itself counts as passed; the day before does not.
+  expectOpened(toStoredRecords([...memoirs], items, 'edit', true, DAY)[0] as Raw)
+  const ahead = toStoredRecords([...memoirs], items, 'edit', true, '2030-12-31') as Raw[]
+  assert.equal(ahead[0], envelope)
+  assert.ok('sealed' in ahead[1], 'a plain record whose day is still ahead is upgraded')
+})
+
+test('a new or restored memoir whose seal day has come is written plain with capsuleOpenedOn', () => {
+  const memoir = { ...createSampleMemoir(), id: 'late', sealedUntil: DAY }
+  for (const mode of ['edit', 'replace'] as const) {
+    const items = read([])
+    const [stored] = toStoredRecords([memoir], items, mode, true, AFTER) as Raw[]
+    expectOpened(stored)
+  }
+  const [storable] = toStorableMemoirs([memoir], true, AFTER) as Raw[]
+  expectOpened(storable)
+  // A capsule opened earlier keeps the day it opened on.
+  const [again] = toStoredRecords([{ ...memoir, capsuleOpenedOn: '2031-03-03' }], [], 'edit', true, AFTER) as Raw[]
+  assert.equal(again.capsuleOpenedOn, '2031-03-03')
+})
+
+test('opening early records today and writes plain; sealing again forgets the day it opened', () => {
+  const sealed = parseMemoir(createSampleMemoir())!
+  const open = updateMemoirSealedUntil({ ...sealed, sealedUntil: '2999-01-01' }, null, new Date(2026, 11, 7))
+  assert.equal('sealedUntil' in open, false)
+  assert.equal(open.capsuleOpenedOn, '2026-12-07')
+  const [stored] = save([envelopeOf(rawRecord({ sealedUntil: '2999-01-01' }, sealed.id))], ([memoir]) => [{ ...open, id: memoir.id }])
+  assert.equal('sealed' in stored, false)
+  assert.equal(stored.capsuleOpenedOn, '2026-12-07')
+
+  const again = updateMemoirSealedUntil(open, '2999-06-01', new Date(2026, 11, 7))
+  assert.equal(again.sealedUntil, '2999-06-01')
+  assert.equal('capsuleOpenedOn' in again, false)
+  // A seal whose day came but was never written plain opens on that day, not today.
+  const lapsed = updateMemoirSealedUntil({ ...sealed, sealedUntil: '2000-01-01' }, null, new Date(2026, 11, 7))
+  assert.equal(lapsed.capsuleOpenedOn, '2000-01-01')
+})
+
+test('the UI reads a past capsule from either field', () => {
+  const base = parseMemoir(createSampleMemoir())!
+  assert.equal(openedCapsuleDay({ ...base, sealedUntil: '2000-01-01' }, '2026-12-07'), '2000-01-01')
+  assert.equal(openedCapsuleDay({ ...base, capsuleOpenedOn: '2026-05-05' }, '2026-12-07'), '2026-05-05')
+  assert.equal(openedCapsuleDay({ ...base, sealedUntil: '2999-01-01' }, '2026-12-07'), '')
+  assert.equal(openedCapsuleDay(base, '2026-12-07'), '')
+  assert.equal(openedCapsuleDay(null), '')
+})
+
+test('a fallback copied into the library is carried through the same rules (carryStoredItems)', () => {
+  const sealedPlain = rawRecord({ sealedUntil: DAY }, 'a')
+  const broken = rawRecord({ sealedUntil: DAY, assets: 'broken' }, 'broken')
+  const source = [sealedPlain, broken, rawRecord({}, 'c')]
+  const { items } = splitStoredRecords(source)
+  const [first, second, third] = carryStoredItems(source, items, true, '2030-01-01') as Raw[]
+  assert.ok('sealed' in first)
+  assert.equal(second, broken, 'an unreadable record stays verbatim')
+  assert.equal(third, source[2])
+  const [opened] = carryStoredItems(source, items, true, AFTER) as Raw[]
+  expectOpened(opened)
 })

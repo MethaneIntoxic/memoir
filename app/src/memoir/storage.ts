@@ -5,6 +5,7 @@ import {
   describeUnreadableRecord,
   sealedRecordIds,
   readStoredRecord,
+  carryStoredItems,
   splitStoredRecords,
   toStorableMemoirs,
   toStoredRecords,
@@ -454,7 +455,7 @@ async function updateIndexedArchive(
             if (malformed && !needsWrite) indexedDamage.push(describeUnreadable(null))
             if (preserved.length) store.put(corrupt, corruptArchiveKey)
             if (needsWrite) {
-              const next = memoirs === current ? source : [...toStoredRecords(memoirs, items, derivedFrom), ...unreadable]
+              const next = memoirs === current ? carryStoredItems(source, items) : [...toStoredRecords(memoirs, items, derivedFrom), ...unreadable]
               write([...next, ...additional], fallbackRevision ?? appliedRevision)
             }
           } catch (error) {

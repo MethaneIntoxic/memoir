@@ -1,4 +1,4 @@
-import { describeSealProblem, sealDay } from './capsule.ts'
+import { describeSealProblem, isSealed, sealDay } from './capsule.ts'
 import { memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
@@ -151,15 +151,20 @@ export function removeMemoirName(memoir: Memoir, kind: NameKind, name: string): 
 /**
  * Seals the memoir until a day, or opens it (clears the seal) when `day` is null. A day that is not a
  * real day after today is not an edit: the same memoir comes back. So is clearing a seal that is not there.
+ * Opening early records the day it was opened as `capsuleOpenedOn`, so it still reads as a past time
+ * capsule; sealing again clears that day.
  */
 export function updateMemoirSealedUntil(memoir: Memoir, day: string | null, now: Date = new Date()): Memoir {
   const rest = { ...memoir }
   delete rest.sealedUntil
   if (day === null) {
-    return memoir.sealedUntil === undefined ? memoir : { ...rest, updatedAt: nowIso() }
+    if (memoir.sealedUntil === undefined) return memoir
+    const opened = isSealed(memoir, todayDay(now)) ? todayDay(now) : memoir.capsuleOpenedOn ?? sealDay(memoir)
+    return { ...rest, ...(opened ? { capsuleOpenedOn: opened } : {}), updatedAt: nowIso() }
   }
   if (describeSealProblem(day, todayDay(now))) return memoir
   if (sealDay(memoir) === day) return memoir
+  delete rest.capsuleOpenedOn
   return { ...rest, sealedUntil: day, updatedAt: nowIso() }
 }
 

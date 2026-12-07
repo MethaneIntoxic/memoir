@@ -95,9 +95,19 @@ export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOpti
   )
 }
 
+/**
+ * The memoir as a `.memoir` file holds it. One that is open carries no `sealedUntil` (a build that reads the
+ * key as a seal would refuse the file): the day moves to `capsuleOpenedOn`, as in storage.
+ */
+export function memoirForPortableFile(memoir: Memoir): Memoir {
+  if (memoir.sealedUntil === undefined) return memoir
+  const { sealedUntil, ...rest } = memoir
+  return { ...rest, capsuleOpenedOn: memoir.capsuleOpenedOn ?? sealedUntil }
+}
+
 export async function exportPortableMemoir(memoir: Memoir) {
   assertNotSealed(memoir)
-  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoir), PORTABLE_MEMOIR_MIME)
+  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoirForPortableFile(memoir)), PORTABLE_MEMOIR_MIME)
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {

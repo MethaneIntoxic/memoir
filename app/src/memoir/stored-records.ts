@@ -1,4 +1,4 @@
-import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
+import { normalizeDay, todayDay } from '../../../packages/memoir-core/index.mjs'
 import { sealedLine } from './capsule.ts'
 import { mergeNameLists, nameKey, parseNames } from './people-places.ts'
 import type { Memoir } from './types.ts'
@@ -42,6 +42,7 @@ const memoirFields: Record<keyof Memoir, true> = {
   dayDate: true,
   feeling: true,
   sealedUntil: true,
+  capsuleOpenedOn: true,
   people: true,
   places: true,
   ownWords: true,
@@ -345,13 +346,27 @@ function wrapSealed(body: Record<string, unknown>, outer?: Record<string, unknow
 }
 
 /**
- * The record to write for a memoir body (the old format, unsealed). A valid seal makes it an envelope; no
- * seal makes it plain, which is how unsealing and opening early write. A seal this build cannot read is
- * never written.
+ * A memoir whose seal day has come is written plain (docs/19 3.10): the day moves from `sealedUntil` to
+ * `capsuleOpenedOn`, so older builds, which cannot show an envelope, show it again and a backup that holds
+ * it needs no manifest version 2. A seal in the future is left alone. Changes `body` and returns it.
  */
-function finishRecord(body: Record<string, unknown>, raw: unknown, sealAware: boolean): Record<string, unknown> {
+function settleSeal(body: Record<string, unknown>, today: string): Record<string, unknown> {
+  const until = normalizeDay(body.sealedUntil)
+  if (until === null || until > today) return body
+  delete body.sealedUntil
+  body.capsuleOpenedOn = normalizeDay(body.capsuleOpenedOn) ?? until
+  return body
+}
+
+/**
+ * The record to write for a memoir body (the old format, unsealed). A seal that is still ahead makes it an
+ * envelope; no seal, or one whose day has come, makes it plain, which is how unsealing and opening write.
+ * A seal this build cannot read is never written.
+ */
+function finishRecord(body: Record<string, unknown>, raw: unknown, sealAware: boolean, today: string): Record<string, unknown> {
   if (!sealAware) return body
   if (has(body, 'sealedUntil') && normalizeDay(body.sealedUntil) === null) delete body.sealedUntil
+  settleSeal(body, today)
   if (normalizeDay(body.sealedUntil) === null) return body
   const envelope = wrapSealed(body, hasSealedKey(raw) ? raw : undefined)
   if (envelope) return envelope
@@ -361,11 +376,22 @@ function finishRecord(body: Record<string, unknown>, raw: unknown, sealAware: bo
 }
 
 /**
- * A record that is carried untouched is written back as it was, except that a plain record with a valid
- * `sealedUntil` (written before the envelope existed) becomes an envelope with unchanged content.
+ * A record that is carried untouched is written back as it was, except for the seal:
+ * - a plain record with a seal still ahead (written before the envelope existed) becomes an envelope with
+ *   unchanged content;
+ * - a record, plain or envelope, whose seal day has come is written plain with `capsuleOpenedOn`.
  */
-function carryRecord(raw: unknown, sealAware: boolean): unknown {
-  if (!sealAware || !isRecord(raw) || has(raw, 'sealed') || normalizeDay(raw.sealedUntil) === null) return raw
+function carryRecord(raw: unknown, sealAware: boolean, today: string): unknown {
+  if (!sealAware || !isRecord(raw)) return raw
+  if (has(raw, 'sealed')) {
+    const inner = unwrapStoredRecord(raw)
+    if (inner === raw || !isRecord(inner)) return raw
+    const until = normalizeDay(inner.sealedUntil)
+    return until !== null && until <= today ? settleSeal({ ...inner }, today) : raw
+  }
+  const until = normalizeDay(raw.sealedUntil)
+  if (until === null) return raw
+  if (until <= today) return settleSeal({ ...raw }, today)
   return wrapSealed({ ...raw }) ?? raw
 }
 
@@ -380,10 +406,11 @@ export function toStoredRecord(
   baseline: Memoir,
   raw: unknown,
   sealAware: boolean = SEAL_AWARE,
+  today: string = todayDay(),
 ): Record<string, unknown> {
   const stamp: WriterStamp = { build: BUILD, fields: [...KNOWN_MEMOIR_FIELDS] }
   const stored = sealAware ? unwrapStoredRecord(raw) : raw
-  if (!isRecord(stored)) return finishRecord({ ...edited, _w: stamp }, undefined, sealAware)
+  if (!isRecord(stored)) return finishRecord({ ...edited, _w: stamp }, undefined, sealAware, today)
   const merged = mergeObject(
     edited as unknown as Record<string, unknown>,
     baseline as unknown as Record<string, unknown>,
@@ -402,7 +429,7 @@ export function toStoredRecord(
     if (names.length) merged[kind] = names
     else delete merged[kind]
   }
-  return finishRecord({ ...merged, _w: stamp }, raw, sealAware)
+  return finishRecord({ ...merged, _w: stamp }, raw, sealAware, today)
 }
 
 /**
@@ -422,6 +449,7 @@ export function toStoredRecords(
   items: readonly StoredMemoir[],
   derivedFrom: DerivedFrom = 'edit',
   sealAware: boolean = SEAL_AWARE,
+  today: string = todayDay(),
 ): unknown[] {
   const byIdentity = new Map<Memoir, StoredMemoir>()
   for (const item of items) byIdentity.set(item.memoir, item)
@@ -439,7 +467,7 @@ export function toStoredRecords(
 
   return next.map((memoir) => {
     const same = byIdentity.get(memoir)
-    if (same) return carryRecord(same.raw, sealAware)
+    if (same) return carryRecord(same.raw, sealAware, today)
 
     const paired = firstById.get(memoir.id)
     if (paired && !claimed.has(paired) && derivedFrom === 'replace') {
@@ -447,22 +475,42 @@ export function toStoredRecords(
       // record, with whatever a later build added to it, stays exactly as it was.
       if (sameValue(memoir, paired.memoir)) {
         claimed.add(paired)
-        return carryRecord(paired.raw, sealAware)
+        return carryRecord(paired.raw, sealAware, today)
       }
-      return toStoredRecord(memoir, memoir, undefined, sealAware)
+      return toStoredRecord(memoir, memoir, undefined, sealAware, today)
     }
     if (paired && !claimed.has(paired)) {
       claimed.add(paired)
-      return toStoredRecord(memoir, paired.memoir, paired.raw, sealAware)
+      return toStoredRecord(memoir, paired.memoir, paired.raw, sealAware, today)
     }
-    return toStoredRecord(memoir, memoir, undefined, sealAware)
+    return toStoredRecord(memoir, memoir, undefined, sealAware, today)
   })
 }
 
 /**
  * The stored form of memoirs that are not read from anywhere (a fresh library, test fixtures): sealed ones
- * become envelopes. Nothing is stamped. A memoir that cannot be wrapped is returned as it is.
+ * become envelopes, ones whose seal day has come are written plain with `capsuleOpenedOn`. Nothing is
+ * stamped. A memoir that cannot be wrapped is returned as it is.
  */
-export function toStorableMemoirs(memoirs: readonly Memoir[], sealAware: boolean = SEAL_AWARE): unknown[] {
-  return memoirs.map((memoir) => (sealAware ? wrapSealed({ ...memoir }) ?? memoir : memoir))
+export function toStorableMemoirs(memoirs: readonly Memoir[], sealAware: boolean = SEAL_AWARE, today: string = todayDay()): unknown[] {
+  return memoirs.map((memoir) => {
+    if (!sealAware) return memoir
+    const until = normalizeDay(memoir.sealedUntil)
+    if (until !== null && until <= today) return settleSeal({ ...memoir }, today)
+    return wrapSealed({ ...memoir }) ?? memoir
+  })
+}
+
+/**
+ * `source` written back without a transform (a fallback copied into the library): every readable record goes
+ * through the same carry rule as an untouched record in any other write, unreadable ones stay verbatim.
+ */
+export function carryStoredItems(
+  source: readonly unknown[],
+  items: readonly StoredMemoir[],
+  sealAware: boolean = SEAL_AWARE,
+  today: string = todayDay(),
+): unknown[] {
+  const readable = new Set(items.map(({ raw }) => raw))
+  return source.map((record) => (readable.has(record) ? carryRecord(record, sealAware, today) : record))
 }
