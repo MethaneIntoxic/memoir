@@ -25,7 +25,9 @@ export function NamesField({ label, names, suggestions, onAdd, onRemove }: Names
   const [repeat, setRepeat] = useState('')
   const full = names.length >= MAX_NAME_COUNT
   const typed = text.replace(/\s+/g, ' ').trim()
-  const note = repeat ? `${repeat} is already here.` : full ? "That's the most for one day." : ''
+  // The "already here" note only stands while that name is still on the list.
+  const repeatShown = repeat !== '' && names.some((have) => nameKey(have) === nameKey(repeat))
+  const note = repeatShown ? `${repeat} is already here.` : full ? "That's the most for one day." : ''
 
   useEffect(() => {
     const target = focusAfterRemove.current
@@ -71,7 +73,7 @@ export function NamesField({ label, names, suggestions, onAdd, onRemove }: Names
           id={inputId}
           type="text"
           value={text}
-          maxLength={MAX_NAME_LENGTH}
+          maxLength={MAX_NAME_LENGTH * 4}
           list={offered.length > 0 ? listId : undefined}
           autoComplete="off"
           aria-describedby={note ? noteId : undefined}

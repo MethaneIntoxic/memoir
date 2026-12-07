@@ -149,10 +149,18 @@ export function mergeNameLists(
   draft: ReadonlyArray<string> | undefined,
   stored: ReadonlyArray<string> | undefined,
 ): string[] {
-  const keys = (list: ReadonlyArray<string> | undefined) => new Set((parseNames(list) ?? []).map(nameKey))
-  const before = keys(base)
-  const now = keys(draft)
-  const added = (parseNames(draft) ?? []).filter((name) => !before.has(nameKey(name)))
-  const removed = new Set([...before].filter((key) => !now.has(key)))
-  return parseNames([...(parseNames(stored) ?? []).filter((name) => !removed.has(nameKey(name))), ...added]) ?? []
+  const spellings = (list: ReadonlyArray<string> | undefined) => new Map((parseNames(list) ?? []).map((name) => [nameKey(name), name]))
+  const before = spellings(base)
+  const now = spellings(draft)
+  const added = [...now].filter(([key]) => !before.has(key)).map(([, name]) => name)
+  const kept = (parseNames(stored) ?? [])
+    .filter((name) => before.has(nameKey(name)) ? now.has(nameKey(name)) : true)
+    // This tab re-cased a name ("mum" to "Mum") and the other tab still has the old spelling: use the new one.
+    .map((name) => {
+      const key = nameKey(name)
+      const wasEdited = before.has(key) && now.has(key) && before.get(key) !== now.get(key)
+      return wasEdited && name === before.get(key) ? now.get(key)! : name
+    })
+  // If another tab already filled the day to the limit, an added name is cut by parseNames; that is rare and not worth more.
+  return parseNames([...kept, ...added]) ?? []
 }

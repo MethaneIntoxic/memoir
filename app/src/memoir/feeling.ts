@@ -46,12 +46,14 @@ export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'not
 ): T[] {
   const needle = query.trim().toLowerCase()
   if (!needle) return [...memoirs]
+  // Names fold the raw text themselves (lower-casing first would turn "İ" into two characters).
+  const rawQuery = query.trim()
   return memoirs.filter((memoir) =>
     !isSealed(memoir, today)
     && (memoir.title.toLowerCase().includes(needle)
       || memoir.summary.toLowerCase().includes(needle)
       || memoir.notes.toLowerCase().includes(needle)
-      || nameMatchesText(memoir, needle, today)
+      || nameMatchesText(memoir, rawQuery, today)
       || ownWordsMatchText(memoir, needle, today)),
   )
 }

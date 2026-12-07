@@ -60,7 +60,7 @@ function ReaderCompany({ draft, today, onBrowseName, browsableNames }: Pick<Read
             <Fragment key={name}>
               {index > 0 ? ', ' : null}
               {browsableNames[group.kind].some((known) => nameKey(known) === nameKey(name)) ? (
-                <button type="button" className="link-btn" aria-label={`Show days with ${name}`} onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
+                <button type="button" className="link-btn" aria-label={`Show days ${group.kind === 'places' ? 'in' : 'with'} ${name}`} onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
               ) : name}
             </Fragment>
           ))}
