@@ -2,7 +2,8 @@
 // a stub AI and a test-only clock. It checks what the node:sqlite tests in worker-quota.test.mjs
 // cannot: contention in the real Durable Object, SQLite persistence across a restart, alarm delivery,
 // and request cancellation. Run it with `npm run test:worker-runtime`. It skips, with a message, when
-// wrangler cannot start here (for example with no network on the first run).
+// wrangler cannot start here (for example with no network on the first run), unless
+// MEMOIR_REQUIRE_WORKERD=1 is set (as in CI), which makes that a failure.
 //
 // The dev server does not forward a browser's disconnect to the worker, so the cancellation test has
 // the worker cancel a service-binding request to itself, which workerd reports to the callee through
@@ -288,6 +289,11 @@ test('the real AiBudget in workerd', { timeout: 600_000 }, async (t) => {
     server = await startServer(directory, { state: 'state', clock: () => nextUtc(12) })
   } catch (error) {
     server = undefined
+    // CI sets MEMOIR_REQUIRE_WORKERD=1 so that a Worker runtime that cannot start fails the job
+    // instead of passing with nothing exercised.
+    if (process.env.MEMOIR_REQUIRE_WORKERD === '1') {
+      assert.fail(`wrangler ${WRANGLER} could not run workerd, and MEMOIR_REQUIRE_WORKERD=1 forbids skipping.\n${error.message}`)
+    }
     const message = `Skipped: wrangler ${WRANGLER} could not run workerd here, so the Durable Object runtime was not exercised.\n${error.message}`
     console.warn(message)
     t.skip(message)

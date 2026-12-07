@@ -2,6 +2,9 @@
   "name": "memoir",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "scripts": {
     "dev:app": "node scripts/dev-browser.mjs",
     "dev:vite": "npm --prefix app run dev",
