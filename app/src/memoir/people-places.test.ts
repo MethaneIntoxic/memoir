@@ -22,6 +22,7 @@ import {
   companyLine,
   filterByName,
   hasAnyNames,
+  mergeNameLists,
   nameFilterValue,
   namesOf,
   parseNameFilterValue,
@@ -191,6 +192,25 @@ test('a name is cut by what a person sees, never through the middle of an emoji'
   const flags = parseNames(['\u{1F1EF}\u{1F1F5}'.repeat(MAX_NAME_LENGTH + 5)])?.[0] ?? ''
   assert.equal(flags, '\u{1F1EF}\u{1F1F5}'.repeat(MAX_NAME_LENGTH))
   assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(flags), false, 'no half a surrogate pair')
+})
+
+test('search finds a Turkish dotted İ however the query is cased', () => {
+  const places = [make('t', { places: ['\u0130zmir'] }), make('o', { places: ['Oslo'] })]
+  for (const query of ['\u0130zmir', 'izmir', 'IZMIR', ' \u0130ZM ']) {
+    assert.deepEqual(filterLibrary(places, query, '', TODAY).map((m) => m.id), ['t'], query)
+  }
+})
+
+test('merging name lists keeps a name this tab re-cased, and still merges other tabs\' names', () => {
+  assert.deepEqual(mergeNameLists(['mum'], ['Mum'], ['mum', 'Sam']), ['Mum', 'Sam'])
+  // The other tab re-cased it too: its spelling stays.
+  assert.deepEqual(mergeNameLists(['mum'], ['Mum'], ['MUM']), ['MUM'])
+  // An untouched name keeps the stored spelling.
+  assert.deepEqual(mergeNameLists(['mum', 'sam'], ['Mum', 'sam'], ['mum', 'SAM']), ['Mum', 'SAM'])
+  const base = make('a', { people: ['mum'] })
+  const draft = { ...base, people: ['Mum'] }
+  const stored = { ...base, people: ['mum', 'Sam'], title: 'Other tab' }
+  assert.deepEqual(mergeDraftForSave(draft, base, stored).people, ['Mum', 'Sam'])
 })
 
 test('names that only differ by accent composition, ß or the Turkish dotted I are one name', () => {
@@ -456,7 +476,7 @@ function renderReader(draft: Memoir, today: string, browsable = { people: ['Mum'
 
 test('the Reader shows "With … · In …" with each name as a text button, and nothing when unset', () => {
   const markup = renderReader(make('r', { people: ['Mum', 'Sam'], places: ['Tokyo'] }), TODAY).replaceAll('<!-- -->', '')
-  assert.match(markup, /With <button[^>]*type="button"[^>]*aria-label="Show days with Mum"[^>]*>Mum<\/button>, <button[^>]*aria-label="Show days with Sam"[^>]*>Sam<\/button> · In <button[^>]*aria-label="Show days with Tokyo"[^>]*>Tokyo<\/button>/)
+  assert.match(markup, /With <button[^>]*type="button"[^>]*aria-label="Show days with Mum"[^>]*>Mum<\/button>, <button[^>]*aria-label="Show days with Sam"[^>]*>Sam<\/button> · In <button[^>]*aria-label="Show days in Tokyo"[^>]*>Tokyo<\/button>/)
   assert.equal(renderReader(make('r'), TODAY).includes('With '), false)
   assert.equal(renderReader(make('r'), TODAY).includes('reader-company'), false)
 })
@@ -466,7 +486,7 @@ test('a name that is only in an unsaved edit is plain text, not a link', () => {
     .replaceAll('<!-- -->', '')
   assert.match(markup, /With <button[^>]*>Mum<\/button>, Dad · In Tokyo<\/p>/)
   assert.equal(markup.includes('Show days with Dad'), false)
-  assert.equal(markup.includes('Show days with Tokyo'), false)
+  assert.equal(markup.includes('Show days in Tokyo'), false)
 })
 
 test('the Reader of a sealed memoir shows no names', () => {
