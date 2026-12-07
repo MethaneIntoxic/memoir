@@ -20,6 +20,7 @@ import {
   LIBRARY_FORMAT,
   LIBRARY_LOCK_NAME,
   LIBRARY_LAYOUT,
+  LibraryCodecError,
   libraryGate,
   LibraryOpenError,
   LibraryReadOnlyError,
@@ -31,6 +32,7 @@ import {
   STORE_ASSETS,
   STORE_MEMOIRS,
   STORE_META,
+  storedRefs,
   withLibraryLock,
 } from './library-store.ts'
 import type { AssetRecord, LibraryHandle, MemoirRecord } from './library-store.ts'
@@ -155,7 +157,7 @@ test('the assets key range holds exactly one memoir, and the indexes find memoir
   const tx = handle.begin([STORE_MEMOIRS, STORE_ASSETS])
   const range = fake.IDBKeyRange.bound(['m1', ''], ['m1', '￿'])
   const assets = await idbRequest(tx.objectStore(STORE_ASSETS).getAll(range)) as AssetRecord[]
-  assert.deepEqual(assets.map((asset) => asset.id).sort(), ['asset-1', 'asset-2', 'asset-3', 'audio:m1'])
+  assert.deepEqual(assets.map((asset) => asset.id).sort().map((id) => id.replace(/#.*/, '')), ['asset-1', 'asset-2', 'asset-3', 'audio:m1'])
   const byDay = await idbRequest(tx.objectStore(STORE_MEMOIRS).index('byDay').getAll('2026-04-24')) as MemoirRecord[]
   assert.deepEqual(byDay.map((record) => record.id), ['m1'])
   const byUpdated = await idbRequest(tx.objectStore(STORE_MEMOIRS).index('byUpdatedAt').getAll()) as MemoirRecord[]
@@ -532,17 +534,21 @@ test('a stored record round-trips through the library: body, memoir and the old 
   assert.equal(split.record.dayKey, memoirDay(split.memoir))
   assert.equal(split.record.cover, 'asset-1')
   const body = split.record.body as Raw & { assets: Array<Raw> }
-  assert.deepEqual(body.assets[0].dataUrl, { size: 'data:image/jpeg;base64,aaaa'.length, mime: 'image/jpeg', key: 'asset-1' })
-  assert.deepEqual(body.musicTrack, { kind: 'audio', name: 'Song', dataUrl: { size: 'data:audio/mpeg;base64,AAAA'.length, mime: 'audio/mpeg', key: 'audio:memoir-1' } })
+  const audioKey = split.assets[3].id
+  assert.match(audioKey, /^audio:memoir-1#[0-9a-f]{16}:27$/, 'the audio has a content key')
+  const photoRef = body.assets[0].dataUrl as { hash: string }
+  assert.deepEqual(photoRef, { size: 'data:image/jpeg;base64,aaaa'.length, mime: 'image/jpeg', key: 'asset-1', hash: photoRef.hash })
+  assert.match(photoRef.hash, /^[0-9a-f]{16}$/)
+  assert.deepEqual(body.musicTrack, { kind: 'audio', name: 'Song', dataUrl: { size: 'data:audio/mpeg;base64,AAAA'.length, mime: 'audio/mpeg', key: audioKey, hash: audioKey.split('#')[1].split(':')[0] } })
   assert.deepEqual(body.futureField, { nested: [1, 2, { deep: true }] })
   assert.deepEqual(body._w, { build: 'older-build', fields: ['id', 'title'] })
   assert.equal(body.capsuleOpenedOn, '2026-01-01')
   assert.equal(JSON.stringify(body).includes('base64,aaaa'), false, 'no data string stays in the body')
 
-  assert.deepEqual(split.assets.map((asset) => asset.id), ['asset-1', 'asset-2', 'asset-3', 'audio:memoir-1'])
+  assert.deepEqual(split.assets.map((asset) => asset.id), ['asset-1', 'asset-2', 'asset-3', audioKey])
   assert.deepEqual(split.assets[3], {
     memoirId: 'memoir-1',
-    id: 'audio:memoir-1',
+    id: audioKey,
     kind: 'audio',
     mime: 'audio/mpeg',
     encoding: 'data-url',
@@ -636,14 +642,15 @@ test('a seal this build cannot read, and an envelope that does not validate, fai
 
 test('a record whose asset is missing is reported with the key, and one with the wrong id is unreadable', () => {
   const { split } = roundTrip(fullRaw())
-  const without = split.assets.filter((asset) => asset.id !== 'asset-2' && asset.id !== 'audio:memoir-1')
-  assert.deepEqual(memoirFromRecord(split.record, without), { ok: false, reason: 'missing-assets', missing: ['asset-2', 'audio:memoir-1'] })
+  const audioKey = split.assets[3].id
+  const without = split.assets.filter((asset) => asset.id !== 'asset-2' && asset.id !== audioKey)
+  assert.deepEqual(memoirFromRecord(split.record, without), { ok: false, reason: 'missing-assets', missing: ['asset-2', audioKey] })
 
   // Another memoir's asset with the same id does not fill the gap.
   const stranger: AssetRecord = { ...split.assets[1], memoirId: 'someone-else' }
   assert.equal(memoirFromRecord(split.record, [...without, stranger]).ok, false)
 
-  assert.deepEqual(memoirFromRecord({ ...split.record, id: 'other' }, split.assets), { ok: false, reason: 'missing-assets', missing: ['asset-1', 'asset-2', 'asset-3', 'audio:memoir-1'] })
+  assert.deepEqual(memoirFromRecord({ ...split.record, id: 'other' }, split.assets), { ok: false, reason: 'missing-assets', missing: ['asset-1', 'asset-2', 'asset-3', audioKey] })
   assert.deepEqual(memoirFromRecord({ ...split.record, body: 'not an object' as unknown as Raw }, split.assets), { ok: false, reason: 'unreadable' })
 })
 
@@ -725,7 +732,9 @@ test('an edit that adds a photo and removes another says so through its asset re
     sections: base.memoir.sections.slice(0, 1),
   }
   const saved = recordFromEdit(edited, base)
-  assert.deepEqual(saved.assets.map((asset) => asset.id), ['asset-1', 'asset-3', 'asset-9', 'audio:memoir-1'])
+  assert.deepEqual(saved.assets.map((asset) => asset.id.replace(/#.*/, '')), ['asset-1', 'asset-3', 'asset-9', 'audio:memoir-1'])
+  assert.deepEqual(saved.write.map((asset) => asset.id), ['asset-9'], 'only the new photo is written')
+  assert.deepEqual(saved.release, ['asset-2'])
   assert.equal(saved.assets[2].mime, 'image/png')
   assert.deepEqual(saved.record.body.futureField, { nested: [1, 2, { deep: true }] })
   assert.equal(memoirFromRecord(saved.record, saved.assets).ok, true)
@@ -908,9 +917,59 @@ test('a restore that reuses an id with different data writes the new data under 
   const replaced = recordFromEdit(other, base, { derivedFrom: 'replace', rev: 3 })
   assert.deepEqual(replaced.write.map((asset) => [asset.id, asset.data]), [['a', D2]])
   assert.equal(replaced.record.rev, 3)
-  // In an edit only size and type are compared: that is the case 'replace' exists for.
+  // The same photo id with data of the same length and type, in an edit: the content hash tells.
   const edited = recordFromEdit({ ...base.memoir, assets: other.assets }, base)
-  assert.deepEqual(edited.write, [])
+  assert.deepEqual(edited.write.map((asset) => [asset.id, asset.data]), [['a', D2]])
+  // And an untouched photo is still not written.
+  assert.deepEqual(recordFromEdit({ ...base.memoir, title: 'x' }, base).write, [])
+})
+
+test('replacing the audio with data of the same length and type is written, under a new key, and the old one is released', async () => {
+  const fake = createFakeIdb()
+  const handle = await storeOn(fake).open()
+  const track = (data: string) => ({ kind: 'audio', name: 'Song', dataUrl: data })
+  const first = recordFromStored(rawRecord({ musicTrack: track('data:audio/mpeg;base64,AAAA') }))
+  assert.ok(first)
+  await writeAll(handle, first.record, first.write)
+
+  const stored = await loadFrom(fake, handle, 'memoir-1')
+  assert.equal(stored.loaded.ok, true)
+  const base = stored.loaded as Extract<typeof stored.loaded, { ok: true }>
+  const edited = { ...base.memoir, musicTrack: { kind: 'audio' as const, name: 'Song', dataUrl: 'data:audio/mpeg;base64,BBBB' } }
+  const saved = recordFromEdit(edited, base, { rev: 2 })
+  const oldKey = first.assets.find((asset) => asset.kind === 'audio')?.id as string
+  assert.deepEqual(saved.write.map((asset) => [asset.kind, asset.data]), [['audio', 'data:audio/mpeg;base64,BBBB']])
+  assert.notEqual(saved.write[0].id, oldKey)
+  assert.deepEqual(saved.release, [oldKey])
+  await writeAll(handle, saved.record, saved.write, saved.release)
+
+  const after = await loadFrom(fake, handle, 'memoir-1')
+  const loadedTrack = (after.loaded as { memoir: Memoir }).memoir.musicTrack
+  assert.equal(loadedTrack?.kind === 'audio' ? loadedTrack.dataUrl : null, 'data:audio/mpeg;base64,BBBB')
+  assert.equal(after.assets.filter((asset) => asset.kind === 'audio').length, 1)
+})
+
+test('write and release are measured against the record stored at save time, not the one the draft loaded', () => {
+  const loaded = roundTrip(withPhotos([['a', D1], ['b', D2]])).loaded
+  // Another tab added photo x after this draft was loaded.
+  const current = roundTrip(withPhotos([['a', D1], ['b', D2], ['x', 'data:image/png;base64,xx']]))
+  const saved = recordFromEdit({ ...loaded.memoir, title: 'Mine' }, loaded, { before: storedRefs(current.split.record.body) })
+  assert.deepEqual(saved.assets.map((asset) => asset.id), ['a', 'b'], 'the merge dropped x')
+  assert.deepEqual(saved.release, ['x'])
+  assert.deepEqual(saved.write, [])
+  // Against what the draft loaded, nothing would have been released.
+  assert.deepEqual(recordFromEdit({ ...loaded.memoir, title: 'Mine' }, loaded).release, [])
+})
+
+test('two different assets that would share a key are salvaged by a migration and refused by a save', () => {
+  // Craft a collision: a photo whose own id is exactly the content key another photo with the same id gets.
+  const probe = recordFromStored(withPhotos([['a', D1], ['a', D2]]))
+  assert.ok(probe)
+  const contentKey = probe.assets[0].id
+  const raw = withPhotos([['a', D1], ['a', D2], [contentKey, 'data:image/png;base64,other']])
+  assert.ok(parseMemoir(raw), 'the old reader accepts it')
+  assert.equal(recordFromStored(raw), null, 'one record cannot stop a batch: it goes to salvage')
+  assert.throws(() => recordFromEdit(parseMemoir(raw) as Memoir, null), (error: unknown) => error instanceof LibraryCodecError)
 })
 
 test('the same memoir replaced by a copy of itself carries the stored body, only rev moves', () => {
@@ -981,7 +1040,7 @@ test('a write whose body throws is aborted and writes nothing; a handled request
 })
 
 test('only a reference the codec wrote is a reference: an object that was already there round-trips as itself', () => {
-  const lookalike = { size: 3, mime: 'x', key: 'audio:memoir-1' }
+  const lookalike = { size: 3, mime: 'x', key: 'audio:memoir-1', hash: 'h' }
   for (const dataUrl of [lookalike, { literal: 1 }, { literal: lookalike }, {}, { size: 1 }]) {
     const raw = rawRecord({ musicTrack: { kind: 'link', name: 'x', url: 'https://example.com/a', provider: 'web', dataUrl } })
     const { split, loaded } = roundTrip(raw)

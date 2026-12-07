@@ -138,12 +138,14 @@ export type LibraryLease = { holder: string; token: number; until: number }
 export type ClearMarker = { marker: string; at: string }
 
 /**
- * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record (the
- * entry's own id, `audio:<memoirId>` for the audio, or a content key when the memoir repeats an id with
- * different data, see `dehydrateBody`). It is also what tells a reference from an object that was in the
- * stored memoir already, which is kept inside `{ literal }` instead.
+ * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record: the
+ * entry's own id for a photo, a content key `<id>#<hash>:<length>` when the memoir repeats an id with
+ * different data, and always a content key `audio:<memoirId>#<hash>:<length>` for the audio (see
+ * `dehydrateBody`). `hash` is the content hash of the data, so a save can tell that same-length data under
+ * the same key changed. `key` is also what tells a reference from an object that was in the stored memoir
+ * already, which is kept inside `{ literal }` instead.
  */
-export type StoredAsset = { size: number; mime: string; key: string }
+export type StoredAsset = { size: number; mime: string; key: string; hash: string }
 
 /** memoirs */
 export type MemoirRecord = {
@@ -623,6 +625,11 @@ type LockRequester = { request: (name: string, options: { signal?: AbortSignal }
  * or calling one of `storage.ts`'s helpers that takes the same lock (`readArchiveWithReport`,
  * `updateArchive`, ...) while holding it, deadlocks. A migration step that needs both layouts takes the lock
  * once and uses lock-free internals for the old record.
+ *
+ * TODO(4a, 5a): `storage.ts` has no lock-held variant of its old-record helpers yet; every one of them
+ * (`readArchiveWithReport`, `updateArchive`, the clear, ...) takes this same lock itself. The migration and the
+ * facade need such a variant (the helpers' bodies without `withArchiveLock`) before they call both layouts
+ * under one lock, or they deadlock.
  */
 export function withLibraryLock<T>(
   run: () => Promise<T> | T,
@@ -670,8 +677,16 @@ function contentHash(text: string): string {
   return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
 }
 
+function assetHash(kind: AssetRecord['kind'], data: string): string {
+  return contentHash(`${kind}\0${data}`)
+}
+
 function isStoredAsset(value: unknown): value is StoredAsset {
-  return isRecord(value) && typeof value.size === 'number' && typeof value.mime === 'string' && typeof value.key === 'string'
+  return isRecord(value)
+    && typeof value.size === 'number'
+    && typeof value.mime === 'string'
+    && typeof value.key === 'string'
+    && typeof value.hash === 'string'
 }
 
 /** An object that was already in the stored memoir where a data string goes, kept as `{ literal: <it> }`. */
@@ -687,12 +702,14 @@ type Wanted = { want: string; kind: 'photo' | 'audio'; data: string }
  * in the body (unknown fields, `_w`, odd values) is carried over as it is. Used on records that read as a
  * memoir, so every asset entry has an id and a data string.
  *
- * **Keys.** An asset's record key is its entry id (`audio:<memoirId>` for the audio). The schema allows a
- * memoir to repeat an id with different data; one key cannot hold both. When an id (or the audio key) has
- * more than one distinct data string in this body, *every* entry with it gets a content key
- * `<id>#<hash of the data>:<length>` and none uses the plain id. A content key means the same data in every
- * save, whichever other photos are added or removed, so a key can never hold different data from one save
- * to the next. Records that this save no longer references are released by the caller.
+ * **Keys.** A photo's record key is its entry id. The audio always has a content key,
+ * `audio:<memoirId>#<hash>:<length>`: it is replaced in place (one slot per memoir), and a plain key would
+ * hold different data from one save to the next. The schema also allows a memoir to repeat an id with
+ * different data; one key cannot hold both. When an id has more than one distinct data string in this body,
+ * *every* entry with it gets a content key `<id>#<hash of the data>:<length>` and none uses the plain id. A
+ * content key means the same data in every save, whichever other photos are added or removed. Records that
+ * this save no longer references are released by the caller. A photo under a plain id is expected never to
+ * change; if one does (a restore, a hand-edited file), the stored `hash` shows it and the save rewrites it.
  *
  * An object that was already where a data string goes (it cannot be a photo, but a link soundtrack may carry
  * one) is kept inside `{ literal }`, so it can never be taken for a reference.
@@ -722,9 +739,10 @@ export function dehydrateBody(
 
   const records = new Map<string, AssetRecord>()
   function claim(wanted: Wanted): StoredAsset {
-    const key = variants.get(wanted.want)?.size === 1
+    const hash = assetHash(wanted.kind, wanted.data)
+    const key = wanted.kind === 'photo' && variants.get(wanted.want)?.size === 1
       ? wanted.want
-      : `${wanted.want}#${contentHash(`${wanted.kind}\0${wanted.data}`)}:${wanted.data.length}`
+      : `${wanted.want}#${hash}:${wanted.data.length}`
     const held = records.get(key)
     if (held && (held.data !== wanted.data || held.kind !== wanted.kind)) {
       throw new LibraryCodecError(`Two different assets of one memoir would share the key ${key}.`)
@@ -733,7 +751,7 @@ export function dehydrateBody(
     if (!held) {
       records.set(key, { memoirId, id: key, kind: wanted.kind, mime, encoding: 'data-url', data: wanted.data, size: wanted.data.length })
     }
-    return { size: wanted.data.length, mime, key }
+    return { size: wanted.data.length, mime, key, hash }
   }
 
   const body: Record<string, unknown> = { ...raw }
@@ -784,14 +802,20 @@ export function hydrateBody(
   return missing.length ? { ok: false, missing } : { ok: true, raw }
 }
 
-type StoredRefs = Map<string, { size: number; mime: string }>
+export type StoredRefs = Map<string, { size: number; mime: string; hash: string }>
 
-/** The asset keys a stored body refers to, with the size and type it recorded for each. */
-function storedRefs(body: unknown): StoredRefs {
+/**
+ * The asset keys a stored body (a `MemoirRecord.body`, with its references in place) refers to, with the
+ * size, type and content hash it recorded for each. `recordFromEdit` measures what to write and release
+ * against this; 3b passes the one of the record that is current at save time as `before`.
+ */
+export function storedRefs(body: unknown): StoredRefs {
   const refs: StoredRefs = new Map()
   if (!isRecord(body)) return refs
   const visit = (entry: unknown) => {
-    if (isRecord(entry) && isStoredAsset(entry.dataUrl)) refs.set(entry.dataUrl.key, { size: entry.dataUrl.size, mime: entry.dataUrl.mime })
+    if (isRecord(entry) && isStoredAsset(entry.dataUrl)) {
+      refs.set(entry.dataUrl.key, { size: entry.dataUrl.size, mime: entry.dataUrl.mime, hash: entry.dataUrl.hash })
+    }
   }
   if (Array.isArray(body.assets)) body.assets.forEach(visit)
   visit(body.musicTrack)
@@ -806,7 +830,7 @@ export type LoadedMemoir = {
   /** The body with its data strings restored: the memoir as the old format stored it, unsealed. */
   raw: Record<string, unknown>
   /** What the stored body recorded for each asset key it refers to (3b compares new assets against this). */
-  stored: ReadonlyMap<string, { size: number; mime: string }>
+  stored: ReadonlyMap<string, { size: number; mime: string; hash: string }>
   /** Keys a later build added to the record itself. */
   extra: Record<string, unknown>
   envelope?: MemoirRecord['envelope']
@@ -853,8 +877,9 @@ export type BuiltRecord = {
   /** One record per data string in the body, whether or not it changed. */
   assets: AssetRecord[]
   /**
-   * The asset records the writer must put: a key the stored body did not have, a key whose size or type
-   * differs from what the stored body recorded, and, for a replacement or a first write, all of them.
+   * The asset records the writer must put: a key the stored body did not have, a key whose size, type or
+   * content hash differs from what the stored body recorded, and, for a replacement or a first write, all of
+   * them.
    */
   write: AssetRecord[]
   /** Keys the stored body referred to that the new body does not: the writer deletes these with the record. */
@@ -880,20 +905,20 @@ function buildRecord(
   body: Record<string, unknown>,
   memoir: Memoir,
   rev: number,
-  carry: { extra?: Record<string, unknown>; envelope?: MemoirRecord['envelope']; before?: ReadonlyMap<string, { size: number; mime: string }>; all?: boolean },
+  carry: { extra?: Record<string, unknown>; envelope?: MemoirRecord['envelope']; before?: StoredRefs | ReadonlyMap<string, { size: number; mime: string; hash: string }>; all?: boolean },
 ): BuiltRecord {
   const split = dehydrateBody(body, memoir.id)
   const first = Array.isArray(split.body.assets)
     ? split.body.assets.find((entry): entry is Record<string, unknown> & { dataUrl: StoredAsset } => isRecord(entry) && isStoredAsset(entry.dataUrl))
     : undefined
   const before = carry.before
+  const now = storedRefs(split.body)
   const write = carry.all || !before
     ? split.assets
     : split.assets.filter((asset) => {
       const had = before.get(asset.id)
-      return !had || had.size !== asset.size || had.mime !== asset.mime
+      return !had || had.size !== asset.size || had.mime !== asset.mime || had.hash !== now.get(asset.id)?.hash
     })
-  const now = new Set(split.assets.map((asset) => asset.id))
   return {
     record: {
       ...carry.extra,
@@ -917,15 +942,22 @@ function buildRecord(
  * A record read from the old format (a migration or an import) as a library record: unwrapped from a sealed
  * envelope (a library keeps the plain body, 3.10, and what a later build kept around the envelope goes in
  * `record.envelope`) and with its data strings moved to asset records. The body is otherwise exactly what was
- * stored, `_w` and unknown fields included. `null` when the record cannot be read as a memoir; callers keep
- * it verbatim (salvage). Every asset record is to be written.
+ * stored, `_w` and unknown fields included. `null` when the record cannot be read as a memoir, or its assets
+ * cannot be given distinct keys (a hash collision, which needs a crafted file); callers keep it verbatim
+ * (salvage). Every asset record is to be written.
  */
 export function recordFromStored(raw: unknown, { rev = 1 }: { rev?: number } = {}): BuiltRecord | null {
   const item = readStoredRecord(raw, SEAL_AWARE)
   if (!item) return null
   const body = unwrapStoredRecord(raw)
   if (!isRecord(body)) return null
-  return buildRecord(body, item.memoir, rev, { envelope: envelopeExtras(raw), all: true })
+  try {
+    return buildRecord(body, item.memoir, rev, { envelope: envelopeExtras(raw), all: true })
+  } catch (error) {
+    // Two different assets that would share a key: this one record goes to salvage, and cannot stop a batch.
+    if (error instanceof LibraryCodecError) return null
+    throw error
+  }
 }
 
 /**
@@ -939,15 +971,25 @@ export function recordFromStored(raw: unknown, { rev = 1 }: { rev?: number } = {
  *   writes every asset record. A replacement that is the same memoir as `base` changes nothing: the stored
  *   body is carried as it is (as `toStoredRecords` does) and only `rev` moves.
  *
- * The result says which asset records to `write` and which keys to `release` (see `BuiltRecord`).
+ * The result says which asset records to `write` and which keys to `release` (see `BuiltRecord`). They are
+ * measured against `before`, the references of the record that is stored *at save time* (`storedRefs` of its
+ * body), which defaults to what `base` was loaded with. A save must pass the current one when the record may
+ * have changed since the draft was loaded (another tab added photo x: the merge drops x, and x is released).
+ * The pass-through still runs against `base`.
+ *
+ * `edited` and `base` must hold real data strings. 3b's placeholder merge (4.2, `asset:<id>:<size>`) must
+ * turn each placeholder back into the data it stands for before calling: the content hash is taken over the
+ * data, so a placeholder would look like a changed photo, or hide a changed one.
+ *
+ * Throws `LibraryCodecError` when the memoir cannot be prepared (a save keeps the draft; nothing is lost).
  */
 export function recordFromEdit(
   edited: Memoir,
   base: LoadedMemoir | null,
-  { rev = 1, derivedFrom = 'edit', today = todayDay() }: { rev?: number; derivedFrom?: DerivedFrom; today?: string } = {},
+  { rev = 1, derivedFrom = 'edit', today = todayDay(), before }: { rev?: number; derivedFrom?: DerivedFrom; today?: string; before?: StoredRefs } = {},
 ): BuiltRecord {
   const edit = derivedFrom === 'edit'
-  const carry = { extra: base?.extra, before: base?.stored }
+  const carry = { extra: base?.extra, before: before ?? base?.stored }
   if (!edit && base && sameValue(edited, base.memoir)) {
     return buildRecord(base.raw, base.memoir, rev, { ...carry, envelope: base.envelope, all: true })
   }
