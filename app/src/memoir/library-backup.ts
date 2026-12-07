@@ -1,4 +1,4 @@
-import { PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
+import { carriesSeal, PORTABLE_MEMOIR_FORMAT, parseMemoir, type Memoir } from '../../../packages/memoir-core/index.mjs'
 import { memoirName, sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 
@@ -57,6 +57,8 @@ export type LibraryBackupReadResult =
       ok: true
       createdAt: string
       memoirs: Memoir[]
+      /** Records left out because they carry a seal this build cannot read. Only present when above zero. */
+      skippedSealed?: number
     }
   | {
       ok: false
@@ -449,6 +451,9 @@ function packageMemoir(raw: unknown, number: string): PackagedMemoir {
     throw new SkipError(reason)
   }
 
+  if (carriesSeal(raw)) {
+    return skip('a newer version of Memoir has sealed it')
+  }
   const parsed = parseMemoir(raw)
   if (!parsed) {
     return skip(explainUnreadable(raw))
@@ -546,7 +551,8 @@ export async function createLibraryBackup(
 
   for (let index = 0; index < memoirs.length; index += 1) {
     const raw: unknown = memoirs[index]
-    const title = memoirTitle(raw, index)
+    // A sealed record is never named, not even in a message about leaving it out.
+    const title = carriesSeal(raw) ? `Memoir ${index + 1}` : memoirTitle(raw, index)
     let packaged: PackagedMemoir
     try {
       packaged = packageMemoir(raw, pad(pieces.length + 1, 6))
@@ -852,7 +858,7 @@ function describeMemoirBlobs(json: Record<string, unknown>): BlobTarget[] {
 async function readLibraryBackupOrThrow(
   file: Blob,
   limits?: LibraryBackupLimits,
-): Promise<{ createdAt: string; memoirs: Memoir[] }> {
+): Promise<{ createdAt: string; memoirs: Memoir[]; skippedSealed: number }> {
   const resolved = resolveLimits(limits)
   const size = file.size
   if (size === 0) {
@@ -919,6 +925,7 @@ async function readLibraryBackupOrThrow(
   const byPath = new Map(stored.map((entry) => [entry.path, entry]))
   const memoirs: Memoir[] = []
   const usedBlobs = new Set<string>()
+  let skippedSealed = 0
 
   for (const item of manifest.memoirs) {
     const memoirEntry = byPath.get(item.path)
@@ -930,6 +937,13 @@ async function readLibraryBackupOrThrow(
     const raw = parseJson(memoirBytes)
     if (!isRecord(raw) || raw.id !== item.id || raw.updatedAt !== item.updatedAt) {
       throw new BackupError(MSG_DAMAGED)
+    }
+
+    // A record that carries a seal was written by a newer build. It is skipped, never opened as plain content.
+    if (carriesSeal(raw)) {
+      skippedSealed += 1
+      for (const blob of item.blobs) usedBlobs.add(blob)
+      continue
     }
 
     const targets = describeMemoirBlobs(raw)
@@ -996,13 +1010,18 @@ async function readLibraryBackupOrThrow(
     memoirs.push(parsed)
   }
 
-  return { createdAt: manifest.createdAt, memoirs }
+  return { createdAt: manifest.createdAt, memoirs, skippedSealed }
 }
 
 export async function readLibraryBackup(file: Blob, limits?: LibraryBackupLimits): Promise<LibraryBackupReadResult> {
   try {
     const result = await readLibraryBackupOrThrow(file, limits)
-    return { ok: true, createdAt: result.createdAt, memoirs: result.memoirs }
+    return {
+      ok: true,
+      createdAt: result.createdAt,
+      memoirs: result.memoirs,
+      ...(result.skippedSealed > 0 ? { skippedSealed: result.skippedSealed } : {}),
+    }
   } catch (error) {
     return { ok: false, error: error instanceof BackupError ? error.message : MSG_DAMAGED }
   }
@@ -1059,7 +1078,7 @@ export function mergeLibrary(
 ): LibraryMergeResult {
   const validatedIncoming: Memoir[] = []
   for (const rawItem of incoming) {
-    const parsed = parseMemoir(rawItem)
+    const parsed = carriesSeal(rawItem) ? null : parseMemoir(rawItem)
     if (!parsed) {
       throw new Error("One of the memoirs in this backup couldn't be read. Nothing was changed.")
     }

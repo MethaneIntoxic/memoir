@@ -169,6 +169,7 @@ export type PortableMemoirResult = {
 }
 
 export const PORTABLE_MEMOIR_FORMAT: 'com.memoir.portable'
+export const PORTABLE_MEMOIR_NEWER_VERSION: 'portable-memoir-newer-version'
 export const PORTABLE_MEMOIR_MIME: 'application/vnd.memoir+zip'
 export const PORTABLE_MEMOIR_VERSION: 1
 export const mobileRuntimeManifests: Record<
@@ -230,6 +231,8 @@ export function parseOwnWords(value: unknown): string | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null
 export function parseMemoir(value: unknown): Memoir | null
+/** True when a record has a `sealed` key or a top-level `sealedUntil` key. */
+export function carriesSeal(value: unknown): boolean
 export function parseMemoirList(value: unknown): Memoir[]
 export function parsePortableMemoirArchive(bytes: ArrayBuffer | Uint8Array): PortableMemoirResult
 export function parseRewriteText(value: unknown): string | null

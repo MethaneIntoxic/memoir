@@ -381,6 +381,15 @@ function parseMemoir(value) {
   }
 }
 
+/**
+ * True for a record that carries a seal: a `sealed` key or a top-level `sealedUntil` key. A build
+ * without seal support must not show or edit such a record as plain content (docs/19 S1). This is not
+ * part of `parseMemoir`: callers on a storage or incoming-file path ask it separately.
+ */
+function carriesSeal(value) {
+  return isRecord(value) && (Object.hasOwn(value, 'sealed') || Object.hasOwn(value, 'sealedUntil'))
+}
+
 function parseMemoirList(value) {
   if (!Array.isArray(value)) {
     return []
@@ -434,6 +443,7 @@ export {
   describeCompany,
   describeFeeling,
   feelings,
+  carriesSeal,
   isRecord,
   nameKey,
   normalizeApiBase,

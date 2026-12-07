@@ -7,6 +7,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  describeSealedSkipped,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -406,4 +407,35 @@ test('a cancellation message is bounded when Delete all never settles', async (t
   const message = signal.reason.describe('imported')
   t.mock.timers.tick(10_000)
   assert.equal(await message, 'Nothing was imported because Delete all was started.')
+})
+
+test('S1: a restore leaves out memoirs whose id belongs to a hidden sealed record, and says so without a title', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('sealed-id', 'Secret'), memoir('b')], skippedSealed: 1 }),
+    update: async (transform) => transform([], { sealedIds: new Set(['sealed-id']) }),
+  })
+
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id), ['b'])
+  assert.equal(outcome.added, 1)
+  assert.equal(outcome.sealedSkipped, 2)
+  const message = describeRestoreOutcome(outcome)
+  assert.deepEqual(message.details, [{ text: '2 memoirs were skipped because a newer version of Memoir has sealed them.', items: [] }])
+  assert.equal(JSON.stringify(message).includes('Secret'), false)
+})
+
+test('S1: a restore with nothing sealed reports exactly what it did before', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    update: async (transform) => transform([], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.equal('sealedSkipped' in outcome, false)
+  assert.deepEqual(describeRestoreOutcome(outcome), { message: 'Restored: 1 added, 0 updated, 0 unchanged.', isError: false })
+})
+
+test('S1: the skipped-sealed wording is singular for one memoir', () => {
+  assert.equal(describeSealedSkipped(1), '1 memoir was skipped because a newer version of Memoir has sealed it.')
 })

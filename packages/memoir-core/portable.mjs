@@ -1,8 +1,10 @@
 import { buildMemoirDiagnosticsExport, renderMemoirHtml } from './html.mjs'
-import { parseMemoir } from './schema.mjs'
+import { carriesSeal, parseMemoir } from './schema.mjs'
 import { decodeZip, encodeZip } from './zip-store.mjs'
 
 const PORTABLE_MEMOIR_FORMAT = 'com.memoir.portable'
+/** The message of the error thrown for a file whose memoir carries a seal this build cannot read. */
+const PORTABLE_MEMOIR_NEWER_VERSION = 'portable-memoir-newer-version'
 const PORTABLE_MEMOIR_VERSION = 1
 const PORTABLE_MEMOIR_MIME = 'application/vnd.memoir+zip'
 const encoder = new TextEncoder()
@@ -174,6 +176,9 @@ function parsePortableMemoirArchive(bytes) {
   }
 
   const memoirPayload = decodeJson(memoirBytes)
+  if (carriesSeal(memoirPayload)) {
+    throw new Error(PORTABLE_MEMOIR_NEWER_VERSION)
+  }
   const assetMetadata = new Map(manifest.assets.map((asset) => [asset.id, asset]))
   const memoir = {
     ...memoirPayload,
@@ -219,6 +224,7 @@ function parsePortableMemoirArchive(bytes) {
 
 export {
   PORTABLE_MEMOIR_FORMAT,
+  PORTABLE_MEMOIR_NEWER_VERSION,
   PORTABLE_MEMOIR_MIME,
   PORTABLE_MEMOIR_VERSION,
   buildPortableMemoirArchive,

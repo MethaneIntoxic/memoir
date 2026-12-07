@@ -1,7 +1,15 @@
-import { sealedLine } from './capsule.ts'
 import { createId } from './ids.ts'
 import type { Memoir } from './types.ts'
-import { normalizeApiBase, parseMemoir } from './validation.ts'
+import {
+  BUILD,
+  describeUnreadableRecord,
+  sealedRecordIds,
+  readStoredRecord,
+  splitStoredRecords,
+  toStoredRecords,
+  type DerivedFrom,
+} from './stored-records.ts'
+import { normalizeApiBase } from './validation.ts'
 
 const archiveKey = 'memoir.archive.v2'
 const legacyArchiveKey = 'memoir.archive.v1'
@@ -19,6 +27,8 @@ type ArchiveStoreV2 = {
   updatedAt: string
   memoirs: unknown[]
   fallbackRevision?: string
+  /** The build that last wrote this record, as in the IndexedDB envelope. */
+  w?: string
 }
 
 type ArchiveStoreV3 = {
@@ -26,6 +36,8 @@ type ArchiveStoreV3 = {
   updatedAt: string
   memoirs: unknown[]
   fallbackRevision?: string
+  /** The build that last wrote this record. Builds without the pass-through drop it when they rewrite it. */
+  w?: string
 }
 
 type ApiBaseStore = {
@@ -96,32 +108,12 @@ function storedRecords(value: unknown): unknown[] | null {
 }
 
 function describeUnreadable(record: unknown): UnreadableArchiveRecord {
-  if (!isRecord(record)) {
-    return { id: null, title: null }
-  }
-
-  // A sealed record keeps its title to itself, even in a message about damage.
-  const sealed = sealedLine(record as { sealedUntil?: string })
-  return {
-    id: typeof record.id === 'string' && record.id ? record.id : null,
-    title: sealed || (typeof record.title === 'string' && record.title.trim() ? record.title : null),
-  }
+  return describeUnreadableRecord(record)
 }
 
 function splitArchiveRecords(records: unknown[]) {
-  const memoirs: Memoir[] = []
-  const unreadable: unknown[] = []
-
-  for (const record of records) {
-    const memoir = parseMemoir(record)
-    if (memoir) {
-      memoirs.push(memoir)
-    } else {
-      unreadable.push(record)
-    }
-  }
-
-  return { memoirs, unreadable }
+  const { items, unreadable } = splitStoredRecords(records)
+  return { memoirs: items.map(({ memoir }) => memoir), items, unreadable }
 }
 
 /** Same memoirs as parseArchiveMemoirs, plus the stored records that were left out. */
@@ -143,7 +135,7 @@ export function createArchiveStore(memoirs: Memoir[], updatedAt = new Date().toI
 }
 
 function unreadableRecords(records: unknown[]): unknown[] {
-  return records.filter((record) => !parseMemoir(record))
+  return records.filter((record) => !readStoredRecord(record))
 }
 
 function readLocalArchives(storage: Storage | null) {
@@ -214,12 +206,12 @@ function describeNewDamage(memoirs: Memoir[], current: Memoir[]): UnreadableArch
   return unreadableRecords(memoirs.filter((memoir) => !alreadyRead.has(memoir))).map(describeUnreadable)
 }
 
-function updateLocalArchive(storage: Storage, transform: ArchiveTransform): ArchiveReport {
+function updateLocalArchive(storage: Storage, transform: (memoirs: Memoir[], context: ArchiveContext) => Memoir[], derivedFrom: DerivedFrom): ArchiveReport {
   const archives = readLocalArchives(storage)
   const primary = primaryLocalArchive(archives)
   const savedCorrupt = readLocalCorruptArchives(storage)
-  const { memoirs: currentMemoirs, unreadable } = splitArchiveRecords(primary?.records ?? [])
-  const memoirs = transform(currentMemoirs)
+  const { memoirs: currentMemoirs, items, unreadable } = splitArchiveRecords(primary?.records ?? [])
+  const memoirs = transform(currentMemoirs, { sealedIds: sealedRecordIds(unreadable) })
   if (memoirs === currentMemoirs) {
     return {
       memoirs,
@@ -240,7 +232,8 @@ function updateLocalArchive(storage: Storage, transform: ArchiveTransform): Arch
     version: 2,
     fallbackRevision: createId(),
     updatedAt: new Date().toISOString(),
-    memoirs: [...memoirs, ...keptUnreadable],
+    w: BUILD,
+    memoirs: [...toStoredRecords(memoirs, items, derivedFrom), ...keptUnreadable],
   } satisfies ArchiveStoreV2
 
   const newDamage = describeNewDamage(memoirs, currentMemoirs)
@@ -365,9 +358,18 @@ async function readArchiveFromIndexedDb(): Promise<{ value: unknown; corrupt: un
   }
 }
 
-export type ArchiveTransform = (memoirs: Memoir[]) => Memoir[]
+/** What a transform may know about the stored records that are not shown: the ids of sealed ones. */
+export type ArchiveContext = { sealedIds: ReadonlySet<string> }
 
-async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTransform, signal?: AbortSignal): Promise<ArchiveReport> {
+/** `context` is always given by storage. It is optional here so a plain `(memoirs) => memoirs` and test doubles stay valid. */
+export type ArchiveTransform = (memoirs: Memoir[], context?: ArchiveContext) => Memoir[]
+
+async function updateIndexedArchive(
+  database: IDBDatabase,
+  transform?: ArchiveTransform,
+  signal?: AbortSignal,
+  derivedFrom: DerivedFrom = 'edit',
+): Promise<ArchiveReport> {
   const storage = getLocalStorage()
   let local: LocalArchives = []
   let archives: LocalArchives = []
@@ -402,7 +404,7 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
 
       function write(next: unknown[], fallbackRevision?: string) {
         signal?.throwIfAborted()
-        const payload: ArchiveStoreV3 = { version: 3, updatedAt: new Date().toISOString(), memoirs: next, fallbackRevision }
+        const payload: ArchiveStoreV3 = { version: 3, updatedAt: new Date().toISOString(), memoirs: next, fallbackRevision, w: BUILD }
         store.put(payload, archiveRecordKey)
       }
 
@@ -417,8 +419,9 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
 
         const indexedIsCurrent = records !== null && (!fallbackRevision || fallbackRevision === appliedRevision)
         const source = indexedIsCurrent ? records : primary?.records ?? []
-        const { memoirs: current, unreadable } = splitArchiveRecords(source)
-        const memoirs = transform ? transform(current) : current
+        const { memoirs: current, items, unreadable } = splitArchiveRecords(source)
+        const sealedIds = sealedRecordIds([...unreadable, ...(indexedIsCurrent ? [] : unreadableRecords(records ?? []))])
+        const memoirs = transform ? transform(current, { sealedIds }) : current
         if (!indexedIsCurrent || fallbackRevision) archives = records && primary ? [primary] : local
         const additional = indexedIsCurrent ? [] : [
           ...localUnreadableRecords(archives.filter((archive) => archive !== primary)),
@@ -449,7 +452,7 @@ async function updateIndexedArchive(database: IDBDatabase, transform?: ArchiveTr
             if (malformed && !needsWrite) indexedDamage.push(describeUnreadable(null))
             if (preserved.length) store.put(corrupt, corruptArchiveKey)
             if (needsWrite) {
-              const next = memoirs === current ? source : [...memoirs, ...unreadable]
+              const next = memoirs === current ? source : [...toStoredRecords(memoirs, items, derivedFrom), ...unreadable]
               write([...next, ...additional], fallbackRevision ?? appliedRevision)
             }
           } catch (error) {
@@ -538,28 +541,32 @@ function withArchiveLock<T>(run: () => Promise<T> | T, signal?: AbortSignal): Pr
  * The result includes unreadable records preserved by the transaction.
  * The transform runs synchronously. Return the input unchanged to skip writing.
  */
-export async function updateArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<ArchiveReport> {
+export async function updateArchive(
+  transform: ArchiveTransform,
+  signal?: AbortSignal,
+  { derivedFrom = 'edit' }: { derivedFrom?: DerivedFrom } = {},
+): Promise<ArchiveReport> {
   signal?.throwIfAborted()
   return withArchiveLock(async () => {
     signal?.throwIfAborted()
     if (getIndexedDb()) {
       // An IndexedDB failure may mean the live library is temporarily inaccessible.
       // Writing a fallback in that case could hide work from another tab.
-      return updateIndexedArchive(await openArchiveDatabase(), transform, signal)
+      return updateIndexedArchive(await openArchiveDatabase(), transform, signal, derivedFrom)
     }
 
     const storage = getLocalStorage()
     if (!storage) throw new Error('Archive storage unavailable')
-    return updateLocalArchive(storage, (memoirs) => {
-      const next = transform(memoirs)
+    return updateLocalArchive(storage, (memoirs, context) => {
+      const next = transform(memoirs, context)
       signal?.throwIfAborted()
       return next
-    })
+    }, derivedFrom)
   }, signal)
 }
 
 export async function writeArchive(memoirs: Memoir[]): Promise<void> {
-  await updateArchive(() => memoirs)
+  await updateArchive(() => memoirs, undefined, { derivedFrom: 'replace' })
 }
 
 export class PartialArchiveClearError extends Error {

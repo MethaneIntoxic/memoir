@@ -1252,3 +1252,50 @@ test('manifest and memoir JSON are capped at 16 MiB and never read when larger',
     assert.ok(Math.max(...reads) < 1024 * 1024, `${target}: largest read ${Math.max(...reads)}`)
   }
 })
+
+/* ---------- sealed records (docs/19 S1) ---------- */
+
+test('S1: a sealed record in a backup is skipped and counted, and the others are restored', async () => {
+  const blob = await backup([makeMemoir('first'), makeMemoir('second')], NOW)
+  const sealed = await tamper(blob, ({ json, setJson }) => {
+    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealedUntil: '2031-01-01' })
+  })
+
+  const result = await readLibraryBackup(sealed)
+  assert.ok(result.ok)
+  assert.deepEqual(result.memoirs.map(({ id }) => id), ['second'])
+  assert.equal(result.skippedSealed, 1)
+
+  const plain = await readLibraryBackup(blob)
+  assert.ok(plain.ok)
+  assert.equal('skippedSealed' in plain, false)
+})
+
+test('S1: a backup whose records are all sealed restores nothing and says how many were skipped', async () => {
+  const blob = await backup([makeMemoir('only')], NOW)
+  const sealed = await tamper(blob, ({ json, setJson }) => {
+    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealed: { v: 1, memoir: {} } })
+  })
+  const result = await readLibraryBackup(sealed)
+  assert.ok(result.ok)
+  assert.deepEqual(result.memoirs, [])
+  assert.equal(result.skippedSealed, 1)
+})
+
+test('S1: creating a backup skips a record that carries a seal, without naming it', async () => {
+  const sealed = { ...makeMemoir('sealed', { title: 'Secret title' }), sealedUntil: '2031-01-01' }
+  const result = await createLibraryBackup([sealed as Memoir, makeMemoir('plain')], NOW)
+
+  assert.equal(result.skipped.length, 1)
+  assert.equal(result.skipped[0].title.includes('Secret'), false)
+  assert.equal(result.skipped[0].reason.includes('sealed'), true)
+  const back = await readLibraryBackup(result.blob)
+  assert.ok(back.ok)
+  assert.deepEqual(back.memoirs.map(({ id }) => id), ['plain'])
+})
+
+test('S1: mergeLibrary refuses an incoming record that carries a seal, and changes nothing', () => {
+  const existing = [makeMemoir('a')]
+  const sealed = { ...makeMemoir('b'), sealedUntil: '2031-01-01' } as Memoir
+  assert.throws(() => mergeLibrary(existing, [sealed]), /couldn't be read/)
+})

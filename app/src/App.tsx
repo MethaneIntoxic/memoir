@@ -36,6 +36,7 @@ import {
   exportMemoirHtml,
   exportPortableMemoir,
   importPortableMemoirFile,
+  NewerMemoirFileError,
   openMemoirPrintPreview,
   prepareCinemaReelFile,
   prepareContactSheetPosterFile,
@@ -54,6 +55,7 @@ import {
   describeFileExport,
   describeRestoreOutcome,
   readArchiveWithUnsavedMemoir,
+  describeSealedSkipped,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -707,8 +709,12 @@ function App() {
     setStage('Generation cancelled')
   }
 
-  async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
+  async function commitArchive(
+    transform: ArchiveTransform,
+    signal?: AbortSignal,
+    derivedFrom: 'edit' | 'replace' = 'edit',
+  ): Promise<Memoir[]> {
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
@@ -1063,13 +1069,25 @@ function App() {
 
         let saved = false
         let importFailure: SaveProblemKind = 'other'
+        let sealedClash = false
         try {
-          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
-          saved = true
+          await commitArchive((current, context) => {
+            // A hidden sealed record has this id: a plain copy would quietly undo the seal.
+            sealedClash = context?.sealedIds.has(importedMemoir.id) === true
+            return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
+          }, signal, 'replace')
+          saved = !sealedClash
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
           importFailure = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, importedMemoir) })
+        }
+
+        if (sealedClash) {
+          const message = describeSealedSkipped(1)
+          setStage(message)
+          showToast(message, true)
+          return
         }
 
         // Opening the import must not replace a draft edited during the write.
@@ -1108,6 +1126,11 @@ function App() {
         const message = await failure.describe('imported')
         setStage(message)
         showToast(message, true)
+        return
+      }
+      if (error instanceof NewerMemoirFileError) {
+        setStage(error.message)
+        showToast(error.message, true)
         return
       }
       setStage(error instanceof Error ? error.message : 'Import failed')
@@ -1523,7 +1546,7 @@ function App() {
           signal.addEventListener('abort', onAbort, { once: true })
           setPasswordPrompt({ retry, answer })
         }),
-        update: (transform) => queueArchive(() => commitArchive(transform, signal)),
+        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
       })
       const message = describeRestoreOutcome(outcome)
       if (!outcome.ok && outcome.cancelled) {

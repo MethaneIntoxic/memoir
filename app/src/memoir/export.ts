@@ -7,6 +7,7 @@ import {
   exportInstagramFeedSlides,
   parsePortableMemoirArchive,
   PORTABLE_MEMOIR_MIME,
+  PORTABLE_MEMOIR_NEWER_VERSION,
   renderInstagramFeedSlideFiles,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
@@ -489,9 +490,23 @@ export async function exportMemoirDiagnostics(memoir: Memoir) {
   )
 }
 
+export const NEWER_MEMOIR_FILE_MESSAGE = "This memoir was made with a newer version of Memoir and can't be opened here."
+
+/** The file is a memoir that a newer build sealed. It is refused whole, never opened as plain content. */
+export class NewerMemoirFileError extends Error {
+  constructor() {
+    super(NEWER_MEMOIR_FILE_MESSAGE)
+    this.name = 'NewerMemoirFileError'
+  }
+}
+
 export async function importPortableMemoirFile(file: File): Promise<Memoir> {
-  const result = parsePortableMemoirArchive(await file.arrayBuffer())
-  return result.memoir
+  try {
+    return parsePortableMemoirArchive(await file.arrayBuffer()).memoir
+  } catch (error) {
+    if (error instanceof Error && error.message === PORTABLE_MEMOIR_NEWER_VERSION) throw new NewerMemoirFileError()
+    throw error
+  }
 }
 
 export type PrintPreviewRequest = {
