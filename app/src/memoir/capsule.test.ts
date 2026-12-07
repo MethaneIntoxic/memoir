@@ -21,7 +21,7 @@ import {
 import { NEUTRAL_DAY } from './day-colour.ts'
 import { mergeDraftForSave, updateMemoirSealedUntil } from './document.ts'
 import { exportMemoirHtml, exportPortableMemoir, MEMOIR_SEALED, openMemoirPrintPreview } from './export.ts'
-import { filterByFeeling, filterBySearch, filterLibrary, hasAnyFeeling } from './feeling.ts'
+import { filterByFeeling, filterBySearch, filterLibrary, hasAnyFeeling, sharedFeelingPhrase } from './feeling.ts'
 import { createLibraryBackup, mergeLibrary, readLibraryBackup } from './library-backup.ts'
 import { buildMonthBook, selectMonthMemoirs } from './month-book.ts'
 import { createArchiveStore, parseArchiveMemoirs } from './storage.ts'
@@ -466,4 +466,13 @@ test('the Library row opens normally once the day has come', () => {
   const markup = renderLibrary([memoir])
   assert.match(markup, /Secret harbour trip/)
   assert.equal(markup.includes('Sealed until'), false)
+})
+
+test('a day square says a shared feeling only from open memoirs', () => {
+  const sealed = make('s', { feeling: 'good', sealedUntil: '2999-01-01' })
+  const open = make('o', { feeling: 'good' })
+  assert.equal(sharedFeelingPhrase([sealed], '2026-12-07'), '')
+  assert.equal(sharedFeelingPhrase([sealed, open], '2026-12-07'), '')
+  assert.equal(sharedFeelingPhrase([open], '2026-12-07'), 'felt good')
+  assert.equal(sharedFeelingPhrase([sealed, open], '2999-01-01'), 'felt good')
 })

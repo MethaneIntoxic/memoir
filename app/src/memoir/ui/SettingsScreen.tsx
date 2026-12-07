@@ -1,5 +1,7 @@
 import { useState, type ChangeEvent, type ReactNode } from 'react'
+import { getReminderBridge, getReminderStorage } from '../../platform/reminder-adapter.ts'
 import type { HealthState } from './health.ts'
+import { ReminderSection } from './ReminderSection.tsx'
 
 /** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
 export type BackupNotice = {
@@ -91,6 +93,8 @@ export function SettingsScreen({
   onRestoreBackup,
 }: SettingsScreenProps) {
   const backupStatus = lastBackupLabel.trim() || 'Not backed up'
+  // The reminder is for the Android and iOS apps only; elsewhere there is no bridge and nothing is shown.
+  const reminderBridge = getReminderBridge()
   // The password is only held here while the fields are on screen, and is emptied as soon as it is used.
   const [protect, setProtect] = useState(false)
   const [password, setPassword] = useState('')
@@ -211,6 +215,8 @@ export function SettingsScreen({
           <button type="button" className="btn btn-secondary" onClick={onExportDiagnostics} disabled={!hasDraft}>Export diagnostics</button>
         ) : null}
       </section>
+
+      {reminderBridge ? <ReminderSection bridge={reminderBridge} storage={getReminderStorage()} /> : null}
 
       <section className="settings-section settings-danger-zone" aria-labelledby="settings-delete-title">
         <h2 id="settings-delete-title">Delete everything</h2>

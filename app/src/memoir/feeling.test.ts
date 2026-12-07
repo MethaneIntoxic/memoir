@@ -15,6 +15,7 @@ import {
   filterBySearch,
   filterLibrary,
   hasAnyFeeling,
+  sharedFeelingPhrase,
 } from './feeling.ts'
 import { createLibraryBackup, mergeLibrary, readLibraryBackup } from './library-backup.ts'
 import { renderMonthBookDay } from './month-book.ts'
@@ -115,6 +116,8 @@ test('saving merges the feeling with another tab: it wins its own field and keep
   const elsewhere = structuredClone({ ...withFeeling, summary: 'Changed in another tab' })
   const savedClear = mergeDraftForSave(clearing, withFeeling, elsewhere)
   assert.equal(savedClear.feeling, undefined)
+  assert.equal('feeling' in savedClear, false)
+  assert.equal(Object.values(savedClear as Record<string, unknown>).includes(undefined), false)
   assert.equal(savedClear.summary, 'Changed in another tab')
   assert.ok(parseMemoir(savedClear))
 
@@ -246,6 +249,14 @@ test('the Year view shows only matching days when a feeling is chosen; the other
   const day = march(filterByFeeling(two, 'good'))[0]!
   assert.deepEqual(day.memoirs.map((m) => m.id), ['a'])
   assert.equal(march(filterByFeeling(two, ''))[0]!.memoirs.length, 2)
+})
+
+test('a Year square with several memoirs names a feeling only when they all share it', () => {
+  assert.equal(sharedFeelingPhrase([make('a', { feeling: 'good' })]), 'felt good')
+  assert.equal(sharedFeelingPhrase([make('a', { feeling: 'good' }), make('b', { feeling: 'good' })]), 'felt good')
+  assert.equal(sharedFeelingPhrase([make('a', { feeling: 'good' }), make('b', { feeling: 'low' })]), '')
+  assert.equal(sharedFeelingPhrase([make('a', { feeling: 'good' }), make('b')]), '')
+  assert.equal(sharedFeelingPhrase([make('a')]), '')
 })
 
 /* ---------- exports ---------- */

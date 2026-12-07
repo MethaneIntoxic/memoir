@@ -204,6 +204,8 @@ export function mergeDraftForSave(draft: Memoir, base: Memoir | null, stored: Me
 
   const changes = [...fields].filter((field) => differs(base[field], draft[field]))
   const merged = { ...stored, ...Object.fromEntries(changes.map((field) => [field, draft[field]])), updatedAt: draft.updatedAt }
+  // A field the draft cleared is absent, not present as undefined.
+  for (const field of changes) if (merged[field] === undefined) delete (merged as Partial<Memoir>)[field]
   const assetIds = new Set(merged.assets.map(({ id }) => id))
   if (merged.sections.some(({ assetId }) => !assetIds.has(assetId))) {
     merged.assets = draft.assets

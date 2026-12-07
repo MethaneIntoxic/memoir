@@ -83,6 +83,7 @@ import { describeSeal, formatSealDate, isSealed, memoirName } from './memoir/cap
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
+import { startReminderService } from './platform/reminder-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
@@ -281,6 +282,7 @@ function App() {
   const archiveLoadFailedRef = useRef(false)
   const handlePopRef = useRef<() => void>(() => {})
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
+  const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
   const healthState = readHealthState(health)
@@ -842,6 +844,12 @@ function App() {
     navigateTo('compose')
   }
 
+  // Tapping the evening reminder opens New memoir, unless that would put away something unsaved.
+  function openFromReminder() {
+    if (hasUnsavedCompose || hasUnsavedDraft || isGenerating) return
+    startNewMemoir()
+  }
+
   function rememberModalOpener(selector: string) {
     const buttons = [...document.querySelectorAll<HTMLButtonElement>(selector)]
     modalOpenerRef.current = buttons.find((button) => button === document.activeElement) ?? buttons.at(-1) ?? null
@@ -1258,7 +1266,11 @@ function App() {
   useEffect(() => {
     handlePopRef.current = handlePop
     openRememberedMemoirRef.current = openRememberedMemoir
+    openFromReminderRef.current = openFromReminder
   })
+
+  // The evening reminder: phone apps only; elsewhere this does nothing.
+  useEffect(() => startReminderService(() => openFromReminderRef.current()), [])
 
   /** Returns false when the backup did not start, so the person's password stays in the form. */
   function handleBackupLibrary(password?: string): boolean {

@@ -68,6 +68,15 @@ export function feelingPhrase(feeling: string | null | undefined): string {
   return known ? `felt ${known}` : ''
 }
 
+/** The phrase for a day's memoirs: "felt good" when they all share one feeling, else ''. A sealed memoir counts as having none. */
+export function sharedFeelingPhrase(
+  memoirs: ReadonlyArray<Pick<Memoir, 'feeling' | 'sealedUntil'>>,
+  today: string = todayDay(),
+): string {
+  const phrases = new Set(memoirs.map((memoir) => feelingPhrase(feelingOf(memoir, today))))
+  return phrases.size === 1 ? [...phrases][0]! : ''
+}
+
 /** "Great", "Good" … for buttons and options. */
 export function feelingLabel(feeling: Feeling): string {
   return feeling.charAt(0).toUpperCase() + feeling.slice(1)

@@ -17,6 +17,7 @@ Memoir is not mobile release ready until the physical gates in `docs/15-physical
 - The bundled model is 625,860,768 bytes. Android also needs free app storage for its verified private copy; the device runner requires at least 2,000,000 KiB free under `/data` before installation/testing.
 - Android production/debug packaging is arm64-only. x86_64 exists only behind the exact emulator-smoke Gradle property and cannot be used for a Release task.
 - The first five sanitized photos receive on-device classifier labels. All selected photos remain ordered in the story contract.
+- The optional evening reminder (Settings, phone apps only) is a local notification scheduled by the app's own `MemoirReminder` plugin: Android inexact alarm, iOS calendar trigger. It is not rendered and no plugin code runs in the browser or the Windows app. See `docs/04-security-and-privacy.md` for the permissions.
 - Native generation is CPU-only. Simulator/emulator timings are not representative of phone latency, thermals, or memory pressure.
 - Android uses a 1,024-2,048-token context, 512-token prompt batches, 2-4 worker threads with two CPU cores reserved, and a 196-392 token compose budget. Production generation and rewrite are cancelled after 120 and 60 seconds respectively.
 - Android checks severe thermal state before inference and every five seconds while decoding. The model is unloaded after every compose, rewrite, cancellation, or failure so its mapped pages are not retained while the user reads or edits.
