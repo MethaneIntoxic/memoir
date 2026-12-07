@@ -91,6 +91,7 @@ import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
 const EditorScreen = lazy(() => import('./memoir/ui/EditorScreen.tsx').then((mod) => ({ default: mod.EditorScreen })))
 const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then((mod) => ({ default: mod.SettingsScreen })))
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
+const UnlockBackupDialog = lazy(() => import('./memoir/ui/UnlockBackupDialog.tsx').then((mod) => ({ default: mod.UnlockBackupDialog })))
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
 const DEFAULT_THEME: Theme = 'soft-archive'
@@ -221,6 +222,7 @@ function App() {
   const [isBackingUp, setIsBackingUp] = useState(false)
   const [isRestoringBackup, setIsRestoringBackup] = useState(false)
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
+  const [passwordPrompt, setPasswordPrompt] = useState<{ retry: boolean; answer: (password: string | null) => void } | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
   const [restoreGuard] = useState(createRestoreGuard)
@@ -1178,28 +1180,33 @@ function App() {
     openRememberedMemoirRef.current = openRememberedMemoir
   })
 
-  async function handleBackupLibrary() {
-    if (isBackingUp || isRestoringBackup) return
+  /** Returns false when the backup did not start, so the person's password stays in the form. */
+  function handleBackupLibrary(password?: string): boolean {
+    if (isBackingUp || isRestoringBackup) return false
     if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
       setBackupNotice({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
-      return
+      return false
     }
     setIsBackingUp(true)
     setBackupNotice(null)
-    try {
-      const outcome = await runLibraryBackup({
-        deliver: deliverBinaryFile,
-        recordBackup: (at) => writeLastBackupAt(at),
-      })
-      if (outcome.ok && outcome.recordedAt) {
-        setLastBackupAt(outcome.recordedAt)
+    void (async () => {
+      try {
+        const outcome = await runLibraryBackup({
+          password,
+          deliver: deliverBinaryFile,
+          recordBackup: (at) => writeLastBackupAt(at),
+        })
+        if (outcome.ok && outcome.recordedAt) {
+          setLastBackupAt(outcome.recordedAt)
+        }
+        const message = describeBackupOutcome(outcome)
+        setBackupNotice(message)
+        setStage(message.message)
+      } finally {
+        setIsBackingUp(false)
       }
-      const message = describeBackupOutcome(outcome)
-      setBackupNotice(message)
-      setStage(message.message)
-    } finally {
-      setIsBackingUp(false)
-    }
+    })()
+    return true
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1217,11 +1224,27 @@ function App() {
       const outcome = await runLibraryRestore({
         file,
         signal,
+        askPassword: ({ retry }) => new Promise<string | null>((resolve) => {
+          const answer = (password: string | null) => {
+            signal.removeEventListener('abort', onAbort)
+            setPasswordPrompt(null)
+            resolve(password)
+          }
+          // Delete all can cancel the restore while the question is open; the question goes with it.
+          const onAbort = () => answer(null)
+          if (signal.aborted) return answer(null)
+          signal.addEventListener('abort', onAbort, { once: true })
+          setPasswordPrompt({ retry, answer })
+        }),
         update: (transform) => queueArchive(() => commitArchive(transform, signal)),
       })
       const message = describeRestoreOutcome(outcome)
-      setBackupNotice(message)
-      setStage(message.message)
+      if (!outcome.ok && outcome.cancelled) {
+        setBackupNotice(null)
+      } else {
+        setBackupNotice(message)
+        setStage(message.message)
+      }
       if (outcome.ok && outcome.wrote) {
         askForPersistentStorage()
       }
@@ -1391,7 +1414,7 @@ function App() {
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}
-              onBackupLibrary={() => void handleBackupLibrary()}
+              onBackupLibrary={handleBackupLibrary}
               onRestoreBackup={(event) => void handleRestoreBackup(event)}
               onRefreshHealth={refreshLocalAiHealth}
               onImport={handlePortableImport}
@@ -1430,6 +1453,17 @@ function App() {
             isDeleting={clearing}
             onCancel={closeCurrentOverlay}
             onConfirm={() => void confirmClearArchive()}
+          />
+        </Suspense>
+      ) : null}
+
+      {passwordPrompt ? (
+        <Suspense fallback={null}>
+          <UnlockBackupDialog
+            key={passwordPrompt.retry ? 'retry' : 'first'}
+            retry={passwordPrompt.retry}
+            onSubmit={passwordPrompt.answer}
+            onCancel={() => passwordPrompt.answer(null)}
           />
         </Suspense>
       ) : null}
