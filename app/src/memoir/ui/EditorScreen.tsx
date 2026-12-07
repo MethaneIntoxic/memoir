@@ -2,7 +2,7 @@ import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useSta
 import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
-import { historyShortcut, type HistoryState } from '../edit-history.ts'
+import { focusAfterHistoryMove, historyShortcut, type HistoryButton, type HistoryState } from '../edit-history.ts'
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import type { Asset, Memoir, MemoirMusicTrack } from '../types.ts'
@@ -109,11 +109,21 @@ export function EditorScreen({
   const dayProblem = dayInput === null ? null : describeDayProblem(dayInput)
   const pendingDay = pendingEditorDay(dayInput, storedDay)
   if (dayInput === storedDay) setDayInput(null)
+  // The memoir's day moved without this field (undo, redo, first draft): drop what was half typed.
+  const [seenDay, setSeenDay] = useState(storedDay)
+  if (seenDay !== storedDay) {
+    setSeenDay(storedDay)
+    setDayInput(null)
+  }
 
   useLayoutEffect(() => {
     if (pendingDay !== null) onDayChange(pendingDay)
   }, [pendingDay, onDayChange])
-  const [historyNote, setHistoryNote] = useState('')
+  // The sr-only line for the history buttons. `count` makes each announcement a new node, so the same words are read again.
+  const [historyNote, setHistoryNote] = useState({ text: '', count: 0 })
+  const historyButtons = useRef<Record<HistoryButton, HTMLButtonElement | null>>({ undo: null, redo: null, restore: null })
+  const clickedHistoryButton = useRef<HistoryButton | null>(null)
+  const announce = (text: string) => setHistoryNote((current) => ({ text, count: current.count + 1 }))
   const noteId = useId()
   const songId = useId()
   const audioErrorId = useId()
@@ -150,9 +160,17 @@ export function EditorScreen({
     }
   }, [draft.musicCue, draft.musicTrack, onMusicCueChange, onMusicTrackChange])
 
-  function undo() { onUndo(); setHistoryNote('Undone') }
-  function redo() { onRedo(); setHistoryNote('Redone') }
-  function restoreFirstDraft() { onRestoreFirstDraft(); setHistoryNote('Back to the first draft') }
+  function undo() { onUndo(); announce('Undone') }
+  function redo() { onRedo(); announce('Redone') }
+  function restoreFirstDraft() { onRestoreFirstDraft(); announce('Back to the first draft') }
+
+  // A button that turns itself off by being pressed would drop focus to the page: pass it to one that is still on.
+  useLayoutEffect(() => {
+    const clicked = clickedHistoryButton.current
+    clickedHistoryButton.current = null
+    const next = clicked ? focusAfterHistoryMove(clicked, history) : null
+    if (next) historyButtons.current[next]?.focus()
+  })
 
   // Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z, Ctrl + Y. Inside a text field the browser's own undo is left alone.
   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
@@ -193,16 +211,19 @@ export function EditorScreen({
           {hasUnsavedChanges ? 'Unsaved changes' : 'All changes saved'}
         </p>
         <div className="row editor-history" role="group" aria-label="Edit history">
-          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canUndo} aria-keyshortcuts="Control+Z Meta+Z" onClick={undo}>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canUndo} aria-keyshortcuts="Control+Z Meta+Z"
+            ref={(node) => { historyButtons.current.undo = node }} onClick={() => { clickedHistoryButton.current = 'undo'; undo() }}>
             Undo
           </button>
-          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canRedo} aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y" onClick={redo}>
+          <button type="button" className="btn btn-secondary btn-sm" disabled={!history.canRedo} aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y"
+            ref={(node) => { historyButtons.current.redo = node }} onClick={() => { clickedHistoryButton.current = 'redo'; redo() }}>
             Redo
           </button>
-          <button type="button" className="btn btn-quiet btn-sm" disabled={!history.canRestoreFirst} onClick={restoreFirstDraft}>
+          <button type="button" className="btn btn-quiet btn-sm" disabled={!history.canRestoreFirst}
+            ref={(node) => { historyButtons.current.restore = node }} onClick={() => { clickedHistoryButton.current = 'restore'; restoreFirstDraft() }}>
             Restore first draft
           </button>
-          <span className="sr-only" role="status">{historyNote}</span>
+          <span className="sr-only" role="status"><span key={historyNote.count}>{historyNote.text}</span></span>
         </div>
         <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} onClick={onSave}>
           Save

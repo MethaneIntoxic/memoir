@@ -116,6 +116,8 @@ export function rebaseHistory<T>(history: EditHistory<T>, from: T, to: T): EditH
     present: swap(history.present),
     future: history.future.map(swap),
     first: swap(history.first),
+    // Swapping the present one is a save: the stored copy is a step to stop at, so typing after it starts a new step.
+    last: Object.is(history.present, from) ? null : history.last,
   }
 }
 
@@ -205,6 +207,20 @@ export class EditSession<T extends object> {
     this.moves += 1
     return next.present
   }
+}
+
+export type HistoryButton = 'undo' | 'redo' | 'restore'
+
+/**
+ * Where focus goes after a toolbar button was pressed and the history moved. The pressed button keeps focus
+ * while it stays on. When it turned itself off (the last Undo, the last Redo, Restore first draft), focus goes
+ * to a button that is on: Undo or Redo are always on after the other moved, and Restore leaves Undo on.
+ */
+export function focusAfterHistoryMove(pressed: HistoryButton, state: HistoryState): HistoryButton | null {
+  const on = { undo: state.canUndo, redo: state.canRedo, restore: state.canRestoreFirst }
+  if (on[pressed]) return null
+  const fallbacks: Record<HistoryButton, HistoryButton[]> = { undo: ['redo', 'restore'], redo: ['undo', 'restore'], restore: ['undo', 'redo'] }
+  return fallbacks[pressed].find((button) => on[button]) ?? null
 }
 
 /**

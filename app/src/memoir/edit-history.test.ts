@@ -8,6 +8,7 @@ import {
   COALESCE_GAP_MS,
   createHistory,
   EditSession,
+  focusAfterHistoryMove,
   HISTORY_LIMIT,
   historyShortcut,
   isTextEntryTarget,
@@ -490,4 +491,43 @@ test('the first draft is the memoir as the editor opened it, and restoring it is
   assert.equal(restored, opened)
   assert.equal(isDraftUnsaved(restored, archive), false)
   assert.equal(session.undo(restored), two)
+})
+
+test('saving in the middle of typing ends the burst, so undo stops at the saved copy', () => {
+  type M = { id: string; t: string }
+  const session = new EditSession<M>((a, b) => a.id === b.id)
+  const s0 = { id: 'a', t: '' }
+  session.open(s0)
+  const s1 = { id: 'a', t: 'h' }
+  session.record(s0, s1, 0, { key: 'title' })
+  const s2 = { id: 'a', t: 'he' }
+  session.record(s1, s2, 100, { key: 'title' })
+
+  const saved = { ...s2 }
+  session.rebase(s2, saved)
+  session.replace(s2, saved)
+  const s3 = { id: 'a', t: 'hel' }
+  session.record(saved, s3, 600, { key: 'title' })
+
+  assert.equal(session.undo(s3), saved, 'undo lands on the saved copy, not before it')
+  assert.equal(session.undo(saved), s0)
+})
+
+test('a swap that is not the present snapshot leaves the burst open', () => {
+  let history = createHistory(snap('a'))
+  const b = snap('b')
+  history = recordEdit(history, b, 0, { key: 'title' })
+  history = recordEdit(history, snap('c'), 100, { key: 'title' })
+  history = rebaseHistory(history, b, snap('b stored'))
+  history = recordEdit(history, snap('d'), 200, { key: 'title' })
+  assert.equal(history.past.length, 1)
+})
+
+test('focus moves on when a toolbar button turns itself off', () => {
+  const state = (canUndo: boolean, canRedo: boolean, canRestoreFirst: boolean) => ({ canUndo, canRedo, canRestoreFirst })
+  assert.equal(focusAfterHistoryMove('undo', state(true, true, true)), null, 'still on: keeps focus')
+  assert.equal(focusAfterHistoryMove('undo', state(false, true, false)), 'redo', 'the last undo goes to Redo')
+  assert.equal(focusAfterHistoryMove('redo', state(true, false, true)), 'undo', 'the last redo goes to Undo')
+  assert.equal(focusAfterHistoryMove('restore', state(true, false, false)), 'undo', 'restore goes to Undo')
+  assert.equal(focusAfterHistoryMove('restore', state(false, false, false)), null, 'nothing is left on')
 })

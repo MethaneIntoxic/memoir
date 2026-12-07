@@ -479,11 +479,24 @@ export async function importPortableMemoirFile(file: File): Promise<Memoir> {
   return result.memoir
 }
 
-export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
+export type PrintPreviewRequest = {
+  /** Title of the preview window. */
+  title: string
+  /** File name used instead of a window on the phone apps. */
+  fileName: string
+  /** Builds the page. May take a while; the window is already open by then. */
+  render: () => Promise<string>
+  /** Print anyway after this long if the page never reports that it has loaded. */
+  fallbackMs?: number
+}
+
+/**
+ * Shows a page in a new window and opens the print dialog, or on the phone apps hands the page over
+ * as a file. Returns false when the browser blocked the window.
+ */
+export async function openHtmlPrintPreview(request: PrintPreviewRequest): Promise<boolean> {
   if (isNativeMobile()) {
-    const themePalette = await resolveHtmlThemePalette(memoir)
-    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
-    await deliverTextFile(buildMemoirFileName(memoir.title, 'html'), html, 'text/html')
+    await deliverTextFile(request.fileName, await request.render(), 'text/html')
     return true
   }
 
@@ -502,11 +515,10 @@ export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisu
   }
 
   try {
-    preview.document.title = memoir.title
+    preview.document.title = request.title
     preview.document.body.textContent = 'Preparing print preview…'
 
-    const themePalette = await resolveHtmlThemePalette(memoir)
-    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+    const html = await request.render()
 
     let printed = false
     const printOnce = () => {
@@ -524,12 +536,23 @@ export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisu
     preview.addEventListener('load', printOnce, { once: true })
     preview.document.close()
     // Fallback in case the load event already fired or never arrives.
-    window.setTimeout(printOnce, 1500)
+    window.setTimeout(printOnce, request.fallbackMs ?? 1500)
     return true
   } catch (error) {
     preview.close()
     throw error
   }
+}
+
+export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
+  return openHtmlPrintPreview({
+    title: memoir.title,
+    fileName: buildMemoirFileName(memoir.title, 'html'),
+    render: async () => {
+      const themePalette = await resolveHtmlThemePalette(memoir)
+      return renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+    },
+  })
 }
 
 export {

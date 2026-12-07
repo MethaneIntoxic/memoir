@@ -1,4 +1,4 @@
-import type { ChangeEvent, ReactNode } from 'react'
+import { useState, type ChangeEvent, type ReactNode } from 'react'
 import type { HealthState } from './health.ts'
 
 /** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
@@ -28,7 +28,9 @@ export type SettingsScreenProps = {
   isBackingUp?: boolean
   isRestoringBackup?: boolean
   backupNotice?: BackupNotice | null
-  onBackupLibrary?: () => void
+  /** Called with the password when the person protected the backup with one. */
+  /** Returns false when the backup did not start, so what was typed is kept. */
+  onBackupLibrary?: (password?: string) => boolean
   onRestoreBackup?: (event: ChangeEvent<HTMLInputElement>) => void
 }
 
@@ -58,7 +60,7 @@ function RestoreBackupButton({
       <span>{isRestoring ? 'Restoring…' : 'Restore backup'}</span>
       <input
         type="file"
-        accept=".zip,.memoir-library,application/zip,application/vnd.memoir-library+zip"
+        accept=".zip,.memoir-library,.memoir-locked,application/zip,application/vnd.memoir-library+zip,application/vnd.memoir+zip"
         onChange={onRestoreBackup}
         disabled={disabled}
       />
@@ -89,6 +91,25 @@ export function SettingsScreen({
   onRestoreBackup,
 }: SettingsScreenProps) {
   const backupStatus = lastBackupLabel.trim() || 'Not backed up'
+  // The password is only held here while the fields are on screen, and is emptied as soon as it is used.
+  const [protect, setProtect] = useState(false)
+  const [password, setPassword] = useState('')
+  const [repeat, setRepeat] = useState('')
+  const [repeatLeft, setRepeatLeft] = useState(false)
+  const mismatch = protect && repeatLeft && repeat !== '' && password !== repeat
+  const passwordReady = !protect || (password !== '' && password === repeat)
+
+  function clearPassword() {
+    setPassword('')
+    setRepeat('')
+    setRepeatLeft(false)
+  }
+
+  function backUp() {
+    if (!passwordReady || !onBackupLibrary) return
+    // The fields are only emptied once the backup has really started.
+    if (onBackupLibrary(protect ? password : undefined)) clearPassword()
+  }
 
   return (
     <section className="screen is-read settings-screen">
@@ -112,12 +133,54 @@ export function SettingsScreen({
           <p className="settings-description">{memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} saved {isEdgeAi ? 'in this browser' : 'on this device'}</p>
           <p className="settings-backup-status">{backupStatus}</p>
         </div>
+        <label className="settings-protect">
+          <input
+            type="checkbox"
+            checked={protect}
+            onChange={(event) => {
+              setProtect(event.target.checked)
+              clearPassword()
+            }}
+          />
+          <span>Protect backup with a password</span>
+        </label>
+        {protect ? (
+          <div className="settings-password">
+            <label className="field">
+              <span className="field-label">Password</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </label>
+            <label className="field">
+              <span className="field-label">Password again</span>
+              <input
+                className="input"
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                value={repeat}
+                onChange={(event) => setRepeat(event.target.value)}
+                onBlur={() => setRepeatLeft(true)}
+                aria-invalid={mismatch || undefined}
+                aria-describedby={mismatch ? 'settings-password-mismatch' : undefined}
+              />
+            </label>
+            {mismatch ? <p id="settings-password-mismatch" className="field-error" role="alert">The passwords don&apos;t match.</p> : null}
+            <p className="settings-privacy">If you forget this password, the backup can&apos;t be opened.</p>
+          </div>
+        ) : null}
         <div className="settings-actions">
           <button
             type="button"
             className="btn btn-secondary"
-            onClick={onBackupLibrary}
-            disabled={memoirCount === 0 || isBackingUp || !onBackupLibrary}
+            onClick={backUp}
+            disabled={memoirCount === 0 || isBackingUp || isRestoringBackup || !onBackupLibrary || !passwordReady}
           >
             {isBackingUp ? 'Backing up…' : 'Back up library'}
           </button>

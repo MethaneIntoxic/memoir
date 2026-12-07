@@ -16,6 +16,15 @@ export type MemoirMusicTrack =
       provider?: MusicProvider
     }
 
+/** The day colours the page reads: fill, text on the fill, day colour as text on white and on black, and the strip. */
+export type HtmlDayPalette = {
+  fill: string
+  onFill: string
+  ink: string
+  inkDark: string
+  swatches: string[]
+}
+
 export type HtmlThemeOverride = {
   bg: string
   paper: string
@@ -203,6 +212,11 @@ export function parseMemoirList(value: unknown): Memoir[]
 export function parsePortableMemoirArchive(bytes: ArrayBuffer | Uint8Array): PortableMemoirResult
 export function parseRewriteText(value: unknown): string | null
 export function renderMemoirDiagnosticsJson(memoir: Memoir): string
+export function renderMemoirArticle(
+  memoir: Memoir,
+  options?: { includeStamp?: boolean; themePalette?: Partial<HtmlDayPalette>; headingLevel?: number },
+): string
+export function renderMemoirPageStyles(themePalette?: Partial<HtmlDayPalette>, extraCss?: string): string
 export function renderMemoirHtml(
   memoir: Memoir,
   options?: { includeStamp?: boolean; themePalette?: HtmlThemeOverride },
