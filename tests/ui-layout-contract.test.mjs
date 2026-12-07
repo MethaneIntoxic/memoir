@@ -81,6 +81,51 @@ test('dialogs are modal and labelled', async () => {
   }
 })
 
+test('only months with memoirs offer a month book, and it opens a labelled modal dialog with both outputs', async () => {
+  const [year, dialog, css] = await Promise.all([
+    read('memoir/ui/YearView.tsx'),
+    read('memoir/ui/MonthBookDialog.tsx'),
+    read('styles/year.css'),
+  ])
+
+  // The button sits behind the same "has a memoir" check the day squares use, and names its month.
+  assert.match(year, /month\.days\.some\(\(entry\) => entry\.memoirs\.length > 0\) \? \(\s*<button[^>]*className="link-btn year-month-book"/s)
+  assert.match(year, /aria-label=\{`Make month book for \$\{month\.name\} \$\{yearHeading\}`\}/)
+  assert.match(year, />\s*Make month book\s*</)
+  assert.match(year, /<MonthBookDialog month=\{bookMonth\} memoirs=\{memoirs\}/)
+  assert.match(css, /\.year-month-book\b/)
+
+  // The dialog is a native modal: labelled, closed by Escape (cancel), with focus handed back by the opener.
+  assert.match(dialog, /<dialog\b/)
+  assert.match(dialog, /showModal\(\)/)
+  assert.match(dialog, /aria-labelledby=/)
+  assert.match(dialog, /onCancel=/)
+  assert.match(dialog, /aria-label="Close"/)
+  assert.match(dialog, /Save web page/)
+  assert.match(dialog, /Print or save as PDF/)
+  assert.match(dialog, /role="status"/)
+  assert.match(dialog, /AbortController|cancelWork/)
+  assert.match(year, /bookOpenerRef/)
+})
+
+test('the month book reuses the single-memoir page and the existing export routes, and never touches the model or the limit', async () => {
+  const [book, bookExport, core] = await Promise.all([
+    read('memoir/month-book.ts'),
+    read('memoir/month-book-export.ts'),
+    readFile(new URL('../packages/memoir-core/html.mjs', import.meta.url), 'utf8'),
+  ])
+
+  assert.match(book, /renderMemoirArticle/)
+  assert.match(book, /renderMemoirPageStyles/)
+  assert.match(core, /function renderMemoirArticle/)
+  assert.match(bookExport, /deliverTextFile/)
+  assert.match(bookExport, /openHtmlPrintPreview/)
+  assert.match(bookExport, /resolveExportPageStyle/)
+  for (const source of [book, bookExport]) {
+    assert.doesNotMatch(source, /fetch\(|generation\.ts|usage\.ts|\/api\//)
+  }
+})
+
 test('the interface speaks plainly: no film-lab costume vocabulary in visible copy', async () => {
   const banned = [
     /film stock/i,

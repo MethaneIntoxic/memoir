@@ -69,13 +69,33 @@
   min-width: 0;
 }
 
+.year-month-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  border-bottom: 1px solid var(--rule);
+}
+
 .year-month-name {
   padding-bottom: var(--space-2);
-  border-bottom: 1px solid var(--rule);
   color: var(--ink);
   font-size: var(--text-md);
   font-weight: 700;
   line-height: 1.25;
+}
+
+.year-month-book {
+  flex: none;
+  padding-bottom: var(--space-2);
+  font-size: var(--text-sm);
+}
+
+@media (pointer: coarse) {
+  .year-month-book {
+    min-height: 44px;
+    padding-block: var(--space-2);
+  }
 }
 
 .year-month-grid {
