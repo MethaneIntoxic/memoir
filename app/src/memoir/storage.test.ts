@@ -7,12 +7,15 @@ import { classifySaveError } from './save-problem.ts'
 import { BUILD, describeUnreadableRecord, KNOWN_MEMOIR_FIELDS, splitStoredRecords, toStoredRecords } from './stored-records.ts'
 import { parseMemoir } from './validation.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
+import { FakeLocalStorage, createFakeBrowser, createFakeIdb, createFakeNavigator, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { Memoir } from './types.ts'
 
 const archiveKey = 'memoir.archive.v2'
 const legacyKey = 'memoir.archive.v1'
 const corruptKey = 'memoir.archive.corrupt'
 const recordKey = 'memoir.archive'
+const clientDatabase = 'memoir.client'
+const archiveStore = 'archive'
 const unreadableValue = { id: null, title: null }
 
 /** A record this build wrote from a memoir it edited or created: the memoir plus the writer stamp. */
@@ -41,139 +44,25 @@ test('a backup fails when IndexedDB cannot open, even when the library screen ha
 type FakeWindow = { localStorage: Storage; indexedDB?: IDBFactory }
 
 function installLocalStorage(initial: Record<string, string>, indexedDB?: IDBFactory) {
-  const data = new Map(Object.entries(initial))
-  const writes: string[] = []
-  const storage = {
-    getItem: (key: string) => data.get(key) ?? null,
-    setItem: (key: string, value: string) => {
-      writes.push(`set ${key}`)
-      data.set(key, value)
-    },
-    removeItem: (key: string) => {
-      writes.push(`remove ${key}`)
-      data.delete(key)
-    },
-  } as unknown as Storage
-  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: storage, indexedDB }
-  return { data, writes }
+  const local = new FakeLocalStorage(initial)
+  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: local as unknown as Storage, indexedDB }
+  return local
 }
 
+/** The library's database as the app opens it: `memoir.client` version 1 with one `archive` store. */
 function memoryIndexedDb(initial?: unknown) {
-  let data = new Map<string, unknown>()
-  if (initial !== undefined) data.set(recordKey, structuredClone(initial))
-  let queued = Promise.resolve()
-  const env = {
-    read: () => data,
-    transactions: 0,
-    failOpen: false,
-    failReadKey: null as string | null,
-    failNextWrite: false,
-    abortNextWrite: false,
-    /** Like Chrome: a value above this size is refused when the transaction writes it. */
-    maxValueBytes: null as number | null,
-    /** Chrome often refuses an oversized value when put() is called, with DataError, not later. */
-    maxValueThrows: false,
-    /** Like a full disk: any write is refused with QuotaExceededError. */
-    quotaFull: false,
-  }
-
-  const database = {
-    close() {},
-    transaction(_store: string, mode: IDBTransactionMode) {
-      env.transactions += 1
-      const operations: Array<() => void> = []
-      const transaction = { error: null as Error | null, oncomplete() {}, onabort() {}, onerror() {}, abort, objectStore }
-      let pending: Map<string, unknown>
-      let aborted = false
-
-      function abort() {
-        aborted = true
-      }
-
-      function request(run: () => unknown, writes = false, readKey?: string, size = 0) {
-        const result: {
-          result: unknown
-          error: Error | null
-          onsuccess: () => void
-          onerror: (event: Event) => void
-        } = { result: undefined, error: null, onsuccess() {}, onerror() {} }
-        operations.push(() => {
-          let error: Error | undefined
-          if (writes && env.failNextWrite) {
-            env.failNextWrite = false
-            error = new Error('Write failed')
-          } else if (writes && env.quotaFull) {
-            error = new DOMException('The quota has been exceeded.', 'QuotaExceededError')
-          } else if (writes && env.maxValueBytes !== null && size > env.maxValueBytes) {
-            error = new DOMException(`The serialized keys and/or value are too large (size=${size} bytes, max=${env.maxValueBytes} bytes).`, 'UnknownError')
-          } else if (readKey === env.failReadKey) {
-            error = new Error(`Read failed: ${readKey}`)
-          }
-          if (error) {
-            result.error = error
-            const event = new Event('error', { cancelable: true, bubbles: true })
-            result.onerror(event)
-            if (!event.cancelBubble) transaction.onerror()
-            if (!event.defaultPrevented) {
-              transaction.error = error
-              abort()
-            }
-          } else {
-            result.result = run()
-            result.onsuccess()
-          }
-        })
-        return result
-      }
-
-      function objectStore() {
-        return {
-          get: (key: string) => request(() => structuredClone(pending.get(key)), false, key),
-          put: (value: unknown, key: string) => {
-            const copy = structuredClone(value)
-            if (env.maxValueThrows && env.maxValueBytes !== null && (JSON.stringify(copy)?.length ?? 0) > env.maxValueBytes) {
-              throw new DOMException('Data provided to an operation does not meet requirements.', 'DataError')
-            }
-            return request(() => pending.set(key, copy), true, undefined, JSON.stringify(copy)?.length ?? 0)
-          },
-          delete: (key: string) => request(() => pending.delete(key), true),
-          clear: () => request(() => pending.clear(), true),
-        }
-      }
-
-      queued = queued.then(() => {
-        pending = new Map(data)
-        for (const operation of operations) {
-          if (aborted) break
-          operation()
-        }
-        if (mode === 'readwrite' && env.abortNextWrite) {
-          env.abortNextWrite = false
-          abort()
-        }
-        if (aborted) {
-          transaction.onabort()
-        } else {
-          if (mode === 'readwrite') data = pending
-          transaction.oncomplete()
-        }
-      })
-      return transaction
-    },
-  }
-
-  const indexedDB = {
-    open() {
-      const request = { result: database, error: new Error('Open failed'), onsuccess() {}, onerror() {} }
-      queueMicrotask(() => env.failOpen ? request.onerror() : request.onsuccess())
-      return request
-    },
-  } as unknown as IDBFactory
-
-  return { env, indexedDB }
+  const fake = createFakeIdb()
+  fake.defineDatabase({
+    name: clientDatabase,
+    version: 1,
+    stores: [{ name: archiveStore, records: initial === undefined ? [] : [{ key: recordKey, value: structuredClone(initial) }] }],
+  })
+  // `env.read()` is a live view of what is committed in the store, so tests can look at it and damage it directly.
+  const env = Object.assign(fake, { read: () => fake.view(clientDatabase, archiveStore) })
+  return { env, indexedDB: fake.indexedDB }
 }
 
-function savedRecords(data: Map<string, unknown>): unknown[] {
+function savedRecords(data: { get(key: unknown): unknown }): unknown[] {
   const value = data.get(recordKey) as { memoirs: unknown[] }
   return value.memoirs
 }
@@ -663,28 +552,11 @@ test('cancelling a pending archive lock rejects before the lock is released', as
   const reason = new Error('Library deleted')
   let release!: () => void
   const held = new Promise<void>((resolve) => { release = resolve })
-  const navigator = {
-    locks: {
-      async request(_name: string, options: LockOptions | (() => Promise<unknown>), callback?: () => Promise<unknown>) {
-        if (typeof options === 'function') {
-          await held
-          return options()
-        }
-        await new Promise<void>((resolve, reject) => {
-          const signal = options.signal
-          const abort = () => reject(signal?.reason)
-          signal?.addEventListener('abort', abort, { once: true })
-          void held.then(() => {
-            signal?.removeEventListener('abort', abort)
-            resolve()
-          })
-        })
-        return callback?.()
-      },
-    },
-  }
-  t.mock.getter(globalThis, 'navigator', () => navigator as unknown as Navigator)
+  const { locks } = createFakeNavigator().parts
+  const navigator = { locks }
+  t.after(installFakeNavigator(navigator))
   installLocalStorage({})
+  const holder = locks.request(recordKey, () => held)
   try {
     const pending = updateArchive(() => assert.fail('cancelled operation must not run'), controller.signal)
     controller.abort(reason)
@@ -695,6 +567,7 @@ test('cancelling a pending archive lock rejects before the lock is released', as
     assert.equal(outcome, reason)
   } finally {
     release()
+    await holder
   }
 })
 
@@ -1167,4 +1040,43 @@ test('a fallback copied into IndexedDB goes through the same seal rules, and no 
   assert.deepEqual(Object.keys(wroteAhead).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
   assert.deepEqual(Object.keys(wroteLapsed).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'], 'a lapsed seal is carried as an envelope too')
   assert.deepEqual(wroteBroken, broken, 'an unreadable record is copied verbatim')
+})
+
+test('a first run creates the database through upgradeneeded and saves into it', async () => {
+  const fake = createFakeIdb()
+  installLocalStorage({}, fake.indexedDB)
+  const memoir = createSampleMemoir()
+
+  assert.deepEqual(await readArchive(), [])
+  assert.deepEqual(fake.databaseNames(), [clientDatabase])
+  assert.equal(fake.version(clientDatabase), 1)
+  assert.deepEqual(fake.storeNames(clientDatabase), [archiveStore])
+
+  await writeArchive([memoir])
+  assert.deepEqual(await readArchive(), [memoir])
+  assert.equal(fake.view(clientDatabase, archiveStore).has(recordKey), true)
+})
+
+test('a crash right after Delete all saved its marker leaves the marker on disk, and the next start finishes the delete', { timeout: 10_000 }, async () => {
+  const browser = createFakeBrowser({ localStorage: { [archiveKey]: '[]' } })
+  const { idb, localStorage } = browser
+  const memoir = createSampleMemoir()
+  idb.defineDatabase({ name: clientDatabase, version: 1, stores: [{ name: archiveStore, records: [{ key: recordKey, value: structuredClone([memoir]) }] }] })
+  ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: localStorage as unknown as Storage, indexedDB: idb.indexedDB }
+
+  // IndexedDB cannot open, so Delete all takes its deferred path: it saves a marker, then removes the local copies.
+  // The page dies the moment the marker reaches the disk, so the removals never do.
+  idb.failOpen = true
+  localStorage.afterWrite = (entry) => { if (entry === 'set memoir.archive.pending-clear') idb.crash() }
+  await idb.runUntilCrash(clearArchiveStorage())
+  assert.equal(idb.crashed, true)
+  assert.ok(localStorage.dropped.includes(`remove ${archiveKey}`), 'the removal after the crash is lost with the page')
+
+  browser.restart()
+  localStorage.afterWrite = null
+  idb.failOpen = false
+  assert.match(localStorage.getItem('memoir.archive.pending-clear') ?? '', /^v1:/)
+  assert.equal(localStorage.getItem(archiveKey), '[]')
+  // The next start sees the marker and honours the delete: the library the user deleted is not shown again.
+  assert.deepEqual(await readArchive(), [])
 })
