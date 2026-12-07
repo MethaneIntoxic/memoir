@@ -380,3 +380,17 @@
   font-weight: 650;
   line-height: 1.45;
 }
+
+/* A sealed memoir: the date, its colour and when it opens. Nothing of what is inside. */
+.reader-sealed-actions {
+  padding: var(--space-5) var(--gutter);
+  border-bottom: 1px solid var(--rule);
+}
+
+.seal-dialog .field {
+  margin-bottom: var(--space-3);
+}
+
+.seal-dialog .dialog-body {
+  font-size: var(--text-sm);
+}

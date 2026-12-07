@@ -4,7 +4,9 @@ import {
   memoirDay,
   renderMemoirArticle,
   renderMemoirPageStyles,
+  todayDay,
 } from '../../../packages/memoir-core/index.mjs'
+import { isSealed } from './capsule.ts'
 import { NEUTRAL_DAY, type DayColour } from './day-colour.ts'
 import { compareMemoirsNewestFirst } from './day-date.ts'
 import type { Memoir } from './types.ts'
@@ -72,14 +74,19 @@ function compareOldestFirst(a: Memoir, b: Memoir): number {
 
 /**
  * The memoirs whose day falls in `month`, oldest day first like a book. Days come from memoirDay(),
- * never from createdAt alone. Memoirs without a usable day and unreadable records are left out.
+ * never from createdAt alone. Memoirs without a usable day and unreadable records are left out, and so
+ * are sealed memoirs (the book does not mention them, and a month with only sealed days has no book).
  */
-export function selectMonthMemoirs(memoirs: ReadonlyArray<Memoir>, month: MonthKey): Memoir[] {
+export function selectMonthMemoirs(
+  memoirs: ReadonlyArray<Memoir>,
+  month: MonthKey,
+  today: string = todayDay(),
+): Memoir[] {
   const valid = normalizeMonth(month)
   if (!valid) return []
   const prefix = `${valid}-`
   return memoirs
-    .filter((memoir) => isReadable(memoir) && memoirDay(memoir).startsWith(prefix))
+    .filter((memoir) => isReadable(memoir) && !isSealed(memoir, today) && memoirDay(memoir).startsWith(prefix))
     .sort(compareOldestFirst)
 }
 

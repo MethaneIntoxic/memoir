@@ -1,5 +1,6 @@
 ﻿import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
+import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
@@ -7,6 +8,7 @@ import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
+import { SealDialog } from './SealDialog.tsx'
 import { BackIcon, CheckIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -14,6 +16,8 @@ const CinemaPlayer = lazy(() => import('./CinemaPlayer.tsx').then((mod) => ({ de
 
 type ReaderScreenProps = {
   draft: Memoir
+  /** The device's local day (YYYY-MM-DD). A sealed memoir opens by itself on its day. */
+  today: string
   isSaved: boolean
   /** The slideshow is open. The app owns this so that Back can close it. */
   cinemaOpen: boolean
@@ -25,13 +29,51 @@ type ReaderScreenProps = {
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
   onFeelingChange: (feeling: Feeling | null) => void
+  /** Seals the memoir until this day and saves it. */
+  onSeal: (day: string) => void
+  /** Opens a sealed memoir early (after the person has confirmed) and saves it. */
+  onUnseal: () => void
   onToast?: (message: string, isError?: boolean) => void
 }
 
-export function ReaderScreen({
-  draft, isSaved, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onToast,
+/** A sealed memoir shows only its day, its colour and when it opens. Nothing of what is inside. */
+function SealedReader({ draft, onBack, onUnseal }: Pick<ReaderScreenProps, 'draft' | 'onBack' | 'onUnseal'>) {
+  const colour = useDayColour(draft.assets, draft.accentColor)
+  const day = memoirDay(draft)
+  const dateLabel = formatDayDate(day)
+
+  return (
+    <section className="screen is-page day reader-screen reader-sealed" style={dayColourVars(colour) as CSSProperties}>
+      <div className="reader-toolbar">
+        <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}>
+          <BackIcon aria-hidden="true" /><span>Library</span>
+        </button>
+      </div>
+      <article>
+        <header className="reader-cover">
+          {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
+          <h1>{describeSeal(draft)}</h1>
+        </header>
+        <div className="reader-sealed-actions">
+          <button type="button" className="btn btn-secondary" onClick={onUnseal}>Open it now</button>
+        </div>
+      </article>
+    </section>
+  )
+}
+
+export function ReaderScreen(props: ReaderScreenProps) {
+  return isSealed(props.draft, props.today)
+    ? <SealedReader draft={props.draft} onBack={props.onBack} onUnseal={props.onUnseal} />
+    : <OpenReader {...props} />
+}
+
+function OpenReader({
+  draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
+  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onFeelingChange, onSeal, onToast,
 }: ReaderScreenProps) {
+  const [sealing, setSealing] = useState(false)
+  const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
   const colour = useDayColour(draft.assets, draft.accentColor)
   const swatches = colour.swatches.slice(0, 5)
   const selectedSwatch = (draft.accentColor ?? swatches.find((hex) => {
@@ -118,6 +160,7 @@ export function ReaderScreen({
         <button type="button" className="btn btn-quiet btn-sm" data-reader-play onClick={onOpenCinema}>Play</button>
         <button type="button" className="btn btn-quiet btn-sm" onClick={onEdit}>Edit</button>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onShare}>Share</button>
+        <button type="button" className="btn btn-quiet btn-sm" ref={sealOpenerRef} aria-haspopup="dialog" onClick={() => setSealing(true)}>Seal until a date</button>
         <button type="button" className={`btn btn-sm ${isSaved ? 'btn-quiet' : 'btn-primary'}`} aria-disabled={isSaved || undefined} onClick={isSaved ? undefined : onSave}>
           {isSaved ? <CheckIcon aria-hidden="true" /> : null}<span>{isSaved ? 'Saved' : 'Save'}</span>
         </button>
@@ -224,6 +267,14 @@ export function ReaderScreen({
           {monthLabel ? <p>{monthLabel}</p> : null}
         </footer>
       </article>
+
+      {sealing ? (
+        <SealDialog
+          today={today}
+          onSeal={(day) => { setSealing(false); onSeal(day) }}
+          onCancel={() => { setSealing(false); window.requestAnimationFrame(() => sealOpenerRef.current?.focus()) }}
+        />
+      ) : null}
 
       {cinemaOpen ? (
         <Suspense fallback={<p className="hint" role="status">Opening slideshow…</p>}>

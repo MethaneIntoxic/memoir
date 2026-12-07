@@ -90,7 +90,7 @@ test('only months with memoirs offer a month book, and it opens a labelled modal
 
   // The button sits behind the same "has a memoir" check the day squares use, and names its month.
   assert.match(year, /bookMonths\.has\(month\.key\) \? \(\s*<button[^>]*className="link-btn year-month-book"/s)
-  assert.match(year, /selectMonthMemoirs\(memoirs, month\.key\)\.length > 0/)
+  assert.match(year, /selectMonthMemoirs\(memoirs, month\.key, today\)\.length > 0/)
   assert.match(year, /includeStamp=\{includeExportStamp\}/)
   assert.match(year, /aria-label=\{`Make month book for \$\{month\.name\} \$\{yearHeading\}`\}/)
   assert.match(year, />\s*Make month book\s*</)

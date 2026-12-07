@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { isSealed, memoirName } from '../capsule.ts'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
 import { feelingPhrase, filterByFeeling, type FeelingFilter } from '../feeling.ts'
 import type { Memoir } from '../types.ts'
@@ -55,7 +56,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
     const { previous, next } = adjacentYears(years, activeYear)
     return {
       // The years come from every memoir so the filter never makes a year vanish; only the days are filtered.
-      months: years.length > 0 ? buildYear(filterByFeeling(memoirs, feelingFilter), activeYear) : [],
+      months: years.length > 0 ? buildYear(filterByFeeling(memoirs, feelingFilter, today), activeYear) : [],
       previousYear: previous,
       nextYear: next,
       yearHeading: formatYearHeading(activeYear),
@@ -64,8 +65,8 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
 
   // A month gets a book only when the book has something to print, not merely a dated record.
   const bookMonths = useMemo(
-    () => new Set(months.filter((month) => selectMonthMemoirs(memoirs, month.key).length > 0).map((month) => month.key)),
-    [memoirs, months],
+    () => new Set(months.filter((month) => selectMonthMemoirs(memoirs, month.key, today).length > 0).map((month) => month.key)),
+    [memoirs, months, today],
   )
 
   const chosenDayEntry = useMemo(() => {
@@ -219,10 +220,12 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
                   const colour = colours.get(firstMemoir.id) ?? NEUTRAL_DAY
                   const dateLabel = formatYearDay(entry.day)
                   const isMultiple = entry.memoirs.length > 1
-                  const felt = feelingPhrase(firstMemoir.feeling)
+                  // A sealed memoir is named by its seal, and keeps its feeling to itself.
+                  const felt = isSealed(firstMemoir, today) ? '' : feelingPhrase(firstMemoir.feeling)
+                  const firstName = memoirName(firstMemoir, today)
                   const label = (isMultiple
-                    ? `${firstMemoir.title} and ${entry.memoirs.length - 1} more, ${dateLabel}`
-                    : `${firstMemoir.title}, ${dateLabel}`) + (felt ? `, ${felt}` : '')
+                    ? `${firstName} and ${entry.memoirs.length - 1} more, ${dateLabel}`
+                    : `${firstName}, ${dateLabel}`) + (felt ? `, ${felt}` : '')
                   const classes = [
                     'year-day',
                     'year-day-btn',
@@ -308,6 +311,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
             <ul className="year-day-choices">
               {chosenDayEntry.memoirs.map((memoir, index) => {
                 const choiceColour = colours.get(memoir.id) ?? NEUTRAL_DAY
+                const choiceSealed = isSealed(memoir, today)
                 return (
                   <li key={memoir.id}>
                     <button
@@ -319,8 +323,8 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
                     >
                       <span className="year-day-choice-swatch" aria-hidden="true" />
                       <span className="year-day-choice-copy">
-                        <span className="year-day-choice-voice">{formatVoice(String(memoir.tone))}</span>
-                        <span className="year-day-choice-title">{memoir.title}</span>
+                        {choiceSealed ? null : <span className="year-day-choice-voice">{formatVoice(String(memoir.tone))}</span>}
+                        <span className="year-day-choice-title">{memoirName(memoir, today)}</span>
                       </span>
                     </button>
                   </li>
