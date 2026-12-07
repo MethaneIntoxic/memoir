@@ -9,7 +9,9 @@ import {
   type SkippedMemoir,
 } from './library-backup.ts'
 import { inspectLockedBackup, isLockedBackup, LOCKED_BACKUP_EXTENSION, LOCKED_BACKUP_MIME, lockBackup, unlockBackup } from './backup-lock.ts'
+import { mergeDraftForSave, upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
+import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
 import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
 import type { Memoir } from './types.ts'
@@ -39,13 +41,15 @@ export type BackupOutcome =
       unreadable: UnreadableArchiveRecord[]
       recordedAt: string | null
       shareSheet?: boolean
+      /** Title of an unsaved edit that went into the file as a separate copy (see `readArchiveWithUnsavedMemoir`). */
+      editCopy?: string
     }
   | { ok: false; error: string }
 
 export type BackupInput = {
   now?: Date
   /** Reads the authoritative library. Defaults to a strict read of device storage. */
-  readArchive?: () => Promise<ArchiveReport>
+  readArchive?: () => Promise<ArchiveReport & { editCopy?: string }>
   /** Defaults to the real backup writer. */
   create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
   /** When set, the file is encrypted with this password before it is handed over. */
@@ -66,9 +70,53 @@ export function describeBackupError(error: unknown): string {
   return "Couldn't save the backup file. Your memoirs weren't changed."
 }
 
+/** The same edit always gets the same id, so several backups and restores of it add one copy, not many. */
+function editCopyId(memoir: Memoir): string {
+  return `${memoir.id}-edit-${memoir.updatedAt.replace(/[^0-9A-Za-z]/g, '')}`
+}
+
+/**
+ * A reader for `runLibraryBackup` that adds one memoir that could not be saved, so a backup made after
+ * a failed save still holds the edit. Without it the file would only have what was stored before.
+ *
+ * The edit is merged with the stored copy the way a save would, and replaces it (with the later of the
+ * two times). Only when that merge cannot be done (no base to merge from, or the merge fails) and the
+ * stored copy is newer than the edit is the edit added as a separate copy with a fixed id, so neither
+ * is lost and repeated backups do not pile up copies.
+ */
+export function readArchiveWithUnsavedMemoir(
+  unsaved: { memoir: Memoir; base: Memoir | null },
+  read: () => Promise<ArchiveReport> = () => readArchiveWithReport({ strict: true }),
+): () => Promise<ArchiveReport & { editCopy?: string }> {
+  return async () => {
+    const report = await read()
+    const { memoir, base } = unsaved
+    const stored = report.memoirs.find(({ id }) => id === memoir.id)
+    let merged = memoir
+    let mergeDone = false
+    if (stored && base) {
+      try {
+        merged = mergeDraftForSave(memoir, base, stored)
+        mergeDone = true
+      } catch {
+        // A merge that makes an invalid memoir is treated like no merge at all.
+      }
+    }
+    if (mergeDone && stored) {
+      const updatedAt = stored.updatedAt > merged.updatedAt ? stored.updatedAt : merged.updatedAt
+      return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, { ...merged, updatedAt }) }
+    }
+    if (stored && stored.updatedAt > memoir.updatedAt) {
+      const copy = { ...memoir, id: editCopyId(memoir) }
+      return { ...report, memoirs: [copy, ...report.memoirs.filter(({ id }) => id !== copy.id)], editCopy: memoir.title }
+    }
+    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, memoir) }
+  }
+}
+
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
   const now = input.now ?? new Date()
-  let archive: ArchiveReport
+  let archive: ArchiveReport & { editCopy?: string }
   try {
     const readArchive = input.readArchive ?? (() => readArchiveWithReport({ strict: true }))
     archive = await readArchive()
@@ -118,6 +166,7 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     unreadable: archive.unreadable,
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
+    ...(archive.editCopy !== undefined ? { editCopy: archive.editCopy } : {}),
   }
 }
 
@@ -168,7 +217,8 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
     })
   }
   return {
-    message: outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`,
+    message: (outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`)
+      + (outcome.editCopy === undefined ? '' : ` Your unsaved edit to “${outcome.editCopy || 'Untitled memoir'}” is in the file as a separate copy, because a newer version was already saved.`),
     isError: false,
     ...(details.length ? { details } : {}),
   }
@@ -220,6 +270,8 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
   let memoirs: Memoir[]
+  // The library the failed write saw, to tell a too-large library from a full device.
+  let live: Memoir[] | undefined
   try {
     let source: Blob = input.file
     let locked: boolean
@@ -238,15 +290,19 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     input.signal?.throwIfAborted()
     if (!backup.ok) return { ok: false, error: backup.error }
 
-    memoirs = await input.update((live) => {
+    memoirs = await input.update((current) => {
+      live = current
       input.signal?.throwIfAborted()
       let suffix = 0
-      merged = merge(live, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
-      return merged.added + merged.updated > 0 ? merged.memoirs : live
+      merged = merge(current, backup.memoirs, { createId: () => `${restoreId}-${++suffix}` })
+      return merged.added + merged.updated > 0 ? merged.memoirs : current
     })
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
     if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
+    const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
+    if (kind === 'too-large') return { ok: false, error: 'Your library is too large to save here, so nothing was restored.' }
+    if (kind === 'quota') return { ok: false, error: "There isn't enough room on this device to restore this. Nothing was changed." }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
   if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
