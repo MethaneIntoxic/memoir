@@ -27,6 +27,7 @@ import { isSealed } from './capsule.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
@@ -500,13 +501,26 @@ export class NewerMemoirFileError extends Error {
   }
 }
 
+export const NOTICE_MEMOIR_FILE_MESSAGE = 'This file only holds the update notice an older version of Memoir left. There is nothing to import.'
+
+/** The file holds the reserved notice memoir (docs/19 3.6), which is never added to a library. */
+export class NoticeMemoirFileError extends Error {
+  constructor() {
+    super(NOTICE_MEMOIR_FILE_MESSAGE)
+    this.name = 'NoticeMemoirFileError'
+  }
+}
+
 export async function importPortableMemoirFile(file: File): Promise<Memoir> {
+  let memoir: Memoir
   try {
-    return parsePortableMemoirArchive(await file.arrayBuffer()).memoir
+    memoir = parsePortableMemoirArchive(await file.arrayBuffer()).memoir
   } catch (error) {
     if (error instanceof Error && error.message === PORTABLE_MEMOIR_NEWER_VERSION) throw new NewerMemoirFileError()
     throw error
   }
+  if (memoir.id === NOTICE_MEMOIR_ID) throw new NoticeMemoirFileError()
+  return memoir
 }
 
 export type PrintPreviewRequest = {

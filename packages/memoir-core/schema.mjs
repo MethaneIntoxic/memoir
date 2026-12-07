@@ -390,6 +390,16 @@ function carriesSeal(value) {
   return isRecord(value) && (Object.hasOwn(value, 'sealed') || Object.hasOwn(value, 'sealedUntil'))
 }
 
+/**
+ * True for a record whose seal a build with seal support still cannot honour: it has the envelope's
+ * `sealed` key (an envelope belongs in a library, never in a single memoir file), or a `sealedUntil` key
+ * whose value is not a real day. A real day is fine: `parseMemoir` keeps it.
+ */
+function carriesUnreadableSeal(value) {
+  if (!isRecord(value)) return false
+  return Object.hasOwn(value, 'sealed') || (Object.hasOwn(value, 'sealedUntil') && normalizeDay(value.sealedUntil) === null)
+}
+
 function parseMemoirList(value) {
   if (!Array.isArray(value)) {
     return []
@@ -444,6 +454,7 @@ export {
   describeFeeling,
   feelings,
   carriesSeal,
+  carriesUnreadableSeal,
   isRecord,
   nameKey,
   normalizeApiBase,

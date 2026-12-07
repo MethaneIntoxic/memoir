@@ -15,6 +15,7 @@ import {
   type BackupOutcome,
 } from './backup-flow.ts'
 import { isDraftUnsaved, resolveDraftAfterArchiveUpdate } from './document.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import { mergeLibrary, type LibraryBackupResult } from './library-backup.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -438,4 +439,32 @@ test('S1: a restore with nothing sealed reports exactly what it did before', asy
 
 test('S1: the skipped-sealed wording is singular for one memoir', () => {
   assert.equal(describeSealedSkipped(1), '1 memoir was skipped because a newer version of Memoir has sealed it.')
+})
+
+test('a restore drops the reserved notice memoir an older build may have backed up, and says nothing about it', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir(NOTICE_MEMOIR_ID, 'Update Memoir to see your library'), memoir('b')] }),
+    update: async (transform) => transform([], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id), ['b'])
+  assert.equal(outcome.added, 1)
+  assert.equal('sealedSkipped' in outcome, false)
+})
+
+test('a library backup with a sealed memoir restores it sealed', async () => {
+  let file: Uint8Array | null = null
+  const sealed = { ...memoir('sealed', 'Secret'), sealedUntil: '2031-01-01' }
+  const made = await runLibraryBackup({
+    readArchive: async () => ({ memoirs: [sealed, memoir('open')], unreadable: [] }),
+    deliver: async (_name, content) => { file = content; return 'download' },
+    recordBackup: () => null,
+  })
+  assert.ok(made.ok)
+
+  let restored: Memoir[] = []
+  const outcome = await runLibraryRestore({ file: new Blob([file as unknown as BlobPart]), update: async (transform) => (restored = transform([])) })
+  assert.ok(outcome.ok)
+  assert.deepEqual(restored.map(({ id, sealedUntil }) => [id, sealedUntil]), [['sealed', '2031-01-01'], ['open', undefined]])
 })

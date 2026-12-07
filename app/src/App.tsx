@@ -37,6 +37,7 @@ import {
   exportPortableMemoir,
   importPortableMemoirFile,
   NewerMemoirFileError,
+  NoticeMemoirFileError,
   openMemoirPrintPreview,
   prepareCinemaReelFile,
   prepareContactSheetPosterFile,
@@ -1128,7 +1129,7 @@ function App() {
         showToast(message, true)
         return
       }
-      if (error instanceof NewerMemoirFileError) {
+      if (error instanceof NewerMemoirFileError || error instanceof NoticeMemoirFileError) {
         setStage(error.message)
         showToast(error.message, true)
         return

@@ -3,7 +3,8 @@ import test, { afterEach } from 'node:test'
 import { readArchiveWithUnsavedMemoir, runLibraryBackup, runLibraryRestore } from './backup-flow.ts'
 import { clearArchiveStorage, parseArchiveMemoirs, parseArchiveReport, readArchive, readArchiveWithReport, updateArchive, writeArchive } from './storage.ts'
 import { classifySaveError } from './save-problem.ts'
-import { BUILD, KNOWN_MEMOIR_FIELDS } from './stored-records.ts'
+import { BUILD, describeUnreadableRecord, KNOWN_MEMOIR_FIELDS, splitStoredRecords, toStoredRecords } from './stored-records.ts'
+import { parseMemoir } from './validation.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -887,30 +888,34 @@ test('a save in replace mode writes the memoir as is and keeps untouched records
   assert.deepEqual(savedRecords(env.read()), [stamped(restored), other])
 })
 
-test('S1: a sealed record is reported as damaged without its title and kept through saves and deletions', async () => {
-  const sealed = recordWithLaterFields({ title: 'Secret title', sealedUntil: '2031-01-01' }, 'sealed')
-  const envelope = {
-    id: 'env',
-    createdAt: sealed.createdAt,
-    updatedAt: sealed.updatedAt,
-    sealedUntil: '2031-01-01',
-    sealed: { v: 1, memoir: { ...createSampleMemoir(), id: 'env' } },
-  }
+/** A sealed envelope as docs/19 3.10 writes it. */
+function envelopeRecord(extra: Record<string, unknown> = {}, id = 'env') {
+  const memoir = { ...createSampleMemoir(), id, sealedUntil: '2031-01-01', ...extra }
+  return { id, createdAt: memoir.createdAt, updatedAt: memoir.updatedAt, sealedUntil: memoir.sealedUntil, sealed: { v: 1, memoir } }
+}
+
+test('a seal this build cannot read is reported as damaged without its title and kept through saves and deletions', async () => {
+  const futureSeal = recordWithLaterFields({ title: 'Secret title', sealedUntil: 'a day from a later build' }, 'sealed')
+  const badEnvelope = { ...envelopeRecord({}, 'env'), sealed: { v: 2, memoir: { title: 'Another secret' } } }
   const good = createSampleMemoir()
-  const { env, indexedDB } = memoryIndexedDb([sealed, good, envelope])
+  const { env, indexedDB } = memoryIndexedDb([futureSeal, good, badEnvelope])
   installLocalStorage({}, indexedDB)
 
   const report = await readArchiveWithReport()
   assert.deepEqual(report.memoirs.map(({ id }) => id), [good.id])
-  assert.deepEqual(report.unreadable, [{ id: 'sealed', title: null }, { id: 'env', title: null }])
+  // An unreadable record is named by its seal while the day is ahead, and never by its title.
+  assert.equal(report.unreadable[0].title, null)
+  assert.match(report.unreadable[1].title ?? '', /^Sealed until .*2031/)
+  assert.equal(JSON.stringify(report.unreadable).includes('secret'), false)
+  assert.equal(JSON.stringify(report.unreadable).includes('Secret'), false)
 
   await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, title: 'Edited' })))
   await updateArchive(() => [])
-  assert.deepEqual(savedRecords(env.read()), [sealed, envelope])
+  assert.deepEqual(savedRecords(env.read()), [futureSeal, badEnvelope])
 })
 
-test('S1: a sealed record survives a save on the local fallback, and the plain memoir keeps its later fields', async () => {
-  const sealed = recordWithLaterFields({ sealedUntil: '2031-01-01' }, 'sealed')
+test('a seal this build cannot read survives a save on the local fallback, and the plain memoir keeps its later fields', async () => {
+  const sealed = recordWithLaterFields({ sealedUntil: 'a day from a later build' }, 'sealed')
   const local = installLocalStorage({
     [archiveKey]: JSON.stringify({ version: 2, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [sealed, recordWithLaterFields({}, 'plain')] }),
   })
@@ -926,6 +931,94 @@ test('S1: a sealed record survives a save on the local fallback, and the plain m
   assert.deepEqual(saved.memoirs[1], sealed)
 })
 
+test('sealing writes the envelope and opening writes the plain record, in IndexedDB and in the local fallback', async () => {
+  for (const where of ['indexeddb', 'local'] as const) {
+    const stored = recordWithLaterFields({}, 'a')
+    let read: () => unknown[]
+    if (where === 'indexeddb') {
+      const { env, indexedDB } = memoryIndexedDb([stored])
+      installLocalStorage({}, indexedDB)
+      read = () => savedRecords(env.read())
+    } else {
+      const local = installLocalStorage({ [archiveKey]: JSON.stringify({ version: 2, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [stored] }) })
+      read = () => (JSON.parse(local.data.get(archiveKey)!) as { memoirs: unknown[] }).memoirs
+    }
+
+    await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, sealedUntil: '2031-01-01' })))
+    const [envelope] = read() as Array<Record<string, unknown>>
+    assert.deepEqual(Object.keys(envelope).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'], where)
+    assert.equal(parseArchiveReport([envelope]).memoirs.length, 1)
+    assert.equal(((envelope.sealed as { memoir: Record<string, unknown> }).memoir).feeling, 'a word from a later build')
+    const shown = await readArchiveWithReport()
+    assert.deepEqual(shown.memoirs.map(({ id, sealedUntil }) => [id, sealedUntil]), [['a', '2031-01-01']])
+    assert.deepEqual(shown.unreadable, [])
+
+    await updateArchive((memoirs) => memoirs.map(({ sealedUntil, ...open }) => (void sealedUntil, open)))
+    const [plain] = read() as Array<Record<string, unknown>>
+    assert.equal('sealed' in plain, false, where)
+    assert.equal('sealedUntil' in plain, false, where)
+    assert.equal(plain.feeling, 'a word from a later build')
+    assert.equal(plain.id, 'a')
+  }
+})
+
+test('a plain record with a seal date, as the feature batch wrote it, is upgraded to the envelope on the next write', async () => {
+  const old = recordWithLaterFields({ sealedUntil: '2031-01-01', title: 'Written before the envelope' }, 'old')
+  const other = createSampleMemoir()
+  const { env, indexedDB } = memoryIndexedDb([old, other])
+  installLocalStorage({}, indexedDB)
+
+  // Read as it is, and nothing is written by reading.
+  assert.deepEqual((await readArchiveWithReport()).memoirs.map(({ id, sealedUntil }) => [id, sealedUntil]), [['old', '2031-01-01'], [other.id, undefined]])
+  assert.deepEqual(env.read().get(recordKey), [old, other])
+
+  await updateArchive((memoirs) => memoirs.filter(({ id }) => id !== other.id))
+  const [upgraded] = savedRecords(env.read()) as Array<Record<string, unknown>>
+  assert.deepEqual(Object.keys(upgraded).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+  assert.deepEqual((upgraded.sealed as { memoir: unknown }).memoir, old)
+  assert.equal(JSON.stringify(Object.fromEntries(Object.entries(upgraded).filter(([key]) => key !== 'sealed'))).includes('Written before'), false)
+})
+
+test('no write path leaves a plain top-level seal date behind: saves, replacements, rewrites and the fallback', async () => {
+  const sealed = { ...createSampleMemoir(), id: 'new', sealedUntil: '2031-01-01' }
+  const plainWithSeal = recordWithLaterFields({ sealedUntil: '2031-01-01' }, 'old')
+  const { env, indexedDB } = memoryIndexedDb([plainWithSeal])
+  installLocalStorage({}, indexedDB)
+
+  await updateArchive((memoirs) => [sealed, ...memoirs], undefined, { derivedFrom: 'replace' })
+  await updateArchive((memoirs) => memoirs.map((memoir) => ({ ...memoir, title: `Edited ${memoir.id}` })))
+  await writeArchive(await readArchive())
+  const indexed = savedRecords(env.read()) as Array<Record<string, unknown>>
+
+  const local = installLocalStorage({})
+  await updateArchive(() => [sealed])
+  const fallback = (JSON.parse(local.data.get(archiveKey)!) as { memoirs: Array<Record<string, unknown>> }).memoirs
+
+  assert.equal(indexed.length + fallback.length, 3)
+  for (const record of [...indexed, ...fallback]) {
+    assert.deepEqual(Object.keys(record).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+  }
+})
+
+test('a step 2 build with the pass-through sees a sealed memoir as unreadable and leaves it alone', async () => {
+  const { env, indexedDB } = memoryIndexedDb([recordWithLaterFields({}, 'a'), recordWithLaterFields({}, 'b')])
+  installLocalStorage({}, indexedDB)
+  await updateArchive((memoirs) => memoirs.map((memoir) => (memoir.id === 'a' ? { ...memoir, sealedUntil: '2031-01-01' } : memoir)))
+  const stored = savedRecords(env.read())
+  const sealed = stored[0]
+
+  // What the step 2 form of the reader and writer does with this library.
+  const { items, unreadable } = splitStoredRecords(stored, false)
+  assert.deepEqual(items.map(({ memoir }) => memoir.id), ['b'])
+  assert.deepEqual(unreadable, [sealed])
+  assert.deepEqual(unreadable.map((record) => describeUnreadableRecord(record, false)), [{ id: 'a', title: null }])
+  const rewritten = [...toStoredRecords(items.map(({ memoir }) => ({ ...memoir, title: 'Edited by step 2' })), items, 'edit', false), ...unreadable]
+  assert.equal(rewritten[1], sealed)
+  // A build older than that shows nothing of it either: its parser has no way to accept the record.
+  assert.deepEqual(parseArchiveMemoirs({ version: 3, updatedAt: 'x', memoirs: [sealed] }).map(({ id }) => id), ['a'], 'this build still reads it')
+  assert.equal(parseMemoir(sealed), null)
+})
+
 test('a library written by this build is read in full by a build that has no pass-through', async () => {
   const { env, indexedDB } = memoryIndexedDb([recordWithLaterFields({}, 'a'), recordWithLaterFields({}, 'b')])
   installLocalStorage({}, indexedDB)
@@ -937,8 +1030,8 @@ test('a library written by this build is read in full by a build that has no pas
   assert.deepEqual(older.unreadable, [])
 })
 
-test('S1: a transform is told which ids belong to hidden sealed records, on both storage paths', async () => {
-  const sealed = recordWithLaterFields({ sealedUntil: '2031-01-01' }, 'sealed')
+test('a transform is told which ids belong to hidden sealed records, on both storage paths', async () => {
+  const sealed = recordWithLaterFields({ sealedUntil: 'a day from a later build' }, 'sealed')
   const good = createSampleMemoir()
 
   const { indexedDB } = memoryIndexedDb([sealed, good, { id: 'broken' }])

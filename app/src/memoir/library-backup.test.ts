@@ -1253,49 +1253,160 @@ test('manifest and memoir JSON are capped at 16 MiB and never read when larger',
   }
 })
 
-/* ---------- sealed records (docs/19 S1) ---------- */
+/* ---------- sealed memoirs: the envelope and manifest version 2 (docs/19 3.10) ---------- */
 
-test('S1: a sealed record in a backup is skipped and counted, and the others are restored', async () => {
+const SEALED_DAY = '2031-01-01'
+
+function sealedMemoir(id: string, overrides: Partial<Memoir> = {}): Memoir {
+  return makeMemoir(id, { title: `Secret ${id}`, sealedUntil: SEALED_DAY, ...overrides })
+}
+
+async function unpack(blob: Blob) {
+  const entries = unzip(await bytesOf(blob))
+  const manifest = JSON.parse(decoder.decode(entries[entries.length - 1].content)) as Json
+  const file = (path: string) => JSON.parse(decoder.decode(entries.find((entry) => entry.path === path)!.content)) as Json
+  return { entries, manifest, file }
+}
+
+test('a sealed memoir is written as the envelope, with its photos and audio replaced inside it', async () => {
+  const withAudio = sealedMemoir('s', { musicTrack: { kind: 'audio', name: 'Hum', dataUrl: dataUrl('audio/mpeg', seededBytes(900, 5)) } })
+  const { manifest, file, entries } = await unpack(await backup([withAudio], NOW))
+
+  assert.equal(manifest.version, 2)
+  const envelope = file('memoirs/000001.json')
+  assert.deepEqual(Object.keys(envelope).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+  assert.equal(envelope.sealedUntil, SEALED_DAY)
+  const sealed = envelope.sealed as { v: number; memoir: Json }
+  assert.equal(sealed.v, 1)
+  assert.equal(sealed.memoir.title, 'Secret s')
+  assert.equal(sealed.memoir.sealedUntil, SEALED_DAY)
+  const photos = sealed.memoir.assets as Json[]
+  assert.equal(photos.length, withAudio.assets.length)
+  for (const photo of photos) {
+    assert.match(String(photo.file), /^blobs\/000001-photo-\d{4}\./)
+    assert.equal('dataUrl' in photo, false)
+  }
+  assert.equal((sealed.memoir.musicTrack as Json).file, 'blobs/000001-audio.mp3')
+  assert.deepEqual(
+    (manifest.memoirs as Json[])[0].blobs,
+    entries.filter((entry) => entry.path.startsWith('blobs/')).map((entry) => entry.path),
+  )
+  // Nothing outside the envelope names the memoir, and no build that only knows plain memoirs accepts the file.
+  assert.equal(parseMemoir(envelope), null)
+  assert.equal(JSON.stringify(Object.fromEntries(Object.entries(envelope).filter(([key]) => key !== 'sealed'))).includes('Secret'), false)
+})
+
+test('a library with no sealed memoir stays manifest version 1 and writes no envelope', async () => {
+  const { manifest, file } = await unpack(await backup([makeMemoir('a'), makeMemoir('b')], NOW))
+  assert.equal(manifest.version, LIBRARY_BACKUP_VERSION)
+  assert.equal(LIBRARY_BACKUP_VERSION, 1)
+  assert.equal('sealed' in file('memoirs/000001.json'), false)
+  assert.equal('sealedUntil' in file('memoirs/000001.json'), false)
+})
+
+test('one sealed memoir makes the whole file version 2, and a memoir that is sealed no longer keeps a plain seal date', async () => {
+  const { manifest, file } = await unpack(await backup([makeMemoir('open'), sealedMemoir('closed')], NOW))
+  assert.equal(manifest.version, 2)
+  assert.equal('sealed' in file('memoirs/000001.json'), false)
+  assert.equal('sealed' in file('memoirs/000002.json'), true)
+  // Every file is either a plain memoir without a seal key, or an envelope. Never a plain memoir with a seal date.
+  for (const path of ['memoirs/000001.json', 'memoirs/000002.json']) {
+    const json = file(path)
+    assert.equal('sealed' in json || !('sealedUntil' in json), true, path)
+  }
+})
+
+test('a sealed memoir round-trips out of the envelope as a plain memoir, with its photos and seal', async () => {
+  const memoirs = [makePhotoMemoir('p', 600, 2), sealedMemoir('s', { feeling: 'good', people: ['Mum'] }), sealedMemoir('past', { sealedUntil: '2000-01-01' })]
+  const result = await readLibraryBackup(await backup(memoirs, NOW))
+  assert.ok(result.ok)
+  assert.equal('skippedSealed' in result, false)
+  assert.deepEqual(result.memoirs, memoirs.map((memoir) => parseMemoir(memoir)))
+  assert.equal(result.memoirs.every((memoir) => !('sealed' in memoir)), true)
+  assert.equal(result.memoirs[1].sealedUntil, SEALED_DAY)
+})
+
+test('the reader accepts versions 1 and 2 and refuses anything above 2', async () => {
+  const sealed = await backup([sealedMemoir('s')], NOW)
+  assert.ok((await readLibraryBackup(sealed)).ok)
+  const asOne = await tamper(sealed, ({ manifest }) => { manifest.version = 1 })
+  assert.ok((await readLibraryBackup(asOne)).ok, 'an envelope is read whatever version the file says')
+  const plainAsTwo = await tamper(await smallBackup(), ({ manifest }) => { manifest.version = 2 })
+  assert.ok((await readLibraryBackup(plainAsTwo)).ok)
+  for (const version of [3, 99]) {
+    const tooNew = await tamper(sealed, ({ manifest }) => { manifest.version = version })
+    await expectRejected(tooNew, /different version/i)
+  }
+})
+
+test('a backup that an older build wrote with a plain seal date is still read, and the seal kept', async () => {
   const blob = await backup([makeMemoir('first'), makeMemoir('second')], NOW)
-  const sealed = await tamper(blob, ({ json, setJson }) => {
-    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealedUntil: '2031-01-01' })
+  const old = await tamper(blob, ({ json, setJson }) => {
+    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealedUntil: SEALED_DAY })
   })
-
-  const result = await readLibraryBackup(sealed)
+  const result = await readLibraryBackup(old)
   assert.ok(result.ok)
-  assert.deepEqual(result.memoirs.map(({ id }) => id), ['second'])
-  assert.equal(result.skippedSealed, 1)
-
-  const plain = await readLibraryBackup(blob)
-  assert.ok(plain.ok)
-  assert.equal('skippedSealed' in plain, false)
+  assert.deepEqual(result.memoirs.map(({ id, sealedUntil }) => [id, sealedUntil]), [['first', SEALED_DAY], ['second', undefined]])
+  assert.equal('skippedSealed' in result, false)
 })
 
-test('S1: a backup whose records are all sealed restores nothing and says how many were skipped', async () => {
-  const blob = await backup([makeMemoir('only')], NOW)
-  const sealed = await tamper(blob, ({ json, setJson }) => {
-    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealed: { v: 1, memoir: {} } })
+test('a record whose seal this build cannot read is skipped and counted, and the others are restored', async () => {
+  const blob = await backup([makeMemoir('first'), makeMemoir('second'), sealedMemoir('third'), sealedMemoir('fourth')], NOW)
+  const damaged = await tamper(blob, ({ json, setJson }) => {
+    // 1: a day this build cannot interpret. 3: an envelope of a later format.
+    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealedUntil: 'a value from the future' })
+    const later = json('memoirs/000003.json') as { sealed: Json }
+    setJson('memoirs/000003.json', { ...later, sealed: { ...later.sealed, v: 2 } })
   })
-  const result = await readLibraryBackup(sealed)
+  const result = await readLibraryBackup(damaged)
   assert.ok(result.ok)
-  assert.deepEqual(result.memoirs, [])
-  assert.equal(result.skippedSealed, 1)
+  assert.deepEqual(result.memoirs.map(({ id }) => id), ['second', 'fourth'])
+  assert.equal(result.skippedSealed, 2)
 })
 
-test('S1: creating a backup skips a record that carries a seal, without naming it', async () => {
-  const sealed = { ...makeMemoir('sealed', { title: 'Secret title' }), sealedUntil: '2031-01-01' }
-  const result = await createLibraryBackup([sealed as Memoir, makeMemoir('plain')], NOW)
+test('an envelope that does not match the memoir inside it is skipped and counted, never opened', async () => {
+  const blob = await backup([sealedMemoir('a'), sealedMemoir('b'), sealedMemoir('c'), makeMemoir('d')], NOW)
+  const tampered = await tamper(blob, ({ json, setJson }) => {
+    setJson('memoirs/000001.json', { ...json('memoirs/000001.json'), sealedUntil: '2040-01-01' })
+    const second = json('memoirs/000002.json') as { sealed: { memoir: Json } }
+    setJson('memoirs/000002.json', { ...second, sealed: { v: 1, memoir: { ...second.sealed.memoir, sealedUntil: undefined } } })
+    const third = json('memoirs/000003.json') as { sealed: Json }
+    setJson('memoirs/000003.json', { ...third, sealed: { v: 1 } })
+  })
+  const result = await readLibraryBackup(tampered)
+  assert.ok(result.ok)
+  assert.deepEqual(result.memoirs.map(({ id }) => id), ['d'])
+  assert.equal(result.skippedSealed, 3)
+})
 
-  assert.equal(result.skipped.length, 1)
-  assert.equal(result.skipped[0].title.includes('Secret'), false)
-  assert.equal(result.skipped[0].reason.includes('sealed'), true)
+test('an envelope whose photo is missing from the file is a damaged backup, not a skipped record', async () => {
+  const blob = await backup([sealedMemoir('a')], NOW)
+  const damaged = await tamper(blob, ({ json, setJson }) => {
+    const envelope = json('memoirs/000001.json') as { sealed: { memoir: { assets: Json[] } } }
+    envelope.sealed.memoir.assets[0].file = 'blobs/999999-missing.jpg'
+    setJson('memoirs/000001.json', envelope)
+  })
+  await expectRejected(damaged)
+})
+
+test('creating a backup skips a record whose seal it cannot read, without naming it', async () => {
+  const unreadable = { ...makeMemoir('sealed', { title: 'Secret title' }), sealedUntil: 'a value from the future' }
+  const inEnvelope = { id: 'env', title: 'Other secret', sealed: { v: 1, memoir: {} } }
+  const result = await createLibraryBackup([unreadable as unknown as Memoir, inEnvelope as unknown as Memoir, makeMemoir('plain')], NOW)
+
+  assert.equal(result.skipped.length, 2)
+  assert.equal(JSON.stringify(result.skipped).includes('secret'), false)
+  assert.equal(JSON.stringify(result.skipped).includes('Secret'), false)
   const back = await readLibraryBackup(result.blob)
   assert.ok(back.ok)
   assert.deepEqual(back.memoirs.map(({ id }) => id), ['plain'])
 })
 
-test('S1: mergeLibrary refuses an incoming record that carries a seal, and changes nothing', () => {
+test('mergeLibrary still refuses an incoming envelope, and takes a plain memoir with a seal', () => {
   const existing = [makeMemoir('a')]
-  const sealed = { ...makeMemoir('b'), sealedUntil: '2031-01-01' } as Memoir
-  assert.throws(() => mergeLibrary(existing, [sealed]), /couldn't be read/)
+  const envelope = { id: 'b', createdAt: 'x', updatedAt: 'y', sealedUntil: SEALED_DAY, sealed: { v: 1, memoir: {} } } as unknown as Memoir
+  assert.throws(() => mergeLibrary(existing, [envelope]), /couldn't be read/)
+  const merged = mergeLibrary(existing, [sealedMemoir('b')])
+  assert.deepEqual(merged.memoirs.map(({ id }) => id), ['a', 'b'])
+  assert.equal(merged.memoirs[1].sealedUntil, SEALED_DAY)
 })

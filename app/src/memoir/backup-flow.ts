@@ -14,6 +14,7 @@ import { createId } from './ids.ts'
 import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
 import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import type { Memoir } from './types.ts'
 
 /*
@@ -298,9 +299,11 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
       input.signal?.throwIfAborted()
       let suffix = 0
       // A hidden sealed record is not in `live`, so the merge cannot see it. A plain copy with the same id
-      // would quietly undo the seal, so those memoirs are left out.
-      const incoming = backup.memoirs.filter(({ id }) => !context?.sealedIds.has(id))
-      sealedSkipped = (backup.skippedSealed ?? 0) + backup.memoirs.length - incoming.length
+      // would quietly undo the seal, so those memoirs are left out. The reserved notice memoir an older
+      // build may have backed up is never restored (docs/19 3.10).
+      const addable = backup.memoirs.filter(({ id }) => id !== NOTICE_MEMOIR_ID)
+      const incoming = addable.filter(({ id }) => !context?.sealedIds.has(id))
+      sealedSkipped = (backup.skippedSealed ?? 0) + addable.length - incoming.length
       merged = merge(current, incoming, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : current
     })

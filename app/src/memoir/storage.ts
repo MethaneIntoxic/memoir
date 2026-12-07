@@ -6,6 +6,7 @@ import {
   sealedRecordIds,
   readStoredRecord,
   splitStoredRecords,
+  toStorableMemoirs,
   toStoredRecords,
   type DerivedFrom,
 } from './stored-records.ts'
@@ -130,7 +131,8 @@ export function createArchiveStore(memoirs: Memoir[], updatedAt = new Date().toI
   return {
     version: 3,
     updatedAt,
-    memoirs,
+    // A sealed memoir is stored as its envelope, never as a plain record with a seal date.
+    memoirs: toStorableMemoirs(memoirs),
   }
 }
 

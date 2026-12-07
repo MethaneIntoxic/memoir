@@ -1,3 +1,6 @@
+import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
+import { sealedLine } from './capsule.ts'
+import { mergeNameLists, nameKey, parseNames } from './people-places.ts'
 import type { Memoir } from './types.ts'
 import { carriesSeal, parseMemoir } from './validation.ts'
 
@@ -12,9 +15,18 @@ import { carriesSeal, parseMemoir } from './validation.ts'
 
 /**
  * Selects the form of this module. `false` is the step 2 form: there is no seal support, so a record that
- * carries a seal fails closed (S1). The seal-aware form belongs to the later feature batch.
+ * carries a seal fails closed (S1). `true` is the feature batch form (docs/19 3.9 S2 and 3.10): a memoir
+ * with a seal is stored as a sealed envelope that no shipped build can show, and read back unwrapped.
+ * The step 2 form stays reachable through the `sealAware` argument of the functions below, so a test can
+ * stand in for an older build.
  */
-export const SEAL_AWARE: boolean = false
+export const SEAL_AWARE: boolean = true
+
+/**
+ * The reserved id of the notice memoir that a later release leaves in the old record for older builds
+ * (docs/19 3.6). A restore or a `.memoir` import never adds it to the library.
+ */
+export const NOTICE_MEMOIR_ID = 'memoir.reserved.update-notice'
 
 /**
  * The build id, written into every record this build edits and into the envelope as `w` (docs/19 3.8).
@@ -69,25 +81,86 @@ function has(record: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(record, key)
 }
 
+/** The stored envelope of a sealed memoir (docs/19 3.10). `memoir` is the complete memoir as it is stored unsealed. */
+export type SealedEnvelope = {
+  id: string
+  createdAt: string
+  updatedAt: string
+  sealedUntil: string
+  sealed: { v: 1; memoir: Record<string, unknown> }
+}
+
+/** True for a record that has the envelope's `sealed` key, whether or not it is a valid envelope. */
+export function hasSealedKey(raw: unknown): raw is Record<string, unknown> {
+  return isRecord(raw) && has(raw, 'sealed')
+}
+
+/**
+ * The memoir inside a valid envelope, or null. Valid means (3.10): `sealed.v === 1`, the inner memoir
+ * parses, and its id, createdAt, updatedAt and sealedUntil equal the top-level ones. An outer record that
+ * would parse as a memoir by itself is refused too, because an older build would show it.
+ */
+function readEnvelope(raw: Record<string, unknown>): Memoir | null {
+  const sealed = raw.sealed
+  if (!isRecord(sealed) || sealed.v !== 1 || !isRecord(sealed.memoir)) return null
+  const memoir = parseMemoir(sealed.memoir)
+  if (!memoir) return null
+  if (
+    memoir.id !== raw.id
+    || memoir.createdAt !== raw.createdAt
+    || memoir.updatedAt !== raw.updatedAt
+    || memoir.sealedUntil === undefined
+    || memoir.sealedUntil !== raw.sealedUntil
+  ) {
+    return null
+  }
+  return parseMemoir(raw) === null ? memoir : null
+}
+
+/** The record as the old format stores it unsealed: the inside of a valid envelope, else the record itself. */
+export function unwrapStoredRecord(raw: unknown): unknown {
+  return hasSealedKey(raw) && readEnvelope(raw) ? (raw.sealed as { memoir: unknown }).memoir : raw
+}
+
 /**
  * Reads one stored record. Returns `null` when it cannot be shown as a memoir.
  *
- * Step 2 form: a record with a `sealed` or a top-level `sealedUntil` key was written by a later build.
- * This build has no seal support (its `parseMemoir` would drop the field and show the memoir), so the
- * record fails closed: it is unreadable and callers keep it verbatim. Otherwise the readable set is
- * exactly what `parseMemoir` accepts.
+ * Seal-aware form (docs/19 3.9 and 3.10):
+ * - A `sealed` key means a sealed envelope. It is read only when it validates; anything else is
+ *   unreadable and callers keep it verbatim. The memoir returned is the unwrapped one.
+ * - A top-level `sealedUntil` on a plain record is read normally (it is upgraded on the next write), unless
+ *   the value is not a day this build can interpret. A seal written by a newer build fails closed.
+ * - Otherwise the readable set is exactly what `parseMemoir` accepts.
+ *
+ * Step 2 form (`sealAware` false): a record with a `sealed` or a top-level `sealedUntil` key was written by
+ * a later build. This build has no seal support (its `parseMemoir` would drop the field and show the
+ * memoir), so the record fails closed.
  */
-export function readStoredRecord(raw: unknown): StoredMemoir | null {
-  if (!SEAL_AWARE && carriesSeal(raw)) return null
+export function readStoredRecord(raw: unknown, sealAware: boolean = SEAL_AWARE): StoredMemoir | null {
+  if (!sealAware) {
+    if (carriesSeal(raw)) return null
+    const memoir = parseMemoir(raw)
+    return memoir ? { memoir, raw } : null
+  }
+  if (isRecord(raw)) {
+    if (has(raw, 'sealed')) {
+      const memoir = readEnvelope(raw)
+      return memoir ? { memoir, raw } : null
+    }
+    if (has(raw, 'sealedUntil') && normalizeDay(raw.sealedUntil) === null) return null
+  }
   const memoir = parseMemoir(raw)
   return memoir ? { memoir, raw } : null
 }
 
-export function splitStoredRecords(records: readonly unknown[]): { items: StoredMemoir[]; unreadable: unknown[] } {
+export function splitStoredRecords(
+  records: readonly unknown[],
+  sealAware: boolean = SEAL_AWARE,
+): { items: StoredMemoir[]; unreadable: unknown[] } {
   const items: StoredMemoir[] = []
   const unreadable: unknown[] = []
   for (const record of records) {
-    const item = readStoredRecord(record)
+    const item = readStoredRecord(record, sealAware)
     if (item) items.push(item)
     else unreadable.push(record)
   }
@@ -103,12 +176,18 @@ export function sealedRecordIds(unreadable: readonly unknown[]): Set<string> {
   return ids
 }
 
-/** The id and title that may be shown for a record that could not be read. A sealed record shows neither title. */
-export function describeUnreadableRecord(record: unknown): { id: string | null; title: string | null } {
+/**
+ * The id and title that may be shown for a record that could not be read. A record that carries a seal
+ * never shows its title: in the seal-aware form it is named by its seal while the day is still ahead.
+ */
+export function describeUnreadableRecord(record: unknown, sealAware: boolean = SEAL_AWARE): { id: string | null; title: string | null } {
   if (!isRecord(record)) return { id: null, title: null }
+  const sealed = carriesSeal(record)
   return {
     id: typeof record.id === 'string' && record.id ? record.id : null,
-    title: !carriesSeal(record) && typeof record.title === 'string' && record.title.trim() ? record.title : null,
+    title: sealed
+      ? (sealAware ? sealedLine(record as { sealedUntil?: string }) || null : null)
+      : typeof record.title === 'string' && record.title.trim() ? record.title : null,
   }
 }
 
@@ -216,37 +295,134 @@ function mergeMemoirField(field: string, edited: unknown, baseline: unknown, raw
 }
 
 /**
- * The stored form of an edited memoir `edited`, which was derived from the record `raw`; `baseline` is
- * what this build made of `raw` when it read it. Stamps the record with the writer.
+ * What a list of names becomes when this edit changes it (docs/19 3.9). The visible names are merged with
+ * `mergeNameLists`. Entries the reader dropped (past the cap, not text) are appended verbatim, so hidden
+ * names survive, and a name whose text was cut keeps its full stored text for as long as it stays.
  */
-export function toStoredRecord(edited: Memoir, baseline: Memoir, raw: unknown): Record<string, unknown> {
+function storedNames(edited: unknown, baseline: unknown, raw: unknown): unknown[] {
+  const names = (value: unknown) => (Array.isArray(value) ? (value as string[]) : undefined)
+  const shown = parseNames(raw) ?? []
+  const visible = mergeNameLists(names(baseline), names(edited), shown)
+  if (!Array.isArray(raw)) return visible
+
+  const shownKeys = new Set(shown.map(nameKey))
+  const hidden: unknown[] = []
+  const uncut = new Map<string, string>()
+  for (const entry of raw) {
+    const cleaned = typeof entry === 'string' ? parseNames([entry])?.[0] : undefined
+    if (typeof entry !== 'string' || cleaned === undefined || !shownKeys.has(nameKey(cleaned))) {
+      hidden.push(entry)
+      continue
+    }
+    const full = entry.normalize('NFC').replace(/\s+/g, ' ').trim()
+    if (full !== cleaned && !uncut.has(nameKey(cleaned))) uncut.set(nameKey(cleaned), full)
+  }
+  const restored = visible.map((name) => {
+    const full = uncut.get(nameKey(name))
+    return full !== undefined && parseNames([full])?.[0] === name ? full : name
+  })
+  return [...restored, ...hidden]
+}
+
+/**
+ * Wraps a record, as the old format stores it unsealed, in the sealed envelope (docs/19 3.10), or returns
+ * null when it holds no valid seal or the envelope would not validate. `outer` is the envelope it replaces,
+ * so keys a later build added around the memoir are kept.
+ */
+function wrapSealed(body: Record<string, unknown>, outer?: Record<string, unknown>): Record<string, unknown> | null {
+  const until = normalizeDay(body.sealedUntil)
+  if (!until) return null
+  const inner = outer && isRecord(outer.sealed) ? outer.sealed : {}
+  const envelope = {
+    ...(outer ?? {}),
+    id: body.id,
+    createdAt: body.createdAt,
+    updatedAt: body.updatedAt,
+    sealedUntil: until,
+    sealed: { ...inner, v: 1, memoir: body },
+  }
+  return readEnvelope(envelope) ? envelope : null
+}
+
+/**
+ * The record to write for a memoir body (the old format, unsealed). A valid seal makes it an envelope; no
+ * seal makes it plain, which is how unsealing and opening early write. A seal this build cannot read is
+ * never written.
+ */
+function finishRecord(body: Record<string, unknown>, raw: unknown, sealAware: boolean): Record<string, unknown> {
+  if (!sealAware) return body
+  if (has(body, 'sealedUntil') && normalizeDay(body.sealedUntil) === null) delete body.sealedUntil
+  if (normalizeDay(body.sealedUntil) === null) return body
+  const envelope = wrapSealed(body, hasSealedKey(raw) ? raw : undefined)
+  if (envelope) return envelope
+  // The body is not a readable memoir, so no build would show it either way. A readable one must never be written plain.
+  if (parseMemoir(body)) throw new Error('A sealed memoir could not be prepared for storage.')
+  return body
+}
+
+/**
+ * A record that is carried untouched is written back as it was, except that a plain record with a valid
+ * `sealedUntil` (written before the envelope existed) becomes an envelope with unchanged content.
+ */
+function carryRecord(raw: unknown, sealAware: boolean): unknown {
+  if (!sealAware || !isRecord(raw) || has(raw, 'sealed') || normalizeDay(raw.sealedUntil) === null) return raw
+  return wrapSealed({ ...raw }) ?? raw
+}
+
+/**
+ * The stored form of an edited memoir `edited`, which was derived from the record `raw`; `baseline` is
+ * what this build made of `raw` when it read it. Stamps the record with the writer. For a sealed envelope
+ * the pass-through runs inside `sealed.memoir`, and the result is an envelope again while the edited
+ * memoir has a valid seal; a memoir whose seal was cleared is written plain.
+ */
+export function toStoredRecord(
+  edited: Memoir,
+  baseline: Memoir,
+  raw: unknown,
+  sealAware: boolean = SEAL_AWARE,
+): Record<string, unknown> {
   const stamp: WriterStamp = { build: BUILD, fields: [...KNOWN_MEMOIR_FIELDS] }
-  if (!isRecord(raw)) return { ...edited, _w: stamp }
+  const stored = sealAware ? unwrapStoredRecord(raw) : raw
+  if (!isRecord(stored)) return finishRecord({ ...edited, _w: stamp }, undefined, sealAware)
   const merged = mergeObject(
     edited as unknown as Record<string, unknown>,
     baseline as unknown as Record<string, unknown>,
-    raw,
+    stored,
     KNOWN_MEMOIR_FIELDS,
     mergeMemoirField,
   )
   // Sections whose assetId was repaired against the old photos must be stored against the edited ones.
   if (!sameValue(edited.assets, baseline.assets) && sameValue(edited.sections, baseline.sections)) {
-    merged.sections = mergeMemoirField('sections', edited.sections, baseline.sections, raw.sections)
+    merged.sections = mergeMemoirField('sections', edited.sections, baseline.sections, stored.sections)
   }
-  return { ...merged, _w: stamp }
+  // Names are lists: they merge, and what the reader hid stays.
+  for (const kind of ['people', 'places'] as const) {
+    if (sameValue(edited[kind], baseline[kind])) continue
+    const names = storedNames(edited[kind], baseline[kind], stored[kind])
+    if (names.length) merged[kind] = names
+    else delete merged[kind]
+  }
+  return finishRecord({ ...merged, _w: stamp }, raw, sealAware)
 }
 
 /**
  * Builds the array to store from the memoirs a transform returned. `items` are the memoirs read from the
  * stored records in the same transaction.
  *
- * - A memoir that is the very object read is untouched and is written as its raw record, byte for byte.
+ * - A memoir that is the very object read is untouched and is written as its raw record, byte for byte
+ *   (a plain record with a valid seal is upgraded to the envelope, its content unchanged).
  * - In `'edit'` mode a memoir with the id of a read memoir is an edit of the first such one (each raw
  *   record is used once) and goes through the pass-through rule.
  * - In `'replace'` mode only identity pairs. Everything else, and every memoir with no raw, is written as is.
  * - Every record that is not carried untouched gets the writer stamp.
+ * - A memoir with a valid seal is always written as an envelope, one without a seal always plain.
  */
-export function toStoredRecords(next: readonly Memoir[], items: readonly StoredMemoir[], derivedFrom: DerivedFrom = 'edit'): unknown[] {
+export function toStoredRecords(
+  next: readonly Memoir[],
+  items: readonly StoredMemoir[],
+  derivedFrom: DerivedFrom = 'edit',
+  sealAware: boolean = SEAL_AWARE,
+): unknown[] {
   const byIdentity = new Map<Memoir, StoredMemoir>()
   for (const item of items) byIdentity.set(item.memoir, item)
 
@@ -263,7 +439,7 @@ export function toStoredRecords(next: readonly Memoir[], items: readonly StoredM
 
   return next.map((memoir) => {
     const same = byIdentity.get(memoir)
-    if (same) return same.raw
+    if (same) return carryRecord(same.raw, sealAware)
 
     const paired = firstById.get(memoir.id)
     if (paired && !claimed.has(paired) && derivedFrom === 'replace') {
@@ -271,14 +447,22 @@ export function toStoredRecords(next: readonly Memoir[], items: readonly StoredM
       // record, with whatever a later build added to it, stays exactly as it was.
       if (sameValue(memoir, paired.memoir)) {
         claimed.add(paired)
-        return paired.raw
+        return carryRecord(paired.raw, sealAware)
       }
-      return toStoredRecord(memoir, memoir, undefined)
+      return toStoredRecord(memoir, memoir, undefined, sealAware)
     }
     if (paired && !claimed.has(paired)) {
       claimed.add(paired)
-      return toStoredRecord(memoir, paired.memoir, paired.raw)
+      return toStoredRecord(memoir, paired.memoir, paired.raw, sealAware)
     }
-    return toStoredRecord(memoir, memoir, undefined)
+    return toStoredRecord(memoir, memoir, undefined, sealAware)
   })
+}
+
+/**
+ * The stored form of memoirs that are not read from anywhere (a fresh library, test fixtures): sealed ones
+ * become envelopes. Nothing is stamped. A memoir that cannot be wrapped is returned as it is.
+ */
+export function toStorableMemoirs(memoirs: readonly Memoir[], sealAware: boolean = SEAL_AWARE): unknown[] {
+  return memoirs.map((memoir) => (sealAware ? wrapSealed({ ...memoir }) ?? memoir : memoir))
 }

@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { normalizeDay } from '../../../packages/memoir-core/index.mjs'
 import {
   BUILD,
   describeUnreadableRecord,
   KNOWN_MEMOIR_FIELDS,
+  NOTICE_MEMOIR_ID,
   readStoredRecord,
   sealedRecordIds,
   SEAL_AWARE,
   splitStoredRecords,
+  toStorableMemoirs,
   toStoredRecords,
+  unwrapStoredRecord,
 } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -39,10 +43,6 @@ function without(record: Raw, ...keys: string[]) {
   return copy
 }
 
-test('this is the step 2 form: seals are not understood', () => {
-  assert.equal(SEAL_AWARE, false)
-})
-
 test('KNOWN_MEMOIR_FIELDS lists exactly the top-level fields of a fully populated memoir', () => {
   const full = parseMemoir({
     ...createSampleMemoir(),
@@ -59,34 +59,106 @@ test('KNOWN_MEMOIR_FIELDS lists exactly the top-level fields of a fully populate
   assert.deepEqual([...KNOWN_MEMOIR_FIELDS].sort(), Object.keys(full).sort())
 })
 
-test('S1: a record with a sealed or sealedUntil key is unreadable, even when it would parse', () => {
+const DAY = '2031-01-01'
+
+/** The sealed envelope of docs/19 3.10 around a stored record. */
+function envelopeOf(body: Raw): Raw {
+  return { id: body.id, createdAt: body.createdAt, updatedAt: body.updatedAt, sealedUntil: body.sealedUntil, sealed: { v: 1, memoir: body } }
+}
+
+function sealedRaw(extra: Raw = {}, id = 'sealed-1'): Raw {
+  return envelopeOf(rawRecord({ sealedUntil: DAY, ...extra }, id))
+}
+
+test('this is the seal-aware form', () => {
+  assert.equal(SEAL_AWARE, true)
+})
+
+test('the step 2 form, as an older build runs it: a record with a sealed or sealedUntil key is unreadable (S1)', () => {
   for (const extra of [
-    { sealedUntil: '2031-01-01' },
+    { sealedUntil: DAY },
     { sealedUntil: 'a value from the future' },
     { sealedUntil: null },
     { sealed: { v: 1, memoir: {} } },
     { sealed: null },
   ]) {
     assert.ok(parseMemoir(rawRecord(extra)), 'the plain parser would show this memoir')
-    assert.equal(readStoredRecord(rawRecord(extra)), null)
+    assert.equal(readStoredRecord(rawRecord(extra), false), null)
   }
-  assert.ok(readStoredRecord(rawRecord()))
+  assert.ok(readStoredRecord(rawRecord(), false))
+  // A sealed envelope, as this build writes it, is unreadable to it and to every build before it.
+  const envelope = sealedRaw()
+  assert.equal(readStoredRecord(envelope, false), null)
+  assert.equal(parseMemoir(envelope), null)
+  assert.deepEqual(describeUnreadableRecord(envelope, false), { id: 'sealed-1', title: null })
 })
 
-test('S1: a sealed record never shows its title and is kept verbatim through any save', () => {
-  const sealed = rawRecord({ title: 'Secret title', sealedUntil: '2031-01-01' }, 'sealed-1')
-  const plain = rawRecord({}, 'plain-1')
-  assert.deepEqual(describeUnreadableRecord(sealed), { id: 'sealed-1', title: null })
-  assert.deepEqual(describeUnreadableRecord({ id: 'x', title: 'Visible' }), { id: 'x', title: 'Visible' })
+test('seal-aware read: a plain record with a real seal day is readable, one with a seal it cannot read is not', () => {
+  const sealed = readStoredRecord(rawRecord({ sealedUntil: DAY }))
+  assert.equal(sealed?.memoir.sealedUntil, DAY)
+  for (const value of ['a value from the future', null, '', 5, '2031-02-30', '12345-01-01']) {
+    assert.ok(parseMemoir(rawRecord({ sealedUntil: value })), 'the plain parser would show it, unsealed')
+    assert.equal(readStoredRecord(rawRecord({ sealedUntil: value })), null, String(value))
+  }
+  // An explicit undefined is a key this build cannot interpret too: nothing it writes has one.
+  assert.equal(readStoredRecord(rawRecord({ sealedUntil: undefined })), null)
+})
 
-  const { items, unreadable } = splitStoredRecords([sealed, plain])
+test('seal-aware read: an envelope is read unwrapped, and only when it validates', () => {
+  const envelope = sealedRaw({ feeling: 'good' })
+  const read1 = readStoredRecord(envelope)
+  assert.ok(read1)
+  assert.equal(read1.raw, envelope)
+  assert.deepEqual(read1.memoir, parseMemoir((envelope.sealed as Raw).memoir))
+  assert.equal(read1.memoir.sealedUntil, DAY)
+  assert.equal(read1.memoir.feeling, 'good')
+
+  const inner = (envelope.sealed as { memoir: Raw }).memoir
+  const bad: Record<string, Raw> = {
+    'a newer envelope format': { ...envelope, sealed: { v: 2, memoir: inner } },
+    'no version': { ...envelope, sealed: { memoir: inner } },
+    'no memoir': { ...envelope, sealed: { v: 1 } },
+    'a memoir that is not a memoir': { ...envelope, sealed: { v: 1, memoir: { title: 'x' } } },
+    'sealed is not an object': { ...envelope, sealed: 'x' },
+    'another id': { ...envelope, id: 'other' },
+    'another createdAt': { ...envelope, createdAt: '2020-01-01T00:00:00.000Z' },
+    'another updatedAt': { ...envelope, updatedAt: '2020-01-01T00:00:00.000Z' },
+    'another seal day': { ...envelope, sealedUntil: '2040-01-01' },
+    'no seal day outside': without(envelope, 'sealedUntil'),
+    'no seal day inside': { ...envelope, sealed: { v: 1, memoir: without(inner, 'sealedUntil') } },
+    // An outer record an older build would show on its own is never an envelope.
+    'an outer record that is a memoir': { ...rawRecord({}, 'sealed-1'), ...envelope },
+  }
+  for (const [name, record] of Object.entries(bad)) assert.equal(readStoredRecord(record), null, name)
+})
+
+test('an unreadable record that carries a seal never shows its title; it is named by its seal while the day is ahead', () => {
+  const future = rawRecord({ title: 'Secret title', sealedUntil: '2999-01-01' }, 'sealed-1')
+  const past = rawRecord({ title: 'Secret title', sealedUntil: '2000-01-01', assets: 'broken' }, 'sealed-2')
+  const named = [describeUnreadableRecord(sealedRaw({ sealedUntil: '2999-01-01' })), describeUnreadableRecord({ ...future, assets: 'broken' })]
+  for (const { id, title } of named) {
+    assert.equal(id, 'sealed-1')
+    assert.match(title ?? '', /^Sealed until .*2999/)
+    assert.equal((title ?? '').includes('Secret'), false)
+  }
+  assert.deepEqual(describeUnreadableRecord(past), { id: 'sealed-2', title: null })
+  assert.deepEqual(describeUnreadableRecord({ id: 'x', title: 'Visible' }), { id: 'x', title: 'Visible' })
+  assert.deepEqual(describeUnreadableRecord({ ...future, sealedUntil: 'x' }), { id: 'sealed-1', title: null })
+  // As an older build names it: not at all.
+  assert.deepEqual(describeUnreadableRecord(future, false), { id: 'sealed-1', title: null })
+})
+
+test('a sealed envelope is kept verbatim through any save, and the plain records around it are saved', () => {
+  const sealed = sealedRaw({ title: 'Secret title' })
+  const plain = rawRecord({}, 'plain-1')
+  const { items, unreadable } = splitStoredRecords([sealed, plain], false)
   assert.equal(items.length, 1)
   assert.deepEqual(unreadable, [sealed])
-  const stored = [...toStoredRecords(items.map(({ memoir }) => ({ ...memoir, title: 'Edited' })), items), ...unreadable]
+  const stored = [...toStoredRecords(items.map(({ memoir }) => ({ ...memoir, title: 'Edited' })), items, 'edit', false), ...unreadable]
   assert.equal(stored[1], sealed)
 })
 
-test('the readable and unreadable sets are exactly the plain parser, apart from seals (corpus)', () => {
+test('the readable and unreadable sets are exactly the plain parser, apart from the seal rules (corpus)', () => {
   let seed = 12345
   const random = () => {
     seed = (seed * 1664525 + 1013904223) % 4294967296
@@ -96,31 +168,54 @@ test('the readable and unreadable sets are exactly the plain parser, apart from 
   const fields = [...KNOWN_MEMOIR_FIELDS, 'sealed', 'sealedUntil', 'feeling', '_w', 'people']
   const values: unknown[] = [null, 0, 1, '', 'x', 'noir-journal', 'romantic', [], {}, [{}], '2031-01-01', '#abcdef', true, { kind: 'link', url: 'https://example.com' }]
 
-  let readable = 0
-  let sealedOut = 0
+  const counts = { plain: 0, sealedPlain: 0, failedClosed: 0, envelope: 0, badEnvelope: 0 }
   for (let index = 0; index < 4000; index += 1) {
-    const record: unknown = random() < 0.03 ? pick([null, 'junk', 7, [], undefined]) : rawRecord()
+    let record: unknown = random() < 0.03 ? pick([null, 'junk', 7, [], undefined]) : rawRecord()
     if (typeof record === 'object' && record !== null && !Array.isArray(record)) {
+      const fresh = record as Raw
+      if (random() < 0.3) fresh.sealedUntil = pick(['2031-01-01', '2031-01-01', '2999-12-31', 'x'])
       for (let change = Math.floor(random() * 4); change > 0; change -= 1) {
         const field = pick(fields)
-        if (random() < 0.4) delete (record as Raw)[field]
-        else (record as Raw)[field] = pick(values)
+        if (random() < 0.4) delete fresh[field]
+        else fresh[field] = pick(values)
+      }
+      // Some records are wrapped in an envelope, a few of them damaged.
+      if (random() < 0.25 && parseMemoir(fresh) && typeof fresh.sealedUntil === 'string' && !('sealed' in fresh)) {
+        record = envelopeOf(fresh)
+        if (random() < 0.3) record = { ...(record as Raw), id: 'another' }
       }
     }
 
-    const plain = parseMemoir(record)
-    const hasSeal = typeof record === 'object' && record !== null && ('sealed' in record || 'sealedUntil' in record)
     const result = readStoredRecord(record)
-    if (plain && !hasSeal) {
-      readable += 1
+    const object = typeof record === 'object' && record !== null && !Array.isArray(record) ? (record as Raw) : null
+    if (object && 'sealed' in object) {
+      const inner = parseMemoir((object.sealed as Raw | null)?.memoir)
+      const valid = inner !== null && object.id === inner.id && object.createdAt === inner.createdAt
+        && object.updatedAt === inner.updatedAt && inner.sealedUntil !== undefined && object.sealedUntil === inner.sealedUntil
+        && parseMemoir(object) === null && (object.sealed as Raw).v === 1
+      assert.equal(result !== null, valid)
+      if (valid) {
+        counts.envelope += 1
+        assert.deepEqual(result?.memoir, inner)
+      } else counts.badEnvelope += 1
+      continue
+    }
+    const plain = parseMemoir(record)
+    const unreadableSeal = object !== null && 'sealedUntil' in object && normalizeDay(object.sealedUntil) === null
+    if (plain && !unreadableSeal) {
+      counts.plain += 1
+      if (object && 'sealedUntil' in object) counts.sealedPlain += 1
       assert.deepEqual(result?.memoir, plain)
       assert.equal(result?.raw, record)
     } else {
-      if (plain) sealedOut += 1
+      if (plain) counts.failedClosed += 1
       assert.equal(result, null)
     }
+    // The step 2 form is the same, except that every seal key fails closed.
+    const older = readStoredRecord(record, false)
+    assert.equal(older !== null, plain !== null && !(object && ('sealed' in object || 'sealedUntil' in object)))
   }
-  assert.ok(readable > 500 && sealedOut > 100, `corpus too thin: ${readable} readable, ${sealedOut} sealed`)
+  assert.ok(counts.plain > 500 && counts.sealedPlain > 20 && counts.failedClosed > 100 && counts.envelope > 20 && counts.badEnvelope > 10, JSON.stringify(counts))
 })
 
 test('an untouched save writes every raw record back byte for byte, and with no stamp', () => {
@@ -344,4 +439,201 @@ test('sealedRecordIds lists the ids of unreadable records that carry a seal and 
     null,
   ])
   assert.deepEqual([...ids].sort(), ['s1', 's2'])
+})
+
+/* ---------- S2: sealing, opening, the plain-to-envelope upgrade ---------- */
+
+test('sealing writes the envelope: five keys outside, the pass-through memoir and its stamp inside', () => {
+  const raw = rawRecord({ feeling: 'a word from a later build', future: { a: [1] } })
+  const [stored] = save([raw], ([memoir]) => [{ ...memoir, sealedUntil: DAY, updatedAt: '2027-01-01T00:00:00.000Z' }])
+
+  assert.deepEqual(Object.keys(stored).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+  assert.equal(stored.sealedUntil, DAY)
+  assert.equal(stored.updatedAt, '2027-01-01T00:00:00.000Z')
+  const inner = (stored.sealed as { v: number; memoir: Raw }).memoir
+  assert.equal((stored.sealed as { v: number }).v, 1)
+  assert.equal(inner.sealedUntil, DAY)
+  assert.equal(inner.feeling, 'a word from a later build')
+  assert.deepEqual(inner.future, { a: [1] })
+  assert.deepEqual(inner._w, stamp())
+  assert.equal('_w' in stored, false)
+  // It reads back as the sealed memoir, and no build that does not know the seal can read it.
+  assert.equal(readStoredRecord(stored)?.memoir.sealedUntil, DAY)
+  assert.equal(parseMemoir(stored), null)
+  assert.equal(readStoredRecord(stored, false), null)
+  assert.equal(unwrapStoredRecord(stored), inner)
+})
+
+test('editing a sealed memoir keeps it sealed, keeps what it did not change, and edits inside the envelope', () => {
+  const envelope = { ...sealedRaw({ feeling: 'a word from a later build' }), outerFuture: 'kept' }
+  const [stored] = save([envelope], ([memoir]) => [{ ...memoir, title: 'New title', updatedAt: '2027-01-01T00:00:00.000Z' }])
+
+  assert.equal(stored.outerFuture, 'kept')
+  assert.equal(stored.updatedAt, '2027-01-01T00:00:00.000Z')
+  assert.equal(stored.sealedUntil, DAY)
+  const inner = (stored.sealed as { memoir: Raw }).memoir
+  assert.equal(inner.title, 'New title')
+  assert.equal(inner.updatedAt, '2027-01-01T00:00:00.000Z')
+  assert.equal(inner.feeling, 'a word from a later build')
+  assert.deepEqual(inner._w, stamp())
+  assert.equal(readStoredRecord(stored)?.memoir.title, 'New title')
+})
+
+test('changing the seal day writes the new day outside and inside', () => {
+  const [stored] = save([sealedRaw()], ([memoir]) => [{ ...memoir, sealedUntil: '2040-06-01' }])
+  assert.equal(stored.sealedUntil, '2040-06-01')
+  assert.equal(((stored.sealed as { memoir: Raw }).memoir).sealedUntil, '2040-06-01')
+  assert.ok(readStoredRecord(stored))
+})
+
+test('opening early writes the plain record, with what the envelope held, and no seal at all', () => {
+  const envelope = sealedRaw({ feeling: 'a word from a later build', people: ['Ana'] })
+  const [stored] = save([envelope], ([memoir]) => {
+    const { sealedUntil, ...rest } = memoir
+    void sealedUntil
+    return [rest]
+  })
+
+  assert.equal('sealed' in stored, false)
+  assert.equal('sealedUntil' in stored, false)
+  assert.equal(stored.feeling, 'a word from a later build')
+  assert.deepEqual(stored.people, ['Ana'])
+  assert.deepEqual(stored._w, stamp())
+  assert.ok(parseMemoir(stored), 'a plain record every build can read')
+  assert.equal(readStoredRecord(stored)?.memoir.sealedUntil, undefined)
+})
+
+test('a new, restored or imported memoir with a seal is wrapped, and one without a seal is written plain', () => {
+  const sealed = { ...createSampleMemoir(), id: 'new', sealedUntil: DAY }
+  for (const mode of ['edit', 'replace'] as const) {
+    const [stored] = save([], () => [sealed], mode)
+    assert.deepEqual(Object.keys(stored).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+    assert.deepEqual((stored.sealed as { memoir: Raw }).memoir, { ...sealed, _w: stamp() })
+  }
+  // A replacement of a stored record by a sealed memoir is wrapped as is, with nothing carried over.
+  const [replaced] = save([rawRecord({ feeling: 'later' }, 'a')], ([memoir]) => [{ ...memoir, sealedUntil: DAY, updatedAt: '2027-01-01T00:00:00.000Z' }], 'replace')
+  assert.equal('feeling' in (replaced.sealed as { memoir: Raw }).memoir, false)
+  const [plain] = save([], () => [createSampleMemoir()])
+  assert.equal('sealed' in plain, false)
+})
+
+test('a seal this build cannot read is never written, and a sealed memoir is never written as a plain record with a seal date', () => {
+  const [stored] = save([], () => [{ ...createSampleMemoir(), sealedUntil: 'not a day' as string }])
+  assert.equal('sealedUntil' in stored, false)
+  assert.equal('sealed' in stored, false)
+  const [cleared] = save([], () => [{ ...createSampleMemoir(), sealedUntil: undefined }])
+  assert.equal('sealedUntil' in cleared, false)
+
+  // However a memoir is saved, a record with a top-level seal date is always an envelope.
+  const raws = [rawRecord({ sealedUntil: DAY }, 'a'), sealedRaw({}, 'b'), rawRecord({}, 'c')]
+  for (const edit of [
+    (memoirs: Memoir[]) => [...memoirs],
+    (memoirs: Memoir[]) => memoirs.map((memoir) => ({ ...memoir, title: 'T' })),
+    (memoirs: Memoir[]) => memoirs.map((memoir) => ({ ...memoir, sealedUntil: DAY })),
+    (memoirs: Memoir[]) => memoirs.map((memoir) => ({ ...memoir, sealedUntil: undefined })),
+    (memoirs: Memoir[]) => memoirs.slice(1),
+  ]) {
+    for (const mode of ['edit', 'replace'] as const) {
+      for (const record of save(raws, edit, mode)) {
+        if ('sealedUntil' in record) {
+          assert.ok('sealed' in record)
+          assert.ok(readStoredRecord(record), 'and it validates')
+        }
+      }
+    }
+  }
+})
+
+test('an untouched plain record with a valid seal day is upgraded to the envelope whenever the array is written', () => {
+  const plain = rawRecord({ sealedUntil: DAY, feeling: 'later', _w: { build: 'old', fields: ['id'] } }, 'sealed-plain')
+  const other = rawRecord({}, 'other')
+  const envelope = sealedRaw({}, 'already')
+  const raws = [plain, other, envelope]
+
+  // Any write: deleting another memoir, editing another one, a restore that changes nothing here.
+  for (const stored of [
+    save(raws, (memoirs) => memoirs.filter(({ id }) => id !== 'other')),
+    save(raws, (memoirs) => memoirs.map((memoir) => (memoir.id === 'other' ? { ...memoir, title: 'T' } : memoir))),
+    save(raws, (memoirs) => [...memoirs], 'replace'),
+  ]) {
+    const upgraded = stored.find(({ id }) => id === 'sealed-plain')!
+    assert.deepEqual(Object.keys(upgraded).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+    assert.deepEqual((upgraded.sealed as { memoir: Raw }).memoir, plain, 'its content is unchanged, stamp and all')
+    assert.equal(stored.find(({ id }) => id === 'already'), envelope, 'an envelope is carried as it is')
+  }
+  assert.equal(save(raws, (memoirs) => [...memoirs])[1], other)
+})
+
+test('an older build that saves around an envelope leaves it exactly as it was (step 2 form)', () => {
+  const sealed = [sealedRaw({}, 's1'), sealedRaw({ sealedUntil: '2999-01-01' }, 's2')]
+  const raws = [...sealed, rawRecord({}, 'plain')]
+  const { items, unreadable } = splitStoredRecords(raws, false)
+  assert.deepEqual(items.map(({ memoir }) => memoir.id), ['plain'])
+  const written = [...toStoredRecords(items.map(({ memoir }) => ({ ...memoir, title: 'Edited by an older build' })), items, 'edit', false), ...unreadable]
+  assert.equal(written[1], sealed[0])
+  assert.equal(written[2], sealed[1])
+  // And what it wrote is read by this build in full.
+  assert.deepEqual(splitStoredRecords(written).items.map(({ memoir }) => memoir.id).sort(), ['plain', 's1', 's2'])
+})
+
+test('toStorableMemoirs wraps sealed memoirs and leaves the rest alone', () => {
+  const plain = createSampleMemoir()
+  const sealed = { ...createSampleMemoir(), id: 's', sealedUntil: DAY }
+  const [first, second] = toStorableMemoirs([plain, sealed]) as Raw[]
+  assert.equal(first, plain)
+  assert.deepEqual(Object.keys(second).sort(), ['createdAt', 'id', 'sealed', 'sealedUntil', 'updatedAt'])
+  assert.deepEqual((second.sealed as { memoir: Raw }).memoir, sealed)
+  assert.equal(toStorableMemoirs([sealed], false)[0], sealed)
+})
+
+/* ---------- people and places merge, and hidden names survive ---------- */
+
+test('editing the names merges them, and names the reader hid stay after the visible ones', () => {
+  const many = Array.from({ length: 25 }, (_, index) => `Person ${String(index + 1).padStart(2, '0')}`)
+  const raw = rawRecord({ people: [...many, 7, '   '] })
+  const [item] = read([raw])
+  assert.equal(item.memoir.people?.length, 20)
+
+  const [added] = save([raw], ([memoir]) => [{ ...memoir, people: memoir.people!.slice(0, 19) }])
+  const names = added.people as unknown[]
+  assert.deepEqual(names.slice(0, 19), many.slice(0, 19))
+  // Everything past the cap, and the entries that are not names, are kept verbatim after them.
+  assert.deepEqual(names.slice(19), [...many.slice(20), 7, '   '])
+  assert.equal(names.includes(many[19]), false, 'the visible name the person removed is gone')
+
+  const [cleared] = save([raw], ([memoir]) => [{ ...memoir, people: undefined }])
+  assert.deepEqual(cleared.people, [...many.slice(20), 7, '   '])
+  const [none] = save([rawRecord({ people: ['Ana'] })], ([memoir]) => [{ ...memoir, people: undefined }])
+  assert.equal('people' in none, false)
+})
+
+test('a name whose text was cut keeps its full stored text while it stays, and goes when the person removes it', () => {
+  const long = `${'x'.repeat(80)}`
+  const raw = rawRecord({ places: ['Tokyo', long] })
+  const [item] = read([raw])
+  assert.equal(item.memoir.places?.[1].length, 60)
+
+  const [kept] = save([raw], ([memoir]) => [{ ...memoir, places: [...memoir.places!, 'Oslo'] }])
+  assert.deepEqual(kept.places, ['Tokyo', long, 'Oslo'])
+  const [renamed] = save([raw], ([memoir]) => [{ ...memoir, places: ['Tokyo', 'x'.repeat(59)] }])
+  assert.deepEqual(renamed.places, ['Tokyo', 'x'.repeat(59)])
+  const [removed] = save([raw], ([memoir]) => [{ ...memoir, places: ['Tokyo'] }])
+  assert.deepEqual(removed.places, ['Tokyo'])
+})
+
+test('a name list that is edited merges with what is stored, name by name', () => {
+  const raw = rawRecord({ people: ['Ana', 'Ben'] })
+  const [item] = read([raw])
+  // The edit was made on a copy that has since been saved elsewhere with another name added: the memoir
+  // the edit started from still has two names, while the stored record has three.
+  const stored = { ...raw, people: ['Ana', 'Ben', 'Cy'] }
+  const edited = { ...item.memoir, people: ['Ana', 'Dee'] }
+  const [merged] = toStoredRecords([edited], [{ memoir: item.memoir, raw: stored }], 'edit') as Raw[]
+  assert.deepEqual(merged.people, ['Ana', 'Cy', 'Dee'])
+})
+
+test('the notice memoir id is reserved', () => {
+  assert.equal(typeof NOTICE_MEMOIR_ID, 'string')
+  assert.ok(NOTICE_MEMOIR_ID.length > 0)
+  assert.equal(createSampleMemoir().id === NOTICE_MEMOIR_ID, false)
 })

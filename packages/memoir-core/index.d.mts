@@ -233,6 +233,8 @@ export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayloa
 export function parseMemoir(value: unknown): Memoir | null
 /** True when a record has a `sealed` key or a top-level `sealedUntil` key. */
 export function carriesSeal(value: unknown): boolean
+/** True when a record has a `sealed` key, or a `sealedUntil` key that is not a real day. A real day is read normally. */
+export function carriesUnreadableSeal(value: unknown): boolean
 export function parseMemoirList(value: unknown): Memoir[]
 export function parsePortableMemoirArchive(bytes: ArrayBuffer | Uint8Array): PortableMemoirResult
 export function parseRewriteText(value: unknown): string | null
