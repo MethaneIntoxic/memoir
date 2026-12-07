@@ -9,7 +9,7 @@ import {
   type SkippedMemoir,
 } from './library-backup.ts'
 import { inspectLockedBackup, isLockedBackup, LOCKED_BACKUP_EXTENSION, LOCKED_BACKUP_MIME, lockBackup, unlockBackup } from './backup-lock.ts'
-import { upsertMemoirInArchive } from './document.ts'
+import { mergeDraftForSave, upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
 import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
@@ -71,14 +71,26 @@ export function describeBackupError(error: unknown): string {
 /**
  * A reader for `runLibraryBackup` that adds one memoir that could not be saved, so a backup made after
  * a failed save still holds the edit. Without it the file would only have what was stored before.
+ * The edit is merged with the stored copy the way a save would. A stored copy that is newer than the
+ * edit is never replaced: the edit is added as a separate memoir instead, so neither is lost.
  */
 export function readArchiveWithUnsavedMemoir(
-  memoir: Memoir,
+  unsaved: { memoir: Memoir; base: Memoir | null },
   read: () => Promise<ArchiveReport> = () => readArchiveWithReport({ strict: true }),
 ): () => Promise<ArchiveReport> {
   return async () => {
     const report = await read()
-    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, memoir) }
+    const stored = report.memoirs.find(({ id }) => id === unsaved.memoir.id)
+    let merged = unsaved.memoir
+    try {
+      merged = mergeDraftForSave(unsaved.memoir, unsaved.base, stored)
+    } catch {
+      // A merge that makes an invalid memoir falls back to the edit as the person has it.
+    }
+    if (stored && stored.updatedAt > merged.updatedAt) {
+      return { ...report, memoirs: [{ ...merged, id: createId() }, ...report.memoirs] }
+    }
+    return { ...report, memoirs: upsertMemoirInArchive(report.memoirs, merged) }
   }
 }
 
@@ -267,7 +279,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     const failure = input.signal?.aborted ? input.signal.reason : error
     if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
     const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
-    if (kind === 'too-large') return { ok: false, error: 'Your library is too large to save here, so nothing was restored. Nothing was changed.' }
+    if (kind === 'too-large') return { ok: false, error: 'Your library is too large to save here, so nothing was restored.' }
     if (kind === 'quota') return { ok: false, error: "There isn't enough room on this device to restore this. Nothing was changed." }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }

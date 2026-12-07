@@ -63,6 +63,8 @@ function memoryIndexedDb(initial?: unknown) {
     abortNextWrite: false,
     /** Like Chrome: a value above this size is refused when the transaction writes it. */
     maxValueBytes: null as number | null,
+    /** Chrome often refuses an oversized value when put() is called, with DataError, not later. */
+    maxValueThrows: false,
     /** Like a full disk: any write is refused with QuotaExceededError. */
     quotaFull: false,
   }
@@ -121,6 +123,9 @@ function memoryIndexedDb(initial?: unknown) {
           get: (key: string) => request(() => structuredClone(pending.get(key)), false, key),
           put: (value: unknown, key: string) => {
             const copy = structuredClone(value)
+            if (env.maxValueThrows && env.maxValueBytes !== null && (JSON.stringify(copy)?.length ?? 0) > env.maxValueBytes) {
+              throw new DOMException('Data provided to an operation does not meet requirements.', 'DataError')
+            }
             return request(() => pending.set(key, copy), true, undefined, JSON.stringify(copy)?.length ?? 0)
           },
           delete: (key: string) => request(() => pending.delete(key), true),
@@ -790,6 +795,21 @@ test('a save above the value size limit fails with an error that reads as too la
   assert.deepEqual((await readArchive()).map(({ id }) => id).sort(), ['kept', 'small'])
 })
 
+test('a value refused by put() itself, as Chrome does, also reads as too large and changes nothing', async () => {
+  const { env, indexedDB } = memoryIndexedDb({ version: 3, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [bigMemoir('kept', 1_000)] })
+  installLocalStorage({}, indexedDB)
+  env.maxValueBytes = 5_000
+  env.maxValueThrows = true
+  const before = structuredClone(env.read().get(recordKey))
+
+  const failure = await updateArchive((current) => [bigMemoir('new', 10_000), ...current]).then(() => null, (error: unknown) => error)
+
+  assert.ok(failure instanceof DOMException)
+  assert.equal(failure.name, 'DataError')
+  assert.equal(classifySaveError(failure), 'too-large')
+  assert.deepEqual(env.read().get(recordKey), before)
+})
+
 test('a full device is told apart from a library that is too large', async () => {
   const { env, indexedDB } = memoryIndexedDb({ version: 3, updatedAt: '2026-01-01T00:00:00.000Z', memoirs: [createSampleMemoir()] })
   installLocalStorage({}, indexedDB)
@@ -813,7 +833,7 @@ test('the backup file made after a failed save holds the unsaved edit as well as
 
   let file: Uint8Array | null = null
   const outcome = await runLibraryBackup({
-    readArchive: readArchiveWithUnsavedMemoir(edit),
+    readArchive: readArchiveWithUnsavedMemoir({ memoir: edit, base: null }),
     deliver: async (_name, content) => { file = content; return 'download' },
     recordBackup: () => null,
   })

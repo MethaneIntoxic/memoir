@@ -19,6 +19,12 @@ export const VALUE_WALL_BYTES = 127 * MIB
 /** From here the library is quietly offered a backup (3.8, P1b). */
 export const LARGE_LIBRARY_NUDGE_BYTES = 100 * MIB
 
+/**
+ * A bare `UnknownError` is only taken for the size wall when the library plus the new copy is this big.
+ * A little under the wall, to allow for the text and structure the estimate leaves out.
+ */
+export const UNKNOWN_ERROR_TOO_LARGE_BYTES = 115 * MIB
+
 /** Text and structure that is not a photo or a track. A rough allowance per memoir. */
 const MEMOIR_OVERHEAD_BYTES = 4096
 
@@ -30,16 +36,18 @@ function readError(error: unknown): ErrorLike {
 
 /**
  * Sorts a storage error into "too large for one record", "out of space" or anything else.
- * `libraryBytes` (from `estimateArchiveBytes`) settles a bare `UnknownError`, which Chrome also raises
- * for other disk trouble: it only counts as the size wall when the library is near the wall.
+ * `libraryBytes` (from `estimateArchiveBytes`, counting the stored library plus the new copy) settles a
+ * bare `UnknownError`, which Chrome also raises for other disk trouble: it only counts as the size wall
+ * when the library is near the wall. A lost connection is never the size wall.
  */
 export function classifySaveError(error: unknown, context: { libraryBytes?: number } = {}): SaveProblemKind {
   const { name, message, code } = readError(error)
   if (name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED' || code === 22) return 'quota'
+  if (typeof message === 'string' && /connection|lost/i.test(message)) return 'other'
   if (typeof message === 'string' && /too large/i.test(message)) return 'too-large'
   // The record key is a constant, so a key problem cannot be the cause; the value is.
   if (name === 'DataError') return 'too-large'
-  if (name === 'UnknownError' && (context.libraryBytes ?? 0) >= LARGE_LIBRARY_NUDGE_BYTES) return 'too-large'
+  if (name === 'UnknownError' && (context.libraryBytes ?? 0) >= UNKNOWN_ERROR_TOO_LARGE_BYTES) return 'too-large'
   return 'other'
 }
 
@@ -63,18 +71,52 @@ export function estimateArchiveBytes(memoirs: readonly Memoir[]): number {
   return bytes
 }
 
-/** What a failed save of one memoir says. Short and calm. */
+/** The library with `memoir` in it (replacing its stored copy), for judging how big a save would be. */
+export function estimateArchiveBytesWith(memoirs: readonly Memoir[], memoir: Memoir): number {
+  return estimateArchiveBytes([memoir, ...memoirs.filter(({ id }) => id !== memoir.id)])
+}
+
+/** A memoir that could not be saved, kept so a file can still hold it. */
+export type FailedSave = {
+  kind: Exclude<SaveProblemKind, 'other'>
+  /** The copy that was being saved. */
+  memoir: Memoir
+  /** The stored copy the editing session started from, for merging (see `mergeDraftForSave`). */
+  base: Memoir | null
+  /**
+   * True when the memoir on screen is what the person is working on, so edits made after the failure
+   * belong in the file. False for sealing and opening early, where the screen keeps the old copy until
+   * the save works and `memoir` is the change that was asked for.
+   */
+  followsDraft: boolean
+}
+
+/**
+ * Picks what goes into the file: the live draft as it is now when it is the same memoir (so a later edit
+ * is not left out), otherwise the copy that failed to save. `prepare` is the same cleaning a save applies.
+ */
+export function chooseMemoirToKeep(
+  failed: FailedSave,
+  live: Memoir | null,
+  liveBase: Memoir | null,
+  prepare: (memoir: Memoir) => Memoir,
+): { memoir: Memoir; base: Memoir | null } {
+  if (failed.followsDraft && live && live.id === failed.memoir.id) return { memoir: prepare(live), base: liveBase }
+  return { memoir: failed.memoir, base: failed.base }
+}
+
+/** What a failed save says. Short and calm. */
 export type SaveProblemCopy = { title: string; body: string }
 
 export function describeSaveProblem(kind: Exclude<SaveProblemKind, 'other'>): SaveProblemCopy {
   return kind === 'too-large'
     ? {
         title: 'Your library is too large to save here.',
-        body: "This edit isn't saved yet, but it's still on screen. Save your library to a file so nothing is lost.",
+        body: "This hasn't been saved yet, but it's still on screen. Save your library to a file so nothing is lost.",
       }
     : {
         title: "There isn't enough room on this device.",
-        body: "This edit isn't saved yet, but it's still on screen. Save your library to a file, or free up some space and try again.",
+        body: "This hasn't been saved yet, but it's still on screen. Save your library to a file, or free up some space and try again.",
       }
 }
 
