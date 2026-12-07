@@ -588,6 +588,15 @@ against the same profile runs old code against new data. That is the same situat
 old code sees only what it can read, and the imports collect what it writes), but it is not stoppable by a
 web rollback script. Native stores cannot roll back at all.
 
+**As built (RF).** `scripts/rollback-web.mjs` and `release-floor.json` at the repo root. Usage:
+`npm run rollback:web -- <versionId> [--dry-run] [--deployments-file <path>]`. `--dry-run` runs every check and
+prints the pinned `wrangler rollback` command without running it; `--deployments-file` reads a saved
+`wrangler deployments list` output (for the 5.4 rehearsal) and always implies a dry run. A version's age is
+the position of its **first** deployment, so a version a past rollback re-deployed still counts as old. The
+script refuses when the floor is unset (`floorVersionId: null`, the state until release 3 fills it in), is
+malformed, or is not in the list, and when the target is not in the list. It does not deploy; the real
+rollback is the pinned `wrangler rollback`, which still asks for confirmation.
+
 What can ship together: P1a and S1 with step 2; P1b and the sealed envelope with the feature batch; the new
 fake IDB and the new store code with each other (not wired until A); the UI refactor with C. What must
 **not** ship together: A and B (otherwise the rollback target of B is not in the field), B and the UI
