@@ -597,13 +597,18 @@ version's own creation time instead.
 - Usage: `npm run rollback:web -- <versionId> [--dry-run] [--version-file <path>] [--floor-file <path>]`.
 - `release-floor.json` is `{ "floorVersionId", "floorCreatedOn", "floorName", "since", "note" }`.
   `floorCreatedOn` is the floor version's `metadata.created_on` (from `npx wrangler@4.170.0 versions view <id>
-  --json`), written down when the floor is set. A floor with either value missing refuses everything.
+  --json`), written down when the floor is set, as a full UTC time with a Z (`2026-11-20T10:03:41.118Z`); a
+  looser value is refused because it would be read in some other zone. A floor with either value missing or
+  malformed refuses everything. On every real run the script also looks the floor version up in Cloudflare and
+  refuses if its id does not match or its `created_on` differs from `floorCreatedOn` by more than 1 second,
+  which catches a wrong id or the wrong account. Rehearsals (`--version-file`, `--floor-file`) skip that lookup.
 - The script looks up the target with `versions view <id> --json`, and refuses it if it was created before the
   floor, if its creation time cannot be read, or if the details are for another version. The floor version
   itself is allowed.
 - Before the lookup it compares the floor with the one on `origin/master` (`git fetch origin master`, then
   `git show origin/master:release-floor.json`). A newer floor there is a refusal ("update this checkout"); if
-  git cannot answer, it warns and goes on.
+  git cannot answer, it warns and goes on. The fetch runs unattended (no prompts, no stdin, about 20 seconds
+  at most); if it fails or times out the cached `origin/master` is not trusted and the warning is printed.
 - `--dry-run` runs every check and prints the pinned `wrangler rollback` command without running it.
   `--version-file` reads a saved `versions view --json` output instead of asking Cloudflare, and implies a dry
   run. `--floor-file` uses another floor file, so the 5.4 rehearsal can test a set floor; it is allowed only with

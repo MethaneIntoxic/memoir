@@ -22,15 +22,17 @@ const versions = {
 const FLOOR = JSON.parse(fixture('floor-set.json'))
 const NEWER_FLOOR = { ...FLOOR, floorVersionId: '55555555-5555-4555-8555-555555555555', floorCreatedOn: '2026-12-05T08:00:00.000Z' }
 
-function harness({ floor = FLOOR, origin = floor, viewStatus = 0, views = versions, rollbackStatus = 0 } = {}) {
+function harness({ floor = FLOOR, origin = floor, fetchStatus = 0, viewStatus = 0, views = versions, rollbackStatus = 0 } = {}) {
   const calls = []
+  const options = []
   const out = []
   const err = []
   const files = new Map([['floor.json', JSON.stringify(floor)]])
-  const run = (command, args) => {
+  const run = (command, args, opts) => {
     calls.push([command, ...args])
+    options.push(opts)
     if (command === 'git') {
-      if (args[0] === 'fetch') return { status: 0, stdout: '' }
+      if (args[0] === 'fetch') return { status: fetchStatus, stdout: '' }
       // `git show origin/master:release-floor.json`
       return origin === null ? { status: 128, stdout: '' } : { status: 0, stdout: JSON.stringify(origin) }
     }
@@ -49,7 +51,7 @@ function harness({ floor = FLOOR, origin = floor, viewStatus = 0, views = versio
     return { code, out, err }
   }
   const rollbacks = () => calls.filter((call) => call.includes('rollback'))
-  return { go, calls, out, err, rollbacks, files }
+  return { go, calls, options, out, err, rollbacks, files }
 }
 
 test('parseVersion reads the real versions view --json shape', () => {
@@ -107,11 +109,14 @@ test('a version created before the floor stays refused however it was deployed s
   assert.equal(split.reason, 'below-floor')
 })
 
-test('dry run looks the version up but never rolls back, even when it passes', () => {
+test('dry run looks the version and the floor up but never rolls back, even when it passes', () => {
   const h = harness()
   h.go([AFTER, '--dry-run'])
-  assert.equal(h.calls.filter((c) => c[0] === 'npx').length, 1)
-  assert.deepEqual(h.calls.find((c) => c[0] === 'npx'), ['npx', '--yes', 'wrangler@4.170.0', 'versions', 'view', AFTER, '--json'])
+  const lookups = h.calls.filter((c) => c[0] === 'npx')
+  assert.deepEqual(lookups, [
+    ['npx', '--yes', 'wrangler@4.170.0', 'versions', 'view', AFTER, '--json'],
+    ['npx', '--yes', 'wrangler@4.170.0', 'versions', 'view', FLOOR_ID, '--json'],
+  ])
 })
 
 test('tells the person wrangler may ask for a login before looking up', () => {
@@ -248,6 +253,84 @@ test('compareWithOrigin answers same, newer-on-origin or unknown', () => {
   assert.equal(compareWithOrigin(FLOOR, JSON.stringify({ floorVersionId: null })), 'same')
   assert.equal(compareWithOrigin(FLOOR, 'garbage'), 'unknown')
   assert.equal(compareWithOrigin(FLOOR, JSON.stringify({ floorVersionId: BEFORE })), 'unknown')
+})
+
+test('floorCreatedOn must be a full UTC time with a Z', () => {
+  const target = parseVersion(versions[AFTER])
+  for (const floorCreatedOn of ['2026-11-20', '2026-11-20T10:03:41', '2026-11-20T10:03:41+08:00', '2026-11-20 10:03:41Z', 'Nov 20 2026', 1763633021000, null]) {
+    const verdict = checkFloor({ floor: { ...FLOOR, floorCreatedOn }, target })
+    assert.equal(verdict.ok, false, String(floorCreatedOn))
+    assert.equal(verdict.reason, 'floor-invalid')
+  }
+  for (const floorCreatedOn of ['2026-11-20T10:03:41Z', '2026-11-20T10:03:41.118Z', '2026-11-20T10:03:41.118204Z']) {
+    assert.equal(checkFloor({ floor: { ...FLOOR, floorCreatedOn }, target }).ok, true, floorCreatedOn)
+  }
+})
+
+test('a loose floor time in the file is refused before anything is looked up', () => {
+  const h = harness({ floor: { ...FLOOR, floorCreatedOn: '2026-11-20' } })
+  assert.equal(h.go([AFTER, '--dry-run']).code, 1)
+  assert.equal(h.calls.some((c) => c[0] === 'npx'), false)
+})
+
+test('the floor is confirmed against Cloudflare: wrong id, wrong time, or no answer refuses', () => {
+  // The floor id answers with another version's details (wrong id).
+  let h = harness({ views: { ...versions, [FLOOR_ID]: versions[AFTER] } })
+  let r = h.go([AFTER, '--dry-run'])
+  assert.equal(r.code, 1)
+  assert.match(r.err[0], /does not match Cloudflare/)
+
+  // The file's time is more than a second away from what Cloudflare says.
+  h = harness({ floor: { ...FLOOR, floorCreatedOn: '2026-11-20T10:03:44.118Z' } })
+  assert.equal(h.go([AFTER, '--dry-run']).code, 1)
+  assert.match(h.err[0], /does not match Cloudflare/)
+
+  // The floor version is not found in this account.
+  h = harness({ views: { [AFTER]: versions[AFTER] } })
+  r = h.go([AFTER, '--dry-run'])
+  assert.equal(r.code, 1)
+  assert.match(r.err[0], /floor cannot be confirmed/)
+  assert.equal(h.rollbacks().length, 0)
+})
+
+test('the floor time may differ by up to one second', () => {
+  const near = harness({ floor: { ...FLOOR, floorCreatedOn: '2026-11-20T10:03:42.000Z' } })
+  assert.equal(near.go([AFTER, '--dry-run']).code, 0)
+})
+
+test('the floor lookup is skipped in rehearsals', () => {
+  const h = harness()
+  h.go([AFTER, '--version-file', fixturePath('version-after-floor.json')])
+  assert.equal(h.calls.some((c) => c[0] === 'npx'), false)
+  const g = harness()
+  g.go([AFTER, '--dry-run', '--floor-file', fixturePath('floor-set.json')])
+  // only the target lookup, not the floor lookup
+  assert.equal(g.calls.filter((c) => c[0] === 'npx').length, 1)
+})
+
+test('git fetch runs unattended: no prompts, no stdin, a time limit', () => {
+  const h = harness()
+  h.go([AFTER, '--dry-run'])
+  const index = h.calls.findIndex((c) => c[0] === 'git' && c[1] === 'fetch')
+  assert.ok(index >= 0)
+  assert.equal(h.options[index].unattended, true)
+  assert.ok(h.options[index].timeoutMs >= 15000 && h.options[index].timeoutMs <= 30000)
+})
+
+test('a failed or timed-out fetch warns and does not trust the cached origin/master', () => {
+  const h = harness({ fetchStatus: 128, origin: NEWER_FLOOR })
+  const { code, err } = h.go([AFTER, '--dry-run'])
+  assert.equal(code, 0) // warns, does not refuse on a possibly stale ref
+  assert.match(err[0], /could not compare/)
+  assert.equal(h.calls.some((c) => c[0] === 'git' && c[1] === 'show'), false)
+})
+
+test('the real runner turns prompts off for unattended git', async () => {
+  const source = await readFile(new URL('../scripts/rollback-web.mjs', import.meta.url), 'utf8')
+  assert.match(source, /GIT_TERMINAL_PROMPT: '0'/)
+  assert.match(source, /GIT_SSH_COMMAND: 'ssh -o BatchMode=yes'/)
+  assert.match(source, /stdio = \['ignore', 'pipe', 'pipe'\]/)
+  assert.match(source, /options\.timeout = timeoutMs/)
 })
 
 test('the committed release-floor.json has the documented shape and fails closed until set', async () => {

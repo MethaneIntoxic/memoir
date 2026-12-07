@@ -23,6 +23,7 @@ export const FLOOR_REFUSAL =
 const cwd = fileURLToPath(new URL('../', import.meta.url))
 const defaultFloorPath = fileURLToPath(new URL('../release-floor.json', import.meta.url))
 const FLOOR_IN_GIT = 'release-floor.json'
+const FETCH_TIMEOUT_MS = 20000
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
 const VERSION_ID = new RegExp(`^${UUID}$`, 'i')
 const USAGE =
@@ -31,11 +32,17 @@ const USAGE =
 const ANSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g
 
 // capture: collect stdout so it can be parsed. quiet: also hide stderr (used for git probes).
-function runCommand(command, args, { capture = false, quiet = false } = {}) {
+// unattended: no stdin, no prompts and a time limit (timeoutMs), so a hidden prompt cannot hang the script.
+function runCommand(command, args, { capture = false, quiet = false, unattended = false, timeoutMs } = {}) {
   const options = {
     cwd,
     encoding: 'utf8',
     stdio: capture ? ['inherit', 'pipe', quiet ? 'pipe' : 'inherit'] : 'inherit',
+  }
+  if (unattended) {
+    options.stdio = ['ignore', 'pipe', 'pipe']
+    options.timeout = timeoutMs
+    options.env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_SSH_COMMAND: 'ssh -o BatchMode=yes' }
   }
   if (process.platform === 'win32') {
     return spawnSync(process.env.ComSpec ?? 'cmd.exe', ['/d', '/c', command, ...args], options)
@@ -45,6 +52,15 @@ function runCommand(command, args, { capture = false, quiet = false } = {}) {
 
 function stripAnsi(text) {
   return String(text ?? '').replace(ANSI, '')
+}
+
+// The floor time must be a full UTC time with a Z, like 2026-11-20T10:03:41.118Z. A loose value such as
+// "2026-11-20" or one with an offset would be read in some other zone and quietly move the floor.
+const UTC_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$/
+export const FLOOR_TIME_TOLERANCE_MS = 1000
+
+function parseUtcTime(value) {
+  return typeof value === 'string' && UTC_TIME.test(value) ? parseTime(value) : null
 }
 
 function parseTime(value) {
@@ -87,13 +103,13 @@ export function validateFloor(floor) {
       ],
     }
   }
-  const floorTime = parseTime(floor.floorCreatedOn)
+  const floorTime = parseUtcTime(floor.floorCreatedOn)
   if (!VERSION_ID.test(floorId) || floorTime === null) {
     return {
       ok: false,
       reason: 'floor-invalid',
       lines: [
-        'release-floor.json needs both a floorVersionId (a version id) and a floorCreatedOn (the time that version was created).',
+        'release-floor.json needs both a floorVersionId (a version id) and a floorCreatedOn (the time that version was created, in UTC with a Z, like 2026-11-20T10:03:41.118Z).',
         'Fix the file before rolling back. Nothing was changed.',
       ],
     }
@@ -145,8 +161,8 @@ export function compareWithOrigin(localFloor, originText) {
   const localId = typeof localFloor?.floorVersionId === 'string' ? localFloor.floorVersionId.trim().toLowerCase() : ''
   if (!originId) return 'same' // origin has no floor yet, so it cannot be newer than ours
   if (originId === localId) return 'same'
-  const originTime = parseTime(origin.floorCreatedOn)
-  const localTime = parseTime(localFloor?.floorCreatedOn)
+  const originTime = parseUtcTime(origin.floorCreatedOn)
+  const localTime = parseUtcTime(localFloor?.floorCreatedOn)
   if (originTime === null) return 'unknown'
   if (!localId || localTime === null) return 'newer-on-origin'
   return originTime > localTime ? 'newer-on-origin' : 'same'
@@ -210,8 +226,12 @@ export function rollbackWeb(args, deps = {}) {
   // The floor comes from this checkout. A stale checkout could hold an old floor, so compare it with
   // origin/master where git can tell us. A rehearsal floor file is never compared.
   if (!options.floorFile) {
-    if (!options.versionFile) run('git', ['fetch', 'origin', 'master'], { capture: true, quiet: true })
-    const origin = run('git', ['show', `origin/master:${FLOOR_IN_GIT}`], { capture: true, quiet: true })
+    // Offline rehearsals skip the fetch. Otherwise, a failed or timed-out fetch means the cached
+    // origin/master may be stale, so it is not trusted.
+    const fetched = options.versionFile
+      ? true
+      : run('git', ['fetch', 'origin', 'master'], { capture: true, quiet: true, unattended: true, timeoutMs: FETCH_TIMEOUT_MS })?.status === 0
+    const origin = fetched ? run('git', ['show', `origin/master:${FLOOR_IN_GIT}`], { capture: true, quiet: true }) : null
     const state = origin?.status === 0 ? compareWithOrigin(floor, origin.stdout) : 'unknown'
     if (state === 'newer-on-origin') {
       return stop(
@@ -240,6 +260,22 @@ export function rollbackWeb(args, deps = {}) {
     const result = run('npx', ['--yes', WRANGLER, 'versions', 'view', options.target, '--json'], { capture: true })
     if (result.status !== 0) return stop('Could not look up that version. Nothing was rolled back.')
     output = result.stdout
+  }
+
+  // Check the floor itself against Cloudflare: it catches a wrong id, a wrong account, or a time that was
+  // copied wrongly. Rehearsals (a saved version or a floor file) have no Cloudflare to ask.
+  if (!options.versionFile && !options.floorFile) {
+    const floorResult = run('npx', ['--yes', WRANGLER, 'versions', 'view', usable.floorId, '--json'], { capture: true })
+    const floorVersion = floorResult.status === 0 ? parseVersion(floorResult.stdout) : null
+    if (!floorVersion) {
+      return stop('Could not look up the floor version in Cloudflare, so the floor cannot be confirmed. Nothing was rolled back.')
+    }
+    if (floorVersion.id !== usable.floorId || Math.abs(floorVersion.createdOn - usable.floorTime) > FLOOR_TIME_TOLERANCE_MS) {
+      return stop(
+        'release-floor.json does not match Cloudflare: the floor version is missing, belongs to another Worker, or has a different creation time.',
+        'Fix release-floor.json (floorVersionId and floorCreatedOn). Nothing was changed.',
+      )
+    }
   }
 
   const target = parseVersion(output)
