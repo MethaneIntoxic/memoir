@@ -1,9 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { dayColourVars, NEUTRAL_DAY } from '../day-colour.ts'
 import type { Memoir } from '../types.ts'
+import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from './icons.tsx'
 import { useDayColours } from './useDayColour.ts'
+
+const MonthBookDialog = lazy(() => import('./MonthBookDialog.tsx').then((mod) => ({ default: mod.MonthBookDialog })))
 
 type YearViewProps = {
   memoirs: Memoir[]
@@ -15,6 +18,7 @@ type YearViewProps = {
   onChooserChange?: (day: string | null) => void
   onOpen: (memoir: Memoir) => boolean | void
   onShowList: () => void
+  includeExportStamp?: boolean
 }
 
 const dayNumber = new Intl.NumberFormat(undefined, { useGrouping: false })
@@ -24,7 +28,7 @@ function formatVoice(tone: string): string {
   return words.charAt(0).toUpperCase() + words.slice(1)
 }
 
-export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList }: YearViewProps) {
+export function YearView({ memoirs, today, initialYear, rememberYear, takeReturnDay, chooserDay, onChooserChange, onOpen, onShowList, includeExportStamp = false }: YearViewProps) {
   const colours = useDayColours(memoirs)
   const [selectedYear, setSelectedYear] = useState(initialYear)
   const [localChooserDay, setLocalChooserDay] = useState<string | null>(null)
@@ -37,6 +41,8 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
   const dialogRef = useRef<HTMLDialogElement>(null)
   const firstChoiceRef = useRef<HTMLButtonElement | null>(null)
   const openerRef = useRef<HTMLButtonElement | null>(null)
+  const bookOpenerRef = useRef<HTMLButtonElement | null>(null)
+  const [bookMonth, setBookMonth] = useState<string | null>(null)
 
   const { months, previousYear, nextYear, yearHeading } = useMemo(() => {
     const years = yearsWithEntries(memoirs)
@@ -49,6 +55,12 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
       yearHeading: formatYearHeading(activeYear),
     }
   }, [memoirs, chooserYear, selectedYear, today])
+
+  // A month gets a book only when the book has something to print, not merely a dated record.
+  const bookMonths = useMemo(
+    () => new Set(months.filter((month) => selectMonthMemoirs(memoirs, month.key).length > 0).map((month) => month.key)),
+    [memoirs, months],
+  )
 
   const chosenDayEntry = useMemo(() => {
     if (!chosenDay) return null
@@ -96,6 +108,17 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
     const focusTarget = opener.isConnected ? opener : headingRef.current
     focusTarget?.focus()
   }, [chosenDayKey, chosenDayEntry])
+
+  function closeMonthBook() {
+    setBookMonth(null)
+    const opener = bookOpenerRef.current
+    bookOpenerRef.current = null
+    // Wait for the dialog to unmount so it does not take focus back.
+    window.requestAnimationFrame(() => {
+      const target = opener?.isConnected ? opener : headingRef.current
+      target?.focus()
+    })
+  }
 
   function handleSelectYear(year: number | null) {
     if (year === null) return
@@ -150,7 +173,23 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
           const showGridOnMobile = today.startsWith(`${month.key}-`) || month.days.some((entry) => entry.memoirs.length > 0)
           return (
             <section key={month.key} className="year-month" aria-labelledby={monthHeadingId}>
-              <h3 id={monthHeadingId} className="year-month-name">{month.name}</h3>
+              <div className="year-month-head">
+                <h3 id={monthHeadingId} className="year-month-name">{month.name}</h3>
+                {bookMonths.has(month.key) ? (
+                  <button
+                    type="button"
+                    className="link-btn year-month-book"
+                    aria-label={`Make month book for ${month.name} ${yearHeading}`}
+                    aria-haspopup="dialog"
+                    onClick={(event) => {
+                      bookOpenerRef.current = event.currentTarget
+                      setBookMonth(month.key)
+                    }}
+                  >
+                    Make month book
+                  </button>
+                ) : null}
+              </div>
               <div className={showGridOnMobile ? 'year-month-grid' : 'year-month-grid is-empty'}>
                 {month.weekdayOffset > 0 ? (
                   <span aria-hidden="true" style={{ gridColumn: `span ${month.weekdayOffset}` }} />
@@ -217,6 +256,12 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
           )
         })}
       </div>
+
+      {bookMonth ? (
+        <Suspense fallback={null}>
+          <MonthBookDialog month={bookMonth} memoirs={memoirs} includeStamp={includeExportStamp} onClose={closeMonthBook} />
+        </Suspense>
+      ) : null}
 
       <dialog
         ref={dialogRef}

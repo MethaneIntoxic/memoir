@@ -1315,6 +1315,7 @@ function App() {
             onOpenSampleRoll={openSampleRoll}
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
             onImport={handlePortableImport}
+            includeExportStamp={includeExportStamp}
           />
         ) : null}
 
