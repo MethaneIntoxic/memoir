@@ -1,0 +1,50 @@
+.storage-check {
+  box-sizing: border-box;
+  max-width: 52rem;
+  margin: 0 auto;
+  padding: 1rem;
+  color-scheme: light dark;
+  background: Canvas;
+  color: CanvasText;
+  font: 16px/1.45 system-ui, sans-serif;
+  min-height: 100vh;
+}
+
+.storage-check h1 {
+  font-size: 1.4rem;
+  margin: 0 0 0.5rem;
+}
+
+.storage-check-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  margin: 1rem 0 0.5rem;
+}
+
+.storage-check-library {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.storage-check button,
+.storage-check select {
+  min-height: 44px;
+  padding: 0 0.9rem;
+  font: inherit;
+}
+
+.storage-check-note {
+  min-height: 1.5rem;
+  margin: 0.25rem 0;
+}
+
+.storage-check-output {
+  box-sizing: border-box;
+  width: 100%;
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: pre;
+  overflow: auto;
+}
