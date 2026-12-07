@@ -133,7 +133,7 @@ against the `--paper-2` track), the stage in words, Cancel.
 
 Same chrome: ruled sections, black controls, condensed headings. Edit fields look like the text they edit
 (title in `--type-title`, captions in `--type-caption`). Share lists formats as ruled rows (name + 2–4 word
-description). Settings: ruled sections, privacy sentence, delete-all.
+description). Settings: ruled sections, privacy sentence, delete-all. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
 
 ## Exports
 

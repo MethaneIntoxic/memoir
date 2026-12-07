@@ -5,7 +5,18 @@
 - Browser development may send sanitized photos/text to the user-configured local API. A non-local URL expands the trust boundary and is not the supported private default.
 - Packaged Electron uses a loopback-only embedded runtime.
 - Android/iOS inference is native and fail-closed. Mobile never falls through to HTTP.
-- Android’s final merged APK is verified to contain neither `INTERNET` nor `ACCESS_NETWORK_STATE`.
+- Android’s final merged APK is verified to contain neither `INTERNET` nor `ACCESS_NETWORK_STATE`, and neither exact-alarm permission (`SCHEDULE_EXACT_ALARM`, `USE_EXACT_ALARM`).
+
+## Evening reminder (Android and iOS apps only)
+
+- The reminder is optional and off until the person turns it on in Settings. It is one repeating local notification ("Memoir", "Write today down?") at a time they pick. It contains no memoir content, count or streak.
+- It is made by Memoir's own `MemoirReminder` native plugin (Android `AlarmManager`, iOS `UNCalendarNotificationTrigger`). There is no server, push service, account, token, analytics or network call. The chosen time is stored on the device only (app preference `memoir.pref.reminder`, plus the platform's own alarm/notification store).
+- Android permissions this feature adds, and the only permissions the app requests (`tests/mobile-reminder-contract.test.mjs` enumerates them):
+  - `POST_NOTIFICATIONS`: needed on Android 13 and later to show any notification. It is requested at the moment the person turns the reminder on, never at launch. If they say no, the switch goes back off.
+  - `RECEIVE_BOOT_COMPLETED`: lets the app set the next reminder again after the phone restarts, the app is updated, or the clock or time zone changes. The receiver is not exported and does nothing else.
+- No exact-alarm permission is used. The alarm is inexact (`setAndAllowWhileIdle`), so a reminder may arrive a few minutes late. Neither permission can open a network connection.
+- iOS asks for notification authorization when the person turns the reminder on. No background mode, push entitlement or Info.plist usage string is added.
+- Turning the reminder off cancels the alarm and removes any shown reminder. Deleting the app removes it.
 
 ## Photo and prompt handling
 

@@ -23,6 +23,7 @@ const nativeBridgeContracts = {
   ExportAdapter: ['writeMemoir', 'writeHtml', 'writePdf', 'share'],
   MemoirRuntime: ['health', 'prepare', 'stageAsset', 'clearStagedAssets', 'generateMemoir', 'rewrite', 'cancelGeneration'],
   MemoirFiles: ['shareFile', 'shareFiles'],
+  MemoirReminder: ['checkPermission', 'requestPermission', 'schedule', 'cancel'],
 }
 
 const qwen35Q5Runtime = {

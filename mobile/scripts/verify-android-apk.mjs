@@ -20,6 +20,9 @@ const expectedModelEntry = 'assets/memoir-models/Qwen_Qwen3.5-0.8B-Q5_K_M.gguf'
 const forbiddenPermissions = [
   'android.permission.INTERNET',
   'android.permission.ACCESS_NETWORK_STATE',
+  // The evening reminder is inexact on purpose; no exact-alarm permission is needed or wanted.
+  'android.permission.SCHEDULE_EXACT_ALARM',
+  'android.permission.USE_EXACT_ALARM',
 ]
 
 function resolveBuildTool(name) {
