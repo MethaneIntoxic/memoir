@@ -7,10 +7,10 @@
 // The Chrome leg itself needs a browser and so is not part of `npm test`.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import test, { after, before } from 'node:test'
+import test from 'node:test'
 import { IDBFactory as LibraryFactory, IDBKeyRange as LibraryKeyRange } from 'fake-indexeddb'
-import { createFakeIdb, createFakeNavigator, installBrowserLikeAsync } from './fake-idb.ts'
-import { conformanceCases, type ConformanceCase, type ConformanceEnv } from './idb-conformance-cases.ts'
+import { createFakeIdb, createFakeNavigator } from './fake-idb.ts'
+import { conformanceCases, expectedOfFake, type ConformanceCase, type ConformanceEnv } from './idb-conformance-cases.ts'
 
 const golden = JSON.parse(readFileSync(new URL('./idb-conformance.chrome.golden.json', import.meta.url), 'utf8')) as Record<string, unknown>
 
@@ -19,18 +19,26 @@ const libraryDiffers: Record<string, string> = {
   // fake-indexeddb schedules everything on its own queue, so a transaction survives a wait on any other task.
   // Chrome (and the in-house fake) make it inactive. Code that passes against fake-indexeddb can still fail in Chrome.
   'a transaction stays usable through microtasks and not through other tasks': 'fake-indexeddb is more lenient than Chrome',
+  // fake-indexeddb keeps a transaction without requests alive for the whole task, where Chrome treats it as finished.
+  'a transaction made after another one is gone once the earlier one answers': 'fake-indexeddb is more lenient than Chrome',
+  // fake-indexeddb has no quota, so the case has nothing to observe there.
+  'a write over the quota aborts the transaction at commit and changes nothing': 'fake-indexeddb has no quota',
   // fake-indexeddb hands a File back as a plain Blob, losing its name and lastModified.
   'Blob and File values keep their size, type, name and contents': 'fake-indexeddb loses File',
 }
 
-// Node settles Blob reads and crypto.subtle.digest in a different turn than Chrome does; make them behave like Chrome's.
-let restoreAsync: () => void = () => {}
-before(() => { restoreAsync = installBrowserLikeAsync() })
-after(() => restoreAsync())
+// Blob reads settle in a later task here as in Chrome because scripts/test-setup.mjs installs
+// installBrowserLikeAsync() for every app test. crypto.subtle.digest() is deliberately stricter than Chrome:
+// see knownChromeLeniency in idb-conformance-cases.ts, which expectedOfFake() applies to the golden file.
 
 function inHouse(): ConformanceEnv {
   const fake = createFakeIdb()
-  return { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange, navigator: createFakeNavigator() as ConformanceEnv['navigator'] }
+  return {
+    indexedDB: fake.indexedDB,
+    IDBKeyRange: fake.IDBKeyRange,
+    navigator: createFakeNavigator() as ConformanceEnv['navigator'],
+    setQuota: async (bytes) => { fake.quotaBytes = bytes },
+  }
 }
 
 function library(): ConformanceEnv {
@@ -57,7 +65,7 @@ for (const { name, run, expectsThrow } of conformanceCases) {
   test(`conformance: ${name}`, async () => {
     const ours = await observe(inHouse, run)
     assert.equal(threw(ours), expectsThrow === true, `the case ${expectsThrow ? 'should have' : 'must not have'} thrown: ${JSON.stringify(ours)}`)
-    assert.deepEqual(ours, golden[name], 'the in-house fake differs from Chrome')
+    assert.deepEqual(ours, expectedOfFake(name, golden[name]), 'the in-house fake differs from Chrome (beyond the known leniency)')
 
     if (name in libraryDiffers) return
     const other = await observe(library, run)

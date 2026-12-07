@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto'
-
 // Test doubles for the browser pieces that sit next to IndexedDB: `navigator.locks`,
 // `navigator.storage.estimate()` and `localStorage`. They live apart from fake-idb.ts so a test can
 // have any one of them absent or failing on its own (docs/19, 5.1: "locks absent and present;
@@ -100,17 +98,16 @@ export class FakeLocks {
         reject(signal.reason)
         return
       }
-      if (this.dead) {
-        reject(new DOMException('The page is gone.', 'AbortError'))
-        return
-      }
+      // A page that crashed hears nothing: its lock requests stay pending, like its IndexedDB requests.
+      if (this.dead) return
 
       const broken = () => reject(new DOMException("Lock broken by another request with the 'steal' option.", 'AbortError'))
       const run = async (lock: { name: string; mode: FakeLockMode } | null, release: () => void) => {
         try {
-          resolve(await callback(lock))
+          const result = await callback(lock)
+          if (!this.dead) resolve(result)
         } catch (error) {
-          reject(error)
+          if (!this.dead) reject(error)
         } finally {
           release()
         }
@@ -153,15 +150,14 @@ export class FakeLocks {
     })
   }
 
-  /** The page crashed: every lock is gone, held ones as if stolen, waiting requests rejected, new ones refused. */
+  /**
+   * The page crashed: every lock is gone, and nothing settles. Held and waiting requests stay pending and
+   * new ones never get an answer, so no `catch` of the dead page runs.
+   */
   crash(): void {
     this.dead = true
-    const held = this.held
-    const waiting = this.waiting
     this.held = []
     this.waiting = []
-    for (const lock of held) lock.steal()
-    for (const entry of waiting) entry.cancel(new DOMException('The page is gone.', 'AbortError'))
   }
 
   query(): Promise<{ held: FakeLockInfo[]; pending: FakeLockInfo[] }> {
@@ -328,6 +324,8 @@ export class FakeLocalStorage {
   readonly writes: string[] = []
   failSetItem: boolean | ((key: string) => boolean) = false
   failRemoveItem = false
+  /** Called after each write that reached the disk, with `set <key>`, `remove <key>` or `clear`. A test can crash the page from here. */
+  afterWrite: ((entry: string) => void) | null = null
   /** Writes made after a crash, which the page never got to persist. */
   readonly dropped: string[] = []
   private dead = false
@@ -354,6 +352,7 @@ export class FakeLocalStorage {
     if (fails) throw new DOMException(`Failed to execute 'setItem' on 'Storage': Setting the value of '${key}' exceeded the quota.`, 'QuotaExceededError')
     this.writes.push(`set ${key}`)
     this.data.set(key, String(value))
+    this.afterWrite?.(`set ${key}`)
   }
 
   removeItem = (key: string): void => {
@@ -364,6 +363,7 @@ export class FakeLocalStorage {
     if (this.failRemoveItem) throw new DOMException('Storage is unavailable.', 'SecurityError')
     this.writes.push(`remove ${key}`)
     this.data.delete(key)
+    this.afterWrite?.(`remove ${key}`)
   }
 
   /** The page crashed: nothing it writes from here on reaches the disk. What was stored before stays. */
@@ -383,23 +383,32 @@ export class FakeLocalStorage {
     }
     this.writes.push('clear')
     this.data.clear()
+    this.afterWrite?.('clear')
   }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Node's async APIs, made to settle the way a browser's do
 
+let installedRestore: (() => void) | null = null
+
 /**
- * Two promises that settle in a different kind of turn in Node than in Chrome, which matters for an
- * IndexedDB transaction (it stays usable only through microtasks):
- *  - `blob.arrayBuffer()` and `blob.text()` settle in a later task in Chrome, but Node settles them within
- *    the same turn, so code that awaits a Blob read inside a transaction would pass in tests and break in
- *    Chrome.
- *  - `crypto.subtle.digest()` keeps a Chrome transaction alive, but Node answers from its thread pool in a
- *    later task, so code that hashes inside a transaction would fail in tests and work in Chrome.
- * This patches both, until the returned function is called. The conformance suite runs with it installed.
+ * Makes Node's Blob reads and `crypto.subtle.digest()` settle in a later task, which matters because an
+ * IndexedDB transaction is only usable through microtasks:
+ *  - `blob.arrayBuffer()`, `text()` and `bytes()` settle in a later task in browsers, but Node settles them
+ *    within the same turn. Without this, code that awaits a Blob read inside a transaction passes in tests
+ *    and breaks in a browser.
+ *  - `crypto.subtle.digest()` is the other way round. Chrome answers within the same turn (a transaction
+ *    survives it, observed), while Node answers from its thread pool in a later task, and Firefox and
+ *    WebKit (so the iOS WebView) most likely do too. The fake is deliberately strict: hashing inside a
+ *    transaction fails here, which can only give a false failure, never a false pass. The conformance suite
+ *    records Chrome's leniency as a known difference.
+ * Every app test runs with this installed (scripts/test-setup.mjs, loaded by scripts/run-tests.mjs).
+ * It is idempotent. A test that needs Node's own behaviour uses `withNodeAsync`, or the whole run sets
+ * MEMOIR_NODE_ASYNC=1. The returned function removes the patch.
  */
 export function installBrowserLikeAsync(): () => void {
+  if (installedRestore) return installedRestore
   const blobProto = Blob.prototype as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>
   const originals = new Map<string, (...args: unknown[]) => Promise<unknown>>()
   for (const method of ['arrayBuffer', 'text', 'bytes'] as const) {
@@ -414,18 +423,28 @@ export function installBrowserLikeAsync(): () => void {
   const subtle = globalThis.crypto?.subtle
   const originalDigest = subtle?.digest
   if (subtle && originalDigest) {
-    const algorithms: Record<string, string> = { 'SHA-1': 'sha1', 'SHA-256': 'sha256', 'SHA-384': 'sha384', 'SHA-512': 'sha512' }
-    subtle.digest = ((algorithm: AlgorithmIdentifier, data: BufferSource) => {
-      const name = algorithms[(typeof algorithm === 'string' ? algorithm : algorithm.name).toUpperCase()]
-      if (!name) return originalDigest.call(subtle, algorithm, data)
-      const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-      const hash = createHash(name).update(bytes).digest()
-      return Promise.resolve(hash.buffer.slice(hash.byteOffset, hash.byteOffset + hash.byteLength))
-    }) as typeof subtle.digest
+    // Whatever the runtime does, the answer arrives in a task after the one that asked.
+    subtle.digest = ((algorithm: AlgorithmIdentifier, data: BufferSource) =>
+      originalDigest.call(subtle, algorithm, data).then((result) => inLaterTask(() => result))) as typeof subtle.digest
   }
 
-  return () => {
+  const restore = () => {
     for (const [method, original] of originals) blobProto[method] = original
     if (subtle && originalDigest) subtle.digest = originalDigest
+    installedRestore = null
+  }
+  installedRestore = restore
+  return restore
+}
+
+/** Runs `run` with Node's own Blob and digest timing, for the rare test that needs it, then puts the patch back. */
+export async function withNodeAsync<T>(run: () => Promise<T>): Promise<T> {
+  const restore = installedRestore
+  if (!restore) return run()
+  restore()
+  try {
+    return await run()
+  } finally {
+    installBrowserLikeAsync()
   }
 }

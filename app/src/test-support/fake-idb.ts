@@ -24,8 +24,8 @@
 //  - `quotaBytes` / `quotaFull` (QuotaExceededError, enforced when the transaction commits, as in Chrome; set
 //    `quotaAtCommit = false` for the per-put failure Firefox shows), `maxValueBytes` with `maxValueThrows`
 //  - `failCommit({db, nth, error})`
-//  - `crashBeforeCommit(n)` / `crashAfterCommit(n)`, counted across every database, then `restart()`. A crash
-//    delivers nothing more to the page: no events, no localStorage writes, no locks (see createFakeBrowser)
+//  - `crashBeforeCommit(n)` / `crashAfterCommit(n)` / `crash()` (only on a fake from createFakeBrowser), counted across every database, then `restart()`. A crash
+//    delivers nothing more to the page: no events, no localStorage writes, no lock answers, opens stay pending; wait with `whenCrashed()` or `runUntilCrash(promise)`
 //  - `dropConnection()` (fires `close`), `sendVersionChange()`
 //  - `failOn(rule)` for the nth request of a kind
 // Opening a database at a lower version than it holds fails with VersionError by itself, as in browsers
@@ -810,6 +810,8 @@ class FakeTransaction extends FakeTarget {
   committing = false
   /** A put, add or cursor update ran: the commit is subject to the quota. */
   stored = false
+  /** No request was placed before the creating task ended, so the transaction can only commit empty. */
+  idle = false
   /** A commit or an abort has begun. */
   ended = false
   aborted = false
@@ -832,7 +834,12 @@ class FakeTransaction extends FakeTarget {
       // Every other connection is closed by now, so the version change owns all stores from the start.
       for (const [name, state] of this.database.stores) this.work.set(name, state)
     }
-    this.scheduleDeactivate()
+    queueMicrotask(() => process.nextTick(() => {
+      this.active = false
+      // No request by the end of the task that created it: the transaction is as good as finished, even while
+      // it waits behind another one (Chrome throws InvalidStateError from objectStore() from here on).
+      if (mode !== 'versionchange' && this.queue.length === 0) this.idle = true
+    }))
     later(() => this.fake.pump(this.database))
   }
 
@@ -854,7 +861,7 @@ class FakeTransaction extends FakeTarget {
   }
 
   objectStore(name: string): FakeObjectStore {
-    if (this.ended) throw dom('InvalidStateError', 'The transaction has finished.')
+    if (this.ended || this.idle) throw dom('InvalidStateError', 'The transaction has finished.')
     if (this.scope && !this.scope.includes(name)) throw dom('NotFoundError', `The object store '${name}' is not in the transaction's scope.`)
     if (!this.scope && !this.work.has(name) && this.started) throw dom('NotFoundError', `The object store '${name}' was not found.`)
     return new FakeObjectStore(this, name)
@@ -920,6 +927,14 @@ class FakeTransaction extends FakeTarget {
         const state = this.database.stores.get(name)
         if (state) this.work.set(name, state)
       }
+    }
+    // A transaction nobody placed a request on has nothing to wait for. It commits as soon as it may start, which
+    // is before the next request of any transaction ahead of it gets its answer, as in Chrome: a transaction made
+    // after another one and used only after awaiting that one's request is already gone.
+    if (this.queue.length === 0 && !this.active) {
+      queueMicrotask(() => {
+        if (!this.ended && !this.active && this.queue.length === 0) this.commitNow()
+      })
     }
     later(() => this.step())
   }
@@ -1962,6 +1977,8 @@ export class FakeIdb {
   /** Read-write and version-change transactions that reached their commit point, across every database. */
   writeCommits = 0
   crashed = false
+  /** Set by `createFakeBrowser`, which owns what a crash must take down besides the database. */
+  browser = false
   /** Counts crashes. Requests made before a crash hear nothing afterwards. */
   epoch = 0
   /** Errors thrown by event handlers, which a browser would only log. A test can assert this stays empty. */
@@ -2097,6 +2114,25 @@ export class FakeIdb {
     throw new Error('fake-idb: still busy after 5000 turns (a blocked open or a transaction that never ends?)')
   }
 
+  /**
+   * Waits for `promise` or for the crash, whichever comes first, so a test of a crash cannot hang on the dead
+   * page's silence: `{ crashed: true }` once the page died (the promise is left pending, as the page's code
+   * would be), else `{ crashed: false, value }`, or the rejection of `promise`. Pair it with a test timeout.
+   */
+  runUntilCrash<T>(promise: Promise<T>): Promise<{ crashed: true } | { crashed: false; value: T }> {
+    promise.catch(() => undefined) // a page that died never reports what it failed with
+    return Promise.race([
+      this.whenCrashed().then(() => ({ crashed: true as const })),
+      promise.then((value) => ({ crashed: false as const, value })),
+    ])
+  }
+
+  private needBrowser(what: string): void {
+    if (!this.browser) {
+      throw new Error(`fake-idb: ${what} needs createFakeBrowser(): a crash also takes down localStorage and navigator.locks, which a bare createFakeIdb() does not own, so it would leave them alive after the page died.`)
+    }
+  }
+
   /** Resolves when the page crashes. After a crash the code under test hears nothing, so a test waits here instead of on it. */
   whenCrashed(): Promise<void> {
     if (this.crashed) return Promise.resolve()
@@ -2125,6 +2161,7 @@ export class FakeIdb {
    * then on every call fails until `restart()`.
    */
   crashBeforeCommit(n: number): void {
+    this.needBrowser('crashBeforeCommit()')
     this.crashBefore = n
   }
 
@@ -2133,6 +2170,7 @@ export class FakeIdb {
    * instead of `complete`, so it never learns that the write landed.
    */
   crashAfterCommit(n: number): void {
+    this.needBrowser('crashAfterCommit()')
     this.crashAfter = n
   }
 
@@ -2141,6 +2179,7 @@ export class FakeIdb {
    * connection, all without events: the page is gone and hears nothing more. New calls fail until `restart()`.
    */
   crash(): void {
+    this.needBrowser('crash()')
     if (this.crashed) return
     this.crashed = true
     this.epoch += 1
@@ -2172,6 +2211,7 @@ export class FakeIdb {
    */
   restart(): void {
     this.crashed = false
+    this.epoch += 1 // opens made while the page was dead never settle
     this.crashBefore = null
     this.crashAfter = null
     this.writeCommits = 0
@@ -2351,7 +2391,7 @@ export class FakeIdb {
 
   async processOpen(request: FakeOpenRequest, db: DbState, requested: number | undefined): Promise<void> {
     if (request.epoch !== this.epoch) return
-    if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
+    if (this.crashed) return // the page is gone: the request stays unsettled
     if (this.shouldFailOpen(db.name)) return this.failRequest(request, dom('UnknownError', 'Internal error opening backing store for indexedDB.open.'))
     const oldVersion = db.version
     const newVersion = requested ?? (oldVersion || 1)
@@ -2367,7 +2407,7 @@ export class FakeIdb {
 
     await this.closeOthers(db, request, oldVersion, newVersion)
     if (request.epoch !== this.epoch) return
-    if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
+    if (this.crashed) return // the page is gone: the request stays unsettled
 
     const connection = new FakeConnection(this, db, newVersion)
     const tx = new FakeTransaction(connection, 'versionchange', null, 'default')
@@ -2402,11 +2442,11 @@ export class FakeIdb {
 
   async processDelete(request: FakeOpenRequest, db: DbState): Promise<void> {
     if (request.epoch !== this.epoch) return
-    if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
+    if (this.crashed) return // the page is gone: the request stays unsettled
     const oldVersion = db.version
     await this.closeOthers(db, request, oldVersion, null)
     if (request.epoch !== this.epoch) return
-    if (this.crashed) return this.failRequest(request, dom('UnknownError', 'Simulated crash (fake-idb): the page went away.'))
+    if (this.crashed) return // the page is gone: the request stays unsettled
     db.version = 0
     db.stores = new Map()
     request.setOutcome(undefined, null)
@@ -2461,12 +2501,13 @@ export function createFakeIdb(options: FakeIdbOptions = {}): FakeIdb {
 
 /**
  * Everything the page owns, so that a crash takes it all with it: the fake IndexedDB, `localStorage` and
- * `navigator.locks`. On a crash, later `localStorage` writes are dropped and locks are cancelled; on
+ * `navigator.locks`. On a crash, later `localStorage` writes are dropped and held or waiting locks stay pending forever; on
  * `restart()` there are fresh locks with no holders, and `localStorage` holds what it held when the page died.
  * `estimate()` reports the fake database's byte count against `quotaBytes` (when set).
  */
 export function createFakeBrowser(options: { locks?: boolean; estimate?: boolean; localStorage?: Record<string, string> } = {}) {
   const idb = createFakeIdb()
+  idb.browser = true
   const navigator = createFakeNavigator({ ...options, usage: () => idb.usageBytes(), quota: () => idb.quotaBytes })
   const localStorage = new FakeLocalStorage(options.localStorage)
   idb.onCrash(() => {

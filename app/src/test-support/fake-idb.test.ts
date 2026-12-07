@@ -9,8 +9,21 @@ import {
   createFakeIdb,
   createFakeNavigator,
   installFakeNavigator,
+  withNodeAsync,
   type FakeIdb,
 } from './fake-idb.ts'
+
+/** Every crash test gets a deadline: a page that crashed hears nothing, so a wrong expectation would otherwise hang. */
+const crashTest = { timeout: 10_000 }
+
+/** Lets a few tasks go by, enough for anything that is going to settle to have settled. */
+async function settleTasks(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve))
+}
+
+function watch(settled: string[], name: string, promise: Promise<unknown>): void {
+  promise.then(() => settled.push(name), () => settled.push(name))
+}
 
 function ask<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -115,49 +128,53 @@ test('maxValueBytes fails asynchronously with UnknownError, and maxValueThrows f
   assert.equal(await outcome(second), 'complete')
 })
 
-test('crashBeforeCommit loses the commit, aborts running transactions and fails everything until restart', async () => {
-  const fake = createFakeIdb()
+test('crashBeforeCommit loses the commit, aborts running transactions and leaves everything pending until restart', crashTest, async () => {
+  const fake = createFakeBrowser().idb
   const { client, library } = await twoDatabases(fake)
   fake.crashBeforeCommit(2)
 
   assert.equal(await put(client, 'archive', 'one', 'a'), 'complete')
   // The page is gone: the write never reports anything, so wait for the crash instead.
-  let heard = false
-  void put(library, 'memoirs', { id: 'm1' }).then(() => { heard = true })
-  await fake.whenCrashed()
+  assert.deepEqual(await fake.runUntilCrash(put(library, 'memoirs', { id: 'm1' })), { crashed: true })
   await fake.whenIdle()
-  assert.equal(heard, false)
   assert.equal(fake.crashed, true)
   assert.deepEqual(fake.view('client', 'archive').keys(), ['a'])
   assert.equal(fake.view('library', 'memoirs').size, 0)
   assert.throws(() => client.transaction('archive'), { name: 'InvalidStateError' })
-  await assert.rejects(open(fake, 'client', 1), { name: 'UnknownError' })
+
+  // An open made by the dead page neither succeeds nor fails, now or after the restart.
+  const settled: string[] = []
+  const deadOpen = fake.indexedDB.open('client', 1)
+  deadOpen.onsuccess = () => settled.push('success')
+  deadOpen.onerror = () => settled.push('error')
+  deadOpen.onupgradeneeded = () => settled.push('upgradeneeded')
+  await settleTasks()
+  assert.deepEqual(settled, [])
 
   fake.restart()
+  await settleTasks()
+  assert.deepEqual(settled, [], 'an open of the dead page stays unsettled after the restart')
   const again = await open(fake, 'client', 1)
   assert.equal(await ask(again.transaction('archive').objectStore('archive').get('a')), 'one')
   again.close()
 })
 
-test('crashAfterCommit keeps the data but the page never hears the commit, counted across databases', async () => {
-  const fake = createFakeIdb()
+test('crashAfterCommit keeps the data but the page never hears the commit, counted across databases', crashTest, async () => {
+  const fake = createFakeBrowser().idb
   const { client, library } = await twoDatabases(fake)
   const before = fake.writeCommits
   fake.crashAfterCommit(3)
 
   assert.equal(await put(client, 'archive', 'one', 'a'), 'complete')
   assert.equal(await put(library, 'memoirs', { id: 'm1' }), 'complete')
-  let heard = false
-  void put(client, 'archive', 'two', 'b').then(() => { heard = true })
-  await fake.whenCrashed()
+  assert.deepEqual(await fake.runUntilCrash(put(client, 'archive', 'two', 'b')), { crashed: true }, 'the page must not learn that the third commit landed')
   await fake.whenIdle()
-  assert.equal(heard, false, 'the page must not learn that the third commit landed')
   assert.equal(fake.writeCommits - before, 3)
   assert.deepEqual(fake.view('client', 'archive').keys(), ['a', 'b'])
   assert.equal(fake.crashed, true)
 })
 
-test('a crash sweep over a two-database write visits every commit point', async () => {
+test('a crash sweep over a two-database write visits every commit point', crashTest, async () => {
   // The migration's pattern: write the new library, then the old record, as two transactions in two databases.
   const run = async (fake: FakeIdb) => {
     // After a crash the page hears nothing, so a run that crashes simply never finishes: wait for either.
@@ -166,7 +183,7 @@ test('a crash sweep over a two-database write visits every commit point', async 
       await put(library, 'memoirs', { id: 'm1' })
       await put(client, 'archive', 'sentinel', 'record')
     })()
-    await Promise.race([finished, fake.whenCrashed()])
+    await fake.runUntilCrash(finished)
   }
   const dry = createFakeIdb()
   await run(dry)
@@ -176,7 +193,7 @@ test('a crash sweep over a two-database write visits every commit point', async 
   const seen: string[] = []
   for (let k = 1; k <= total; k += 1) {
     for (const mode of ['before', 'after'] as const) {
-      const fake = createFakeIdb()
+      const fake = createFakeBrowser().idb
       if (mode === 'before') fake.crashBeforeCommit(k)
       else fake.crashAfterCommit(k)
       await run(fake)
@@ -583,16 +600,17 @@ test('locks are granted in a later task, and an ifAvailable miss is reported aft
 
 // --- a crash takes the whole page with it
 
-test('a crash stops localStorage writes and cancels locks, and restart gives back what was persisted and fresh locks', async () => {
+test('a crash stops localStorage writes and leaves locks pending, and restart gives back what was persisted and fresh locks', crashTest, async () => {
   const browser = createFakeBrowser({ localStorage: { before: '1' } })
   const { idb, localStorage } = browser
   const db = await open(idb, 'c', 1, (upgrade) => { upgrade.createObjectStore('s') })
   const heldLocks = browser.locks
   const holder = heldLocks.request('lib', () => new Promise(() => {}))
   const waiting = heldLocks.request('lib', () => 'never')
-  const holderOutcome = assert.rejects(holder, { name: 'AbortError' })
-  const waitingOutcome = assert.rejects(waiting, { name: 'AbortError' })
-  await new Promise((resolve) => setImmediate(resolve))
+  const settled: string[] = []
+  watch(settled, 'holder', holder)
+  watch(settled, 'waiting', waiting)
+  await settleTasks()
 
   localStorage.setItem('during', '2')
   idb.crashBeforeCommit(1)
@@ -600,8 +618,9 @@ test('a crash stops localStorage writes and cancels locks, and restart gives bac
   await idb.whenCrashed()
   localStorage.setItem('after-crash', '3')
   localStorage.removeItem('before')
-  await Promise.all([holderOutcome, waitingOutcome])
-  await assert.rejects(heldLocks.request('lib', () => 1), { name: 'AbortError' })
+  watch(settled, 'asked after the crash', heldLocks.request('lib', () => 1))
+  await settleTasks()
+  assert.deepEqual(settled, [], 'the dead page hears nothing from its locks, not even an abort')
   assert.deepEqual(localStorage.dropped, ['set after-crash', 'remove before'])
 
   browser.restart()
@@ -613,8 +632,8 @@ test('a crash stops localStorage writes and cancels locks, and restart gives bac
   assert.equal(localStorage.getItem('again'), '4')
 })
 
-test('after a crash-after-commit the page hears nothing, not even an abort', async () => {
-  const fake = createFakeIdb()
+test('after a crash-after-commit the page hears nothing, not even an abort', crashTest, async () => {
+  const fake = createFakeBrowser().idb
   const { client } = await twoDatabases(fake)
   fake.crashAfterCommit(1)
   const events: string[] = []
@@ -629,8 +648,8 @@ test('after a crash-after-commit the page hears nothing, not even an abort', asy
   assert.deepEqual(fake.view('client', 'archive').keys(), ['k'])
 })
 
-test('crashDropsUnflushed loses commits made since the last strict one', async () => {
-  const fake = createFakeIdb()
+test('crashDropsUnflushed loses commits made since the last strict one', crashTest, async () => {
+  const fake = createFakeBrowser().idb
   fake.crashDropsUnflushed = true
   const db = await open(fake, 'd', 1, (upgrade) => { upgrade.createObjectStore('s') })
   const write = async (key: string, durability: IDBTransactionDurability) => {
@@ -647,8 +666,8 @@ test('crashDropsUnflushed loses commits made since the last strict one', async (
   assert.deepEqual(fake.view('d', 's').keys(), ['relaxed-1', 'strict-1'])
 })
 
-test('restart resets the counters, rules and crash plans, and keeps data and plain knobs', async () => {
-  const fake = createFakeIdb()
+test('restart resets the counters, rules and crash plans, and keeps data and plain knobs', crashTest, async () => {
+  const fake = createFakeBrowser().idb
   const { client } = await twoDatabases(fake)
   await put(client, 'archive', 'x', 'k')
   fake.failOn({ op: 'put' })
@@ -664,6 +683,58 @@ test('restart resets the counters, rules and crash plans, and keeps data and pla
   const db = await open(fake, 'client', 1)
   assert.equal(await put(db, 'archive', 'y', 'k2'), 'complete')
   assert.deepEqual(fake.view('client', 'archive').keys(), ['k', 'k2'])
+})
+
+test('the crash knobs need a fake that owns localStorage and locks', () => {
+  const bare = createFakeIdb()
+  assert.throws(() => bare.crash(), /createFakeBrowser/)
+  assert.throws(() => bare.crashBeforeCommit(1), /createFakeBrowser/)
+  assert.throws(() => bare.crashAfterCommit(1), /createFakeBrowser/)
+  const browser = createFakeBrowser()
+  browser.idb.crashBeforeCommit(1)
+  browser.idb.crash()
+  assert.equal(browser.idb.crashed, true)
+})
+
+test('runUntilCrash returns the value when nothing crashes, and passes a rejection on', crashTest, async () => {
+  const fake = createFakeBrowser().idb
+  assert.deepEqual(await fake.runUntilCrash(Promise.resolve(7)), { crashed: false, value: 7 })
+  await assert.rejects(fake.runUntilCrash(Promise.reject(new Error('boom'))), /boom/)
+  fake.crash()
+  assert.deepEqual(await fake.runUntilCrash(new Promise(() => {})), { crashed: true })
+})
+
+test('localStorage afterWrite can crash the page in the middle of a sequence of writes', crashTest, async () => {
+  const browser = createFakeBrowser()
+  browser.localStorage.afterWrite = (entry) => { if (entry === 'set a') browser.idb.crash() }
+  browser.localStorage.setItem('a', '1')
+  browser.localStorage.setItem('b', '2')
+  assert.deepEqual([...browser.localStorage.data], [['a', '1']])
+  assert.deepEqual(browser.localStorage.dropped, ['set b'])
+})
+
+// --- the browser-like timing every app test runs with (scripts/test-setup.mjs)
+
+test('Blob reads and crypto.subtle.digest settle in a later task, so a transaction does not survive them', crashTest, async () => {
+  const fake = createFakeIdb()
+  const db = await open(fake, 't', 1, (upgrade) => { upgrade.createObjectStore('s') })
+  const probe = async (wait: () => Promise<unknown>) => {
+    const tx = db.transaction('s', 'readwrite')
+    const store = tx.objectStore('s')
+    const done = outcome(tx)
+    await ask(store.put(1, 'k'))
+    await wait()
+    let thrown = 'no throw'
+    try { store.put(2, 'k2') } catch (error) { thrown = (error as Error).name }
+    await done
+    return thrown
+  }
+  assert.equal(await probe(() => new Blob(['x']).text()), 'TransactionInactiveError')
+  assert.equal(await probe(() => new Blob(['x']).arrayBuffer()), 'TransactionInactiveError')
+  assert.equal(await probe(() => crypto.subtle.digest('SHA-256', new Uint8Array([1]))), 'TransactionInactiveError')
+  // Node's own timing, for the rare test that needs it: the Blob read settles within the turn.
+  assert.equal(await withNodeAsync(() => probe(() => new Blob(['x']).text())), 'no throw')
+  assert.equal(await probe(() => new Blob(['x']).text()), 'TransactionInactiveError', 'withNodeAsync puts the patch back')
 })
 
 // --- sizes and estimates

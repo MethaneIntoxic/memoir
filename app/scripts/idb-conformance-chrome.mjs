@@ -26,44 +26,42 @@ const args = process.argv.slice(2)
 const { chromium } = require('playwright')
 const source = stripTypeScriptTypes(readFileSync(casesFile, 'utf8'))
 
+const origin = 'https://idb-conformance.test'
+const { conformanceCases: caseList } = await import(pathToFileURL(casesFile).href)
+
 const browser = await chromium.launch()
-let chrome
+const chrome = {}
 try {
-  const page = await browser.newPage()
-  // IndexedDB needs a real origin, and `navigator.locks`, `navigator.storage` and `crypto.subtle` need a secure
-  // one, so serve a blank page from a made-up https origin.
-  await page.route('https://idb-conformance.test/', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>idb</title>' }))
-  await page.goto('https://idb-conformance.test/')
-  chrome = await page.evaluate(async (code) => {
-    const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
-    const { conformanceCases } = await import(url)
-    const results = {}
-    let counter = 0
-    for (const { name, run } of conformanceCases) {
-      // The cases pick fixed database names, so give each case its own namespace by wrapping the factory.
-      const prefix = `c${counter++}:`
-      const real = indexedDB
-      const wrapped = new Proxy(real, {
-        get(target, key) {
-          if (key === 'open' || key === 'deleteDatabase') return (dbName, ...rest) => target[key](prefix + dbName, ...rest)
-          if (key === 'databases') {
-            return async () => (await target.databases()).filter((info) => info.name.startsWith(prefix)).map((info) => ({ ...info, name: info.name.slice(prefix.length) }))
-          }
-          const value = target[key]
-          return typeof value === 'function' ? value.bind(target) : value
-        },
-      })
-      try {
-        results[name] = JSON.parse(JSON.stringify(await Promise.race([
-          run({ indexedDB: wrapped, IDBKeyRange, navigator }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000)),
-        ])))
-      } catch (error) {
-        results[name] = { thrown: String(error) }
-      }
+  // Every case gets a browser context of its own (fresh storage and quota), because Chrome only honours a
+  // DevTools quota override that is set before the origin first touches its databases.
+  for (const [index, { name }] of caseList.entries()) {
+    const context = await browser.newContext()
+    try {
+      const page = await context.newPage()
+      // IndexedDB needs a real origin, and `navigator.locks`, `navigator.storage` and `crypto.subtle` need a
+      // secure one, so serve a blank page from a made-up https origin.
+      await page.route(`${origin}/`, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>idb</title>' }))
+      await page.goto(`${origin}/`)
+      const cdp = await context.newCDPSession(page)
+      // Storage.overrideQuotaForOrigin caps what the origin may store (no quotaSize removes the cap).
+      await page.exposeFunction('overrideQuota', (bytes) =>
+        cdp.send('Storage.overrideQuotaForOrigin', bytes === null ? { origin } : { origin, quotaSize: bytes }))
+      chrome[name] = await page.evaluate(async ({ code, index }) => {
+        const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }))
+        const { conformanceCases } = await import(url)
+        try {
+          return JSON.parse(JSON.stringify(await Promise.race([
+            conformanceCases[index].run({ indexedDB, IDBKeyRange, navigator, setQuota: (bytes) => window.overrideQuota(bytes) }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000)),
+          ])))
+        } catch (error) {
+          return { thrown: String(error) }
+        }
+      }, { code: source, index })
+    } finally {
+      await context.close()
     }
-    return results
-  }, source)
+  }
 } finally {
   await browser.close()
 }
@@ -76,8 +74,8 @@ if (args.includes('--write-golden')) {
 }
 
 const { createFakeIdb, createFakeNavigator, installBrowserLikeAsync } = await import(pathToFileURL(path.join(appDir, 'src/test-support/fake-idb.ts')).href)
-const { conformanceCases } = await import(pathToFileURL(casesFile).href)
-installBrowserLikeAsync() // Node settles Blob reads and digest() in other turns than Chrome; see fake-navigator.ts
+const { conformanceCases, expectedOfFake } = await import(pathToFileURL(casesFile).href)
+installBrowserLikeAsync() // Blob reads settle in a later task as in Chrome; digest() is stricter than Chrome (knownChromeLeniency)
 const withTimeout = (promise) => Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 10_000))])
 const observe = async (run, env) => {
   try {
@@ -93,12 +91,18 @@ if (args.includes('--also-library')) library = await import('fake-indexeddb')
 let differences = 0
 for (const { name, run } of conformanceCases) {
   const fake = createFakeIdb()
-  const ours = await observe(run, { indexedDB: fake.indexedDB, IDBKeyRange: fake.IDBKeyRange, navigator: createFakeNavigator() })
+  const ours = await observe(run, {
+    indexedDB: fake.indexedDB,
+    IDBKeyRange: fake.IDBKeyRange,
+    navigator: createFakeNavigator(),
+    setQuota: async (bytes) => { fake.quotaBytes = bytes },
+  })
   const targets = [['in-house fake', ours]]
   if (library) targets.push(['fake-indexeddb', await observe(run, { indexedDB: new library.IDBFactory(), IDBKeyRange: library.IDBKeyRange, navigator: createFakeNavigator() })])
   for (const [label, observed] of targets) {
     try {
-      assert.deepEqual(observed, chrome[name])
+      // The in-house fake is held to Chrome except where it is deliberately stricter (knownChromeLeniency).
+      assert.deepEqual(observed, label === 'in-house fake' ? expectedOfFake(name, chrome[name]) : chrome[name])
       console.log(`same      ${label}: ${name}`)
     } catch {
       // Only the in-house fake is held to Chrome. fake-indexeddb is reported for information (see libraryDiffers

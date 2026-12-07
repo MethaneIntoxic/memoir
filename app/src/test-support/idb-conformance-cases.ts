@@ -11,6 +11,11 @@ export type ConformanceEnv = {
   IDBKeyRange: typeof IDBKeyRange
   /** The page's `navigator` (or a fake of it) for cases that wait on `estimate()` or a lock inside a transaction. */
   navigator: { locks?: LockManager; storage?: StorageManager }
+  /**
+   * Caps what the origin may store (null removes the cap), where the implementation can: the in-house fake sets
+   * `quotaBytes`, Chrome gets a DevTools quota override. Absent for `fake-indexeddb`, which has no quota.
+   */
+  setQuota?: (bytes: number | null) => Promise<void>
 }
 
 export type ConformanceCase = {
@@ -18,6 +23,40 @@ export type ConformanceCase = {
   /** True when the observation is expected to be `{ thrown }`; any other case that throws is a failure. */
   expectsThrow?: boolean
   run: (env: ConformanceEnv) => Promise<unknown>
+}
+
+/**
+ * Probes where real Chrome is more lenient than the in-house fake on purpose. The golden file records what
+ * Chrome does; the fake is held to the stricter outcome below, which is also what Node and, most likely,
+ * Firefox and WebKit do. A difference that is listed here is not a bug in the fake: code that relies on
+ * Chrome's behaviour would break on the other browsers (and on the iOS WebView), so the fake refuses it.
+ * Keyed by case name, then by observation key.
+ */
+export const knownChromeLeniency: Record<string, Record<string, { chrome: string; fake: string; why: string }>> = {
+  'a transaction stays usable through microtasks and not through other tasks': {
+    'crypto.subtle.digest': {
+      chrome: 'no throw / complete',
+      fake: 'TransactionInactiveError / complete',
+      why: 'Chrome answers crypto.subtle.digest() within the same turn, so a transaction survives it. Node answers from its thread pool in a later task and Firefox and WebKit most likely do too, so awaiting a digest inside a transaction is a bug that only Chrome hides.',
+    },
+  },
+}
+
+/**
+ * What the in-house fake is held to for a case: Chrome's observation, except for the listed leniencies, which
+ * must still read as recorded (so a change in Chrome shows up) and are then swapped for the strict outcome.
+ */
+export function expectedOfFake(name: string, chrome: unknown): unknown {
+  const lenient = knownChromeLeniency[name]
+  if (!lenient || typeof chrome !== 'object' || chrome === null) return chrome
+  const expected: Record<string, unknown> = { ...(chrome as Record<string, unknown>) }
+  for (const [key, entry] of Object.entries(lenient)) {
+    if (expected[key] !== entry.chrome) {
+      throw new Error(`Chrome no longer shows the known leniency "${key}" of "${name}" (recorded ${JSON.stringify(entry.chrome)}, got ${JSON.stringify(expected[key])}); update knownChromeLeniency`)
+    }
+    expected[key] = entry.fake
+  }
+  return expected
 }
 
 type Log = string[]
@@ -1147,6 +1186,92 @@ export const conformanceCases: ConformanceCase[] = [
       await done
       out.contents = [await blob.text(), await file.text(), await nested.nested[0].text()]
       db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'a transaction made after another one is gone once the earlier one answers',
+    async run(env) {
+      const db = await openDb(env, 'laterTx', 1, (upgradeDb) => {
+        upgradeDb.createObjectStore('a')
+        upgradeDb.createObjectStore('b')
+      })
+      const out: Record<string, unknown> = {}
+
+      // B covers another store and has no requests: it commits before A's request is answered.
+      const first = db.transaction('a', 'readwrite')
+      const second = db.transaction('b', 'readwrite')
+      const firstDone = ended(first)
+      const secondDone = ended(second)
+      await request(first.objectStore('a').put(1, 'k'))
+      out.otherStoreObjectStore = throws(() => second.objectStore('b'))
+      out.otherStoreOutcome = await secondDone
+      out.firstOutcome = await firstDone
+
+      // Two read-only transactions never wait for each other, so the second is gone as well.
+      const readA = db.transaction('a')
+      const readB = db.transaction('b')
+      const readBDone = ended(readB)
+      await request(readA.objectStore('a').get('k'))
+      out.readonlyObjectStore = throws(() => readB.objectStore('b'))
+      out.readonlyOutcome = await readBDone
+
+      // B waits behind A on the same store. It has not started, but it had no requests when the task that
+      // created it ended, and that is what counts: it already reads as finished.
+      const writer = db.transaction('a', 'readwrite')
+      const waiting = db.transaction('a', 'readwrite')
+      const writerDone = ended(writer)
+      const waitingDone = ended(waiting)
+      await request(writer.objectStore('a').put(2, 'k'))
+      out.sameStoreObjectStore = throws(() => waiting.objectStore('a'))
+      out.writerOutcome = await writerDone
+      out.sameStoreOutcome = await waitingDone
+      db.close()
+      return out
+    },
+  },
+
+  {
+    name: 'a write over the quota aborts the transaction at commit and changes nothing',
+    async run(env) {
+      if (!env.setQuota) return { skipped: 'this implementation has no quota' }
+      // Chrome only honours a quota override that is in place before the origin first touches its databases, so
+      // it is set before anything is opened (and the Chrome script gives this case a fresh browser context).
+      await env.setQuota(1_000_000)
+      const out: Record<string, unknown> = {}
+      try {
+        const db = await openDb(env, 'quota', 1, (upgradeDb) => {
+          upgradeDb.createObjectStore('s')
+        })
+        const small = db.transaction('s', 'readwrite')
+        small.objectStore('s').put('before', 'small')
+        out.smallOutcome = await ended(small)
+
+        const tx = db.transaction('s', 'readwrite')
+        const store = tx.objectStore('s')
+        const done = ended(tx)
+        const puts: string[] = []
+        for (let i = 0; i < 4; i += 1) {
+          const outcome = await new Promise<string>((resolve) => {
+            const req = store.put(new Uint8Array(500_000), `big${i}`)
+            req.onsuccess = () => resolve('ok')
+            req.onerror = () => resolve(`error:${req.error?.name}`)
+          })
+          puts.push(outcome)
+        }
+        out.puts = puts
+        out.outcome = await done
+        out.keysAfter = show(await request(db.transaction('s').objectStore('s').getAllKeys()))
+
+        const again = db.transaction('s', 'readwrite')
+        again.objectStore('s').put('after', 'fits')
+        out.fittingOutcome = await ended(again)
+        out.keysAtEnd = show(await request(db.transaction('s').objectStore('s').getAllKeys()))
+        db.close()
+      } finally {
+        await env.setQuota(null)
+      }
       return out
     },
   },

@@ -13,7 +13,7 @@
 import { spawnSync } from 'node:child_process'
 import { readdirSync } from 'node:fs'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const [major, minor] = process.versions.node.split('.').map(Number)
 if (major < 22 || (major === 22 && minor < 18)) {
@@ -48,9 +48,13 @@ if (!isolationFlag) {
   process.exit(1)
 }
 
+// scripts/test-setup.mjs runs first in the test process: Blob reads and crypto.subtle.digest() settle in a
+// later task, as in a browser (set MEMOIR_NODE_ASYNC=1 for Node's own timing).
+const setup = pathToFileURL(path.join(appDir, 'scripts/test-setup.mjs')).href
+
 const result = spawnSync(
   process.execPath,
-  ['--test', isolationFlag, ...options, ...files],
+  ['--import', setup, '--test', isolationFlag, ...options, ...files],
   { cwd: appDir, stdio: 'inherit' },
 )
 

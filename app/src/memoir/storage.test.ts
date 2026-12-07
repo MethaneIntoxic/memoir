@@ -734,21 +734,26 @@ test('a first run creates the database through upgradeneeded and saves into it',
   assert.equal(fake.view(clientDatabase, archiveStore).has(recordKey), true)
 })
 
-test('after a crash the Delete all fallback to localStorage is lost with the page, and the library is still there', async () => {
+test('a crash right after Delete all saved its marker leaves the marker on disk, and the next start finishes the delete', { timeout: 10_000 }, async () => {
   const browser = createFakeBrowser({ localStorage: { [archiveKey]: '[]' } })
   const { idb, localStorage } = browser
   const memoir = createSampleMemoir()
   idb.defineDatabase({ name: clientDatabase, version: 1, stores: [{ name: archiveStore, records: [{ key: recordKey, value: structuredClone([memoir]) }] }] })
   ;(globalThis as unknown as { window: FakeWindow }).window = { localStorage: localStorage as unknown as Storage, indexedDB: idb.indexedDB }
 
-  idb.crash()
-  // IndexedDB cannot open, so Delete all takes its deferred path: a marker and the removal of the local copies. The page
-  // that did this is gone, so none of it reaches the disk.
-  await clearArchiveStorage()
-  assert.ok(localStorage.dropped.some((entry) => entry.startsWith('set memoir.archive.pending-clear')))
+  // IndexedDB cannot open, so Delete all takes its deferred path: it saves a marker, then removes the local copies.
+  // The page dies the moment the marker reaches the disk, so the removals never do.
+  idb.failOpen = true
+  localStorage.afterWrite = (entry) => { if (entry === 'set memoir.archive.pending-clear') idb.crash() }
+  await idb.runUntilCrash(clearArchiveStorage())
+  assert.equal(idb.crashed, true)
+  assert.ok(localStorage.dropped.includes(`remove ${archiveKey}`), 'the removal after the crash is lost with the page')
 
   browser.restart()
+  localStorage.afterWrite = null
+  idb.failOpen = false
+  assert.match(localStorage.getItem('memoir.archive.pending-clear') ?? '', /^v1:/)
   assert.equal(localStorage.getItem(archiveKey), '[]')
-  assert.equal(localStorage.getItem('memoir.archive.pending-clear'), null)
-  assert.deepEqual((await readArchive()).map(({ id }) => id), [memoir.id])
+  // The next start sees the marker and honours the delete: the library the user deleted is not shown again.
+  assert.deepEqual(await readArchive(), [])
 })

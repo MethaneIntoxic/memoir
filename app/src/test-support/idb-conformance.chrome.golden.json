@@ -1567,5 +1567,33 @@
       "xy",
       "n"
     ]
+  },
+  "a transaction made after another one is gone once the earlier one answers": {
+    "otherStoreObjectStore": "InvalidStateError",
+    "otherStoreOutcome": "complete",
+    "firstOutcome": "complete",
+    "readonlyObjectStore": "InvalidStateError",
+    "readonlyOutcome": "complete",
+    "sameStoreObjectStore": "InvalidStateError",
+    "writerOutcome": "complete",
+    "sameStoreOutcome": "complete"
+  },
+  "a write over the quota aborts the transaction at commit and changes nothing": {
+    "smallOutcome": "complete",
+    "puts": [
+      "ok",
+      "ok",
+      "ok",
+      "ok"
+    ],
+    "outcome": "abort:QuotaExceededError",
+    "keysAfter": [
+      "small"
+    ],
+    "fittingOutcome": "complete",
+    "keysAtEnd": [
+      "fits",
+      "small"
+    ]
   }
 }
