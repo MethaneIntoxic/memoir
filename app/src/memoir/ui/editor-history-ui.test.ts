@@ -24,6 +24,7 @@ function render(history: HistoryState, hasUnsavedChanges = false) {
     onRestoreFirstDraft: noop,
     onDone: noop,
     onDayChange: noop,
+    onFeelingChange: noop,
     onTitleChange: noop,
     onSummaryChange: noop,
     onQuoteChange: noop,
