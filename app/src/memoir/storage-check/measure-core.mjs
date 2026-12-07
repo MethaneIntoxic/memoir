@@ -9,8 +9,14 @@
 
 export const MIB = 1048576
 
-/** Value sizes the wall probe tries, in order. The wall seen in Chrome is 127 MiB (133,169,152 bytes). */
-export const WALL_STEPS_MIB = [8, 16, 32, 64, 96, 120, 128, 160]
+/** Value sizes the wall probe tries by default, in order. The wall seen in Chrome is 127 MiB (133,169,152 bytes). */
+export const WALL_DEFAULT_STEPS_MIB = [8, 16, 32, 64, 96, 120, 128]
+/** One more step, past the known wall. It needs the most memory, so a person has to ask for it. */
+export const WALL_HEAVY_STEP_MIB = 160
+/** Every step the probe knows. */
+export const WALL_STEPS_MIB = [...WALL_DEFAULT_STEPS_MIB, WALL_HEAVY_STEP_MIB]
+
+export const wallSteps = (includeHeavy) => (includeHeavy ? WALL_STEPS_MIB : WALL_DEFAULT_STEPS_MIB)
 
 export class MeasureStopped extends Error {
   constructor() {
@@ -70,24 +76,30 @@ export const requestResult = (request) =>
     request.onerror = () => reject(request.error)
   })
 
-/** Resolves when the database is gone, or when the browser reports an error or a block. Never rejects. */
+/**
+ * Resolves 'deleted' when the database is gone. A delete that is `blocked` (another tab still has the database
+ * open) is not a failure: the request stays queued, and the browser finishes it when that tab lets go. So a block
+ * is waited out, and if it lasts to the timeout the answer is 'blocked' (pending), not 'error'. 'error' is only a
+ * real failure. Never rejects.
+ */
 export function deleteDatabase(indexedDB, name, timeoutMs = 5000) {
   return new Promise((resolve) => {
     let settled = false
+    let wasBlocked = false
     const done = (result) => {
       if (!settled) {
         settled = true
+        clearTimeout(timer)
         resolve(result)
       }
     }
-    const timer = setTimeout(() => done('timeout'), timeoutMs)
+    const timer = setTimeout(() => done(wasBlocked ? 'blocked' : 'timeout'), timeoutMs)
     try {
       const request = indexedDB.deleteDatabase(name)
-      request.onsuccess = () => { clearTimeout(timer); done('deleted') }
-      request.onerror = () => { clearTimeout(timer); done('error') }
-      request.onblocked = () => { clearTimeout(timer); done('blocked') }
+      request.onsuccess = () => done('deleted')
+      request.onerror = () => done('error')
+      request.onblocked = () => { wasBlocked = true }
     } catch {
-      clearTimeout(timer)
       done('error')
     }
   })
@@ -372,7 +384,7 @@ export function formatLibraryResult(r, photos) {
  *   attempt(bytes)  allocates, writes and frees one value of that size; it throws if anything fails.
  *   shouldStop()    checked before each step (the Stop button).
  *   onStep(step)    called before ("starting") and after ("done") each step.
- * One value is alive at a time: `attempt` must have freed its value before it returns or throws.
+ * One step at a time: `attempt` must have freed its value before it returns or throws.
  * Stops at the first failure, because larger sizes would only repeat it.
  */
 export async function runValueSizeProbe({ stepsMib = WALL_STEPS_MIB, attempt, shouldStop = () => false, onStep = () => {}, now = () => Date.now(), sleep = () => Promise.resolve() }) {
@@ -582,6 +594,24 @@ export function formatWallResult(r) {
   for (const s of r.steps) lines.push(`  ${String(s.mib).padStart(4)} MiB  ${s.ok ? 'saved' : 'FAILED'}  ${Math.round(s.ms)} ms${s.ok ? '' : `  ${s.error}`}`)
   lines.push(r.verdict)
   return lines
+}
+
+/* ---------- the quick checks ---------- */
+
+/** The line printed for a check that cannot run outside a secure context. */
+export const notSecureLine = (what) => `${what}: unavailable: not a secure context (use https or localhost)`
+
+/**
+ * The locks and storage checks as report lines. Outside a secure context the browser hides both APIs, so say
+ * why instead of printing "absent" and "not available", which would read as a missing feature.
+ */
+export async function runQuickChecks({ nav, secure }) {
+  if (!secure) {
+    return { locks: [notSecureLine('navigator.locks')], storage: [notSecureLine('storage.estimate() and storage.persisted()')] }
+  }
+  const locks = formatLocksResult(await checkLocks(nav))
+  const storage = formatStorageReport(await readStorageReport(nav && nav.storage))
+  return { locks, storage }
 }
 
 /* ---------- the whole report ---------- */

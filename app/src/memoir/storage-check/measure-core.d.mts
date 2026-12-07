@@ -1,5 +1,10 @@
 export const MIB: number
+export const WALL_DEFAULT_STEPS_MIB: number[]
+export const WALL_HEAVY_STEP_MIB: number
 export const WALL_STEPS_MIB: number[]
+export function wallSteps(includeHeavy: boolean): number[]
+export const notSecureLine: (what: string) => string
+export function runQuickChecks(options: { nav: (Navigator | { locks?: LocksLike; storage?: unknown }) | null | undefined; secure: boolean }): Promise<{ locks: string[]; storage: string[] }>
 export class MeasureStopped extends Error {}
 
 export type IDBFactoryLike = Pick<IDBFactory, 'open' | 'deleteDatabase'>

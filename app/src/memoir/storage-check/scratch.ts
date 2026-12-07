@@ -1,18 +1,15 @@
-// What the hidden storage-check page (docs/19-storage-that-grows.md, phase 5d) is allowed to touch, and how
-// it is reached. The page may only open databases whose name is the scratch prefix or starts with it plus a
+// What the hidden storage-check page (docs/19-storage-that-grows.md, phase 5d) is allowed to touch.
+// The page may only open databases whose name is the scratch prefix or starts with it plus a
 // dot. It is handed a guarded IndexedDB factory, so even a coding mistake cannot open `memoir.client` or
 // `memoir.library`: the guard throws before the browser is asked.
 
-import type { IDBFactoryLike } from './measure-core.mjs'
+import { deleteDatabase, scratchDatabaseNames, type IDBFactoryLike } from './measure-core.mjs'
 
 /** The one name every scratch database starts with. */
 export const SCRATCH_PREFIX = 'memoir.storage-check'
 
 /** The real databases. They are listed only so a test and the guard can say, by name, that they are off limits. */
 export const PROTECTED_DATABASES: readonly string[] = ['memoir.client', 'memoir.library']
-
-/** The address that opens the page. It is not linked from anywhere: you type it. */
-export const STORAGE_CHECK_HASH = '#storage-check'
 
 export class ScratchGuardError extends Error {
   constructor(name: unknown) {
@@ -42,7 +39,21 @@ export function guardScratchIndexedDB(real: IDBFactoryLike): IDBFactoryLike {
   } as IDBFactoryLike
 }
 
-/** True for the address `#storage-check` (a trailing slash or other letter case is tolerated). */
-export function isStorageCheckHash(hash: string): boolean {
-  return hash.replace(/\/+$/, '').toLowerCase() === STORAGE_CHECK_HASH
+export type ScratchCleanup = { total: number; removed: number; pending: number; failed: number; line: string }
+
+/**
+ * Deletes every scratch database, whoever left it behind (a probe the phone killed, an older load of the page).
+ * Takes the guarded factory, so it cannot touch anything else. A delete that stays blocked because another tab
+ * holds the database is "pending", not a failure: the browser finishes it when that tab closes it.
+ */
+export async function cleanScratchDatabases(indexedDB: IDBFactoryLike, timeoutMs?: number): Promise<ScratchCleanup> {
+  const names = scratchDatabaseNames(SCRATCH_PREFIX)
+  const outcomes = await Promise.all(names.map((name) => deleteDatabase(indexedDB, name, timeoutMs)))
+  const removed = outcomes.filter((o) => o === 'deleted').length
+  const pending = outcomes.filter((o) => o === 'blocked' || o === 'timeout').length
+  const failed = outcomes.length - removed - pending
+  let line = `scratch databases removed: ${removed} of ${outcomes.length}`
+  if (pending > 0) line += `, ${pending} still pending (another tab has them open; the browser deletes them when it closes)`
+  if (failed > 0) line += `, ${failed} could not be removed`
+  return { total: outcomes.length, removed, pending, failed, line }
 }

@@ -15,6 +15,9 @@ export type FakeIdb = IDBFactoryLike & {
   deleted: () => string[]
   failPutsOver: number
   failEveryPut: boolean
+  /** Names whose deleteDatabase is blocked (another tab holds them) until unblock(name) is called. */
+  blocked: Set<string>
+  unblock: (name: string) => void
 }
 
 function sizeOf(value: unknown): number {
@@ -33,6 +36,7 @@ function domError(name: string, message: string): Error {
 export function createFakeIdb(): FakeIdb {
   const databases = new Map<string, FakeDb>()
   const log: string[] = []
+  const parked = new Map<string, () => void>()
   const later = (fn: () => void) => setTimeout(fn, 0)
 
   function request<T>(run: () => T, tx?: FakeTx): IDBRequest<T> {
@@ -102,6 +106,12 @@ export function createFakeIdb(): FakeIdb {
     databases,
     failPutsOver: Infinity,
     failEveryPut: false,
+    blocked: new Set<string>(),
+    unblock(name: string) {
+      fake.blocked.delete(name)
+      parked.get(name)?.()
+      parked.delete(name)
+    },
     opened: () => log.filter((l) => l.startsWith('open:')).map((l) => l.slice(5)),
     deleted: () => log.filter((l) => l.startsWith('delete:')).map((l) => l.slice(7)),
     open(name: string) {
@@ -131,10 +141,16 @@ export function createFakeIdb(): FakeIdb {
     },
     deleteDatabase(name: string) {
       log.push(`delete:${name}`)
-      const r = { result: undefined, error: null, onsuccess: null as null | (() => void), onerror: null, onblocked: null }
-      later(() => {
+      const r = { result: undefined, error: null, onsuccess: null as null | (() => void), onerror: null, onblocked: null as null | (() => void) }
+      const finish = () => {
         databases.delete(name)
         r.onsuccess?.()
+      }
+      later(() => {
+        if (fake.blocked.has(name)) {
+          parked.set(name, finish)
+          r.onblocked?.()
+        } else finish()
       })
       return r as unknown as IDBOpenDBRequest
     },

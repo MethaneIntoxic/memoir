@@ -12,7 +12,11 @@ import {
   MIB,
   p95,
   readStorageReport,
+  runQuickChecks,
   runValueSizeProbe,
+  deleteDatabase,
+  wallSteps,
+  WALL_HEAVY_STEP_MIB,
   WALL_STEPS_MIB,
   type LocksLike,
 } from './measure-core.mjs'
@@ -26,11 +30,14 @@ test('median and p95 pick the middle and the 95th percentile without changing th
   assert.equal(p95([7]), 7)
 })
 
-test('the wall probe steps are the planned ones, in growing order', () => {
+test('the wall probe steps are the planned ones, in growing order, and 160 MiB is opt-in', () => {
   assert.deepEqual(WALL_STEPS_MIB, [8, 16, 32, 64, 96, 120, 128, 160])
+  assert.deepEqual(wallSteps(false), [8, 16, 32, 64, 96, 120, 128])
+  assert.deepEqual(wallSteps(true), WALL_STEPS_MIB)
+  assert.equal(WALL_HEAVY_STEP_MIB, 160)
 })
 
-test('the wall probe grows step by step, one value at a time, and reports where it fails', async () => {
+test('the wall probe grows step by step, one step at a time, and reports where it fails', async () => {
   let alive = 0
   let mostAlive = 0
   const tried: number[] = []
@@ -220,4 +227,33 @@ test('formatLibraryResult prints a failed size as one line, and a finished one i
   assert.equal(lines.length, 8)
   assert.match(lines[2], /library as JSON: 53\.7 MB/)
   assert.match(lines[7], /quota 1024\.0 MB/)
+})
+
+test('outside a secure context the quick checks say why, and never touch navigator', async () => {
+  const nav = new Proxy({}, { get() { throw new Error('navigator was touched') } })
+  const result = await runQuickChecks({ nav: nav as never, secure: false })
+  assert.deepEqual(result.locks, ['navigator.locks: unavailable: not a secure context (use https or localhost)'])
+  assert.deepEqual(result.storage, ['storage.estimate() and storage.persisted(): unavailable: not a secure context (use https or localhost)'])
+})
+
+test('in a secure context the quick checks report both APIs', async () => {
+  const result = await runQuickChecks({
+    nav: { locks: createFakeLocks(), storage: { estimate: async () => ({ usage: 0, quota: MIB }), persisted: async () => true } } as never,
+    secure: true,
+  })
+  assert.match(result.locks[0], /present, WORKS/)
+  assert.match(result.storage[0], /quota 1\.0 MB/)
+})
+
+test('deleteDatabase waits out a block and reports pending, not failed, if it lasts', async () => {
+  const idb = createFakeIdb()
+  idb.databases.set('memoir.storage-check.old', { stores: new Map(), version: 1 })
+  idb.blocked.add('memoir.storage-check.old')
+  const waiting = deleteDatabase(idb, 'memoir.storage-check.old', 1000)
+  setTimeout(() => idb.unblock('memoir.storage-check.old'), 20)
+  assert.equal(await waiting, 'deleted', 'a block that clears is a success')
+
+  idb.databases.set('memoir.storage-check.new', { stores: new Map(), version: 1 })
+  idb.blocked.add('memoir.storage-check.new')
+  assert.equal(await deleteDatabase(idb, 'memoir.storage-check.new', 30), 'blocked')
 })

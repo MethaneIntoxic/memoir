@@ -6,13 +6,14 @@ import { fileURLToPath } from 'node:url'
 import { measureLibrary, scratchDatabaseNames, MeasureStopped } from './measure-core.mjs'
 import { createFakeIdb } from './fake-scratch-idb.ts'
 import {
+  cleanScratchDatabases,
   guardScratchIndexedDB,
   isScratchDatabaseName,
-  isStorageCheckHash,
   PROTECTED_DATABASES,
   SCRATCH_PREFIX,
   ScratchGuardError,
 } from './scratch.ts'
+import { isStorageCheckHash, routeForHash, shouldLeaveStorageCheck } from './route.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 
@@ -142,4 +143,76 @@ test('the page is its own chunk, loaded only for #storage-check', () => {
     if (!/\.(ts|tsx)$/.test(file) || full.startsWith(here) || file === 'main.tsx') continue
     assert.doesNotMatch(readFileSync(full, 'utf8'), /storage-check/i, `${file} mentions the hidden page`)
   }
+})
+
+test('main.tsx picks the page from the hash alone: only #storage-check, only on load', () => {
+  assert.equal(routeForHash('#storage-check'), 'storage-check')
+  assert.equal(routeForHash('#Storage-Check/'), 'storage-check')
+  for (const hash of ['', '#', '#new', '#settings', '#m/abc', '#m/abc/edit', '#storage-check/extra']) {
+    assert.equal(routeForHash(hash), 'app', hash)
+  }
+  // On the page, Back or a typed address moves the hash away: leave. A hash that still matches stays.
+  assert.equal(shouldLeaveStorageCheck(''), true)
+  assert.equal(shouldLeaveStorageCheck('#settings'), true)
+  assert.equal(shouldLeaveStorageCheck('#storage-check'), false)
+  const main = readFileSync(path.join(here, '..', '..', 'main.tsx'), 'utf8')
+  assert.match(main, /routeForHash\(window\.location\.hash\) === 'storage-check'/)
+  assert.match(main, /addEventListener\('popstate', leaveIfMoved\)/)
+  assert.match(main, /addEventListener\('hashchange', leaveIfMoved\)/)
+  assert.doesNotMatch(main, /stopImmediatePropagation/, 'the running app is never reloaded into the page')
+  const app = main.slice(main.indexOf('} else {'))
+  assert.doesNotMatch(app, /addEventListener/, 'the app branch registers nothing')
+})
+
+test('cleanScratchDatabases removes leftovers from a killed tab and leaves the real databases alone', async () => {
+  const fake = createFakeIdb()
+  for (const name of ['memoir.storage-check.wall', 'memoir.storage-check.old', 'memoir.client', 'memoir.library']) {
+    fake.databases.set(name, { stores: new Map(), version: 1 })
+  }
+  const result = await cleanScratchDatabases(guardScratchIndexedDB(fake))
+  assert.deepEqual([...fake.databases.keys()].sort(), ['memoir.client', 'memoir.library'])
+  assert.deepEqual({ total: result.total, removed: result.removed, pending: result.pending, failed: result.failed }, { total: 6, removed: 6, pending: 0, failed: 0 })
+  assert.equal(result.line, 'scratch databases removed: 6 of 6')
+  assert.deepEqual(fake.deleted().filter((n) => !isScratchDatabaseName(n)), [], 'only scratch names were asked to be deleted')
+})
+
+test('a delete blocked by another tab is pending, not a failure, and finishes when that tab lets go', async () => {
+  const fake = createFakeIdb()
+  fake.databases.set('memoir.storage-check.wall', { stores: new Map(), version: 1 })
+  fake.blocked.add('memoir.storage-check.wall')
+  const result = await cleanScratchDatabases(guardScratchIndexedDB(fake), 40)
+  assert.equal(result.removed, 5)
+  assert.equal(result.pending, 1)
+  assert.equal(result.failed, 0)
+  assert.match(result.line, /removed: 5 of 6, 1 still pending/)
+  assert.doesNotMatch(result.line, /could not/)
+  fake.unblock('memoir.storage-check.wall')
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(fake.databases.size, 0, 'the browser finishes the delete once the other tab closes it')
+})
+
+test('the page clears leftovers on mount and keeps every button but Stop disabled until that is done', () => {
+  const page = readFileSync(path.join(here, 'StorageCheckPage.tsx'), 'utf8')
+  assert.match(page, /useEffect\(\(\) => \{[\s\S]*?cleanScratchDatabases\(scratch\)\.then\([\s\S]*?setSection\('cleanup', \[result\.line\]\)[\s\S]*?setReady\(true\)/)
+  assert.match(page, /const \[ready, setReady\] = useState\(false\)/)
+  assert.match(page, /const locked = busy !== null \|\| !ready/)
+  const buttons = page.split('\n').filter((line) => line.includes('<button'))
+  assert.equal(buttons.length, 5)
+  for (const button of buttons) {
+    if (button.includes('>Stop<')) continue
+    assert.match(button, /disabled=\{(locked|!ready)\}/, button)
+  }
+  assert.match(page, /<input type="checkbox"[^\n]*disabled=\{locked\}/)
+  assert.match(page, /const \[heavy, setHeavy\] = useState\(false\)/, 'the 160 MiB step is off by default')
+  assert.match(page, /add <code>#storage-check<\/code> to the address and reload/)
+  assert.match(page, /location\.hash='#storage-check'; location\.reload\(\)/)
+  assert.match(page, /one step at a time/)
+})
+
+test('main.tsx pulls in only the tiny route module, so the measurement code stays out of the main bundle', () => {
+  const main = readFileSync(path.join(here, '..', '..', 'main.tsx'), 'utf8')
+  const imports = [...main.matchAll(/^import .* from '(.+storage-check.+)'$/gm)].map((m) => m[1])
+  assert.deepEqual(imports.sort(), ['./memoir/storage-check/StorageCheckEntry.tsx', './memoir/storage-check/route.ts'])
+  assert.doesNotMatch(readFileSync(path.join(here, 'route.ts'), 'utf8'), /^import /m)
+  assert.doesNotMatch(readFileSync(path.join(here, 'StorageCheckEntry.tsx'), 'utf8'), /measure-core|scratch/)
 })
