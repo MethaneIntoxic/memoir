@@ -1,7 +1,11 @@
-import { todayDay } from '../../../packages/memoir-core/index.mjs'
-import { isSealed } from './capsule.ts'
+import { carriesSeal, todayDay } from '../../../packages/memoir-core/index.mjs'
+import { isSealed, memoirName, sealDay } from './capsule.ts'
 import { memoirDay } from './day-date.ts'
 import { mergeDraftForSave } from './document.ts'
+import { createId } from './ids.ts'
+import { isIncomingNewer, sameContent, validateIncomingMemoirs } from './library-backup.ts'
+import { canonicalJson, salvageKey, sha256Hex } from './salvage-key.ts'
+import type { MergeOptions, RenamedMemoir } from './library-backup.ts'
 import {
   assetHash,
   audioAssetKey,
@@ -13,12 +17,14 @@ import {
   LibraryCodecError,
   libraryGate,
   LibraryOpenError,
+  LibraryReadOnlyError,
   memoirFromRecord,
   newLibraryMeta,
   recordFromEdit,
   STORE_ASSETS,
   STORE_MEMOIRS,
   STORE_META,
+  STORE_SALVAGE,
   STORE_TOMBSTONES,
   storedRefs,
   withLibraryLock,
@@ -36,19 +42,21 @@ import type {
   LockRequester,
   MemoirRecord,
   Notice,
+  SalvageRecord,
   StoredAsset,
   Tombstone,
 } from './library-store.ts'
 import type { UnreadableArchiveRecord } from './storage.ts'
-import { BUILD, describeUnreadableRecord, readStoredRecord, SEAL_AWARE } from './stored-records.ts'
+import { BUILD, describeUnreadableRecord, NOTICE_MEMOIR_ID, readStoredRecord, SEAL_AWARE } from './stored-records.ts'
 import type { Asset, Memoir } from './types.ts'
 
 /**
  * Phase 3b of docs/19 (storage that grows): `list`, `load`, `loadAsset`, `save` and `remove` on top of the
- * library store of 3a (4.1, 4.2, 4.3), with the statistics and `lastWrite` of 3.2 and 3.12.
+ * library store of 3a (4.1, 4.2, 4.3), with the statistics and `lastWrite` of 3.2 and 3.12. Phase 3c adds `merge`
+ * (restore, 4.2), `each` (backup, 4.2 and 4.3) and the salvage store (3.2, 3.4).
  *
  * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is off;
- * 3c adds `merge` and `each`, `D` adds Delete all (and the replay of a clear intent that opens a save), 5a puts
+ * `D` adds Delete all (and the replay of a clear intent that opens a save), 5a puts
  * a facade in front.
  *
  * Every operation takes the Web Lock `memoir.archive` (not reentrant: an operation never calls another locked
@@ -121,7 +129,13 @@ export type LibraryReport = {
 }
 
 export type LoadResult =
-  | { ok: true; memoir: Memoir; rev: number }
+  | {
+      ok: true
+      memoir: Memoir
+      rev: number
+      /** Only when asked for (`each`): the asset keys the record refers to that are not there, left out of `memoir`. */
+      partial?: string[]
+    }
   | { ok: false; reason: 'missing' }
   /** The record no longer validates, or its seal cannot be read: it stays in the store, untouched. */
   | { ok: false; reason: 'unreadable' }
@@ -140,6 +154,92 @@ export type RemoveResult =
   | { removed: true; report: LibraryReport | null }
   /** `changed`: the memoir was saved since the person looked ("This memoir changed. Review it before deleting."). */
   | { removed: false; reason: 'changed' | 'missing'; report: LibraryReport | null }
+
+export type LibraryMergeOptions = MergeOptions & {
+  /**
+   * What a tombstone (a memoir the person deleted here) does to a copy of that memoir.
+   * - `'respect'` (the default, for automatic imports such as the inbox of 4b): a copy that is not newer than the
+   *   delete stays deleted (`skippedDeleted`); a newer copy is an edit made after the delete and is added back.
+   * - `'ignore'` (an explicit restore by the person): a deleted memoir comes back, as today's restore does. Each one
+   *   counts in `restoredDeleted` and its tombstone is cleared. A person restoring their own backup expects the
+   *   memoirs they deleted since to be there again; refusing would turn a restore into a recovery that loses data.
+   */
+  tombstones?: 'respect' | 'ignore'
+}
+
+/**
+ * What a restore did so far: the counts `mergeLibrary` gives, and the skips the restore flow reported before. A copy
+ * is left out because the stored memoir with that id is sealed here (`keptSealed`), or because that id belongs to a
+ * sealed record this build cannot read (`hiddenSealed`, to be added to the backup's own `skippedSealed` for "N
+ * memoirs were skipped because a newer version sealed them"). New with the library: `skippedDeleted`, a copy left out
+ * because the person deleted that memoir here and the copy is not newer than the delete (only with `'respect'`), and
+ * `restoredDeleted`, memoirs that were deleted here and came back (they are also in `added`).
+ */
+export type MergeProgress = {
+  added: number
+  updated: number
+  unchanged: number
+  /** Memoirs added under a new id because their own id belonged to a different memoir. */
+  renamed: RenamedMemoir[]
+  keptSealed: number
+  hiddenSealed: number
+  skippedDeleted: number
+  restoredDeleted: number
+}
+
+/**
+ * What `merge` returns. There is no `memoirs` array: holding the whole library is what 4.3 avoids; `report` lists it
+ * as summaries. `report` is null only when every write committed and the report could not be read afterwards.
+ */
+export type MergeOutcome = MergeProgress & { report: LibraryReport | null }
+
+function attachMergeProgress(error: unknown, progress: MergeProgress): void {
+  if (typeof error !== 'object' || error === null) return
+  try {
+    Object.defineProperty(error, 'mergeProgress', { value: { ...progress, renamed: [...progress.renamed] }, configurable: true, writable: true, enumerable: false })
+  } catch {
+    // A frozen error cannot carry it; the library is still as the restore left it.
+  }
+}
+
+/**
+ * How far a restore got when `merge` failed (the underlying error is thrown unchanged, so `classifySaveError` works on
+ * it), or null when the error carries none (it failed before it began, or it was not thrown by `merge`). What was
+ * written stays: a restore never deletes, and running it again finishes it.
+ */
+export function mergeProgressOf(error: unknown): MergeProgress | null {
+  const progress = typeof error === 'object' && error !== null ? (error as { mergeProgress?: unknown }).mergeProgress : undefined
+  return isRecord(progress) && typeof progress.added === 'number' ? (progress as unknown as MergeProgress) : null
+}
+
+export type EachOptions = {
+  signal?: AbortSignal
+  /**
+   * Called for a stored memoir that cannot be given whole: `unreadable` and `missing-assets` (not given at all; it
+   * stays in the store and `list` reports it), and `missing-assets-partial` (given, without the photos or audio that
+   * are not there, which are named in `detail`; called just before it is given). A key that is not an id is reported
+   * as `unreadable` under its text.
+   */
+  onSkip?: (id: string, reason: 'unreadable' | 'missing-assets' | 'missing-assets-partial', detail?: string[]) => void
+}
+
+/** The kinds of salvage record `list` reports as "couldn't be read": a copy of a memoir with the same id (`duplicate-id`) is not one. */
+const UNREADABLE_SALVAGE: ReadonlySet<SalvageRecord['kind']> = new Set(['unreadable-memoir', 'unparsed-archive'])
+
+/** A value to keep verbatim, and where it came from. */
+export type SalvageInput = Pick<SalvageRecord, 'kind' | 'source' | 'reason'> & { raw: unknown }
+
+export type SalvageResult = {
+  /** The key of each distinct input, in order (`<kind>:<sha-256 of the canonical raw JSON>`). */
+  keys: string[]
+  /** Records put by this call. */
+  written: number
+  /** Keys that were already there; the stored record is left as it is. */
+  kept: number
+}
+
+/** A salvage record without its `raw`, which can be large. */
+export type SalvageSummary = Omit<SalvageRecord, 'raw'>
 
 /** A save or remove refused because of what is stored, not because of the draft. Nothing was written. */
 export class LibraryRecordError extends Error {
@@ -196,6 +296,62 @@ export type Library = {
    * (`MemoirSummary.rev`, `loadResult().rev`). `rev` is there because two saves can share an `updatedAt`.
    */
   remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal): Promise<RemoveResult>
+  /**
+   * Restore (4.2). `incoming` is what `readLibraryBackup` returned: every memoir is validated first (one that
+   * `parseMemoir` refuses throws before anything is written), then each one is decided and written in its own
+   * transaction under the library lock, so a restore that fails half way (no room, a crash) keeps what it wrote
+   * and never deletes anything. Running it again finishes the rest.
+   *
+   * The rules are `mergeLibrary`'s, decided against the stored record: newer `updatedAt` wins (an equal or older
+   * copy is unchanged), a copy with no seal never replaces a stored sealed memoir and a copy whose id belongs to
+   * a sealed record this build cannot read is left out (both counted, never named), the reserved notice memoir is
+   * dropped, and a copy whose id belongs to a different memoir (a second different copy with the same id in the
+   * file, or a stored record this build cannot read, which stays as it is) is added under a new id and listed in
+   * `renamed`. That copy is remembered (`meta['restored-copies']`, by a fingerprint of its content), so running
+   * the same restore again reports it unchanged instead of adding it again. The sealed clashes are judged against
+   * the library as it was when the restore began, as before, and again against the record as it is when a copy is
+   * about to replace it (another tab may have sealed it in between).
+   *
+   * Tombstones follow `options.tombstones`: `'respect'` (the default, for automatic imports) keeps a deleted memoir
+   * deleted against a copy that is not newer than the delete, `'ignore'` (what a restore the person asked for
+   * passes) brings it back and counts `restoredDeleted`. A replacement is written as it is (`derivedFrom:
+   * 'replace'`, every asset record written, the writer stamp fresh, the keys a later build put on the record
+   * kept); a memoir that is not replaced is not written, so it keeps its unknown fields and `_w`.
+   *
+   * A failure is the underlying error, unchanged (a `QuotaExceededError` classifies as before), or the signal's
+   * reason when `signal` aborts between two memoirs. When the restore had begun, `mergeProgressOf(error)` says how
+   * far it got. Because some memoirs may have been written, the old "Nothing was changed" wording does not hold.
+   */
+  merge(incoming: readonly Memoir[], options?: LibraryMergeOptions, signal?: AbortSignal): Promise<MergeOutcome>
+  /**
+   * Every readable memoir with its data strings, one at a time, for backup (4.2, 4.3), in id order, never the
+   * reserved notice memoir. The ids are a snapshot taken when iteration starts, and they are all that is read up
+   * front. Each memoir is read in its own transaction under the library lock, and the lock is not held while the
+   * caller works on the one it was given, so a consumer may call other library operations in its loop. A memoir
+   * saved after the snapshot is not included, one deleted since is skipped, and one saved since is given as it is
+   * now. A memoir that refers to an asset that is not there is given without those entries (`onSkip` says which
+   * first); one left with no photo, or that cannot be read, is not given and is reported. Rejects with
+   * `LibraryReadOnlyError` when the library is closed to this build: an empty backup of a library nobody could
+   * read would be a lie.
+   *
+   * What it gives is the app's `Memoir`, as `load` does: a field this build does not know, the writer stamp, and
+   * the keys a later build kept around a sealed envelope (`MemoirRecord.envelope`) do not reach a backup, the same
+   * as in today's backup, which packs parsed memoirs.
+   */
+  each(options?: EachOptions): AsyncIterable<Memoir>
+  /**
+   * Keeps values that could not be read as a memoir, verbatim (3.2 "salvage"), one transaction. A key that is
+   * already there is left alone, so repeating an import adds nothing. The hashing happens before the
+   * transaction. The summary of each record goes into `meta['salvage-index']` in the same transaction, which is
+   * all `list` and `listSalvage` read, so a large `raw` is never read by them. A value that has no canonical JSON
+   * form (a Blob, a cycle) gets a random key and is kept once per call. Callers pass modest batches: the whole
+   * call is one transaction.
+   */
+  salvage(items: readonly SalvageInput[], signal?: AbortSignal): Promise<SalvageResult>
+  /** The salvage records without their `raw`, by key. Reads the index in `meta`, not the salvage store. */
+  listSalvage(): Promise<SalvageSummary[]>
+  /** One salvage record, `raw` included. */
+  readSalvage(key: string): Promise<SalvageRecord | null>
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -203,6 +359,39 @@ export type Library = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** The entries of `meta['salvage-index']` that are summaries (a record without its `raw`). */
+function summaryOfSalvage(record: SalvageRecord): SalvageSummary {
+  const { raw, ...summary } = record
+  void raw
+  return summary
+}
+
+/**
+ * The index again from the store: the entries already listed that are still stored are kept as they are, every other
+ * stored record gets one made from it, and an entry whose record is gone is dropped. One cursor pass.
+ */
+async function rebuildSalvageIndex(store: IDBObjectStore, current: SalvageSummary[]): Promise<SalvageSummary[]> {
+  const known = new Map(current.map((entry) => [entry.key, entry]))
+  const rebuilt: SalvageSummary[] = []
+  const request = store.openCursor()
+  for (;;) {
+    const cursor = await idbRequest(request)
+    if (!cursor) break
+    const value: unknown = cursor.value
+    if (isRecord(value) && typeof value.key === 'string') {
+      rebuilt.push(known.get(value.key) ?? summaryOfSalvage(value as unknown as SalvageRecord))
+    }
+    cursor.continue()
+  }
+  return rebuilt
+}
+
+function salvageIndexEntries(value: unknown): SalvageSummary[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is SalvageSummary => isRecord(entry) && typeof entry.key === 'string' && typeof entry.kind === 'string')
+    : []
 }
 
 type Kind = 'photo' | 'audio'
@@ -365,6 +554,23 @@ const IMPORTS_KEY = 'imports'
  * into `imports.scrub`; see docs/19 3.6.
  */
 const SCRUB_KEY = 'scrub'
+/**
+ * `meta['salvage-index']`: the `SalvageSummary` of every salvage record, written in the same transaction as the
+ * record it describes. `list` and `listSalvage` read only this, never a `raw` value (a salvaged archive can be
+ * large, and `list` runs after every save). It holds titles, so it is as private as the records: Delete all (3.11)
+ * clears it together with the salvage store, a migration that stopped before it was authoritative clears it with
+ * the store, and the scrub task of 3.6 must update it in the same transaction as every salvage record it removes.
+ * `salvage` rebuilds it with one cursor pass when it is missing, is not an array or lists fewer records than the
+ * store holds.
+ */
+const SALVAGE_INDEX_KEY = 'salvage-index'
+/**
+ * `meta['restored-copies']`: the copies a restore added under a new id, so that running the same restore again
+ * does not add them again. Not `imports.renamed`: that list means something else to the imports of 4b (an entry
+ * there makes later edits of its id new memoirs). Delete all (3.11) deletes it by name, in the same
+ * transaction that clears the stores, next to `meta['salvage-index']`.
+ */
+const RESTORED_COPIES_KEY = 'restored-copies'
 
 /**
  * The guard against a stand-in of the merge (4.2) being written as data: the id of the first asset whose data
@@ -526,6 +732,14 @@ export function createLibrary(options: LibraryOptions): Library {
         }
         summaries.push(summaryOf(record, item.memoir, todayValue))
       }
+      // 3.4: what migration and imports kept verbatim is listed with the same words (the id and title that may be
+      // seen, written when it was kept; never a sealed memoir's title). It comes from the small index in `meta`: the
+      // salvage store itself is not read, because its values are the raw originals and can be large.
+      for (const summary of salvageIndexEntries(await idbRequest(metas.get(SALVAGE_INDEX_KEY)))) {
+        if (UNREADABLE_SALVAGE.has(summary.kind)) {
+          unreadable.push({ id: typeof summary.id === 'string' ? summary.id : null, title: typeof summary.title === 'string' ? summary.title : null })
+        }
+      }
       summaries.sort((left, right) => (left.updatedAt < right.updatedAt ? 1 : left.updatedAt > right.updatedAt ? -1 : left.id < right.id ? -1 : 1))
       const notices = Array.isArray(noticeRecord)
         ? noticeRecord.filter((entry): entry is Notice => isRecord(entry) && typeof entry.kind === 'string')
@@ -545,7 +759,13 @@ export function createLibrary(options: LibraryOptions): Library {
 
   // --- load
 
-  async function loadOn(handle: LibraryHandle, id: string): Promise<LoadResult> {
+  /**
+   * `partial` (for `each`, a backup): a memoir that refers to assets that are not there is given without those
+   * entries and says which (`partial`), so the text and the photos it does have are not lost to a backup. The stored
+   * record is not touched. `load` never asks for it: a memoir the person could edit and save must not lose the
+   * entries it refers to.
+   */
+  async function loadOn(handle: LibraryHandle, id: string, { partial = false }: { partial?: boolean } = {}): Promise<LoadResult> {
     return read(handle, [STORE_META, STORE_MEMOIRS, STORE_ASSETS], async (tx) => {
       const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
       const gate = libraryGate(meta)
@@ -564,10 +784,25 @@ export function createLibrary(options: LibraryOptions): Library {
           memo.learn(refs[index].kind, asset.data, refs[index].ref.hash)
         }
       })
-      const loaded = memoirFromRecord(record as unknown as MemoirRecord, present)
-      if (!loaded.ok) return loaded.reason === 'unreadable' ? { ok: false, reason: 'unreadable' } as const : { ok: false, reason: 'missing-assets', missing: loaded.missing } as const
+      const stored = record as unknown as MemoirRecord
+      const loaded = memoirFromRecord(stored, present)
+      const rev = typeof record.rev === 'number' ? record.rev : 0
+      if (!loaded.ok) {
+        if (loaded.reason === 'unreadable') return { ok: false, reason: 'unreadable' } as const
+        if (!partial) return { ok: false, reason: 'missing-assets', missing: loaded.missing } as const
+        // Without the entries whose data is not there; a memoir left with no photo at all is not a memoir.
+        const gone = new Set(loaded.missing)
+        const isGone = (entry: unknown) => isRecord(entry) && isStoredAsset(entry.dataUrl) && gone.has(entry.dataUrl.key)
+        const trimmed: Record<string, unknown> = { ...record.body }
+        if (Array.isArray(trimmed.assets)) trimmed.assets = trimmed.assets.filter((entry: unknown) => !isGone(entry))
+        if (isGone(trimmed.musicTrack)) delete trimmed.musicTrack
+        const again = memoirFromRecord({ ...stored, body: trimmed }, present)
+        if (!again.ok) return { ok: false, reason: 'missing-assets', missing: loaded.missing } as const
+        memos.set(again.memoir, memo)
+        return { ok: true, memoir: again.memoir, rev, partial: loaded.missing } as const
+      }
       memos.set(loaded.memoir, memo)
-      return { ok: true, memoir: loaded.memoir, rev: typeof record.rev === 'number' ? record.rev : 0 } as const
+      return { ok: true, memoir: loaded.memoir, rev } as const
     })
   }
 
@@ -642,6 +877,190 @@ export function createLibrary(options: LibraryOptions): Library {
       created,
       real: new Set(resolved.values()),
     }
+  }
+
+  // --- merge (restore, 4.2)
+
+  type MergeStep = {
+    kind: 'added' | 'updated' | 'unchanged' | 'kept' | 'hidden' | 'deleted' | 'renamed'
+    remember: boolean
+    /** For `renamed`: the id the copy has now. */
+    newId?: string
+    /** The memoir was deleted here (a tombstone) and this restore brought it back on purpose. */
+    revived?: boolean
+  }
+
+  /** What a merge remembers between memoirs. Only changed after a step has committed, so a retried step starts from the same state. */
+  type MergeState = {
+    usedIds: Set<string>
+    seen: Map<string, Memoir[]>
+    /** Whether the id's stored memoir was sealed when the merge first met the id: the clash is judged against the library as it was, as the old restore did. */
+    origin: Map<string, boolean>
+    makeId: () => string
+    tombstones: 'respect' | 'ignore'
+  }
+
+  /** `meta['restored-copies']` */
+  type RestoredCopy = { oldId: string; updatedAt: string; key: string; newId: string }
+
+  function restoredCopies(value: unknown): RestoredCopy[] {
+    return Array.isArray(value)
+      ? value.filter((entry): entry is RestoredCopy => isRecord(entry) && typeof entry.oldId === 'string' && typeof entry.key === 'string' && typeof entry.newId === 'string')
+      : []
+  }
+
+  /**
+   * Every data string of the memoir is hashed here, before the lock and the transaction, so the transaction only
+   * looks hashes up. Returns what names this exact copy: SHA-256 of the canonical text of the memoir with each data
+   * string standing as its size and content hash (never the data itself, which can be large).
+   */
+  async function fingerprintOf(memoir: Memoir, memo: HashMemo): Promise<string> {
+    return sha256Hex(canonicalJson(withPlaceholders(memoir, memo).memoir))
+  }
+
+  /** A fresh id that no record, tombstone or incoming memoir has. Awaits only requests of `tx`. */
+  async function freshMergeId(tx: IDBTransaction, state: MergeState): Promise<string> {
+    const memoirs = tx.objectStore(STORE_MEMOIRS)
+    const tombstones = tx.objectStore(STORE_TOMBSTONES)
+    const tried = new Set<string>()
+    for (let attempt = 0; attempt < 1000; attempt += 1) {
+      const id = state.makeId()
+      if (!id || state.usedIds.has(id) || tried.has(id)) continue
+      tried.add(id)
+      const taken: unknown = await idbRequest(memoirs.get(id))
+      const deleted: unknown = await idbRequest(tombstones.get(id))
+      if (taken === undefined && deleted === undefined) return id
+    }
+    throw new Error("Couldn't make a new id for a restored memoir.")
+  }
+
+  /** Puts a built record with its assets, releases what it no longer refers to, clears a tombstone and moves the statistics. */
+  function putMerged(tx: IDBTransaction, meta: LibraryMeta, built: BuiltRecord, before: unknown): void {
+    const id = built.record.id
+    const assets = tx.objectStore(STORE_ASSETS)
+    tx.objectStore(STORE_MEMOIRS).put(built.record)
+    for (const asset of built.write) assets.put(asset)
+    for (const key of built.release) assets.delete([id, key])
+    // As in a save: a copy that is added back after a delete is a deliberate new write.
+    tx.objectStore(STORE_TOMBSTONES).delete(id)
+    tx.objectStore(STORE_META).put({
+      ...meta,
+      stats: nextStats(meta.stats, before === undefined ? null : footprint(before), footprint(built.record)),
+      lastWrite: { at: now().toISOString(), build },
+    }, LIBRARY_META_KEY)
+  }
+
+  /**
+   * One incoming memoir, decided against what is stored now and written, in the caller's transaction. The order of
+   * the rules is `runLibraryRestore` then `mergeLibrary`: the sealed clashes first, then a repeat of an earlier
+   * incoming id, then the stored record. Awaits only requests of `tx`.
+   */
+  async function mergeStep(
+    tx: IDBTransaction,
+    candidate: Memoir,
+    memo: HashMemo,
+    fingerprint: string,
+    state: MergeState,
+    probe: { sealedBefore: boolean },
+  ): Promise<MergeStep> {
+    const metas = tx.objectStore(STORE_META)
+    const tombstones = tx.objectStore(STORE_TOMBSTONES)
+    const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+    const stored: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(candidate.id))
+
+    let current: { record: MemoirRecord; memoir: Memoir } | null = null
+    let blocked: 'hidden' | 'taken' | null = null
+    if (stored !== undefined) {
+      const body = isRecord(stored) && isRecord(stored.body) ? stored.body : null
+      const item = body ? readStoredRecord(placeholderBody(body), SEAL_AWARE) : null
+      if (item && item.memoir.id === candidate.id) current = { record: stored as unknown as MemoirRecord, memoir: item.memoir }
+      // A record this build cannot read stays as it is: one that carries a seal hides its id (a plain copy would
+      // undo the seal), any other has its id taken, so the copy is added under a new one.
+      else blocked = body && carriesSeal(body) ? 'hidden' : 'taken'
+    }
+    if (blocked === 'hidden') return { kind: 'hidden', remember: false }
+    // A copy with no seal never replaces a sealed memoir that is stored: that would quietly undo the seal.
+    probe.sealedBefore = state.origin.get(candidate.id) ?? (current !== null && sealDay(current.memoir) !== '')
+    if (probe.sealedBefore && sealDay(candidate) === '') return { kind: 'kept', remember: false }
+
+    /** Whether the person deleted this id here, and the restore may not bring it back. */
+    const stillDeleted = async (id: string, copyUpdatedAt: string): Promise<{ deleted: boolean; revived: boolean }> => {
+      const tombstone: unknown = await idbRequest(tombstones.get(id))
+      if (tombstone === undefined) return { deleted: false, revived: false }
+      // An explicit restore brings back what the person deleted, as the old restore did; only an automatic
+      // import (4b) keeps it deleted. A copy not newer than the delete is the deleted memoir or an older version.
+      if (state.tombstones === 'ignore') return { deleted: false, revived: true }
+      const deletedAt = isRecord(tombstone) && typeof tombstone.updatedAt === 'string' ? Date.parse(tombstone.updatedAt) : Number.NaN
+      const incomingAt = Date.parse(copyUpdatedAt)
+      const stays = Number.isNaN(deletedAt) || Number.isNaN(incomingAt) || incomingAt <= deletedAt
+      return { deleted: stays, revived: false }
+    }
+
+    const addUnderNewId = async (): Promise<MergeStep> => {
+      // A copy this restore (or an earlier run of it) already added under a new id is not added again.
+      const copies = restoredCopies(await idbRequest(metas.get(RESTORED_COPIES_KEY)))
+      const known = copies.find((copy) => copy.oldId === candidate.id && copy.key === fingerprint)
+      if (known) {
+        const here: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(known.newId))
+        if (here !== undefined) return { kind: 'unchanged', remember: true }
+        // Gone from here since: deleted (a tombstone) or cleared. It follows the same rule as any other memoir.
+        const gone = await stillDeleted(known.newId, candidate.updatedAt)
+        if (gone.deleted) return { kind: 'deleted', remember: false }
+        putMerged(tx, meta, recordFromEdit({ ...candidate, id: known.newId }, null, { rev: 1, derivedFrom: 'replace', today: today(), hashOf: memo.hashOf }), undefined)
+        return { kind: 'renamed', newId: known.newId, remember: true, revived: gone.revived }
+      }
+      const newId = await freshMergeId(tx, state)
+      const built = recordFromEdit({ ...candidate, id: newId }, null, { rev: 1, derivedFrom: 'replace', today: today(), hashOf: memo.hashOf })
+      putMerged(tx, meta, built, undefined)
+      metas.put([...copies, { oldId: candidate.id, updatedAt: candidate.updatedAt, key: fingerprint, newId }], RESTORED_COPIES_KEY)
+      return { kind: 'renamed', newId, remember: true }
+    }
+
+    const earlier = state.seen.get(candidate.id)
+    if (earlier) {
+      if (earlier.some((item) => sameContent(item, candidate))) return { kind: 'unchanged', remember: false }
+      return addUnderNewId()
+    }
+    if (blocked === 'taken') return addUnderNewId()
+
+    if (!current) {
+      // Gone from here: a copy that is not newer than the delete stays deleted when tombstones are respected; a
+      // newer one was edited after the delete, and an edit is never discarded.
+      const gone = await stillDeleted(candidate.id, candidate.updatedAt)
+      if (gone.deleted) return { kind: 'deleted', remember: false }
+      putMerged(tx, meta, recordFromEdit(candidate, null, { rev: 1, derivedFrom: 'replace', today: today(), hashOf: memo.hashOf }), undefined)
+      return { kind: 'added', remember: true, revived: gone.revived }
+    }
+
+    // `sameContent` against the stored copy is not needed: equal content has an equal `updatedAt`, which is not newer.
+    if (!isIncomingNewer(current.memoir.updatedAt, candidate.updatedAt)) return { kind: 'unchanged', remember: true }
+    // The record as it is now, not as the restore first met it: another tab may have sealed it since (it takes the
+    // lock between two memoirs of one restore), and a copy with no seal must not undo that.
+    if (sealDay(current.memoir) !== '' && sealDay(candidate) === '') return { kind: 'kept', remember: false }
+
+    // The stored record stands in as the baseline with a placeholder for each data string, so no stored photo is read:
+    // the replacement carries its record-level keys and says which asset keys it no longer refers to.
+    const refs = bodyRefs(current.record.body)
+    const stand: AssetRecord[] = refs.map(({ ref, kind }) => ({
+      memoirId: candidate.id,
+      id: ref.key,
+      kind,
+      mime: ref.mime,
+      encoding: 'data-url',
+      data: placeholderFor(kind, ref.size, ref.hash),
+      size: ref.size,
+    }))
+    const baseline = memoirFromRecord(current.record, stand)
+    if (!baseline.ok) throw new LibraryRecordError('unreadable', candidate.id)
+    const rev = (typeof current.record.rev === 'number' ? current.record.rev : 0) + 1
+    const built = recordFromEdit(candidate, baseline, { rev, derivedFrom: 'replace', today: today(), hashOf: memo.hashOf })
+    const created = new Set(stand.map((asset) => asset.data))
+    const real = new Set([...candidate.assets.map((asset) => asset.dataUrl), ...(candidate.musicTrack?.kind === 'audio' ? [candidate.musicTrack.dataUrl] : [])])
+    if (findPlaceholderLeak(built.assets, created, real) !== null) {
+      throw new LibraryCodecError('The memoir holds a placeholder where photo or audio data belongs, so nothing was written.')
+    }
+    putMerged(tx, meta, built, current.record)
+    return { kind: 'updated', remember: true }
   }
 
   // --- the API
@@ -764,6 +1183,166 @@ export function createLibrary(options: LibraryOptions): Library {
         const report = await tryReport(handle)
         return outcome === 'removed' ? { removed: true, report } : { removed: false, reason: outcome, report }
       }, signal)
+    },
+
+    async merge(incoming, mergeOptions, signal) {
+      signal?.throwIfAborted()
+      // Everything is validated before the first write, so a memoir `parseMemoir` refuses cannot stop a restore half way.
+      // The reserved notice memoir an older build may have backed up is never restored (3.10).
+      const candidates = validateIncomingMemoirs(incoming).filter(({ id }) => id !== NOTICE_MEMOIR_ID)
+      const state: MergeState = {
+        usedIds: new Set(candidates.map(({ id }) => id)),
+        seen: new Map(),
+        origin: new Map(),
+        makeId: mergeOptions?.createId ?? createId,
+        tombstones: mergeOptions?.tombstones ?? 'respect',
+      }
+      const outcome: MergeProgress = { added: 0, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
+      try {
+        for (const candidate of candidates) {
+          signal?.throwIfAborted()
+          // Hashing is done here, outside the lock and the transaction.
+          const memo = new HashMemo()
+          const fingerprint = await fingerprintOf(candidate, memo)
+          const probe = { sealedBefore: false }
+          const step = await locked((handle) => handle.write(
+            [STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES],
+            (tx) => mergeStep(tx, candidate, memo, fingerprint, state, probe),
+          ), signal)
+          // Only now that the step has committed.
+          if (!state.origin.has(candidate.id)) state.origin.set(candidate.id, probe.sealedBefore)
+          if (step.remember) {
+            const list = state.seen.get(candidate.id)
+            if (list) list.push(candidate)
+            else state.seen.set(candidate.id, [candidate])
+          }
+          if (step.revived) outcome.restoredDeleted += 1
+          if (step.kind === 'renamed') {
+            state.usedIds.add(step.newId ?? '')
+            outcome.renamed.push({ title: memoirName(candidate, today()), id: candidate.id, newId: step.newId ?? '' })
+            outcome.added += 1
+          } else if (step.kind === 'added') outcome.added += 1
+          else if (step.kind === 'updated') outcome.updated += 1
+          else if (step.kind === 'unchanged') outcome.unchanged += 1
+          else if (step.kind === 'kept') outcome.keptSealed += 1
+          else if (step.kind === 'hidden') outcome.hiddenSealed += 1
+          else outcome.skippedDeleted += 1
+        }
+      } catch (error) {
+        // What was written stays; the error says how far the restore got.
+        attachMergeProgress(error, outcome)
+        throw error
+      }
+      const report = await locked((handle) => tryReport(handle)).catch(() => null)
+      return { ...outcome, report }
+    },
+
+    each(eachOptions = {}) {
+      const { signal, onSkip } = eachOptions
+      async function* run(): AsyncGenerator<Memoir, void, undefined> {
+        // A snapshot of the ids, taken here: only they are read up front (they are small), and the memoirs themselves
+        // one at a time below.
+        const ids = await locked((handle) => read(handle, [STORE_META, STORE_MEMOIRS], async (tx) => {
+          const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
+          const gate = libraryGate(meta)
+          if (!gate.writable) throw new LibraryReadOnlyError(gate)
+          return (await idbRequest(tx.objectStore(STORE_MEMOIRS).getAllKeys())) as unknown[]
+        }), signal)
+        for (const id of ids) {
+          if (typeof id !== 'string') {
+            // Not a key this library writes: left where it is, and said.
+            onSkip?.(String(id), 'unreadable')
+            continue
+          }
+          if (id === NOTICE_MEMOIR_ID) continue
+          signal?.throwIfAborted()
+          // The lock is taken for this one read and released before the caller gets the memoir.
+          const result = await locked((handle) => loadOn(handle, id, { partial: true }), signal)
+          if (result.ok) {
+            // Said first, so a caller that gets the memoir already knows what is missing from it.
+            if (result.partial) onSkip?.(id, 'missing-assets-partial', result.partial)
+            yield result.memoir
+          } else if (result.reason === 'unavailable') {
+            if (!result.gate.writable) throw new LibraryReadOnlyError(result.gate)
+          } else if (result.reason !== 'missing') {
+            onSkip?.(id, result.reason, result.reason === 'missing-assets' ? result.missing : undefined)
+          }
+        }
+      }
+      return run()
+    },
+
+    async salvage(items, signal) {
+      signal?.throwIfAborted()
+      // The keys are SHA-256 of the canonical JSON: asynchronous, so computed before the transaction.
+      const prepared = new Map<string, SalvageRecord>()
+      const at = now().toISOString()
+      let position = 0
+      for (const item of items) {
+        const key = await salvageKey(item.kind, item.raw, { source: item.source, position })
+        position += 1
+        if (prepared.has(key)) continue
+        const seen = describeUnreadableRecord(item.raw, SEAL_AWARE, today())
+        prepared.set(key, { key, at, kind: item.kind, source: item.source, reason: item.reason, id: seen.id, title: seen.title, raw: item.raw })
+      }
+      signal?.throwIfAborted()
+      return locked((handle) => handle.write([STORE_SALVAGE], async (tx) => {
+        const store = tx.objectStore(STORE_SALVAGE)
+        const metas = tx.objectStore(STORE_META)
+        const stored: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))
+        let index = salvageIndexEntries(stored)
+        let changed = false
+        // An index that is missing, is not a list or lists fewer records than the store holds is rebuilt first, in
+        // this transaction: one pass over the store (the one place that reads every raw value, and only when
+        // something has gone wrong).
+        const count = (await idbRequest(store.count())) as number
+        if (!Array.isArray(stored) || index.length < count) {
+          index = await rebuildSalvageIndex(store, index)
+          changed = true
+        }
+        const listed = new Set(index.map((entry) => entry.key))
+        let written = 0
+        for (const record of prepared.values()) {
+          // A key that is there holds the same value (the key is its hash), and keeps its own date and source.
+          // Only the key is asked for: the value may be large.
+          const held: unknown = await idbRequest(store.getKey(record.key))
+          if (held === undefined) {
+            store.put(record)
+            written += 1
+            if (!listed.has(record.key)) {
+              index.push(summaryOfSalvage(record))
+              listed.add(record.key)
+              changed = true
+            }
+          } else if (!listed.has(record.key)) {
+            // Held but not listed: the index is out of step with the store. List it from what is stored.
+            const stored: unknown = await idbRequest(store.get(record.key))
+            if (isRecord(stored) && typeof stored.key === 'string') index.push(summaryOfSalvage(stored as unknown as SalvageRecord))
+            listed.add(record.key)
+            changed = true
+          }
+        }
+        if (changed) metas.put(index, SALVAGE_INDEX_KEY)
+        return { keys: [...prepared.keys()], written, kept: prepared.size - written }
+      }), signal)
+    },
+
+    listSalvage() {
+      return locked((handle) => read(handle, [STORE_META], async (tx) => {
+        const metas = tx.objectStore(STORE_META)
+        const meta: unknown = await idbRequest(metas.get(LIBRARY_META_KEY))
+        if (!libraryGate(meta).writable) return []
+        return salvageIndexEntries(await idbRequest(metas.get(SALVAGE_INDEX_KEY)))
+      }))
+    },
+
+    readSalvage(key) {
+      return locked((handle) => read(handle, [STORE_META, STORE_SALVAGE], async (tx) => {
+        const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
+        if (!libraryGate(meta).writable) return null
+        const record: unknown = await idbRequest(tx.objectStore(STORE_SALVAGE).get(key))
+        return isRecord(record) && typeof record.key === 'string' ? (record as unknown as SalvageRecord) : null
+      }))
     },
   }
   return library
