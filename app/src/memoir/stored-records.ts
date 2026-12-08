@@ -181,13 +181,17 @@ export function sealedRecordIds(unreadable: readonly unknown[]): Set<string> {
  * The id and title that may be shown for a record that could not be read. A record that carries a seal
  * never shows its title: in the seal-aware form it is named by its seal while the day is still ahead.
  */
-export function describeUnreadableRecord(record: unknown, sealAware: boolean = SEAL_AWARE): { id: string | null; title: string | null } {
+export function describeUnreadableRecord(
+  record: unknown,
+  sealAware: boolean = SEAL_AWARE,
+  today: string = todayDay(),
+): { id: string | null; title: string | null } {
   if (!isRecord(record)) return { id: null, title: null }
   const sealed = carriesSeal(record)
   return {
     id: typeof record.id === 'string' && record.id ? record.id : null,
     title: sealed
-      ? (sealAware ? sealedLine(record as { sealedUntil?: string }) || null : null)
+      ? (sealAware ? sealedLine(record as { sealedUntil?: string }, today) || null : null)
       : typeof record.title === 'string' && record.title.trim() ? record.title : null,
   }
 }

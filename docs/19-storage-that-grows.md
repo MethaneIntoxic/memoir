@@ -481,6 +481,12 @@ memoir, which would block the whole import forever. The decision rules are reuse
      nothing the person typed is lost.
    - **Tombstone.** If a tombstone exists for the id with `updatedAt >= X.updatedAt`, skip. If X is newer
      than the tombstone it was edited after the delete: add it back (an edit is never discarded).
+     This is the rule for **automatic** imports (the inbox, the old list). A restore the person asked for
+     (`merge(incoming, { tombstones: 'ignore' })`, 4.2) does **not** apply it: a person restoring their own
+     backup expects the memoirs they deleted since to come back, and skipping them would be a recovery
+     regression against today's restore, which brings everything in the file back. It counts what it brought
+     back (`restoredDeleted`) and deletes the tombstone it passed. The default of `merge` is `'respect'`, so
+     only the restore flow, which says so, gets the other behaviour.
    - **Existing record E.** None: add. `X.updatedAt <= E.updatedAt`: ignore. Newer: replace, building the
      new record with the **P1a recursion, X as the edited value and E as `R`**, so unknown keys nested
      inside assets, sections and musicTrack survive too. A top-level field of E that is **absent from X** is
@@ -1004,24 +1010,55 @@ deleting."), delete the record and its asset range, put a tombstone, append the 
 | `App.tsx` | `commitArchive` has four call sites (save, delete, import one, restore). Move them to `save`, `remove`, `save`, `merge`. State holds `MemoirSummary[]`; Reader and Editor call `load(id)` on open. Notices show in Settings and as a quiet Library banner. |
 
 **As built (3c).** `merge(incoming, options?, signal?)` returns `{ added, updated, unchanged, renamed, keptSealed,
-hiddenSealed, skippedDeleted, report }` and no `memoirs` array (holding the library is what 4.3 avoids; `report` has the
-summaries). It validates every incoming memoir first (`validateIncomingMemoirs`, the check `mergeLibrary` makes), drops the
-reserved notice id, then takes the lock and one `readwrite` transaction per memoir. Hashing is done before the lock. Inside
-the transaction it reads only that id's record (and its tombstone) and never an asset: against a stored copy a
-`sameContent` check is not needed, because equal content has an equal `updatedAt`, which is not newer. The old restore
-flow's sealed filters are applied here against the library as it was when the restore began (`keptSealed`, `hiddenSealed`;
-a stored record that is unreadable and carries a seal hides its id). A stored record that is unreadable and carries no seal
-keeps its id and the copy goes under a new one. A tombstone with `updatedAt >=` the copy's skips it (`skippedDeleted`); a
-newer copy is added back and the tombstone deleted. `clearedAt` is not a restore rule: restoring after Delete all is the
-point. A failure is the underlying error unchanged (`classifySaveError` works on it), what was written stays, and running
-the restore again finishes it (a second different copy of one id is added again, as today).
-`each({ signal?, onSkip? })` reads the ids (`getAllKeys`, id order) and then one memoir per step in its own lock and read
-transaction; the lock is free while the caller holds the memoir. It never gives the notice id, skips what was deleted
-since, reports unreadable and missing-asset records to `onSkip`, and rejects with `LibraryReadOnlyError` for a library
-this build cannot read. Salvage: `salvage(items)` (key `<kind>:<sha-256 of the canonical raw JSON>`, computed before the
-transaction, `crypto.subtle` or a plain fallback with the same output, an existing key left alone), `listSalvage()`,
-`readSalvage(key)`; `list().unreadable` now also lists `unreadable-memoir` and `unparsed-archive` salvage records by their
-stored id and title, never the raw value. Nothing in the scrub task (3.6) is built yet.
+hiddenSealed, skippedDeleted, restoredDeleted, report }` and no `memoirs` array (holding the library is what 4.3 avoids;
+`report` has the summaries). It validates every incoming memoir first (`validateIncomingMemoirs`, the check `mergeLibrary`
+makes), drops the reserved notice id, then takes the lock and one `readwrite` transaction per memoir. Hashing (including the
+fingerprint used for repeats, below) is done before the lock. Inside the transaction it reads only that id's record (and its
+tombstone) and never an asset: against a stored copy a `sameContent` check is not needed, because equal content has an
+equal `updatedAt`, which is not newer. The old restore flow's sealed filters are applied against the library as it was when
+the restore began (`keptSealed`, `hiddenSealed`; a stored record that is unreadable and carries a seal hides its id). Just
+before a replace is written, the live record is checked again: if it now has a seal day and the copy has none (another tab
+sealed it while the restore ran) the copy is kept out (`keptSealed`) and not remembered, so a later copy of the same id
+is judged on its own. A stored record that is unreadable and carries no seal keeps its id and the copy goes under a new one.
+`options.tombstones` is `'respect'` (default: a tombstone with `updatedAt >=` the copy's skips it, `skippedDeleted`; a newer
+copy is added back and the tombstone deleted) or `'ignore'` (what an explicit restore passes, see 3.6: the copy is
+handled as if there were no tombstone, the tombstone is deleted, and `restoredDeleted` counts it). `clearedAt` is not a
+restore rule: restoring after Delete all is the point.
+
+*A rerun reports unchanged.* Each copy that went under a new id (an unreadable unsealed stored record, or the second
+different copy of one id inside the file) is remembered in `meta['restored-copies']` as `{ originalId, updatedAt,
+fingerprint, newId }`, written in the same transaction as the copy. It is a separate list from `imports.renamed` (4b),
+because that list makes a later edit of the copy a new memoir. Before a copy is added under a new id the list is looked up
+by id, `updatedAt` and fingerprint (SHA-256 of the canonical memoir with each asset's data replaced by its size and hash); a
+hit that still exists is `unchanged`, and one that was since deleted follows the tombstone mode above, coming back under
+the id it had.
+
+*A failure.* The error is the underlying one, unchanged (name and message; `classifySaveError` works on it), and carries
+`error.mergeProgress = { added, updated, renamed, keptSealed, hiddenSealed, skippedDeleted }` (read it with
+`mergeProgressOf(error)`) for what was written before it stopped. What was written stays, and running the restore again
+finishes it. The progress is a non-enumerable property, and when the reason is not an object nothing is attached. 5a must
+therefore **drop the "Nothing was changed" wording for restore**: a failed restore has usually changed something, and the
+message says how much.
+
+`each({ signal?, onSkip? })` reads the ids (`getAllKeys`, id order) once at the start, so it is a snapshot of the ids at
+that moment (a memoir added later is not given, one deleted since is skipped), and then one memoir per step in its own
+lock and read transaction; the lock is free while the caller holds the memoir. It never gives the notice id. It reports to
+`onSkip`: `unreadable` (a key that is not a string too, by its text), `missing-assets`, and `missing-assets-partial`; one
+deleted since the ids were read is skipped without a report. For the last one the memoir is
+still given, without the entries whose bytes are missing, so a backup keeps the rest of it (`load()` still refuses such a
+memoir). The envelope keys and unknown body fields do not reach the `Memoir` it gives, so they are not in a backup, which is
+how backups are today. It rejects with `LibraryReadOnlyError` for a library this build cannot read.
+
+*Salvage.* `salvage(items)` stores a value verbatim under the key `<kind>:<sha-256 of its canonical JSON>`, computed before
+the transaction (`crypto.subtle`, or a plain fallback with the same output); an existing key is left alone. The canonical
+JSON is injective for what IndexedDB can hold: typed arrays carry their type, `undefined` and `null`, `NaN` and
+`±Infinity` and `null`, a Date and its string, a Map or Set (entries sorted) and an object, and holes in a sparse array are
+all different, and object keys that start with `$` are escaped so a plain object cannot pass for a tag. A value that cannot
+be keyed (a Blob, a function, a cycle) gets a random `unkeyed-` key for that value alone; the batch still goes through.
+Each salvage write also puts a small summary (everything but `raw`: key, time, kind, source, reason, id, title) into `meta['salvage-index']` in the same
+transaction. `listSalvage()` and `list().unreadable` read only that index, never a raw value, so a 10 MB archive in
+salvage costs no read on every start. `readSalvage(key)` is the one deliberate read of the raw value. The title kept for a
+sealed value is judged on the library's own `today()`. Nothing in the scrub task (3.6) is built yet.
 
 ### 4.3 Memory
 
@@ -1076,8 +1113,9 @@ real transaction atomicity (stage writes, drop them on abort). Failure injection
 - Save: one transaction; unchanged assets not rewritten; removed assets deleted with the record; `rev`
   increments; two interleaved saves of different memoirs both survive; the placeholder merge in 4.2 for the
   three cases there; a failed put leaves the previous record and assets exactly as before.
-- Remove: tombstone and scrub entry written; stale `updatedAt` refuses; remove then restore of an older
-  backup does not resurrect it.
+- Remove: tombstone and scrub entry written; stale `updatedAt` refuses; remove then an automatic merge of an
+  older backup (`tombstones: 'respect'`, the default) does not resurrect it, and the same backup restored on
+  request (`'ignore'`) brings it back, counts it in `restoredDeleted` and clears the tombstone.
 - **Migration crash sweep:** run the whole migration with `crashBeforeCommit(k)` and `crashAfterCommit(k)` for
   **every** k from 1 to the total transaction count, restart, finish, and assert after each: old record
   either untouched or a valid sentinel with a copy; `authoritative` implies all counts equal; final state

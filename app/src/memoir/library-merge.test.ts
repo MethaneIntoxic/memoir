@@ -9,7 +9,7 @@ import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { sealedClashKind } from './backup-flow.ts'
 import { createLibraryBackup, mergeLibrary, readLibraryBackup } from './library-backup.ts'
-import { createLibrary } from './library-ops.ts'
+import { createLibrary, mergeProgressOf } from './library-ops.ts'
 import type { Library } from './library-ops.ts'
 import {
   createLibraryStore,
@@ -24,7 +24,7 @@ import {
   storedRefs,
 } from './library-store.ts'
 import type { AssetRecord, LibraryMeta, MemoirRecord, SalvageRecord, Tombstone } from './library-store.ts'
-import { canonicalJson, salvageKey, sha256Hex, sha256Plain } from './salvage-key.ts'
+import { canonicalJson, isUnkeyedSalvageKey, salvageKey, sha256Hex, sha256Plain } from './salvage-key.ts'
 import { BUILD, KNOWN_MEMOIR_FIELDS, NOTICE_MEMOIR_ID } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -153,7 +153,7 @@ test('a restore into an empty library adds every memoir whole, and the notice me
 
   const outcome = await library.merge(incoming)
   assert.deepEqual({ ...outcome, report: undefined }, {
-    added: 2, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, report: undefined,
+    added: 2, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0, report: undefined,
   })
   assert.deepEqual(outcome.report?.summaries.map(({ id }) => id).sort(), ['a', 'with-audio'])
   assert.deepEqual(await library.load('a'), incoming[0])
@@ -529,7 +529,14 @@ test('a restore that runs out of quota at a commit keeps what landed, leaves no 
   const incoming = [memoir('a'), memoir('big', { assets: [{ ...photo('p1', 'x'), dataUrl: big }], sections: [] }), memoir('c')]
   incoming[1] = { ...incoming[1], sections: [{ id: 's1', assetId: 'p1', caption: 'c', body: 'b' }] }
 
-  await assert.rejects(library.merge(incoming), (error) => (error as { name?: string }).name === 'QuotaExceededError')
+  await assert.rejects(library.merge(incoming), (error) => {
+    // The error is the one the browser raised, so it classifies as before, and it says how far the restore got.
+    assert.equal((error as { name?: string }).name, 'QuotaExceededError')
+    assert.deepEqual(mergeProgressOf(error), {
+      added: 1, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0,
+    })
+    return true
+  })
   assert.deepEqual(records(fake).map(({ id }) => id), ['a'], 'a restore keeps what it wrote and never deletes')
   assertNoOrphans(fake)
   assert.deepEqual(metaOf(fake).stats, countedStats(fake))
@@ -556,6 +563,7 @@ test('an aborted restore stops between two memoirs with the signal reason, and k
     return null
   })
   await assert.rejects(library.merge([memoir('a'), memoir('b'), memoir('c')], undefined, controller.signal), (error) => error === reason)
+  assert.equal(mergeProgressOf(reason)?.added, 1, 'the reason itself carries how far the restore got')
   assert.deepEqual(records(fake).map(({ id }) => id), ['a'])
   assertNoOrphans(fake)
 })
@@ -678,17 +686,15 @@ test('each reads lazily: ids first, then one memoir per step, never a whole stor
 test('each skips a memoir deleted since the ids were read, gives one saved since as it is now, and names what it cannot give', async () => {
   const { fake, library } = await started()
   const a = await saved(library, memoir('a'))
-  await saved(library, memoir('b'))
-  await saved(library, memoir('c'))
-  await saved(library, memoir('d'))
-  await saved(library, memoir('e'))
-  // d has lost a photo record and e is not a memoir any more: both stay where they are.
+  for (const id of ['b', 'c', 'd', 'e', 'f']) await saved(library, memoir(id))
+  // d has lost a photo record, e is not a memoir any more, f has lost every photo: all stay where they are.
   fake.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['d', 'asset-2'])
   fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).set('e', { ...recordOf(fake, 'e'), body: { id: 'e', junk: true } })
+  for (const id of ['asset-1', 'asset-2', 'asset-3']) fake.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['f', id])
 
-  const skipped: Array<[string, string]> = []
+  const skipped: Array<[string, string, string[] | undefined]> = []
   const seen: Memoir[] = []
-  const iterator = library.each({ onSkip: (id, reason) => skipped.push([id, reason]) })[Symbol.asyncIterator]()
+  const iterator = library.each({ onSkip: (id, reason, detail) => skipped.push([id, reason, detail]) })[Symbol.asyncIterator]()
   seen.push((await iterator.next()).value as Memoir)
   assert.deepEqual(seen[0], a)
   // While the backup is going on: b is deleted, c is edited.
@@ -697,10 +703,51 @@ test('each skips a memoir deleted since the ids were read, gives one saved since
   const c = await library.load('c')
   await library.save({ draft: { ...c!, title: 'Edited meanwhile', updatedAt: '2026-06-01T00:00:00.000Z' }, base: c })
   for (let step = await iterator.next(); !step.done; step = await iterator.next()) seen.push(step.value)
-  assert.deepEqual(seen.map(({ id }) => id), ['a', 'c'])
+  assert.deepEqual(seen.map(({ id }) => id), ['a', 'c', 'd'])
   assert.equal(seen[1].title, 'Edited meanwhile')
-  assert.deepEqual(skipped, [['d', 'missing-assets'], ['e', 'unreadable']])
-  assert.equal(recordOf(fake, 'e') !== undefined && recordOf(fake, 'd') !== undefined, true, 'nothing was deleted')
+  assert.deepEqual(skipped, [['d', 'missing-assets-partial', ['asset-2']], ['e', 'unreadable', undefined], ['f', 'missing-assets', ['asset-1', 'asset-2', 'asset-3']]])
+  for (const id of ['d', 'e', 'f']) assert.ok(recordOf(fake, id), 'nothing was deleted')
+})
+
+test('a memoir that lost a photo is backed up without it, with its text and the photos it has, and the stored record is not touched', async () => {
+  const { fake, library } = await started()
+  const whole = await saved(library, memoir('d', { title: 'Keeps its words', notes: 'Notes that must survive', musicTrack: { kind: 'audio', name: 'Song', dataUrl: 'data:audio/mpeg;base64,AAAA' } }))
+  fake.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['d', 'asset-2'])
+  const before = fake.snapshot()
+
+  const notes: Array<[string, string, string[] | undefined]> = []
+  const found: Memoir[] = []
+  for await (const item of library.each({ onSkip: (id, reason, detail) => notes.push([id, reason, detail]) })) found.push(item)
+  assert.equal(found.length, 1)
+  assert.equal(found[0].title, 'Keeps its words')
+  assert.equal(found[0].notes, 'Notes that must survive')
+  assert.deepEqual(found[0].assets.map((asset) => asset.id), ['asset-1', 'asset-3'])
+  assert.deepEqual(found[0].assets.map((asset) => asset.dataUrl), [whole.assets[0].dataUrl, whole.assets[2].dataUrl])
+  assert.equal(found[0].musicTrack?.kind === 'audio' && found[0].musicTrack.dataUrl, 'data:audio/mpeg;base64,AAAA')
+  assert.deepEqual(notes, [['d', 'missing-assets-partial', ['asset-2']]])
+  assert.deepEqual(fake.snapshot(), before)
+  // load() still refuses it: an editor must not be handed a memoir with entries cut out.
+  assert.deepEqual(await library.loadResult('d'), { ok: false, reason: 'missing-assets', missing: ['asset-2'] })
+
+  // A missing soundtrack is cut out the same way.
+  const audioKey = (recordOf(fake, 'd').body.musicTrack as { dataUrl: { key: string } }).dataUrl.key
+  fake.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['d', audioKey])
+  const again: Memoir[] = []
+  for await (const item of library.each()) again.push(item)
+  assert.equal(again[0].musicTrack, undefined)
+  assert.equal(again[0].title, 'Keeps its words')
+})
+
+test('each reports a key that is not an id, and carries on', async () => {
+  const { fake, library } = await started()
+  await saved(library, memoir('a'))
+  const skipped: string[] = []
+  // The memoirs store is keyed by `id`, so a non-string key can only arrive from a record whose id is not a string.
+  fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).set(42, { id: 42, junk: true })
+  const found: Memoir[] = []
+  for await (const item of library.each({ onSkip: (id, reason) => skipped.push(`${id}:${reason}`) })) found.push(item)
+  assert.deepEqual(found.map(({ id }) => id), ['a'])
+  assert.deepEqual(skipped, ['42:unreadable'])
 })
 
 test('each of a library this build cannot read rejects instead of giving an empty backup', async () => {
@@ -748,7 +795,10 @@ test('a backup made from each reads back and restores into another library as th
 // salvage
 
 test('canonical JSON and the salvage key do not depend on key order, and the plain SHA-256 agrees with WebCrypto', async () => {
-  assert.equal(canonicalJson({ b: 1, a: [undefined, { z: undefined, y: 2 }], c: undefined }), '{"a":[null,{"y":2}],"b":1}')
+  assert.equal(
+    canonicalJson({ b: 1, a: [undefined, { z: undefined, y: 2 }], c: undefined }),
+    '{"a":[{"$undefined":1},{"y":2,"z":{"$undefined":1}}],"b":1,"c":{"$undefined":1}}',
+  )
   assert.equal(await salvageKey('unreadable-memoir', { a: 1, b: { c: 2, d: 3 } }), await salvageKey('unreadable-memoir', { b: { d: 3, c: 2 }, a: 1 }))
   assert.notEqual(await salvageKey('unreadable-memoir', { a: 1 }), await salvageKey('duplicate-id', { a: 1 }))
   assert.notEqual(await salvageKey('unreadable-memoir', { a: 1 }), await salvageKey('unreadable-memoir', { a: 2 }))
@@ -807,6 +857,18 @@ test('salvage keeps unreadable values verbatim under a deterministic key, once, 
   assert.equal(JSON.stringify(report).includes('Secret title'), false)
 })
 
+test('the title kept for a sealed value is judged on the library clock, not the device clock', async () => {
+  const browser = createFakeBrowser()
+  const before = tab(browser, { today: '2029-01-01' })
+  const after = tab(browser, { today: '2031-01-01' })
+  await before.library.ensure({ origin: 'fresh', authoritative: true })
+  const raw = { id: 's', title: 'Secret title', sealedUntil: '2030-01-01', sealed: 5 }
+  const one = await before.library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'r', raw }])
+  const two = await after.library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'r', raw: { ...raw, id: 't' } }])
+  assert.match((await before.library.readSalvage(one.keys[0]))?.title ?? '', /^Sealed until/)
+  assert.equal((await before.library.readSalvage(two.keys[0]))?.title, null)
+})
+
 test('a salvage that runs out of quota writes nothing, and a record in salvage is never touched by a save, a restore or a remove', async () => {
   const { fake, library } = await started()
   const raw = { id: 'x', note: 'y'.repeat(4000) }
@@ -854,4 +916,263 @@ test('a crash before or after the commit of a salvage leaves it all or nothing, 
     assert.deepEqual([again.written, again.kept], point === 'crashBeforeCommit' ? [2, 0] : [0, 2])
     assert.equal(fake.view(LIBRARY_DB_NAME, STORE_SALVAGE).values().length, 2)
   }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// tombstones: an explicit restore brings deleted memoirs back, an automatic import does not
+
+test('a restore the person asked for brings back what they deleted, counts it, and clears the tombstone', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('gone', { title: 'Deleted once', updatedAt: '2026-05-01T10:00:00.000Z' }))
+  await library.remove('gone', first.updatedAt, recordOf(fake, 'gone').rev)
+  assert.equal(tombstones(fake).length, 1)
+  const copies = [
+    memoir('gone', { title: 'Older copy', updatedAt: '2026-04-01T10:00:00.000Z' }),
+    memoir('fine', { title: 'Never deleted' }),
+  ]
+
+  // The default respects the delete, and writes nothing for it.
+  const respected = await library.merge(copies)
+  assert.deepEqual([respected.added, respected.skippedDeleted, respected.restoredDeleted], [1, 1, 0])
+  assert.equal(await library.load('gone'), null)
+  assert.equal(tombstones(fake).length, 1)
+
+  const asked = await library.merge(copies, { tombstones: 'ignore' })
+  assert.deepEqual([asked.added, asked.unchanged, asked.skippedDeleted, asked.restoredDeleted], [1, 1, 0, 1])
+  assert.equal((await library.load('gone'))?.title, 'Older copy')
+  assert.equal(tombstones(fake).length, 0)
+  assertNoOrphans(fake)
+  assert.deepEqual(metaOf(fake).stats, countedStats(fake))
+
+  // A second run has nothing left to bring back.
+  const again = await library.merge(copies, { tombstones: 'ignore' })
+  assert.deepEqual([again.added, again.unchanged, again.restoredDeleted], [0, 2, 0])
+})
+
+test('an automatic import respects a tombstone and a restore ignores it, for a copy newer than the delete too', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('gone', { updatedAt: '2026-05-01T10:00:00.000Z' }))
+  await library.remove('gone', first.updatedAt, recordOf(fake, 'gone').rev)
+  const newer = memoir('gone', { title: 'Edited after', updatedAt: '2026-06-01T09:00:00.000Z' })
+  const asked = await library.merge([newer], { tombstones: 'ignore' })
+  assert.deepEqual([asked.added, asked.restoredDeleted], [1, 1], 'a restore counts every deleted memoir it brings back')
+  assert.equal(tombstones(fake).length, 0)
+  // Nothing else of the restore rules changes: an equal copy of a stored memoir is unchanged.
+  assert.equal((await library.merge([newer], { tombstones: 'ignore' })).unchanged, 1)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// a restore run again does not add the same copy twice
+
+test('running a restore again does not add a second copy of a stored record that cannot be read', async () => {
+  const { fake, library } = await started()
+  await saved(library, memoir('m1'))
+  fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).set('m1', { ...recordOf(fake, 'm1'), body: { id: 'm1', junk: true } })
+  const copy = memoir('m1', { title: 'The copy', updatedAt: '2030-01-01T00:00:00.000Z' })
+
+  const first = await library.merge([copy], { createId: ids() })
+  assert.deepEqual([first.added, first.unchanged, first.renamed.length], [1, 0, 1])
+  const again = await library.merge([copy], { createId: ids() })
+  assert.deepEqual([again.added, again.unchanged, again.renamed.length], [0, 1, 0])
+  assert.deepEqual(records(fake).map(({ id }) => id).sort(), ['fresh-1', 'm1'])
+  assert.deepEqual((await library.merge([copy], { createId: ids() })).added, 0)
+  // A different copy of that id is a different memoir, and is added.
+  const other = await library.merge([{ ...copy, title: 'Another copy' }], { createId: ids() })
+  assert.deepEqual([other.added, other.unchanged], [1, 0])
+  assert.equal(records(fake).length, 3)
+})
+
+test('running a restore again does not add the second copy of a repeated id again, and a crash in between changes nothing', async () => {
+  const one = memoir('twin', { title: 'First twin', updatedAt: '2026-05-01T10:00:00.000Z' })
+  const two = memoir('twin', { title: 'Second twin', updatedAt: '2026-05-02T10:00:00.000Z' })
+  const { fake, library } = await started()
+  const first = await library.merge([one, two], { createId: ids() })
+  assert.deepEqual([first.added, first.unchanged], [2, 0])
+  const again = await library.merge([one, two], { createId: ids() })
+  assert.deepEqual([again.added, again.unchanged, again.renamed.length], [0, 2, 0])
+  assert.equal(records(fake).length, 2)
+
+  // A restore that stopped after the renamed copy was written finds it on the next run, whatever id it is given.
+  const browser = createFakeBrowser()
+  const crashing = tab(browser)
+  await crashing.library.ensure({ origin: 'fresh', authoritative: true })
+  browser.idb.crashAfterCommit(2)
+  assert.equal((await browser.idb.runUntilCrash(crashing.library.merge([one, two], { createId: ids() }))).crashed, true)
+  browser.restart()
+  assert.equal(records(browser.idb).length, 2)
+  const next = tab(browser)
+  const finished = await next.library.merge([one, two], { createId: () => 'a-different-id' })
+  assert.deepEqual([finished.added, finished.unchanged], [0, 2])
+  assert.equal(records(browser.idb).length, 2)
+  assert.deepEqual(metaOf(browser.idb).stats, countedStats(browser.idb))
+})
+
+test('a copy that was added under a new id and has since been deleted follows the tombstone rule on the next run', async () => {
+  const one = memoir('twin', { title: 'First twin', updatedAt: '2026-05-01T10:00:00.000Z' })
+  const two = memoir('twin', { title: 'Second twin', updatedAt: '2026-05-02T10:00:00.000Z' })
+  const { fake, library } = await started()
+  await library.merge([one, two], { createId: ids() })
+  const copy = await library.load('fresh-1')
+  await library.remove('fresh-1', copy!.updatedAt, recordOf(fake, 'fresh-1').rev)
+
+  const respected = await library.merge([one, two], { createId: ids() })
+  assert.deepEqual([respected.added, respected.unchanged, respected.skippedDeleted], [0, 1, 1])
+  assert.equal(await library.load('fresh-1'), null)
+  const asked = await library.merge([one, two], { createId: ids(), tombstones: 'ignore' })
+  assert.deepEqual([asked.added, asked.unchanged, asked.restoredDeleted], [1, 1, 1])
+  assert.equal((await library.load('fresh-1'))?.title, 'Second twin', 'it comes back under the id it had')
+  assert.equal(records(fake).length, 2)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// a seal put on while the restore is running
+
+test('a copy with no seal never replaces a memoir another tab sealed between two copies of one restore', async () => {
+  const browser = createFakeBrowser()
+  const { fake, library } = await started(browser)
+  const other = tab(browser)
+  const first = await saved(library, memoir('a', { title: 'Deleted before', updatedAt: '2026-05-01T10:00:00.000Z' }))
+  await library.remove('a', first.updatedAt, recordOf(fake, 'a').rev)
+
+  // While the restore writes b (between its two copies of a), the other tab saves a again, sealed.
+  let started2 = false
+  fake.failOn((info) => {
+    if (!started2 && info.store === STORE_MEMOIRS && info.op === 'put') {
+      started2 = true
+      void other.library.save({ draft: sealedMemoir('a', { title: 'Sealed meanwhile', updatedAt: '2026-06-01T00:00:00.000Z' }), base: null })
+    }
+    return null
+  })
+  const outcome = await library.merge([
+    memoir('a', { title: 'Old copy', updatedAt: '2026-04-01T10:00:00.000Z' }),
+    memoir('b'),
+    memoir('a', { title: 'New open copy', updatedAt: '2030-01-01T00:00:00.000Z' }),
+  ])
+  assert.deepEqual([outcome.added, outcome.updated, outcome.skippedDeleted, outcome.keptSealed], [1, 0, 1, 1])
+  const stored = await library.load('a')
+  assert.equal(stored?.title, 'Sealed meanwhile')
+  assert.equal(stored?.sealedUntil, '2999-01-01')
+  assertNoOrphans(fake)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// salvage: the index, and keys that never collide
+
+test('list never reads a salvaged value: a 10 MB archive costs the saves and the lists nothing', async () => {
+  const { fake, library } = await started()
+  const raw = 'x'.repeat(10 * 1024 * 1024)
+  const salvaged = await library.salvage([{ kind: 'unparsed-archive', source: 'idb:memoir.archive.corrupt', reason: 'Not JSON', raw }])
+  assert.equal(salvaged.written, 1)
+
+  const requests: string[] = []
+  fake.failOn((info) => {
+    if (info.db === LIBRARY_DB_NAME && info.store === STORE_SALVAGE) requests.push(info.op)
+    return null
+  })
+  const saves = await saved(library, memoir('m1'))
+  const report = await library.list()
+  const listed = await library.listSalvage()
+  await library.save({ draft: { ...saves, title: 'Again', updatedAt: '2026-07-01T00:00:00.000Z' }, base: saves })
+  await library.merge([memoir('m2')])
+  assert.deepEqual(requests, [], 'no request reached the salvage store')
+  assert.deepEqual(report.unreadable, [{ id: null, title: null }])
+  assert.equal(listed.length, 1)
+  assert.equal(listed[0].key, salvaged.keys[0])
+  assert.equal(JSON.stringify(listed).length < 1000, true)
+
+  // Repeating the import asks only whether the key is there; it does not read the 10 MB back.
+  const again = await library.salvage([{ kind: 'unparsed-archive', source: 'inbox', reason: 'again', raw }])
+  assert.deepEqual([again.written, again.kept], [0, 1])
+  assert.deepEqual(requests, ['getKey'])
+  // Only the one deliberate read gives it back.
+  requests.length = 0
+  assert.equal((await library.readSalvage(salvaged.keys[0]))?.raw, raw)
+  assert.deepEqual(requests, ['get'])
+
+  // The index and the store say the same.
+  const index = fake.view(LIBRARY_DB_NAME, STORE_META).get('salvage-index') as Array<{ key: string }>
+  assert.deepEqual(index.map((entry) => entry.key), fake.view(LIBRARY_DB_NAME, STORE_SALVAGE).keys())
+})
+
+test('the salvage index is written in the same transaction as the record, so a crash leaves both or neither', async () => {
+  for (const point of ['crashBeforeCommit', 'crashAfterCommit'] as const) {
+    const browser = createFakeBrowser()
+    const one = tab(browser)
+    await one.library.ensure({ origin: 'fresh', authoritative: true })
+    browser.idb[point](1)
+    await browser.idb.runUntilCrash(one.library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'r', raw: { id: 'a' } }]))
+    browser.restart()
+    const index = (browser.idb.view(LIBRARY_DB_NAME, STORE_META).get('salvage-index') ?? []) as unknown[]
+    assert.equal(index.length, browser.idb.view(LIBRARY_DB_NAME, STORE_SALVAGE).values().length, point)
+    assert.equal(index.length, point === 'crashBeforeCommit' ? 0 : 1)
+  }
+})
+
+test('values that differ in a way JSON hides get different canonical text, and the same value always the same', () => {
+  const sparse = [1, , 3] // eslint-disable-line no-sparse-arrays
+  const pairs: Array<[string, unknown, unknown]> = [
+    ['undefined and null in an array', [undefined], [null]],
+    ['a property that is undefined and one that is not there', { a: undefined }, {}],
+    ['NaN and null', NaN, null],
+    ['Infinity and null', [Infinity], [null]],
+    ['Infinity and -Infinity', Infinity, -Infinity],
+    ['-0 and 0', -0, 0],
+    ['a Date and its string', new Date(0), '1970-01-01T00:00:00.000Z'],
+    ['an invalid Date and null', new Date(NaN), null],
+    ['two typed arrays of other types', new Uint8Array([1, 2]), new Int8Array([1, 2])],
+    ['a typed array and a list', new Uint8Array([1, 2]), [1, 2]],
+    ['a typed array and a buffer', new Uint8Array([1, 2]), new Uint8Array([1, 2]).buffer],
+    ['a Map and an object', new Map([['a', 1]]), { a: 1 }],
+    ['a Map and a list of pairs', new Map([['a', 1]]), [['a', 1]]],
+    ['a Set and a list', new Set([1, 2]), [1, 2]],
+    ['an empty Map and an empty Set', new Map(), new Set()],
+    ['a hole and undefined', sparse, [1, undefined, 3]],
+    ['a hole and null', sparse, [1, null, 3]],
+    ['a bigint and a number', 1n, 1],
+    ['a bigint and a string', 1n, '1'],
+    ['an object that looks like a tag and the thing it names', [{ $undefined: 1 }], [undefined]],
+    ['an object that looks like a Date tag and a Date', { $date: '1970-01-01T00:00:00.000Z' }, new Date(0)],
+    ['a key with a dollar and the same key escaped', { $$a: 1 }, { $a: 1 }],
+  ]
+  for (const [label, left, right] of pairs) {
+    const one = canonicalJson(left)
+    const two = canonicalJson(right)
+    assert.notEqual(one, two, label)
+    // Both are valid JSON, holes included.
+    assert.doesNotThrow(() => JSON.parse(one), label)
+    assert.doesNotThrow(() => JSON.parse(two), label)
+  }
+  // And what is the same is the same, whatever the order it was built in.
+  assert.equal(canonicalJson(new Map<string, unknown>([['a', 1], ['b', [2]]])), canonicalJson(new Map<string, unknown>([['b', [2]], ['a', 1]])))
+  assert.equal(canonicalJson(new Set([3, 1, 2])), canonicalJson(new Set([2, 3, 1])))
+  assert.equal(canonicalJson({ $x: { b: 1, a: 2 } }), canonicalJson({ $x: { a: 2, b: 1 } }))
+  assert.equal(canonicalJson(new Uint16Array([1, 256])), canonicalJson(new Uint16Array([1, 256])))
+  assert.equal(canonicalJson(new Date(5)), canonicalJson(new Date(5)))
+  assert.equal(canonicalJson(sparse), '[1,{"$hole":1},3]')
+})
+
+test('a value that cannot be keyed gets a random key and cannot fail the rest of the batch', async () => {
+  const blob = new Blob(['x'])
+  const cycle: Record<string, unknown> = { id: 'c' }
+  cycle.self = cycle
+  const one = await salvageKey('unreadable-memoir', blob)
+  const two = await salvageKey('unreadable-memoir', blob)
+  assert.equal(isUnkeyedSalvageKey(one), true)
+  assert.notEqual(one, two, 'there is nothing to tell a repeat by')
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', cycle)), true)
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', () => 1)), true)
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', { id: 'ok' })), false)
+
+  const { library } = await started()
+  const result = await library.salvage([
+    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'a', raw: { id: 'a' } },
+    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'cycle', raw: cycle },
+    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'b', raw: { id: 'b' } },
+  ])
+  assert.deepEqual([result.written, result.keys.length], [3, 3])
+  assert.equal(result.keys.filter(isUnkeyedSalvageKey).length, 1)
+  const cycleKey = result.keys.find(isUnkeyedSalvageKey)!
+  const kept = await library.readSalvage(cycleKey)
+  assert.equal(kept?.reason, 'cycle')
+  assert.equal((kept?.raw as { self: unknown }).self, kept?.raw, 'verbatim, the cycle too')
 })

@@ -7,6 +7,8 @@
  * was computed. Hashing is asynchronous and must happen outside any IndexedDB transaction.
  */
 
+import { createId } from './ids.ts'
+
 export class SalvageKeyError extends Error {
   constructor(message: string) {
     super(message)
@@ -22,31 +24,39 @@ function isPlainObject(value: object): boolean {
 function hex(bytes: Uint8Array): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
-
 /**
- * A JSON text for `raw` that does not depend on key order: object keys sorted, `undefined` left out of objects
- * and `null` in arrays (as `JSON.stringify` does), `toJSON` honoured, typed arrays and buffers written as tagged
- * hex. Throws `SalvageKeyError` for a value that cannot be written the same way twice (a cycle, a function, a
- * bigint, a Blob).
+ * A JSON text for `raw` that does not depend on key order and that two different values never share. Plain values
+ * are written as JSON does, with object keys sorted. What JSON cannot tell apart is written as a one-key tag
+ * object: `undefined` (in an object or an array: `{a: undefined}` is not `{}` after a structured clone),
+ * `NaN`, `Infinity`, `-Infinity` and `-0`, a bigint, a `Date` (never its string), a hole in a sparse array,
+ * every typed array with its type and bytes, an `ArrayBuffer`, and a `Map` or `Set` as entries sorted by their own
+ * text. A key of a plain object that starts with `$` gets one more `$`, so no object a person's data holds can look
+ * like a tag. Throws `SalvageKeyError` for a value this cannot write the same way twice: a cycle, a function, a
+ * symbol, a `Blob` or any other object that is not plain.
  */
 export function canonicalJson(raw: unknown): string {
   const path = new Set<object>()
-  const write = (value: unknown, inArray: boolean): string | undefined => {
+  const tag = (name: string, text: string): string => `{"$${name}":${text}}`
+  const keyText = (key: string): string => JSON.stringify(key.startsWith('$') ? `$${key}` : key)
+  const write = (value: unknown): string => {
     if (value === null) return 'null'
     switch (typeof value) {
       case 'string':
         return JSON.stringify(value)
       case 'number':
-        return Number.isFinite(value) ? JSON.stringify(Object.is(value, -0) ? 0 : value) : 'null'
+        if (Number.isNaN(value)) return tag('num', '"NaN"')
+        if (value === Infinity) return tag('num', '"Infinity"')
+        if (value === -Infinity) return tag('num', '"-Infinity"')
+        return Object.is(value, -0) ? tag('num', '"-0"') : JSON.stringify(value)
       case 'boolean':
         return value ? 'true' : 'false'
       case 'undefined':
-        return inArray ? 'null' : undefined
+        return tag('undefined', '1')
+      case 'bigint':
+        return tag('bigint', JSON.stringify(String(value)))
       case 'function':
       case 'symbol':
-        return inArray ? 'null' : undefined
-      case 'bigint':
-        throw new SalvageKeyError('A bigint cannot be written as JSON.')
+        throw new SalvageKeyError('A function or a symbol cannot be keyed.')
       default:
         break
     }
@@ -54,31 +64,35 @@ export function canonicalJson(raw: unknown): string {
     if (path.has(object)) throw new SalvageKeyError('A value that refers to itself cannot be keyed.')
     path.add(object)
     try {
-      const withJson = object as { toJSON?: unknown }
-      if (typeof withJson.toJSON === 'function') {
-        const converted: unknown = (withJson.toJSON as () => unknown).call(object)
-        return converted === object ? undefined : write(converted, inArray)
+      if (object instanceof Date) {
+        const time = object.getTime()
+        return tag('date', Number.isNaN(time) ? '"invalid"' : JSON.stringify(new Date(time).toISOString()))
       }
-      if (ArrayBuffer.isView(object) || object instanceof ArrayBuffer) {
-        const bytes = object instanceof ArrayBuffer ? new Uint8Array(object) : new Uint8Array(object.buffer, object.byteOffset, object.byteLength)
-        return `{"$bytes":"${hex(bytes)}"}`
+      if (object instanceof ArrayBuffer) return tag('buffer', `"${hex(new Uint8Array(object))}"`)
+      if (ArrayBuffer.isView(object)) {
+        const bytes = new Uint8Array(object.buffer, object.byteOffset, object.byteLength)
+        return tag('typed', `{"type":${JSON.stringify(Object.prototype.toString.call(object))},"hex":"${hex(bytes)}"}`)
       }
       if (Array.isArray(object)) {
-        return `[${object.map((entry) => write(entry, true)).join(',')}]`
+        const parts: string[] = []
+        for (let index = 0; index < object.length; index += 1) parts.push(index in object ? write(object[index]) : tag('hole', '1'))
+        return `[${parts.join(',')}]`
+      }
+      if (object instanceof Map) {
+        const entries = [...object].map(([key, entry]) => `[${write(key)},${write(entry)}]`).sort()
+        return tag('map', `[${entries.join(',')}]`)
+      }
+      if (object instanceof Set) {
+        return tag('set', `[${[...object].map((entry) => write(entry)).sort().join(',')}]`)
       }
       if (!isPlainObject(object)) throw new SalvageKeyError('A value of this kind cannot be written as JSON.')
       const record = object as Record<string, unknown>
-      const parts: string[] = []
-      for (const key of Object.keys(record).sort()) {
-        const text = write(record[key], false)
-        if (text !== undefined) parts.push(`${JSON.stringify(key)}:${text}`)
-      }
-      return `{${parts.join(',')}}`
+      return `{${Object.keys(record).sort().map((key) => `${keyText(key)}:${write(record[key])}`).join(',')}}`
     } finally {
       path.delete(object)
     }
   }
-  return write(raw, false) ?? 'null'
+  return write(raw)
 }
 
 const K = new Uint32Array([
@@ -153,8 +167,25 @@ export async function sha256Hex(text: string): Promise<string> {
   }
   return sha256Plain(bytes)
 }
+const UNKEYED_PREFIX = 'unkeyed-'
 
-/** `<kind>:<sha-256 of the canonical JSON of raw>`. */
+/**
+ * `<kind>:<sha-256 of the canonical JSON of raw>`. A value that cannot be keyed (a `Blob`, a cycle) gets
+ * `<kind>:unkeyed-<random id>` instead, so one such value cannot fail a whole batch. It is kept once per call, and
+ * a repeat of the same import keeps another copy of it: there is no key to find the first one by.
+ */
 export async function salvageKey(kind: string, raw: unknown): Promise<string> {
-  return `${kind}:${await sha256Hex(canonicalJson(raw))}`
+  let text: string
+  try {
+    text = canonicalJson(raw)
+  } catch (error) {
+    if (error instanceof SalvageKeyError) return `${kind}:${UNKEYED_PREFIX}${createId()}`
+    throw error
+  }
+  return `${kind}:${await sha256Hex(text)}`
+}
+
+/** True for a key `salvageKey` made for a value it could not key. */
+export function isUnkeyedSalvageKey(key: string): boolean {
+  return key.includes(`:${UNKEYED_PREFIX}`)
 }
