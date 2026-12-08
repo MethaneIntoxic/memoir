@@ -366,10 +366,22 @@ const IMPORTS_KEY = 'imports'
  */
 const SCRUB_KEY = 'scrub'
 
-/** Data that is a stand-in of the merge (4.2), never real data. A write that holds one is refused. */
-function isPlaceholderData(data: string): boolean {
-  return data.startsWith('asset:') || data.startsWith('data:audio/x-memoir-asset')
+/**
+ * The guard against a stand-in of the merge (4.2) being written as data: the id of the first asset whose data
+ * is one of the placeholder strings `created` in this save and is not also a real value the save holds (`real`).
+ * Real data that merely looks like a placeholder (a photo whose string is `asset:hello`) is not one of the strings
+ * created here, and a real string that equals a created placeholder is in `real`, so neither is refused.
+ */
+export function findPlaceholderLeak(
+  assets: ReadonlyArray<{ id: string; data: string }>,
+  created: ReadonlySet<string>,
+  real: ReadonlySet<string>,
+): string | null {
+  const leaked = assets.find((asset) => created.has(asset.data) && !real.has(asset.data))
+  return leaked ? leaked.id : null
 }
+
+type SaveBuild = { built: BuiltRecord; created: Set<string>; real: Set<string> }
 
 function summaryOf(record: MemoirRecord, memoir: Memoir, today: string): MemoirSummary {
   const rev = typeof record.rev === 'number' ? record.rev : 0
@@ -572,12 +584,17 @@ export function createLibrary(options: LibraryOptions): Library {
     memo: HashMemo,
     stored: unknown,
     signal: AbortSignal | undefined,
-  ): Promise<BuiltRecord> {
+  ): Promise<SaveBuild> {
     const { draft } = input
     const todayValue = today()
+    const made = [...(placeholders.base?.data ?? []), ...placeholders.draft.data]
     if (stored === undefined) {
       // Nothing stored (a new memoir, or one deleted since: a save after a delete is a deliberate new write).
-      return recordFromEdit(draft, null, { rev: 1, today: todayValue, hashOf: memo.hashOf })
+      return {
+        built: recordFromEdit(draft, null, { rev: 1, today: todayValue, hashOf: memo.hashOf }),
+        created: new Set(made.map(([placeholder]) => placeholder)),
+        real: new Set(made.map(([, data]) => data)),
+      }
     }
     if (!isRecord(stored) || !isRecord(stored.body)) throw new LibraryRecordError('unreadable', draft.id)
     const record = stored as unknown as MemoirRecord
@@ -618,7 +635,13 @@ export function createLibrary(options: LibraryOptions): Library {
     const baseline = memoirFromRecord(record, stand)
     if (!baseline.ok) throw new LibraryRecordError('unreadable', draft.id)
     const rev = (typeof record.rev === 'number' ? record.rev : 0) + 1
-    return recordFromEdit(edited, baseline, { rev, today: todayValue, before: storedRefs(record.body), hashOf: memo.hashOf })
+    const created = new Set(resolved.keys())
+    for (const { ref, kind } of bodyRefs(record.body)) created.add(placeholderFor(kind, ref.size, ref.hash))
+    return {
+      built: recordFromEdit(edited, baseline, { rev, today: todayValue, before: storedRefs(record.body), hashOf: memo.hashOf }),
+      created,
+      real: new Set(resolved.values()),
+    }
   }
 
   // --- the API
@@ -673,9 +696,9 @@ export function createLibrary(options: LibraryOptions): Library {
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
-          const result = await buildSave(tx, input, placeholders, memo, stored, signal)
+          const { built: result, created, real } = await buildSave(tx, input, placeholders, memo, stored, signal)
           // Fail closed: a stand-in of the merge must never be written as data. The draft is kept.
-          if (result.assets.some((asset) => isPlaceholderData(asset.data))) {
+          if (findPlaceholderLeak(result.assets, created, real) !== null) {
             throw new LibraryCodecError('The memoir holds a placeholder where photo or audio data belongs, so nothing was written.')
           }
           const assets = tx.objectStore(STORE_ASSETS)
@@ -692,13 +715,14 @@ export function createLibrary(options: LibraryOptions): Library {
           }, LIBRARY_META_KEY)
           return result
         })
-        // A memo for exactly the strings of the memoir returned: what the old base held and this save has dropped
-        // is not kept alive by it. (A load builds its memo from the data it read, so it starts that way.)
+        // A memo for exactly the strings of the memoir returned: what the old base held, this save has dropped, and
+        // data the parsed memoir cannot see are not kept alive by it. (A load builds its memo from the data it read.)
         const fresh = new HashMemo()
         const refs = storedRefs(built.record.body)
+        const shown = new Set([...built.memoir.assets.map((asset) => asset.dataUrl), ...(built.memoir.musicTrack?.kind === 'audio' ? [built.memoir.musicTrack.dataUrl] : [])])
         for (const asset of built.assets) {
           const hash = refs.get(asset.id)?.hash
-          if (hash !== undefined && (asset.kind === 'photo' || asset.kind === 'audio')) fresh.learn(asset.kind, asset.data, hash)
+          if (hash !== undefined && shown.has(asset.data) && (asset.kind === 'photo' || asset.kind === 'audio')) fresh.learn(asset.kind, asset.data, hash)
         }
         memos.set(built.memoir, fresh)
         return { saved: built.memoir, report: await tryReport(handle) }

@@ -9,6 +9,7 @@ import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import {
   createLibrary,
+  findPlaceholderLeak,
   LibraryRecordError,
 } from './library-ops.ts'
 import type { Library, MemoirSummary, OpenMemoirSummary } from './library-ops.ts'
@@ -16,7 +17,6 @@ import {
   assetHash,
   createLibraryStore,
   LIBRARY_DB_NAME,
-  LibraryCodecError,
   LibraryReadOnlyError,
   recordFromEdit,
   recordFromStored,
@@ -872,6 +872,8 @@ test('a record that cannot be read gives no asset', async () => {
 const HIDDEN_TRACKS: Array<[string, Record<string, unknown>]> = [
   ['a track of a kind a later build wrote', { kind: 'recording', name: 'R', dataUrl: 'data:audio/mp4;base64,VOICEMEMO' }],
   ['a link track that carries a data string', { kind: 'link', name: 'L', url: 'https://example.com/song', dataUrl: 'data:audio/mp4;base64,LINKDATA' }],
+  // Not a guard against the read-back: the stand-in for this audio passes the checks the real string fails, so the
+  // merge sees a track "added elsewhere" and reads it back anyway. It is kept as a behaviour test.
   ['audio the current checks refuse', { kind: 'audio', name: 'A', dataUrl: 'data:audio/mp4;base64,%%%%not-base64' }],
 ]
 
@@ -901,14 +903,52 @@ for (const [name, track] of HIDDEN_TRACKS) {
   })
 }
 
-test('a save that would write a placeholder where data belongs is refused, and the library is unchanged', async () => {
+test('a sealed memoir with a track the reader cannot see keeps its data through an edit', async () => {
+  const browser = createFakeBrowser()
+  const raw = { ...structuredClone(createSampleMemoir()), id: 's1', sealedUntil: '2999-01-01', musicTrack: { kind: 'recording', name: 'R', dataUrl: 'data:audio/mp4;base64,SEALEDVOICE' } }
+  await seedStored(browser, raw)
+  const { library } = tab(browser)
+  const base = await library.load('s1')
+  assert.ok(base)
+  await library.save({ draft: edit(base, { notes: 'Edited while sealed' }), base })
+  assert.equal(assetRecords(browser.idb, 's1').some((asset) => asset.data === 'data:audio/mp4;base64,SEALEDVOICE'), true)
+  for (const asset of assetRecords(browser.idb, 's1')) assert.equal(asset.data.startsWith('data:audio/x-memoir-asset'), false)
+  assertNoOrphans(browser.idb)
+})
+
+test('the placeholder guard names a leaked stand-in and lets real data through', () => {
+  const created = new Set(['asset:5:aaaa', 'data:audio/x-memoir-asset;base64,4/bbbb'])
+  const real = new Set(['data:image/jpeg;base64,real'])
+  assert.equal(findPlaceholderLeak([{ id: 'p', data: 'data:image/jpeg;base64,real' }], created, real), null)
+  assert.equal(findPlaceholderLeak([{ id: 'p', data: 'asset:hello' }], created, real), null, 'real data that only looks like one')
+  assert.equal(findPlaceholderLeak([{ id: 'p', data: 'asset:5:aaaa' }], created, new Set([...real, 'asset:5:aaaa'])), null, 'a real string that equals a created placeholder')
+  assert.equal(findPlaceholderLeak([{ id: 'ok', data: 'x' }, { id: 'p', data: 'asset:5:aaaa' }], created, real), 'p')
+  assert.equal(findPlaceholderLeak([{ id: 'a', data: 'data:audio/x-memoir-asset;base64,4/bbbb' }], created, real), 'a')
+})
+
+test('photos and audio whose real data looks like a placeholder save and round trip', async () => {
   const { fake, library } = await started()
-  const first = await saved(library, memoir('m1'))
-  const before = fake.snapshot()
-  const asPhoto = edit(first, { assets: first.assets.map((asset, index) => (index === 0 ? { ...asset, dataUrl: 'asset:27:0123456789abcdef' } : asset)) })
-  await assert.rejects(library.save({ draft: asPhoto, base: first }), LibraryCodecError)
-  const asAudio = edit(first, { musicTrack: { kind: 'audio', name: 'X', dataUrl: 'data:audio/x-memoir-asset;base64,4/0123456789abcdef' } })
-  await assert.rejects(library.save({ draft: asAudio, base: first }), LibraryCodecError)
-  await assert.rejects(library.save({ draft: memoir('new', { assets: asPhoto.assets }), base: null }), LibraryCodecError)
-  assert.deepEqual(fake.snapshot(), before)
+  const second = 'data:image/jpeg;base64,bbbb'
+  const lookalike = `asset:${second.length}:${assetHash('photo', second)}`
+  const audio = 'data:audio/x-memoir-asset;base64,4/0123456789abcdef'
+  const draft = memoir('m1', {
+    assets: [photo('asset-1', 'aaaa'), { ...photo('asset-2', 'bbbb'), dataUrl: second }, { ...photo('asset-3', 'cccc'), dataUrl: 'asset:hello' }, { ...photo('asset-4', 'dddd'), dataUrl: lookalike }],
+    sections: createSampleMemoir().sections,
+    musicTrack: { kind: 'audio', name: 'Odd', dataUrl: audio },
+  })
+  const first = await saved(library, draft)
+  assert.deepEqual(first, draft)
+  assert.deepEqual(await library.load('m1'), draft)
+  assert.deepEqual(await library.loadAsset('m1', 'asset-3'), 'asset:hello')
+
+  // An edit keeps them, and a copy of the memoir (no known hashes) can be edited too.
+  const loaded = await library.load('m1')
+  assert.ok(loaded)
+  const edited = (await library.save({ draft: edit(loaded, { title: 'Edited' }), base: loaded })).saved
+  assert.deepEqual(edited.assets.map((asset) => asset.dataUrl), draft.assets.map((asset) => asset.dataUrl))
+  const copy = structuredClone(edited)
+  const again = (await library.save({ draft: edit(copy, { notes: 'From a copy' }), base: copy })).saved
+  assert.deepEqual(again.assets.map((asset) => asset.dataUrl), draft.assets.map((asset) => asset.dataUrl))
+  assert.equal(again.musicTrack?.kind === 'audio' && again.musicTrack.dataUrl, audio)
+  assertNoOrphans(fake)
 })
