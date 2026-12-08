@@ -1003,6 +1003,26 @@ deleting."), delete the record and its asset range, put a tombstone, append the 
 | `storage-health.ts` | Add `readHeadroom()`, `classifyQuota(usage, quota)` and the reminder rule. Existing exports unchanged. |
 | `App.tsx` | `commitArchive` has four call sites (save, delete, import one, restore). Move them to `save`, `remove`, `save`, `merge`. State holds `MemoirSummary[]`; Reader and Editor call `load(id)` on open. Notices show in Settings and as a quiet Library banner. |
 
+**As built (3c).** `merge(incoming, options?, signal?)` returns `{ added, updated, unchanged, renamed, keptSealed,
+hiddenSealed, skippedDeleted, report }` and no `memoirs` array (holding the library is what 4.3 avoids; `report` has the
+summaries). It validates every incoming memoir first (`validateIncomingMemoirs`, the check `mergeLibrary` makes), drops the
+reserved notice id, then takes the lock and one `readwrite` transaction per memoir. Hashing is done before the lock. Inside
+the transaction it reads only that id's record (and its tombstone) and never an asset: against a stored copy a
+`sameContent` check is not needed, because equal content has an equal `updatedAt`, which is not newer. The old restore
+flow's sealed filters are applied here against the library as it was when the restore began (`keptSealed`, `hiddenSealed`;
+a stored record that is unreadable and carries a seal hides its id). A stored record that is unreadable and carries no seal
+keeps its id and the copy goes under a new one. A tombstone with `updatedAt >=` the copy's skips it (`skippedDeleted`); a
+newer copy is added back and the tombstone deleted. `clearedAt` is not a restore rule: restoring after Delete all is the
+point. A failure is the underlying error unchanged (`classifySaveError` works on it), what was written stays, and running
+the restore again finishes it (a second different copy of one id is added again, as today).
+`each({ signal?, onSkip? })` reads the ids (`getAllKeys`, id order) and then one memoir per step in its own lock and read
+transaction; the lock is free while the caller holds the memoir. It never gives the notice id, skips what was deleted
+since, reports unreadable and missing-asset records to `onSkip`, and rejects with `LibraryReadOnlyError` for a library
+this build cannot read. Salvage: `salvage(items)` (key `<kind>:<sha-256 of the canonical raw JSON>`, computed before the
+transaction, `crypto.subtle` or a plain fallback with the same output, an existing key left alone), `listSalvage()`,
+`readSalvage(key)`; `list().unreadable` now also lists `unreadable-memoir` and `unparsed-archive` salvage records by their
+stored id and title, never the raw value. Nothing in the scrub task (3.6) is built yet.
+
 ### 4.3 Memory
 
 Today the app holds every photo of every memoir (about 1 MB per 10-photo memoir; 0.37 GB at 365). Target:

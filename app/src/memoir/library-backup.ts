@@ -1093,7 +1093,8 @@ export async function readLibraryBackup(file: Blob, limits?: LibraryBackupLimits
 
 /* ---------- merging ---------- */
 
-function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): boolean {
+/** True when the incoming copy is strictly newer than the stored one, by instant. An unreadable incoming time is never newer. */
+export function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): boolean {
   const existingMs = parseTimestampMs(existingUpdatedAt)
   const incomingMs = parseTimestampMs(incomingUpdatedAt)
   if (incomingMs === null) {
@@ -1105,7 +1106,8 @@ function isIncomingNewer(existingUpdatedAt: string, incomingUpdatedAt: string): 
   return incomingMs > existingMs
 }
 
-function sameContent(a: unknown, b: unknown): boolean {
+/** Deep equality of two memoirs (or any plain values), key order aside. */
+export function sameContent(a: unknown, b: unknown): boolean {
   if (a === b) {
     return true
   }
@@ -1117,6 +1119,22 @@ function sameContent(a: unknown, b: unknown): boolean {
     return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameContent(a[key], b[key]))
   }
   return false
+}
+
+/**
+ * Every incoming memoir as `parseMemoir` reads it. Throws before returning if one is invalid, so a caller that
+ * validates first never fails half way (`mergeLibrary` and the library's own `merge`).
+ */
+export function validateIncomingMemoirs(incoming: readonly Memoir[]): Memoir[] {
+  const validated: Memoir[] = []
+  for (const rawItem of incoming) {
+    const parsed = !SEAL_AWARE && carriesSeal(rawItem) ? null : parseMemoir(rawItem)
+    if (!parsed) {
+      throw new Error("One of the memoirs in this backup couldn't be read. Nothing was changed.")
+    }
+    validated.push(parsed)
+  }
+  return validated
 }
 
 export type MergeOptions = {
@@ -1140,14 +1158,7 @@ export function mergeLibrary(
   incoming: readonly Memoir[],
   options?: MergeOptions,
 ): LibraryMergeResult {
-  const validatedIncoming: Memoir[] = []
-  for (const rawItem of incoming) {
-    const parsed = !SEAL_AWARE && carriesSeal(rawItem) ? null : parseMemoir(rawItem)
-    if (!parsed) {
-      throw new Error("One of the memoirs in this backup couldn't be read. Nothing was changed.")
-    }
-    validatedIncoming.push(parsed)
-  }
+  const validatedIncoming = validateIncomingMemoirs(incoming)
 
   const merged = [...existing]
   const indexesById = new Map<string, number[]>()
