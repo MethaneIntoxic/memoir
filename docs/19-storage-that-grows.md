@@ -528,6 +528,14 @@ moment while the app is open, then daily) removes it:
 - Pending inbox keys are not scrubbed. They are imported first; the tombstone keeps the deleted id out, and
   the key is then deleted.
 
+**Where `remove` puts the id (3b).** `meta['imports']` is written by 4a at migration (`source` once, `preV4`),
+so `remove` never creates it. If `imports` exists, the id is appended to `imports.scrub`. If it does not, the
+id is appended to `meta['scrub']` (a plain `string[]`, no duplicates). The rule for 4a: when it creates
+`imports`, it moves every id in `meta['scrub']` into `imports.scrub` and deletes `meta['scrub']` in the same
+transaction, and it must not treat the absence of `imports` as `preV4: 'none'`. The scrub task reads
+`imports.scrub` and `meta['scrub']` together. A save after a delete clears the tombstone but leaves the id in
+the scrub list; scrubbing old copies of it stays right.
+
 The Settings privacy line says it plainly: "Memoirs you delete can stay in a safety copy until Memoir
 tidies up, usually within a day. Delete all clears every copy now." Delete all clears every copy at once.
 
@@ -979,14 +987,15 @@ Lock: (1) replay a clear intent, (2) `get` the current `MemoirRecord`, (3) run t
 body, (4) `put` the record with `rev + 1`, written through the P1a pass-through rules, (5) `put` only asset
 records that do not exist, `delete` those no longer referenced, (6) update `stats` and `lastWrite`,
 (7) `delete` any tombstone for this id (a save after a delete is a deliberate new write). `remove` is one
-transaction too: check `updatedAt` still matches (today's "This memoir changed. Review it before
-deleting."), delete the record and its asset range, put a tombstone, append the id to `imports.scrub`.
+transaction too: check `updatedAt` and `rev` still match (today's "This memoir changed. Review it before
+deleting."), delete the record and its asset range, put a tombstone, append the id to the scrub list (3.6:
+`imports.scrub`, or `meta['scrub']` until 4a has written `imports`).
 
 ### 4.2 How the rest adapts
 
 | Piece | Change |
 |---|---|
-| `mergeDraftForSave` (`document.ts`) | **Needs a real change, not just a note.** It compares fields with `JSON.stringify`, treats `assets` as one field, and ends with `parseMemoir(merged)`, which rejects an asset without a `dataUrl`. In `save`, run it on *placeholder-ised* copies of `draft`, `base` and `stored`: replace every asset's and the audio's data string with `asset:<id>:<size>` (a non-empty string, so `parseMemoir` passes, and two assets are equal exactly when `id` and `size` match). After the merge, any asset whose data still starts with `asset:` is unchanged (keep its existing record); any other has real data from the draft and becomes a new asset record. Tests: two tabs editing different fields of one memoir, one tab adding a photo while the other edits text, a photo removed in one tab. |
+| `mergeDraftForSave` (`document.ts`) | **Needs a real change, not just a note.** It compares fields with `JSON.stringify`, treats `assets` as one field, and ends with `parseMemoir(merged)`, which rejects an asset without a `dataUrl`. In `save`, run it on *placeholder-ised* copies of `draft`, `base` and `stored`: replace every asset's and the audio's data string with `asset:<id>:<size>` (a non-empty string, so `parseMemoir` passes, and two assets are equal exactly when `id` and `size` match). After the merge, any asset whose data still starts with `asset:` is unchanged (keep its existing record); any other has real data from the draft and becomes a new asset record. Tests: two tabs editing different fields of one memoir, one tab adding a photo while the other edits text, a photo removed in one tab. **As built (3b):** the placeholder is `asset:<size>:<hash>` (the entry keeps its own `id`; the hash tells a same-length replacement apart), and the audio's is a `data:audio/x-memoir-asset;base64,...` string because `parseMemoir` only accepts base64 audio. Every stored reference the draft and base cannot supply is read back from the store before `recordFromEdit`, including data the parsed memoir cannot see (a link or an unknown kind of track that carries a data string), and a write that would hold a placeholder is refused. **Known limitation, for the UI phase:** when the draft changed the photo list (added or removed a photo), `mergeDraftForSave` takes the draft's whole list, so a photo another tab added meanwhile is dropped and its asset record released (not orphaned). This is today's behaviour in `App.tsx`; a per-photo merge of the list belongs to the UI phase. |
 | Backup (`runLibraryBackup`) | Read with `library.each()` (one memoir in memory at a time) instead of one array. `createLibraryBackup` already packs per memoir; make it accept an async iterable. Sealed memoirs go in as envelopes with manifest version 2 (3.10). The whole-ZIP-in-memory step (`new Uint8Array(await file.arrayBuffer())`) is a separate limit and is listed in risks. |
 | Restore | `merge()` loads only `{id, updatedAt}` for existing records; it loads a full existing memoir only when `updatedAt` is equal and `sameContent` is needed. `readLibraryBackup` still validates the whole file before anything is written, so `mergeLibrary`'s throw on an invalid memoir cannot trigger mid-way (it stays used here, unchanged, for restore). Each incoming memoir is written in its own transaction (a restore that fails half way keeps what it wrote; restore never deletes, so that is safe). Duplicate ids in a backup use the existing "add under a new id" rule. The no-change "wrote" result stays. |
 | Delete all and marker | 3.11. |
