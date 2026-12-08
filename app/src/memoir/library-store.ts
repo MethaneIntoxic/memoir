@@ -613,7 +613,7 @@ export function createLibraryStore(options: LibraryStoreOptions = {}): LibrarySt
 // ---------------------------------------------------------------------------------------------------
 // The lock (3.1)
 
-type LockRequester = { request: (name: string, options: { signal?: AbortSignal }, callback: () => unknown) => Promise<unknown> }
+export type LockRequester = { request: (name: string, options: { signal?: AbortSignal }, callback: () => unknown) => Promise<unknown> }
 
 /**
  * Runs `run` under the Web Lock `memoir.archive`, as `storage.ts` does for the old record, so new and old
@@ -677,11 +677,11 @@ function contentHash(text: string): string {
   return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
 }
 
-function assetHash(kind: AssetRecord['kind'], data: string): string {
+export function assetHash(kind: AssetRecord['kind'], data: string): string {
   return contentHash(`${kind}\0${data}`)
 }
 
-function isStoredAsset(value: unknown): value is StoredAsset {
+export function isStoredAsset(value: unknown): value is StoredAsset {
   return isRecord(value)
     && typeof value.size === 'number'
     && typeof value.mime === 'string'
@@ -695,6 +695,13 @@ function isLiteral(value: unknown): value is { literal: unknown } {
 }
 
 type Wanted = { want: string; kind: 'photo' | 'audio'; data: string }
+
+/**
+ * Where a caller already knows the content hash of a data string (`assetHash(kind, data)`), it can say so and
+ * the codec does not hash that string again. Returns `undefined` for a string it does not know. It must return
+ * exactly what `assetHash` would, for the same kind and data.
+ */
+export type HashOf = (kind: 'photo' | 'audio', data: string) => string | undefined
 
 /**
  * Moves every photo's and the audio's data string out of a stored memoir body. Returns the body with each
@@ -713,10 +720,13 @@ type Wanted = { want: string; kind: 'photo' | 'audio'; data: string }
  *
  * An object that was already where a data string goes (it cannot be a photo, but a link soundtrack may carry
  * one) is kept inside `{ literal }`, so it can never be taken for a reference.
+ *
+ * `hashOf` lets a caller that already holds the hash of a data string (the very string it loaded) skip hashing it.
  */
 export function dehydrateBody(
   raw: Record<string, unknown>,
   memoirId: string,
+  hashOf?: HashOf,
 ): { body: Record<string, unknown>; assets: AssetRecord[] } {
   const photoOf = (entry: unknown): Wanted | null =>
     isRecord(entry) && typeof entry.dataUrl === 'string' && typeof entry.id === 'string'
@@ -739,7 +749,7 @@ export function dehydrateBody(
 
   const records = new Map<string, AssetRecord>()
   function claim(wanted: Wanted): StoredAsset {
-    const hash = assetHash(wanted.kind, wanted.data)
+    const hash = hashOf?.(wanted.kind, wanted.data) ?? assetHash(wanted.kind, wanted.data)
     const key = wanted.kind === 'photo' && variants.get(wanted.want)?.size === 1
       ? wanted.want
       : `${wanted.want}#${hash}:${wanted.data.length}`
@@ -778,15 +788,15 @@ export function dehydrateBody(
  */
 export function hydrateBody(
   body: Record<string, unknown>,
-  lookup: (key: string) => string | undefined,
+  lookup: (key: string, ref: StoredAsset, kind: 'photo' | 'audio') => string | undefined,
 ): { ok: true; raw: Record<string, unknown> } | { ok: false; missing: string[] } {
   const missing: string[] = []
 
-  function restore(entry: Record<string, unknown>): Record<string, unknown> {
+  function restore(entry: Record<string, unknown>, kind: 'photo' | 'audio'): Record<string, unknown> {
     const ref = entry.dataUrl
     if (isLiteral(ref)) return { ...entry, dataUrl: ref.literal }
     if (!isStoredAsset(ref)) return entry
-    const data = lookup(ref.key)
+    const data = lookup(ref.key, ref, kind)
     if (data === undefined) {
       missing.push(ref.key)
       return entry
@@ -796,9 +806,9 @@ export function hydrateBody(
 
   const raw: Record<string, unknown> = { ...body }
   if (Array.isArray(body.assets)) {
-    raw.assets = body.assets.map((entry: unknown) => (isRecord(entry) ? restore(entry) : entry))
+    raw.assets = body.assets.map((entry: unknown) => (isRecord(entry) ? restore(entry, 'photo') : entry))
   }
-  if (isRecord(body.musicTrack)) raw.musicTrack = restore(body.musicTrack)
+  if (isRecord(body.musicTrack)) raw.musicTrack = restore(body.musicTrack, 'audio')
   return missing.length ? { ok: false, missing } : { ok: true, raw }
 }
 
@@ -905,9 +915,9 @@ function buildRecord(
   body: Record<string, unknown>,
   memoir: Memoir,
   rev: number,
-  carry: { extra?: Record<string, unknown>; envelope?: MemoirRecord['envelope']; before?: StoredRefs | ReadonlyMap<string, { size: number; mime: string; hash: string }>; all?: boolean },
+  carry: { extra?: Record<string, unknown>; envelope?: MemoirRecord['envelope']; before?: StoredRefs | ReadonlyMap<string, { size: number; mime: string; hash: string }>; all?: boolean; hashOf?: HashOf },
 ): BuiltRecord {
-  const split = dehydrateBody(body, memoir.id)
+  const split = dehydrateBody(body, memoir.id, carry.hashOf)
   const first = Array.isArray(split.body.assets)
     ? split.body.assets.find((entry): entry is Record<string, unknown> & { dataUrl: StoredAsset } => isRecord(entry) && isStoredAsset(entry.dataUrl))
     : undefined
@@ -981,15 +991,18 @@ export function recordFromStored(raw: unknown, { rev = 1 }: { rev?: number } = {
  * turn each placeholder back into the data it stands for before calling: the content hash is taken over the
  * data, so a placeholder would look like a changed photo, or hide a changed one.
  *
+ * `hashOf` says which data strings already have a known content hash (the strings a load returned), so that
+ * only new data is hashed.
+ *
  * Throws `LibraryCodecError` when the memoir cannot be prepared (a save keeps the draft; nothing is lost).
  */
 export function recordFromEdit(
   edited: Memoir,
   base: LoadedMemoir | null,
-  { rev = 1, derivedFrom = 'edit', today = todayDay(), before }: { rev?: number; derivedFrom?: DerivedFrom; today?: string; before?: StoredRefs } = {},
+  { rev = 1, derivedFrom = 'edit', today = todayDay(), before, hashOf }: { rev?: number; derivedFrom?: DerivedFrom; today?: string; before?: StoredRefs; hashOf?: HashOf } = {},
 ): BuiltRecord {
   const edit = derivedFrom === 'edit'
-  const carry = { extra: base?.extra, before: before ?? base?.stored }
+  const carry = { extra: base?.extra, before: before ?? base?.stored, hashOf }
   if (!edit && base && sameValue(edited, base.memoir)) {
     return buildRecord(base.raw, base.memoir, rev, { ...carry, envelope: base.envelope, all: true })
   }
