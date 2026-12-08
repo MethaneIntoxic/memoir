@@ -362,6 +362,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** The entries of `meta['salvage-index']` that are summaries (a record without its `raw`). */
+function summaryOfSalvage(record: SalvageRecord): SalvageSummary {
+  const { raw, ...summary } = record
+  void raw
+  return summary
+}
+
+/**
+ * The index again from the store: the entries already listed that are still stored are kept as they are, every other
+ * stored record gets one made from it, and an entry whose record is gone is dropped. One cursor pass.
+ */
+async function rebuildSalvageIndex(store: IDBObjectStore, current: SalvageSummary[]): Promise<SalvageSummary[]> {
+  const known = new Map(current.map((entry) => [entry.key, entry]))
+  const rebuilt: SalvageSummary[] = []
+  const request = store.openCursor()
+  for (;;) {
+    const cursor = await idbRequest(request)
+    if (!cursor) break
+    const value: unknown = cursor.value
+    if (isRecord(value) && typeof value.key === 'string') {
+      rebuilt.push(known.get(value.key) ?? summaryOfSalvage(value as unknown as SalvageRecord))
+    }
+    cursor.continue()
+  }
+  return rebuilt
+}
+
 function salvageIndexEntries(value: unknown): SalvageSummary[] {
   return Array.isArray(value)
     ? value.filter((entry): entry is SalvageSummary => isRecord(entry) && typeof entry.key === 'string' && typeof entry.kind === 'string')
@@ -531,14 +557,18 @@ const SCRUB_KEY = 'scrub'
 /**
  * `meta['salvage-index']`: the `SalvageSummary` of every salvage record, written in the same transaction as the
  * record it describes. `list` and `listSalvage` read only this, never a `raw` value (a salvaged archive can be
- * large, and `list` runs after every save). Whatever writes to or deletes from the salvage store (the scrub task
- * of 3.6, Delete all) must keep it in step: go through the library, or update it in the same transaction.
+ * large, and `list` runs after every save). It holds titles, so it is as private as the records: Delete all (3.11)
+ * clears it together with the salvage store, a migration that stopped before it was authoritative clears it with
+ * the store, and the scrub task of 3.6 must update it in the same transaction as every salvage record it removes.
+ * `salvage` rebuilds it with one cursor pass when it is missing, is not an array or lists fewer records than the
+ * store holds.
  */
 const SALVAGE_INDEX_KEY = 'salvage-index'
 /**
  * `meta['restored-copies']`: the copies a restore added under a new id, so that running the same restore again
  * does not add them again. Not `imports.renamed`: that list means something else to the imports of 4b (an entry
- * there makes later edits of its id new memoirs). Delete all clears it with the rest of `meta`.
+ * there makes later edits of its id new memoirs). Delete all (3.11) deletes it by name, in the same
+ * transaction that clears the stores, next to `meta['salvage-index']`.
  */
 const RESTORED_COPIES_KEY = 'restored-copies'
 
@@ -1247,8 +1277,10 @@ export function createLibrary(options: LibraryOptions): Library {
       // The keys are SHA-256 of the canonical JSON: asynchronous, so computed before the transaction.
       const prepared = new Map<string, SalvageRecord>()
       const at = now().toISOString()
+      let position = 0
       for (const item of items) {
-        const key = await salvageKey(item.kind, item.raw)
+        const key = await salvageKey(item.kind, item.raw, { source: item.source, position })
+        position += 1
         if (prepared.has(key)) continue
         const seen = describeUnreadableRecord(item.raw, SEAL_AWARE, today())
         prepared.set(key, { key, at, kind: item.kind, source: item.source, reason: item.reason, id: seen.id, title: seen.title, raw: item.raw })
@@ -1257,7 +1289,17 @@ export function createLibrary(options: LibraryOptions): Library {
       return locked((handle) => handle.write([STORE_SALVAGE], async (tx) => {
         const store = tx.objectStore(STORE_SALVAGE)
         const metas = tx.objectStore(STORE_META)
-        const index = salvageIndexEntries(await idbRequest(metas.get(SALVAGE_INDEX_KEY)))
+        const stored: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))
+        let index = salvageIndexEntries(stored)
+        let changed = false
+        // An index that is missing, is not a list or lists fewer records than the store holds is rebuilt first, in
+        // this transaction: one pass over the store (the one place that reads every raw value, and only when
+        // something has gone wrong).
+        const count = (await idbRequest(store.count())) as number
+        if (!Array.isArray(stored) || index.length < count) {
+          index = await rebuildSalvageIndex(store, index)
+          changed = true
+        }
         const listed = new Set(index.map((entry) => entry.key))
         let written = 0
         for (const record of prepared.values()) {
@@ -1267,14 +1309,20 @@ export function createLibrary(options: LibraryOptions): Library {
           if (held === undefined) {
             store.put(record)
             written += 1
-          }
-          if (!listed.has(record.key) && held === undefined) {
-            const { raw, ...summary } = record
-            void raw
-            index.push(summary)
+            if (!listed.has(record.key)) {
+              index.push(summaryOfSalvage(record))
+              listed.add(record.key)
+              changed = true
+            }
+          } else if (!listed.has(record.key)) {
+            // Held but not listed: the index is out of step with the store. List it from what is stored.
+            const stored: unknown = await idbRequest(store.get(record.key))
+            if (isRecord(stored) && typeof stored.key === 'string') index.push(summaryOfSalvage(stored as unknown as SalvageRecord))
+            listed.add(record.key)
+            changed = true
           }
         }
-        if (written > 0) metas.put(index, SALVAGE_INDEX_KEY)
+        if (changed) metas.put(index, SALVAGE_INDEX_KEY)
         return { keys: [...prepared.keys()], written, kept: prepared.size - written }
       }), signal)
     },

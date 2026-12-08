@@ -397,7 +397,8 @@ oldRecordBytes` (new copy, then `pre-v4`). Chrome's 127 MiB wall means the old r
 130 MB there, so about 290 MB. Where `estimate()` is missing (older iOS WebViews) skip the check, work in
 batches and rely on `QuotaExceededError`. On a failed check or a thrown `QuotaExceededError`, in one new
 transaction: read `meta['library']`; if it is **not** authoritative, `clear` `memoirs`, `assets`, `salvage`
-(the unfinished copy is only a copy) and set `blocked: 'quota'` (plus a localStorage flag
+and delete `meta['salvage-index']` and `meta['restored-copies']` (the unfinished copy is only a copy; the index
+holds titles) and set `blocked: 'quota'` (plus a localStorage flag
 `memoir.migration.blocked.v1` in case the meta write itself fails). The old record stays authoritative.
 Show "Memoir needs room to tidy your library. Back up your library, then free some space." The check and the
 clear share one transaction so a copy that has meanwhile become authoritative is never cleared. There is no
@@ -528,7 +529,9 @@ moment while the app is open, then daily) removes it:
 
 - `pre-v4`: rewritten **in place** in one transaction (an atomic `put` of the same record without those
   ids; no copy is needed).
-- `salvage`: the matching records are deleted in one transaction.
+- `salvage`: the matching records are deleted in one transaction, and the same transaction removes their entries
+  from `meta['salvage-index']` (the summary list `list()` and `listSalvage()` read; it holds titles, so it must
+  never outlive the records it describes).
 - Held snapshots: written as a **new** inbox key without the ids, then the old key is deleted. Inbox keys
   are never overwritten, so the scrub never edits one.
 - Pending inbox keys are not scrubbed. They are imported first; the tombstone keeps the deleted id out, and
@@ -885,14 +888,15 @@ v1 marker is `v1:<uuid>` in `memoir.archive.pending-clear`. An old build replays
   `memoir.client`: `clear()` the **whole** store (live record, `pre-v4`, every inbox key, corrupt copy, old
   receipts) and `put` a **fresh sentinel** (the notice memoir only) so old builds see a valid empty
   library; (4) one transaction in `memoir.library`: `clear` `memoirs`, `assets`, `salvage`, `tombstones`,
-  `imports` (this also drops every held snapshot reference) and `notices`; keep `meta['library']` with
+  `imports` (this also drops every held snapshot reference) and `notices`; delete `meta['salvage-index']` (it
+  holds titles, so leaving it would keep the titles of everything just deleted) and `meta['restored-copies']`; keep `meta['library']` with
   `authoritative: true`, set `clearedAt = now`, reset `stats`, set `meta['clear-receipt'] = {marker}` and
   delete `meta['clear-intent']`; (5) remove the v2 marker from localStorage.
 - **Delete all when the library is NOT authoritative** (release A, which never migrates, or B before this
   device has migrated or while the migration is blocked). The new layout holds at most a partial copy and
   the old record is the real library. So: clear `memoir.client` **without writing a sentinel** (a sentinel
   would tell every build the library has moved), clear any partial copy in `memoir.library` (`memoirs`,
-  `assets`, `salvage`, `imports`, migration state reset), **stay non-authoritative**, and remove the
+  `assets`, `salvage`, `imports`, `meta['salvage-index']`, `meta['restored-copies']`, migration state reset), **stay non-authoritative**, and remove the
   localStorage keys. A sentinel is written only when `authoritative` is true. The `old-delete-all` rule
   below also needs `authoritative` and `sentinelAt`, so it cannot fire here.
 - **Replay.** On every open, a present `clear-intent` (or a `v2:` marker without a matching receipt) is
@@ -1054,9 +1058,13 @@ the transaction (`crypto.subtle`, or a plain fallback with the same output); an 
 JSON is injective for what IndexedDB can hold: typed arrays carry their type, `undefined` and `null`, `NaN` and
 `±Infinity` and `null`, a Date and its string, a Map or Set (entries sorted) and an object, and holes in a sparse array are
 all different, and object keys that start with `$` are escaped so a plain object cannot pass for a tag. A value that cannot
-be keyed (a Blob, a function, a cycle) gets a random `unkeyed-` key for that value alone; the batch still goes through.
+be keyed (a Blob, a function, a cycle) gets an `unkeyed-` key for that value alone, the SHA-256 of its source, its
+position in the import and a description of its structure (a Blob by size and type, a cycle by how far it points up), so a
+migration retry finds it again instead of storing another copy; the batch still goes through.
 Each salvage write also puts a small summary (everything but `raw`: key, time, kind, source, reason, id, title) into `meta['salvage-index']` in the same
-transaction. `listSalvage()` and `list().unreadable` read only that index, never a raw value, so a 10 MB archive in
+transaction (and `salvage` rebuilds the index with one cursor pass first if it is missing, is not a list, or lists fewer
+records than the store holds, and lists a stored record it meets that the index lacks). `listSalvage()` and
+`list().unreadable` read only that index, never a raw value, so a 10 MB archive in
 salvage costs no read on every start. `readSalvage(key)` is the one deliberate read of the raw value. The title kept for a
 sealed value is judged on the library's own `today()`. Nothing in the scrub task (3.6) is built yet.
 

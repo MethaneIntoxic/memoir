@@ -1083,7 +1083,7 @@ test('list never reads a salvaged value: a 10 MB archive costs the saves and the
   // Repeating the import asks only whether the key is there; it does not read the 10 MB back.
   const again = await library.salvage([{ kind: 'unparsed-archive', source: 'inbox', reason: 'again', raw }])
   assert.deepEqual([again.written, again.kept], [0, 1])
-  assert.deepEqual(requests, ['getKey'])
+  assert.deepEqual(requests, ['count', 'getKey'], 'a count and a key: the index is complete, so nothing is rebuilt')
   // Only the one deliberate read gives it back.
   requests.length = 0
   assert.equal((await library.readSalvage(salvaged.keys[0]))?.raw, raw)
@@ -1151,28 +1151,91 @@ test('values that differ in a way JSON hides get different canonical text, and t
   assert.equal(canonicalJson(sparse), '[1,{"$hole":1},3]')
 })
 
-test('a value that cannot be keyed gets a random key and cannot fail the rest of the batch', async () => {
+test('a value that cannot be keyed gets a stable key, so a rerun finds it, and it cannot fail the rest of the batch', async () => {
   const blob = new Blob(['x'])
   const cycle: Record<string, unknown> = { id: 'c' }
   cycle.self = cycle
-  const one = await salvageKey('unreadable-memoir', blob)
-  const two = await salvageKey('unreadable-memoir', blob)
+  const context = { source: 'pre-v4', position: 0 }
+  const one = await salvageKey('unreadable-memoir', blob, context)
   assert.equal(isUnkeyedSalvageKey(one), true)
-  assert.notEqual(one, two, 'there is nothing to tell a repeat by')
-  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', cycle)), true)
-  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', () => 1)), true)
-  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', { id: 'ok' })), false)
+  assert.equal(await salvageKey('unreadable-memoir', new Blob(['y']), context), one, 'the same size and type, the same place')
+  assert.notEqual(await salvageKey('unreadable-memoir', new Blob(['xy']), context), one, 'another size')
+  assert.notEqual(await salvageKey('unreadable-memoir', new Blob(['x'], { type: 'text/plain' }), context), one, 'another type')
+  assert.notEqual(await salvageKey('unreadable-memoir', blob, { source: 'pre-v4', position: 1 }), one, 'another position')
+  assert.notEqual(await salvageKey('unreadable-memoir', blob, { source: 'inbox', position: 0 }), one, 'another source')
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', cycle, context)), true)
+  const other: Record<string, unknown> = { id: 'c' }
+  other.self = other
+  assert.equal(await salvageKey('unreadable-memoir', other, context), await salvageKey('unreadable-memoir', cycle, context))
+  assert.notEqual(await salvageKey('unreadable-memoir', { id: 'c', self: { id: 'c' } }, context), await salvageKey('unreadable-memoir', cycle, context))
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', () => 1, context)), true)
+  assert.equal(isUnkeyedSalvageKey(await salvageKey('unreadable-memoir', { id: 'ok' }, context)), false)
 
-  const { library } = await started()
-  const result = await library.salvage([
-    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'a', raw: { id: 'a' } },
-    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'cycle', raw: cycle },
-    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'b', raw: { id: 'b' } },
-  ])
+  const { fake, library } = await started()
+  const batch = () => [
+    { kind: 'unreadable-memoir' as const, source: 'pre-v4' as const, reason: 'a', raw: { id: 'a' } },
+    { kind: 'unreadable-memoir' as const, source: 'pre-v4' as const, reason: 'cycle', raw: cycle },
+    { kind: 'unreadable-memoir' as const, source: 'pre-v4' as const, reason: 'blob', raw: { id: 'b', photo: new Blob(['x']) } },
+  ]
+  const result = await library.salvage(batch())
   assert.deepEqual([result.written, result.keys.length], [3, 3])
-  assert.equal(result.keys.filter(isUnkeyedSalvageKey).length, 1)
-  const cycleKey = result.keys.find(isUnkeyedSalvageKey)!
+  assert.equal(result.keys.filter(isUnkeyedSalvageKey).length, 2)
+  const cycleKey = result.keys[1]
   const kept = await library.readSalvage(cycleKey)
   assert.equal(kept?.reason, 'cycle')
   assert.equal((kept?.raw as { self: unknown }).self, kept?.raw, 'verbatim, the cycle too')
+
+  // The same import again (a migration retry) leaves one record and one index entry each.
+  const again = await library.salvage(batch())
+  assert.deepEqual([again.written, again.kept], [0, 3])
+  assert.deepEqual(again.keys, result.keys)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_SALVAGE).values().length, 3)
+  assert.equal((fake.view(LIBRARY_DB_NAME, STORE_META).get('salvage-index') as unknown[]).length, 3)
+  assert.equal((await library.listSalvage()).length, 3)
+})
+
+test('a salvage whose index is missing, damaged or short rebuilds it from the store before it writes', async () => {
+  const { fake, library } = await started()
+  const first = await library.salvage([
+    { kind: 'unreadable-memoir', source: 'pre-v4', reason: 'a', raw: { id: 'a', title: 'Alpha' } },
+    { kind: 'unreadable-memoir', source: 'inbox', reason: 'b', raw: { id: 'b', title: 'Beta' } },
+  ])
+  const metaView = fake.view(LIBRARY_DB_NAME, STORE_META)
+  const indexKeys = () => (metaView.get('salvage-index') as Array<{ key: string }>).map((entry) => entry.key).sort()
+  const stored = [...first.keys].sort()
+
+  // Missing.
+  metaView.delete('salvage-index')
+  assert.deepEqual(await library.listSalvage(), [], 'a read never rebuilds')
+  const third = await library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'c', raw: { id: 'c' } }])
+  assert.equal(third.written, 1)
+  assert.deepEqual(indexKeys(), [...stored, ...third.keys].sort())
+  const rebuilt = (await library.listSalvage()).find((entry) => entry.key === first.keys[1])
+  assert.deepEqual([rebuilt?.id, rebuilt?.title, rebuilt?.source, rebuilt?.reason], ['b', 'Beta', 'inbox', 'b'])
+  assert.equal('raw' in (rebuilt ?? {}), false)
+
+  // Not a list.
+  metaView.set('salvage-index', { not: 'a list' })
+  await library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'c', raw: { id: 'c' } }])
+  assert.equal(indexKeys().length, 3, 'rebuilt even though the new value was already stored')
+
+  // Shorter than the store, and an entry for a record that is gone.
+  const all = metaView.get('salvage-index') as Array<{ key: string }>
+  metaView.set('salvage-index', [all[0], { ...all[1], key: 'unreadable-memoir:gone' }])
+  await library.salvage([])
+  assert.deepEqual(indexKeys(), [...stored, ...third.keys].sort(), 'the entry of a gone record is dropped, a missing one is added')
+})
+
+test('a stored record that is not in the index is listed when a salvage meets it again', async () => {
+  const { fake, library } = await started()
+  const raw = { id: 'a', title: 'Alpha' }
+  const first = await library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'a', raw }])
+  const metaView = fake.view(LIBRARY_DB_NAME, STORE_META)
+  // The store holds a record the index does not list, and the counts agree (the index lists another one).
+  metaView.set('salvage-index', [{ key: 'unreadable-memoir:other', at: 'x', kind: 'unreadable-memoir', source: 'pre-v4', reason: 'r', id: null, title: null }])
+  const again = await library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'a', raw }])
+  assert.deepEqual([again.written, again.kept], [0, 1])
+  const keys = (metaView.get('salvage-index') as Array<{ key: string }>).map((entry) => entry.key)
+  assert.ok(keys.includes(first.keys[0]), 'listed from what is stored')
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_SALVAGE).values().length, 1)
 })

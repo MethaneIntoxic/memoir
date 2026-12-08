@@ -7,8 +7,6 @@
  * was computed. Hashing is asynchronous and must happen outside any IndexedDB transaction.
  */
 
-import { createId } from './ids.ts'
-
 export class SalvageKeyError extends Error {
   constructor(message: string) {
     super(message)
@@ -35,7 +33,21 @@ function hex(bytes: Uint8Array): string {
  * symbol, a `Blob` or any other object that is not plain.
  */
 export function canonicalJson(raw: unknown): string {
-  const path = new Set<object>()
+  return writeCanonical(raw, false)
+}
+
+/**
+ * A description of a value that `canonicalJson` cannot write, for the stable fallback key: the same shape as
+ * `canonicalJson`, but what it would refuse is described instead. A `Blob` by its size and type (a `File` by its name
+ * too), a cycle by how far up it points, a function or symbol by its kind, any other object by its type and own
+ * enumerable properties. Never throws.
+ */
+export function describeStructure(raw: unknown): string {
+  return writeCanonical(raw, true)
+}
+
+function writeCanonical(raw: unknown, lenient: boolean): string {
+  const path: object[] = []
   const tag = (name: string, text: string): string => `{"$${name}":${text}}`
   const keyText = (key: string): string => JSON.stringify(key.startsWith('$') ? `$${key}` : key)
   const write = (value: unknown): string => {
@@ -55,14 +67,21 @@ export function canonicalJson(raw: unknown): string {
       case 'bigint':
         return tag('bigint', JSON.stringify(String(value)))
       case 'function':
+        if (lenient) return tag('function', '1')
+        throw new SalvageKeyError('A function or a symbol cannot be keyed.')
       case 'symbol':
+        if (lenient) return tag('symbol', JSON.stringify(value.description ?? ''))
         throw new SalvageKeyError('A function or a symbol cannot be keyed.')
       default:
         break
     }
     const object = value as object
-    if (path.has(object)) throw new SalvageKeyError('A value that refers to itself cannot be keyed.')
-    path.add(object)
+    const up = path.indexOf(object)
+    if (up !== -1) {
+      if (lenient) return tag('cycle', String(path.length - up))
+      throw new SalvageKeyError('A value that refers to itself cannot be keyed.')
+    }
+    path.push(object)
     try {
       if (object instanceof Date) {
         const time = object.getTime()
@@ -85,12 +104,33 @@ export function canonicalJson(raw: unknown): string {
       if (object instanceof Set) {
         return tag('set', `[${[...object].map((entry) => write(entry)).sort().join(',')}]`)
       }
-      if (!isPlainObject(object)) throw new SalvageKeyError('A value of this kind cannot be written as JSON.')
-      const record = object as Record<string, unknown>
-      return `{${Object.keys(record).sort().map((key) => `${keyText(key)}:${write(record[key])}`).join(',')}}`
+      if (!isPlainObject(object)) {
+        if (!lenient) throw new SalvageKeyError('A value of this kind cannot be written as JSON.')
+        if (typeof Blob !== 'undefined' && object instanceof Blob) {
+          const name = (object as { name?: unknown }).name
+          return tag('blob', `{"size":${object.size},"type":${JSON.stringify(object.type)}${typeof name === 'string' ? `,"name":${JSON.stringify(name)}` : ''}}`)
+        }
+        return tag('object', `{"type":${JSON.stringify(Object.prototype.toString.call(object))},"value":${writeProperties(object as Record<string, unknown>)}}`)
+      }
+      return writeProperties(object as Record<string, unknown>)
     } finally {
-      path.delete(object)
+      path.pop()
     }
+  }
+  const writeProperties = (record: Record<string, unknown>): string => {
+    const parts: string[] = []
+    for (const key of Object.keys(record).sort()) {
+      let entry: string
+      try {
+        entry = write(record[key])
+      } catch (error) {
+        // A getter that throws is described, never refused, and only in the description.
+        if (!lenient) throw error
+        entry = tag('unreadable', '1')
+      }
+      parts.push(`${keyText(key)}:${entry}`)
+    }
+    return `{${parts.join(',')}}`
   }
   return write(raw)
 }
@@ -170,16 +210,28 @@ export async function sha256Hex(text: string): Promise<string> {
 const UNKEYED_PREFIX = 'unkeyed-'
 
 /**
- * `<kind>:<sha-256 of the canonical JSON of raw>`. A value that cannot be keyed (a `Blob`, a cycle) gets
- * `<kind>:unkeyed-<random id>` instead, so one such value cannot fail a whole batch. It is kept once per call, and
- * a repeat of the same import keeps another copy of it: there is no key to find the first one by.
+ * Where a value came from, for the fallback key of a value that cannot be keyed: the `source` it was found in and
+ * its `position` among the values of that import.
  */
-export async function salvageKey(kind: string, raw: unknown): Promise<string> {
+export type SalvageKeyContext = { source: string; position: number }
+
+/**
+ * `<kind>:<sha-256 of the canonical JSON of raw>`. A value that cannot be keyed (a `Blob`, a cycle) gets
+ * `<kind>:unkeyed-<sha-256 of source, position and a description of its structure>` instead, so one such value
+ * cannot fail a whole batch, and the same import run again (a migration retry) finds the record it stored the
+ * first time instead of storing another. Two values of the same source, position and shape are one record: for a value
+ * that cannot be compared that is the best that can be said. Without a `context` the key is made from the
+ * description alone.
+ */
+export async function salvageKey(kind: string, raw: unknown, context?: SalvageKeyContext): Promise<string> {
   let text: string
   try {
     text = canonicalJson(raw)
   } catch (error) {
-    if (error instanceof SalvageKeyError) return `${kind}:${UNKEYED_PREFIX}${createId()}`
+    if (error instanceof SalvageKeyError) {
+      const described = JSON.stringify({ source: context?.source ?? null, position: context?.position ?? null, shape: describeStructure(raw) })
+      return `${kind}:${UNKEYED_PREFIX}${await sha256Hex(described)}`
+    }
     throw error
   }
   return `${kind}:${await sha256Hex(text)}`
