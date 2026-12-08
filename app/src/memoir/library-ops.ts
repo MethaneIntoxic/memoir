@@ -130,12 +130,16 @@ export type LoadResult =
   /** The gate is closed or the library has no meta record: nothing is read from it. */
   | { ok: false; reason: 'unavailable'; gate: LibraryGate }
 
-export type SaveResult = { saved: Memoir; report: LibraryReport }
+/**
+ * `report` is null only when the transaction committed and the report could not be read afterwards (the
+ * connection dropped, say): the save is done, list again.
+ */
+export type SaveResult = { saved: Memoir; report: LibraryReport | null }
 
 export type RemoveResult =
-  | { removed: true; report: LibraryReport }
+  | { removed: true; report: LibraryReport | null }
   /** `changed`: the memoir was saved since the person looked ("This memoir changed. Review it before deleting."). */
-  | { removed: false; reason: 'changed' | 'missing'; report: LibraryReport }
+  | { removed: false; reason: 'changed' | 'missing'; report: LibraryReport | null }
 
 /** A save or remove refused because of what is stored, not because of the draft. Nothing was written. */
 export class LibraryRecordError extends Error {
@@ -175,18 +179,23 @@ export type Library = {
   loadResult(id: string): Promise<LoadResult>
   /**
    * One asset's data string. `assetId` is a photo's entry id (what `MemoirSummary.coverAssetId` holds), or
-   * `audio:<memoirId>` for the audio. A sealed memoir's assets are not filtered here: a screen must not show
-   * them while `isSealed`.
+   * `audio:<memoirId>` for the audio. Returns null for a memoir that is sealed today (and for one that cannot be
+   * read, so that a seal this build cannot interpret never opens): `load` is the deliberate way to read one.
    */
   loadAsset(memoirId: string, assetId: string): Promise<string | null>
   /**
    * The 4.1 transaction with the 4.2 merge. `base` is the memoir the draft was started from (what `load`
    * returned; pass that very object so its hashes are reused), `null` for a new memoir.
    *
-   * A save whose transaction committed but whose report could not be read afterwards rejects; list again.
+   * A save whose transaction committed but whose report could not be read afterwards resolves with
+   * `report: null`; list again.
    */
   save(input: { draft: Memoir; base: Memoir | null }, signal?: AbortSignal): Promise<SaveResult>
-  remove(id: string, expectedUpdatedAt: string, signal?: AbortSignal): Promise<RemoveResult>
+  /**
+   * Refuses (`changed`) unless the record still has the `updatedAt` and `rev` the person looked at
+   * (`MemoirSummary.rev`, `loadResult().rev`). `rev` is there because two saves can share an `updatedAt`.
+   */
+  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal): Promise<RemoveResult>
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -240,6 +249,11 @@ function footprint(record: unknown): { photoBytes: number; audioBytes: number; t
   return { photoBytes, audioBytes, textBytes: textLength(record) }
 }
 
+/**
+ * The statistics after a record changes from `before` to `after`. A count that would go below zero is clamped
+ * to zero rather than refused: the numbers are our own accounting (3.12), and a drifted one must not block a
+ * save. 4a (migration) must write the right totals when it copies, since nothing here repairs them.
+ */
 function nextStats(
   stats: LibraryMeta['stats'],
   before: ReturnType<typeof footprint> | null,
@@ -346,6 +360,16 @@ function placeholderBody(body: Record<string, unknown>): Record<string, unknown>
 
 const NOTICES_KEY = 'notices'
 const IMPORTS_KEY = 'imports'
+/**
+ * Ids removed before `meta['imports']` exists (4a writes it once, at migration). They wait here and 4a moves them
+ * into `imports.scrub`; see docs/19 3.6.
+ */
+const SCRUB_KEY = 'scrub'
+
+/** Data that is a stand-in of the merge (4.2), never real data. A write that holds one is refused. */
+function isPlaceholderData(data: string): boolean {
+  return data.startsWith('asset:') || data.startsWith('data:audio/x-memoir-asset')
+}
 
 function summaryOf(record: MemoirRecord, memoir: Memoir, today: string): MemoirSummary {
   const rev = typeof record.rev === 'number' ? record.rev : 0
@@ -498,6 +522,15 @@ export function createLibrary(options: LibraryOptions): Library {
     })
   }
 
+  /** The report after a commit. The write is done whatever happens here, so a failure is `null`, not a rejection. */
+  async function tryReport(handle: LibraryHandle): Promise<LibraryReport | null> {
+    try {
+      return await readReport(handle)
+    } catch {
+      return null
+    }
+  }
+
   // --- load
 
   async function loadOn(handle: LibraryHandle, id: string): Promise<LoadResult> {
@@ -552,33 +585,32 @@ export function createLibrary(options: LibraryOptions): Library {
     // 4.2: the three memoirs the merge compares carry placeholders, so no photo is read or compared byte by byte.
     const { draft: draftPh, base: basePh } = placeholders
     const known = new Map<string, string>([...(basePh?.data ?? []), ...draftPh.data])
-    const keyOf = new Map<string, { key: string; kind: Kind; hash: string }>()
-    for (const { ref, kind } of bodyRefs(record.body)) {
-      const placeholder = placeholderFor(kind, ref.size, ref.hash)
-      if (!keyOf.has(placeholder)) keyOf.set(placeholder, { key: ref.key, kind, hash: ref.hash })
-    }
     const current = readStoredRecord(placeholderBody(record.body), SEAL_AWARE)
     if (!current || current.memoir.id !== draft.id) throw new LibraryRecordError('unreadable', draft.id)
     const merged = mergeDraftForSave(draftPh.memoir, basePh?.memoir ?? null, current.memoir)
 
-    // Turn each placeholder the merge kept back into data. The draft and the base hold the data of every one
-    // they know; only a photo that was added elsewhere since the draft was loaded is read from the store.
-    const wanted = [...merged.assets.map((asset) => asset.dataUrl), ...(merged.musicTrack?.kind === 'audio' ? [merged.musicTrack.dataUrl] : [])]
+    // Turn placeholders back into data. The draft and the base hold the data of every photo they know. Every
+    // other stored reference is read from the store here: a photo added elsewhere since the draft was loaded,
+    // one the draft removed, and any data the parsed memoir cannot see (a link or an unknown kind of track that
+    // carries a data string, audio the current checks refuse). The body keeps those as they were, so they need
+    // their real data; a stand-in would be written in its place.
     const resolved = new Map(known)
-    for (const placeholder of wanted) {
+    for (const { ref, kind } of bodyRefs(record.body)) {
+      const placeholder = placeholderFor(kind, ref.size, ref.hash)
       if (resolved.has(placeholder)) continue
-      const at = keyOf.get(placeholder)
-      if (!at) throw new LibraryCodecError('The merge produced an asset that nothing stored or drafted.')
-      const asset: unknown = await idbRequest(tx.objectStore(STORE_ASSETS).get([draft.id, at.key]))
-      if (!isRecord(asset) || typeof asset.data !== 'string') throw new LibraryRecordError('missing-assets', draft.id, at.key)
+      const asset: unknown = await idbRequest(tx.objectStore(STORE_ASSETS).get([draft.id, ref.key]))
+      if (!isRecord(asset) || typeof asset.data !== 'string') throw new LibraryRecordError('missing-assets', draft.id, ref.key)
       resolved.set(placeholder, asset.data)
-      memo.learn(at.kind, asset.data, at.hash)
+      memo.learn(kind, asset.data, ref.hash)
+    }
+    const wanted = [...merged.assets.map((asset) => asset.dataUrl), ...(merged.musicTrack?.kind === 'audio' ? [merged.musicTrack.dataUrl] : [])]
+    if (wanted.some((placeholder) => !resolved.has(placeholder))) {
+      throw new LibraryCodecError('The merge produced an asset that nothing stored or drafted.')
     }
     signal?.throwIfAborted()
     const edited = withData(merged, resolved)
 
-    // The stored record as the pass-through's baseline: real data where the merge needed it or the draft has
-    // it, the placeholder itself as a stand-in for a photo the draft removed (it cannot be in the result).
+    // The stored record as the pass-through's baseline, with the real data of every reference.
     const stand: AssetRecord[] = bodyRefs(record.body).map(({ ref, kind }) => {
       const placeholder = placeholderFor(kind, ref.size, ref.hash)
       return { memoirId: draft.id, id: ref.key, kind, mime: ref.mime, encoding: 'data-url', data: resolved.get(placeholder) ?? placeholder, size: ref.size }
@@ -614,7 +646,9 @@ export function createLibrary(options: LibraryOptions): Library {
         const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return null
         const record: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(memoirId))
-        if (!isRecord(record)) return null
+        if (!isRecord(record) || !isRecord(record.body)) return null
+        const item = readStoredRecord(placeholderBody(record.body), SEAL_AWARE)
+        if (!item || isSealed(item.memoir, today())) return null
         const refs = bodyRefs(record.body)
         const at = assetId === audioAssetKey(memoirId)
           ? refs.find(({ kind }) => kind === 'audio')
@@ -640,10 +674,16 @@ export function createLibrary(options: LibraryOptions): Library {
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
           const result = await buildSave(tx, input, placeholders, memo, stored, signal)
+          // Fail closed: a stand-in of the merge must never be written as data. The draft is kept.
+          if (result.assets.some((asset) => isPlaceholderData(asset.data))) {
+            throw new LibraryCodecError('The memoir holds a placeholder where photo or audio data belongs, so nothing was written.')
+          }
           const assets = tx.objectStore(STORE_ASSETS)
           memoirs.put(result.record)
           for (const asset of result.write) assets.put(asset)
           for (const key of result.release) assets.delete([input.draft.id, key])
+          // A save after a delete is a deliberate new write, so the tombstone goes. The id stays in the scrub list
+          // (3.6): the scrub task only removes old copies of it from pre-v4, the inbox and salvage, which is still right.
           tx.objectStore(STORE_TOMBSTONES).delete(input.draft.id)
           metas.put({
             ...meta,
@@ -652,12 +692,20 @@ export function createLibrary(options: LibraryOptions): Library {
           }, LIBRARY_META_KEY)
           return result
         })
-        memos.set(built.memoir, memo)
-        return { saved: built.memoir, report: await readReport(handle) }
+        // A memo for exactly the strings of the memoir returned: what the old base held and this save has dropped
+        // is not kept alive by it. (A load builds its memo from the data it read, so it starts that way.)
+        const fresh = new HashMemo()
+        const refs = storedRefs(built.record.body)
+        for (const asset of built.assets) {
+          const hash = refs.get(asset.id)?.hash
+          if (hash !== undefined && (asset.kind === 'photo' || asset.kind === 'audio')) fresh.learn(asset.kind, asset.data, hash)
+        }
+        memos.set(built.memoir, fresh)
+        return { saved: built.memoir, report: await tryReport(handle) }
       }, signal)
     },
 
-    async remove(id, expectedUpdatedAt, signal) {
+    async remove(id, expectedUpdatedAt, expectedRev, signal) {
       return locked(async (handle) => {
         const outcome = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
           const metas = tx.objectStore(STORE_META)
@@ -665,24 +713,31 @@ export function createLibrary(options: LibraryOptions): Library {
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
           const stored: unknown = await idbRequest(memoirs.get(id))
           if (stored === undefined) return 'missing' as const
-          if (!isRecord(stored) || stored.updatedAt !== expectedUpdatedAt) return 'changed' as const
+          if (!isRecord(stored) || stored.updatedAt !== expectedUpdatedAt || stored.rev !== expectedRev) return 'changed' as const
           const imports: unknown = await idbRequest(metas.get(IMPORTS_KEY))
+          const waiting: unknown = isRecord(imports) ? undefined : await idbRequest(metas.get(SCRUB_KEY))
           signal?.throwIfAborted()
           const at = now().toISOString()
           memoirs.delete(id)
-          tx.objectStore(STORE_ASSETS).delete(keyRange().bound([id, ''], [id, '￿']))
+          // Arrays sort after every string, so `[id, []]` closes the range over every string key.
+          tx.objectStore(STORE_ASSETS).delete(keyRange().bound([id, ''], [id, []]))
           const tombstone: Tombstone = { id, updatedAt: expectedUpdatedAt, deletedAt: at }
           tx.objectStore(STORE_TOMBSTONES).put(tombstone)
           // 3.6: an id deleted here may still sit in pre-v4, the inbox or salvage; the scrub task removes it there.
-          const scrub = isRecord(imports) && Array.isArray(imports.scrub) ? imports.scrub.filter((entry): entry is string => typeof entry === 'string') : []
-          const next: ImportsState = isRecord(imports)
-            ? { ...(imports as unknown as ImportsState), scrub: scrub.includes(id) ? scrub : [...scrub, id] }
-            : { preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [id] }
-          metas.put(next, IMPORTS_KEY)
+          // It goes to `imports.scrub` when that record exists, else to `meta['scrub']` for 4a to merge. This never
+          // creates `imports`: that record is 4a's, and an invented one (preV4, source) would be taken for its.
+          const ids = (value: unknown): string[] => (Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [])
+          if (isRecord(imports)) {
+            const scrub = ids(imports.scrub)
+            metas.put({ ...imports, scrub: scrub.includes(id) ? scrub : [...scrub, id] } satisfies Partial<ImportsState>, IMPORTS_KEY)
+          } else {
+            const scrub = ids(waiting)
+            metas.put(scrub.includes(id) ? scrub : [...scrub, id], SCRUB_KEY)
+          }
           metas.put({ ...meta, stats: nextStats(meta.stats, footprint(stored), null), lastWrite: { at, build } }, LIBRARY_META_KEY)
           return 'removed' as const
         })
-        const report = await readReport(handle)
+        const report = await tryReport(handle)
         return outcome === 'removed' ? { removed: true, report } : { removed: false, reason: outcome, report }
       }, signal)
     },

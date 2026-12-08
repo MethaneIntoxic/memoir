@@ -16,6 +16,7 @@ import {
   assetHash,
   createLibraryStore,
   LIBRARY_DB_NAME,
+  LibraryCodecError,
   LibraryReadOnlyError,
   recordFromEdit,
   recordFromStored,
@@ -86,6 +87,12 @@ function assetRecords(fake: FakeIdb, memoirId?: string): AssetRecord[] {
   return memoirId === undefined ? all : all.filter((asset) => asset.memoirId === memoirId)
 }
 
+function revIn(fake: FakeIdb, id: string): number {
+  const record = records(fake).find((entry) => entry.id === id)
+  assert.ok(record, `a record for ${id}`)
+  return record.rev
+}
+
 function metaOf(fake: FakeIdb): LibraryMeta {
   return fake.view(LIBRARY_DB_NAME, STORE_META).get('library') as LibraryMeta
 }
@@ -146,7 +153,7 @@ test('save, load and list round trip a new memoir with its photos and audio', as
 
   const result = await library.save({ draft, base: null })
   assert.deepEqual(result.saved, draft)
-  assert.equal(result.report.summaries.length, 1)
+  assert.equal(result.report?.summaries.length, 1)
 
   const loaded = await library.load('m1')
   assert.deepEqual(loaded, draft)
@@ -282,7 +289,7 @@ test('two saves in flight at once for different memoirs both survive', async () 
 test('a save after a delete is a new write and clears the tombstone', async () => {
   const { fake, library } = await started()
   const first = await saved(library, memoir('m1'))
-  await library.remove('m1', first.updatedAt)
+  await library.remove('m1', first.updatedAt, revIn(fake, 'm1'))
   assert.equal(fake.view(LIBRARY_DB_NAME, STORE_TOMBSTONES).size, 1)
   const again = await saved(library, edit(first, { title: 'Back again' }), first)
   assert.equal(again.title, 'Back again')
@@ -319,6 +326,11 @@ test('unchanged data that was loaded is not hashed again', async () => {
   assert.deepEqual(assetRecords(fake, 'm1').map((asset) => asset.mime), ['marked/yes', 'marked/yes', 'marked/yes'], 'nothing was hashed again, so nothing looked changed')
   const stillWrong = (records(fake)[0].body as { assets: Array<{ dataUrl: { hash: string } }> }).assets.map((entry) => entry.dataUrl.hash)
   assert.deepEqual(stillWrong, ['feedfacefeedface', 'feedfacefeedface', 'feedfacefeedface'])
+
+  // The memoir a save returns is the next base: its memo holds exactly its strings, and still answers for them.
+  const second = (await library.save({ draft: edit(loaded, { title: 'Reuses hashes' }), base: loaded })).saved
+  await library.save({ draft: edit(second, { title: 'Again' }), base: second })
+  assert.deepEqual(assetRecords(fake, 'm1').map((asset) => asset.mime), ['marked/yes', 'marked/yes', 'marked/yes'])
 })
 
 test('recordFromEdit takes the hash a caller knows for a data string, and hashes the rest', () => {
@@ -439,7 +451,7 @@ test('a save of a stale draft whose memoir was deleted elsewhere writes it as ne
   const first = await saved(a.library, memoir('m1'))
   const inA = await a.library.load('m1')
   assert.ok(inA)
-  await b.library.remove('m1', first.updatedAt)
+  await b.library.remove('m1', first.updatedAt, revIn(browser.idb, 'm1'))
   assert.equal(assetRecords(browser.idb).length, 0)
   await a.library.save({ draft: edit(inA, { title: 'Written after delete' }), base: inA })
   assert.equal(records(browser.idb).length, 1)
@@ -494,7 +506,7 @@ test('stats and lastWrite are kept in each save and remove, and match a fresh co
   assert.deepEqual(metaOf(fake).stats, countedStats(fake))
   await saved(library, edit(grown, { assets: grown.assets.slice(0, 1), sections: grown.sections.slice(0, 1) }), grown)
   assert.deepEqual(metaOf(fake).stats, countedStats(fake))
-  await library.remove('b', memoir('b').updatedAt)
+  await library.remove('b', memoir('b').updatedAt, revIn(fake, 'b'))
   assert.deepEqual(metaOf(fake).stats, countedStats(fake))
   assert.equal(metaOf(fake).stats.memoirs, 1)
   assert.deepEqual((await library.list()).stats, metaOf(fake).stats)
@@ -508,17 +520,30 @@ test('remove deletes the record and its assets, writes a tombstone and a scrub e
   const a = await saved(library, memoir('a', { musicTrack: { kind: 'audio', name: 'Song', dataUrl: 'data:audio/mpeg;base64,AAAA' } }))
   await saved(library, memoir('b'))
 
-  const result = await library.remove('a', a.updatedAt)
+  const result = await library.remove('a', a.updatedAt, revIn(fake, 'a'))
   assert.equal(result.removed, true)
-  assert.deepEqual(result.report.summaries.map((summary) => summary.id), ['b'])
+  assert.deepEqual(result.report?.summaries.map((summary) => summary.id), ['b'])
   assert.deepEqual(records(fake).map((record) => record.id), ['b'])
   assert.equal(assetRecords(fake, 'a').length, 0)
   assert.equal(assetRecords(fake, 'b').length, 3, 'the other memoir keeps its photos, which share ids with the removed one')
   assert.deepEqual(fake.view(LIBRARY_DB_NAME, STORE_TOMBSTONES).get('a'), { id: 'a', updatedAt: a.updatedAt, deletedAt: NOW } satisfies Tombstone)
-  const imports = fake.view(LIBRARY_DB_NAME, STORE_META).get('imports') as ImportsState
-  assert.deepEqual(imports.scrub, ['a'])
+  // 4a has not written `imports` yet, so remove must not invent it: the id waits in meta['scrub'].
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_META).has('imports'), false)
+  assert.deepEqual(fake.view(LIBRARY_DB_NAME, STORE_META).get('scrub'), ['a'])
   assert.deepEqual(metaOf(fake).stats, countedStats(fake))
   assertNoOrphans(fake)
+})
+
+test('ids removed before imports exists wait in meta scrub, once each, and imports is never created by remove', async () => {
+  const { fake, library } = await started()
+  const a = await saved(library, memoir('a'))
+  const b = await saved(library, memoir('b'))
+  await library.remove('a', a.updatedAt, revIn(fake, 'a'))
+  await library.remove('b', b.updatedAt, revIn(fake, 'b'))
+  const again = await saved(library, memoir('a'))
+  await library.remove('a', again.updatedAt, revIn(fake, 'a'))
+  assert.deepEqual(fake.view(LIBRARY_DB_NAME, STORE_META).get('scrub'), ['a', 'b'])
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_META).has('imports'), false)
 })
 
 test('remove keeps an existing imports record and adds to its scrub list once', async () => {
@@ -526,9 +551,9 @@ test('remove keeps an existing imports record and adds to its scrub list once', 
   const imports: ImportsState = { preV4: 'pending', source: { x: '1' }, seen: {}, renamed: [], held: [], scrub: ['earlier'] }
   fake.view(LIBRARY_DB_NAME, STORE_META).set('imports', imports)
   const a = await saved(library, memoir('a'))
-  await library.remove('a', a.updatedAt)
+  await library.remove('a', a.updatedAt, revIn(fake, 'a'))
   const again = await saved(library, memoir('a'))
-  await library.remove('a', again.updatedAt)
+  await library.remove('a', again.updatedAt, revIn(fake, 'a'))
   assert.deepEqual(fake.view(LIBRARY_DB_NAME, STORE_META).get('imports'), { ...imports, scrub: ['earlier', 'a'] })
 })
 
@@ -538,12 +563,53 @@ test('remove refuses a memoir that changed since the person looked, and one that
   await saved(library, edit(first, { title: 'Changed elsewhere' }, '2026-05-09T00:00:00.000Z'), first)
   const before = fake.snapshot()
 
-  const stale = await library.remove('m1', first.updatedAt)
+  const stale = await library.remove('m1', first.updatedAt, revIn(fake, 'm1'))
   assert.equal(stale.removed, false)
   assert.equal(stale.removed === false && stale.reason, 'changed')
-  const missing = await library.remove('nobody', first.updatedAt)
+  const missing = await library.remove('nobody', first.updatedAt, 0)
   assert.equal(missing.removed === false && missing.reason, 'missing')
   assert.deepEqual(fake.snapshot(), before)
+})
+
+test('remove refuses when the rev moved even though updatedAt is the same', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('m1'))
+  await saved(library, edit(first, { title: 'Same stamp, new rev' }, first.updatedAt), first)
+  assert.equal(revIn(fake, 'm1'), 2)
+  const before = fake.snapshot()
+  const stale = await library.remove('m1', first.updatedAt, 1)
+  assert.equal(stale.removed === false && stale.reason, 'changed')
+  assert.deepEqual(fake.snapshot(), before)
+  assert.equal((await library.remove('m1', first.updatedAt, 2)).removed, true)
+})
+
+test('remove deletes every asset of the memoir, whatever characters a key has, and no other memoir\'s', async () => {
+  const { fake, library } = await started()
+  const odd = '\uffff\uffff\uffff'
+  const draft = memoir('m1', {
+    assets: [photo(odd, 'aaaa'), photo('asset-2', 'bbbb'), photo('asset-3', 'cccc')],
+    sections: createSampleMemoir().sections.map((section, index) => ({ ...section, assetId: [odd, 'asset-2', 'asset-3'][index] })),
+  })
+  const first = await saved(library, draft)
+  await saved(library, memoir('m2'))
+  assert.equal(assetRecords(fake, 'm1').length, 3)
+  await library.remove('m1', first.updatedAt, revIn(fake, 'm1'))
+  assert.equal(assetRecords(fake, 'm1').length, 0)
+  assert.equal(assetRecords(fake, 'm2').length, 3)
+})
+
+test('when the report cannot be read after the commit, the save and the remove still resolve, with a null report', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('m1'))
+  const rule = fake.failOn({ store: STORE_MEMOIRS, op: 'getAll', count: Infinity })
+  const result = await library.save({ draft: edit(first, { title: 'Committed' }), base: first })
+  assert.equal(result.report, null)
+  assert.equal(result.saved.title, 'Committed')
+  const removed = await library.remove('m1', result.saved.updatedAt, revIn(fake, 'm1'))
+  assert.deepEqual(removed, { removed: true, report: null })
+  rule.remove()
+  assert.equal(records(fake).length, 0)
+  assert.deepEqual((await library.list()).summaries, [])
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -575,9 +641,9 @@ test('a remove that runs out of quota or fails leaves the memoir, its photos and
   const first = await saved(library, memoir('m1'))
   const before = fake.snapshot()
   fake.abortNextWrite = true
-  await assert.rejects(library.remove('m1', first.updatedAt))
+  await assert.rejects(library.remove('m1', first.updatedAt, revIn(fake, 'm1')))
   assert.deepEqual(fake.snapshot(), before)
-  assert.equal((await library.remove('m1', first.updatedAt)).removed, true)
+  assert.equal((await library.remove('m1', first.updatedAt, revIn(fake, 'm1'))).removed, true)
 })
 
 test('a failed put leaves the previous record and assets exactly as before', async () => {
@@ -645,7 +711,7 @@ test('the connection dropping before a save is replaced once and the save goes t
   const { library } = await started(browser)
   browser.idb.dropConnection(LIBRARY_DB_NAME)
   const result = await library.save({ draft: memoir('m1'), base: null })
-  assert.equal(result.report.summaries.length, 1)
+  assert.equal(result.report?.summaries.length, 1)
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -658,7 +724,7 @@ test('a library at a newer format is read-only: nothing is listed, loaded, saved
   const before = fake.snapshot()
 
   await assert.rejects(library.save({ draft: edit(first, { title: 'Refused' }), base: first }), LibraryReadOnlyError)
-  await assert.rejects(library.remove('m1', first.updatedAt), LibraryReadOnlyError)
+  await assert.rejects(library.remove('m1', first.updatedAt, revIn(fake, 'm1')), LibraryReadOnlyError)
   assert.deepEqual(fake.snapshot(), before)
 
   const report = await library.list()
@@ -777,4 +843,72 @@ test('saving an edit of a sealed memoir keeps the seal and the other fields', as
   assert.equal(next.notes, 'Secret notes, edited')
   assert.equal((records(fake)[0].body as { sealedUntil?: string }).sealedUntil, '2999-01-01')
   assert.equal(JSON.stringify((await library.list()).summaries).includes('Secret'), false)
+})
+
+test('loadAsset refuses the assets of a memoir that is sealed today, and serves them once it opens', async () => {
+  const browser = createFakeBrowser()
+  const early = tab(browser)
+  await early.library.ensure({ origin: 'fresh', authoritative: true })
+  await saved(early.library, memoir('s1', { ...SEALED, sealedUntil: '2030-01-01', musicTrack: { kind: 'audio', name: 'Secret song', dataUrl: 'data:audio/mpeg;base64,AAAA' } }))
+  assert.equal(await early.library.loadAsset('s1', 'asset-1'), null)
+  assert.equal(await early.library.loadAsset('s1', 'audio:s1'), null)
+  const later = tab(browser, { today: '2030-01-01' })
+  assert.equal(await later.library.loadAsset('s1', 'asset-1'), 'data:image/jpeg;base64,aaaa')
+  assert.equal(await later.library.loadAsset('s1', 'audio:s1'), 'data:audio/mpeg;base64,AAAA')
+})
+
+test('a record that cannot be read gives no asset', async () => {
+  const { fake, library } = await started()
+  await saved(library, memoir('m1'))
+  const view = fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS)
+  const record = view.get('m1') as MemoirRecord
+  view.set('m1', { ...record, body: { ...record.body, sealedUntil: 'not a day' } })
+  assert.equal(await library.loadAsset('m1', 'asset-1'), null)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Data the parsed memoir cannot see (M1)
+
+const HIDDEN_TRACKS: Array<[string, Record<string, unknown>]> = [
+  ['a track of a kind a later build wrote', { kind: 'recording', name: 'R', dataUrl: 'data:audio/mp4;base64,VOICEMEMO' }],
+  ['a link track that carries a data string', { kind: 'link', name: 'L', url: 'https://example.com/song', dataUrl: 'data:audio/mp4;base64,LINKDATA' }],
+  ['audio the current checks refuse', { kind: 'audio', name: 'A', dataUrl: 'data:audio/mp4;base64,%%%%not-base64' }],
+]
+
+for (const [name, track] of HIDDEN_TRACKS) {
+  test(`${name} survives an unrelated edit, and no placeholder is stored in its place`, async () => {
+    const browser = createFakeBrowser()
+    await seedStored(browser, { ...structuredClone(createSampleMemoir()), id: 'm1', musicTrack: track })
+    const fake = browser.idb
+    const { library } = tab(browser)
+    const base = await library.load('m1')
+    assert.ok(base, 'the memoir reads without the track')
+    assert.equal(base.musicTrack?.kind === 'audio', false)
+    const stored = assetRecords(fake, 'm1').map((asset) => asset.data).sort()
+
+    await library.save({ draft: edit(base, { title: 'Title only' }), base })
+    assert.deepEqual(assetRecords(fake, 'm1').map((asset) => asset.data).sort(), stored, 'every data string is still there, unchanged')
+    for (const asset of assetRecords(fake, 'm1')) assert.equal(asset.data.startsWith('asset:') || asset.data.startsWith('data:audio/x-memoir-asset'), false)
+    assert.deepEqual((records(fake)[0].body as { musicTrack: { kind: string } }).musicTrack.kind, track.kind)
+    assertNoOrphans(fake)
+
+    // A second edit from the memoir the first returned, and one where the draft removes a photo, keep it too.
+    const again = await library.load('m1')
+    assert.ok(again)
+    await library.save({ draft: edit(again, { assets: again.assets.slice(0, 2), sections: again.sections.slice(0, 2) }), base: again })
+    assert.equal(assetRecords(fake, 'm1').some((asset) => asset.data === (track.dataUrl as string)), true)
+    assertNoOrphans(fake)
+  })
+}
+
+test('a save that would write a placeholder where data belongs is refused, and the library is unchanged', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('m1'))
+  const before = fake.snapshot()
+  const asPhoto = edit(first, { assets: first.assets.map((asset, index) => (index === 0 ? { ...asset, dataUrl: 'asset:27:0123456789abcdef' } : asset)) })
+  await assert.rejects(library.save({ draft: asPhoto, base: first }), LibraryCodecError)
+  const asAudio = edit(first, { musicTrack: { kind: 'audio', name: 'X', dataUrl: 'data:audio/x-memoir-asset;base64,4/0123456789abcdef' } })
+  await assert.rejects(library.save({ draft: asAudio, base: first }), LibraryCodecError)
+  await assert.rejects(library.save({ draft: memoir('new', { assets: asPhoto.assets }), base: null }), LibraryCodecError)
+  assert.deepEqual(fake.snapshot(), before)
 })
