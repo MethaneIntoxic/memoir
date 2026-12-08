@@ -1,4 +1,10 @@
 import { createId } from './ids.ts'
+import {
+  isLibraryPendingClearMarker,
+  LIBRARY_PENDING_CLEAR_KEY,
+  LibraryClearPendingError,
+  peekClearState,
+} from './library-store.ts'
 import type { Memoir } from './types.ts'
 import {
   BUILD,
@@ -524,6 +530,7 @@ async function loadArchive(migrateLegacy: boolean, strict: boolean): Promise<Arc
     const preferFallback = fallbackRevision !== undefined
       && (!isArchiveStoreV3(value) || value.fallbackRevision !== fallbackRevision)
     if (migrateLegacy && ((!records && archives.length) || preferFallback)) {
+      await assertNoClearPending()
       const database = await openArchiveDatabase()
       return await updateIndexedArchive(database)
     }
@@ -557,6 +564,25 @@ export async function readArchiveWithReport({ migrateLegacy = false, strict = fa
   return withArchiveLock(() => loadArchive(migrateLegacy, strict))
 }
 
+/**
+ * Refuses an old-layout write while a Delete all of the new layout is unfinished (docs/19 3.11): its replay would
+ * wipe what is written now, and the person was told the library was deleted. Pending means `meta['clear-intent']`
+ * is there, or a v2 marker is in localStorage with no receipt to say it finished (a marker beside a receipt is
+ * stale: the clear is done). Called under the archive lock, before anything is written. Reads are not refused.
+ */
+async function assertNoClearPending(): Promise<void> {
+  let value: string | null = null
+  try {
+    value = getLocalStorage()?.getItem(LIBRARY_PENDING_CLEAR_KEY) ?? null
+  } catch {
+    // A localStorage that cannot be read holds no marker for us.
+  }
+  const marker = isLibraryPendingClearMarker(value) ? value : null
+  const state = await peekClearState(getIndexedDb())
+  const pending = state ? state.intent || (marker !== null && !state.receipt) : marker !== null
+  if (pending) throw new LibraryClearPendingError()
+}
+
 function withArchiveLock<T>(run: () => Promise<T> | T, signal?: AbortSignal): Promise<T> | T {
   // A deferred clear uses localStorage when it can't take an IndexedDB lock.
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
@@ -574,6 +600,8 @@ export async function updateArchive(
 ): Promise<ArchiveReport> {
   signal?.throwIfAborted()
   return withArchiveLock(async () => {
+    signal?.throwIfAborted()
+    await assertNoClearPending()
     signal?.throwIfAborted()
     if (getIndexedDb()) {
       // An IndexedDB failure may mean the live library is temporarily inaccessible.

@@ -3,7 +3,7 @@
 // every commit of the Delete all (before and after) and every localStorage write, in both modes, and demand that
 // the replay on the next open ends in a fully cleared state.
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import {
@@ -11,11 +11,12 @@ import {
   createLibraryClear,
   isLibraryPendingClearMarker,
   isOlderThanClear,
+  LibraryClearIncompleteError,
   LIBRARY_PENDING_CLEAR_KEY,
   MIGRATION_ATTEMPTS_KEY,
   MIGRATION_BLOCKED_KEY,
 } from './library-clear.ts'
-import { createLibrary } from './library-ops.ts'
+import { createLibrary, LibraryClearedBaseError } from './library-ops.ts'
 import {
   CLEAR_INTENT_KEY,
   CLEAR_RECEIPT_KEY,
@@ -30,7 +31,7 @@ import {
   STORE_TOMBSTONES,
 } from './library-store.ts'
 import type { ClearIntent, LibraryMeta, Notice } from './library-store.ts'
-import { parseArchiveReport, PartialArchiveClearError } from './storage.ts'
+import { parseArchiveReport, PartialArchiveClearError, updateArchive } from './storage.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -54,7 +55,11 @@ const newId = () => {
   return `00000000-0000-4000-8000-${String(counter).padStart(12, '0')}`
 }
 
-type LocalOption = { localStorage?: Storage | null }
+type LocalOption = {
+  localStorage?: Storage | null
+  /** What Delete all opens `memoir.client` through, when it should differ from the browser's. */
+  client?: IDBFactory
+}
 
 /** A page: its own connections, the browser's locks and localStorage. */
 function page(browser: Browser, options: LocalOption = {}) {
@@ -71,7 +76,7 @@ function page(browser: Browser, options: LocalOption = {}) {
   const clear = createLibraryClear({
     store,
     locks: browser.locks,
-    indexedDB: browser.idb.indexedDB,
+    indexedDB: options.client ?? browser.idb.indexedDB,
     localStorage: local,
     now,
     createId: newId,
@@ -95,6 +100,34 @@ function memoir(id: string, extra: Partial<Memoir> = {}): Memoir {
     ...extra,
   }
 }
+
+const EMPTY_IMPORTS = { preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [] }
+
+/** A window with the browser's localStorage and IndexedDB, for the old layout's writers in `storage.ts`. */
+function installWindow(browser: Browser): void {
+  ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+}
+
+afterEach(() => {
+  delete (globalThis as unknown as { window?: unknown }).window
+})
+
+/** A factory whose `deleteDatabase` always fails, so a `memoir.client` that cannot be cleared cannot be deleted either. */
+function withoutDelete(idb: IDBFactory): IDBFactory {
+  return {
+    open: (name: string, version?: number) => idb.open(name, version),
+    deleteDatabase: () => { throw new DOMException('Not allowed.', 'SecurityError') },
+    cmp: (left: unknown, right: unknown) => idb.cmp(left, right),
+    databases: () => idb.databases(),
+  } as unknown as IDBFactory
+}
+
+/** A Storage whose every call throws, as one that is disabled or broken does. */
+const brokenStorage = {
+  getItem: () => { throw new DOMException('Storage is unavailable.', 'SecurityError') },
+  setItem: () => { throw new DOMException('Storage is unavailable.', 'SecurityError') },
+  removeItem: () => { throw new DOMException('Storage is unavailable.', 'SecurityError') },
+} as unknown as Storage
 
 const LOCAL_KEYS = {
   'memoir.archive.v2': '{"version":2,"updatedAt":"2026-05-01T00:00:00.000Z","memoirs":[]}',
@@ -186,10 +219,11 @@ async function assertCleared(browser: Browser, mode: 'authoritative' | 'not-auth
   assert.equal(receipt.at, meta.clearedAt, at('the receipt and clearedAt are one moment'))
   assert.deepEqual(
     metaKeys(fake),
-    mode === 'authoritative' ? ['clear-receipt', 'library'] : ['clear-receipt', 'library', 'migration'],
+    mode === 'authoritative' ? ['clear-receipt', 'imports', 'library'] : ['clear-receipt', 'library', 'migration'],
     at('no title, id or marker is left in meta'),
   )
   if (mode === 'not-authoritative') assert.deepEqual(metaValue(fake, 'migration'), { state: 'idle' }, at('the migration state is reset'))
+  else assert.deepEqual(metaValue(fake, 'imports'), EMPTY_IMPORTS, at('imports is explicitly empty: nothing pending, nothing held'))
   const client = fake.view(CLIENT, ARCHIVE)
   if (mode === 'authoritative') {
     assert.deepEqual(client.keys(), [LIVE], at('memoir.client holds only the live record'))
@@ -486,7 +520,7 @@ test('something that is not a v2 marker in the marker key is ignored', async () 
   assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1)
 })
 
-test('a pending intent is replayed in its recorded mode', async () => {
+test('a pending intent is replayed in the mode the library is in, which is the recorded one unless the library changed', async () => {
   for (const mode of ['authoritative', 'not-authoritative'] as const) {
     const { browser, fake } = await seeded({ authoritative: mode === 'authoritative' })
     const intent: ClearIntent = { marker: `v2:${newId()}`, at: SEEDED_AT, mode }
@@ -498,67 +532,321 @@ test('a pending intent is replayed in its recorded mode', async () => {
   }
 })
 
+test('an intent recorded as authoritative on a library that is not (recreated since) is cleared as not authoritative: no sentinel', async () => {
+  const { browser, fake } = await seeded({ authoritative: false })
+  const intent: ClearIntent = { marker: `v2:${newId()}`, at: SEEDED_AT, mode: 'authoritative' }
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, intent)
+  await page(browser).clear.open()
+  await assertCleared(browser, 'not-authoritative')
+})
+
+test('an intent recorded as not authoritative on a library that has since become authoritative (a migration committed) is cleared with a sentinel', async () => {
+  const { browser, fake } = await seeded({ authoritative: true })
+  const intent: ClearIntent = { marker: `v2:${newId()}`, at: SEEDED_AT, mode: 'not-authoritative' }
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, intent)
+  await page(browser).clear.open()
+  await assertCleared(browser, 'authoritative')
+})
+
+// ---------------------------------------------------------------------------------------------------
+// A stale marker (ABA)
+
+test('a v2 marker beside a receipt that is not its own is stale: it is removed and nothing is replayed', async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_RECEIPT_KEY, { marker: `v2:${newId()}`, at: SEEDED_AT })
+  browser.localStorage.data.set(LIBRARY_PENDING_CLEAR_KEY, `v2:${newId()}`)
+  const opened = await page(browser).clear.open()
+  assert.equal(opened.replayed, false)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1, 'nothing is wiped')
+  assert.equal(browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY), null)
+})
+
+test('a Delete all that stopped between steps 4 and 5, then another with a full localStorage, then new saves: a reload wipes nothing', async () => {
+  for (const failing of ['setItem', 'setItem and removeItem'] as const) {
+    const { browser, fake } = await seeded()
+    // #1: the library commit lands, the page dies before the marker is removed.
+    fake.crashAfterCommit(3)
+    assert.equal((await fake.runUntilCrash(page(browser).clear.deleteAll())).crashed, true)
+    fake.restart()
+    const first = browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY)
+    assert.ok(first, 'the first marker is still there')
+    // #2 starts without an open() in between, in a browser whose localStorage is full.
+    browser.localStorage.failSetItem = true
+    browser.localStorage.failRemoveItem = failing === 'setItem and removeItem'
+    const two = page(browser)
+    await two.clear.deleteAll()
+    browser.localStorage.failSetItem = false
+    browser.localStorage.failRemoveItem = false
+    assert.equal(browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY) === first, failing === 'setItem and removeItem', 'a stale marker survives only if it could not be removed')
+    await two.library.save({ draft: memoir('new-1'), base: null })
+    two.store.close()
+    // A reload.
+    const three = page(browser)
+    const opened = await three.clear.open()
+    assert.equal(opened.replayed, false)
+    assert.deepEqual((await three.library.list()).summaries.map(({ id }) => id), ['new-1'], `${failing}: the new save is still there`)
+    assert.equal(browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY), null)
+  }
+})
+
+test('when the marker cannot be written, an older one is removed; step 5 removes the key whatever it holds', async () => {
+  const { browser } = await seeded({ localStorage: false })
+  browser.localStorage.data.set(LIBRARY_PENDING_CLEAR_KEY, `v2:${newId()}`)
+  const stale = browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY)
+  const seen: Array<string | null> = []
+  browser.localStorage.failSetItem = true
+  browser.localStorage.afterWrite = () => seen.push(browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY))
+  await page(browser).clear.deleteAll()
+  assert.ok(stale)
+  assert.equal(seen.includes(stale), false, 'the stale marker was removed at the start')
+  // Step 5 with a marker someone else wrote in between.
+  browser.localStorage.failSetItem = false
+  browser.localStorage.afterWrite = null
+  const other = await seeded({ localStorage: false })
+  other.browser.localStorage.afterWrite = (entry) => {
+    if (entry === `set ${LIBRARY_PENDING_CLEAR_KEY}`) other.browser.localStorage.data.set(LIBRARY_PENDING_CLEAR_KEY, `v2:${newId()}`)
+  }
+  await page(other.browser).clear.deleteAll()
+  assert.equal(other.browser.localStorage.getItem(LIBRARY_PENDING_CLEAR_KEY), null)
+})
+
 // ---------------------------------------------------------------------------------------------------
 // Failures after step 1, and the write gate
 
 test('a failure with part of it done is a PartialArchiveClearError, writes are refused, and open() finishes it', async () => {
-  for (const failing of ['client', 'library'] as const) {
-    const { browser, fake } = await seeded()
-    const one = page(browser)
-    // The commits of the Delete all: 1 is the intent (library), then memoir.client, then the library again.
-    if (failing === 'client') fake.failCommit({ db: CLIENT, mode: 'readwrite', error: 'QuotaExceededError' })
-    else fake.failCommit({ db: LIBRARY_DB_NAME, mode: 'readwrite', nth: 2, error: 'QuotaExceededError' })
-    await assert.rejects(one.clear.deleteAll(), (error: unknown) => {
-      assert.ok(error instanceof PartialArchiveClearError)
-      assert.equal(((error as Error).cause as Error).name, 'QuotaExceededError')
-      return true
-    })
-    assert.ok(metaValue(fake, CLEAR_INTENT_KEY), `${failing}: the intent stays`)
-    // Until the replay, nothing else is written: it would be wiped again.
-    await assert.rejects(one.library.save({ draft: memoir('late'), base: null }), LibraryClearPendingError)
-    assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).values().some((record) => (record as { id: string }).id === 'late'), false)
-    const opened = await page(browser).clear.open()
-    assert.equal(opened.replayed, true)
-    await assertCleared(browser, 'authoritative', failing)
-  }
+  // The library's own commit fails (the second commit there: the first was the intent). memoir.client was cleared.
+  const { browser, fake } = await seeded()
+  const one = page(browser)
+  fake.failCommit({ db: LIBRARY_DB_NAME, mode: 'readwrite', nth: 2, error: 'QuotaExceededError' })
+  await assert.rejects(one.clear.deleteAll(), (error: unknown) => {
+    assert.ok(error instanceof PartialArchiveClearError)
+    assert.equal(((error as Error).cause as Error).name, 'QuotaExceededError')
+    return true
+  })
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY), 'the intent stays')
+  await assert.rejects(one.library.save({ draft: memoir('late'), base: null }), LibraryClearPendingError)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).values().some((record) => (record as { id: string }).id === 'late'), false)
+  const opened = await page(browser).clear.open()
+  assert.equal(opened.replayed, true)
+  await assertCleared(browser, 'authoritative')
 })
 
-test('a failure with nothing cleared yet is the plain error, and the intent still finishes on the next open', async () => {
+test('after step 1 Delete all never says "nothing changed": with nothing cleared it is LibraryClearIncompleteError, and the next open finishes it', async () => {
   const { browser, fake } = await seeded({ localStorage: false })
-  fake.failCommit({ db: CLIENT, mode: 'readwrite', error: 'QuotaExceededError' })
-  await assert.rejects(page(browser).clear.deleteAll(), (error: unknown) => {
+  // Nothing can be cleared: memoir.client neither clears nor deletes, and the library's own commit fails too.
+  const rules = [
+    fake.failCommit({ db: CLIENT, mode: 'readwrite', count: Infinity, error: 'QuotaExceededError' }),
+    fake.failCommit({ db: LIBRARY_DB_NAME, mode: 'readwrite', nth: 2, error: 'QuotaExceededError' }),
+  ]
+  await assert.rejects(page(browser, { client: withoutDelete(fake.indexedDB) }).clear.deleteAll(), (error: unknown) => {
+    assert.ok(error instanceof LibraryClearIncompleteError)
     assert.ok(!(error instanceof PartialArchiveClearError))
-    assert.equal((error as Error).name, 'QuotaExceededError')
+    assert.match((error as Error).message, /next time Memoir opens/)
     return true
   })
   assert.ok(metaValue(fake, CLEAR_INTENT_KEY))
-  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1, 'nothing was cleared')
+  for (const rule of rules) rule.remove()
   await page(browser).clear.open()
   await assertCleared(browser, 'authoritative')
 })
 
 test('a second Delete all while one is pending finishes that one (same marker)', async () => {
   const { browser, fake } = await seeded()
-  fake.failCommit({ db: CLIENT, mode: 'readwrite' })
-  await assert.rejects(page(browser).clear.deleteAll())
+  const rule = fake.failCommit({ db: CLIENT, mode: 'readwrite', count: Infinity })
+  await assert.rejects(page(browser, { client: withoutDelete(fake.indexedDB) }).clear.deleteAll())
   const pending = metaValue(fake, CLEAR_INTENT_KEY) as ClearIntent
+  rule.remove()
   const result = await page(browser).clear.deleteAll()
   assert.equal(result.resumed, true)
   assert.equal(result.marker, pending.marker)
   await assertCleared(browser, 'authoritative')
 })
 
-test('reads still work while a Delete all is pending, and every other write kind is refused', async () => {
+// ---------------------------------------------------------------------------------------------------
+// A step that never works must not wedge the library (3.11, as built)
+
+test('step 3 failing for good: the library is still cleared, the intent stays (clientPending), both layouts refuse writes, and open() finishes it', async () => {
+  for (const mode of ['authoritative', 'not-authoritative'] as const) {
+    const { browser, fake } = await seeded({ authoritative: mode === 'authoritative' })
+    installWindow(browser)
+    const rule = fake.failCommit({ db: CLIENT, mode: 'readwrite', count: Infinity, error: 'QuotaExceededError' })
+    const one = page(browser, { client: withoutDelete(fake.indexedDB) })
+    await assert.rejects(one.clear.deleteAll(), (error: unknown) => {
+      assert.ok(error instanceof PartialArchiveClearError, `${mode}: one layout cleared, the other not`)
+      assert.equal(((error as Error).cause as Error).name, 'QuotaExceededError')
+      return true
+    })
+    // The library holds nothing of what was deleted.
+    for (const name of [STORE_MEMOIRS, STORE_ASSETS, STORE_SALVAGE, STORE_TOMBSTONES]) assert.equal(fake.view(LIBRARY_DB_NAME, name).size, 0, `${mode}: ${name}`)
+    for (const key of ['salvage-index', 'restored-copies', 'notices', 'scrub']) assert.equal(metaValue(fake, key), undefined, `${mode}: ${key}`)
+    assert.equal(((metaValue(fake, 'library') as LibraryMeta).stats).memoirs, 0)
+    // The intent says what is left to do; there is no receipt yet.
+    const intent = metaValue(fake, CLEAR_INTENT_KEY) as ClearIntent
+    assert.equal(intent.clientPending, true)
+    assert.equal(metaValue(fake, CLEAR_RECEIPT_KEY), undefined)
+    // memoir.client still holds the old data, and the old layout is closed to writes until it has been cleared.
+    assert.ok(fake.view(CLIENT, ARCHIVE).size > 0)
+    await assert.rejects(updateArchive((memoirs) => [...memoirs, memoir('sneaked-in')]), LibraryClearPendingError)
+    await assert.rejects(one.library.save({ draft: memoir('late'), base: null }), LibraryClearPendingError)
+    // open() tries step 3 again; while it fails it rejects and the state stays.
+    await assert.rejects(page(browser, { client: withoutDelete(fake.indexedDB) }).clear.open(), PartialArchiveClearError)
+    assert.ok(metaValue(fake, CLEAR_INTENT_KEY))
+    rule.remove()
+    const opened = await page(browser).clear.open()
+    assert.equal(opened.replayed, true)
+    await assertCleared(browser, mode)
+    await updateArchive((memoirs) => memoirs)
+  }
+})
+
+test('memoir.client that cannot be opened is deleted instead, and the sentinel is made again', async () => {
   const { browser, fake } = await seeded()
-  fake.failCommit({ db: CLIENT, mode: 'readwrite' })
+  let opens = 0
+  fake.failOpen = (name) => name === CLIENT && (opens += 1) === 1
+  const result = await page(browser).clear.deleteAll()
+  assert.equal(result.mode, 'authoritative')
+  assert.equal(opens >= 2, true, 'it was opened again after the delete')
+  await assertCleared(browser, 'authoritative')
+})
+
+test('memoir.client that cannot be committed to is deleted instead (not authoritative: nothing is made again)', async () => {
+  const { browser, fake } = await seeded({ authoritative: false })
+  fake.failCommit({ db: CLIENT, mode: 'readwrite', error: 'UnknownError' })
+  await page(browser).clear.deleteAll()
+  assert.deepEqual(fake.databaseNames().includes(CLIENT), false)
+  const meta = metaValue(fake, 'library') as LibraryMeta
+  assert.equal(meta.authoritative, false)
+  assert.equal(metaValue(fake, CLEAR_INTENT_KEY), undefined)
+  assert.ok(metaValue(fake, CLEAR_RECEIPT_KEY))
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+})
+
+test('memoir.client that cannot be opened at all (failOpen), with deleting refused too, is finished by a later open()', async () => {
+  const { browser, fake } = await seeded()
+  fake.failOpen = (name) => name === CLIENT
+  await assert.rejects(page(browser, { client: withoutDelete(fake.indexedDB) }).clear.deleteAll(), PartialArchiveClearError)
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+  assert.equal((await page(browser).library.list()).clearPending, true)
+  fake.failOpen = false
+  await page(browser).clear.open()
+  await assertCleared(browser, 'authoritative')
+})
+
+test('a localStorage that throws does not stop Delete all; the keys it could not remove are reported', async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  const result = await page(browser, { localStorage: brokenStorage }).clear.deleteAll()
+  assert.deepEqual(result.localKeysLeft.sort(), ['memoir.archive.corrupt', 'memoir.archive.pending-clear', 'memoir.archive.v1', 'memoir.archive.v2'])
+  assert.equal(metaValue(fake, CLEAR_INTENT_KEY), undefined)
+  assert.ok(metaValue(fake, CLEAR_RECEIPT_KEY))
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+  assert.deepEqual(fake.view(CLIENT, ARCHIVE).keys(), [LIVE])
+  // Replay with the same broken storage finishes too.
+  const crashed = await seeded({ localStorage: false })
+  crashed.fake.crashAfterCommit(2)
+  assert.equal((await crashed.fake.runUntilCrash(page(crashed.browser, { localStorage: brokenStorage }).clear.deleteAll())).crashed, true)
+  crashed.fake.restart()
+  const opened = await page(crashed.browser, { localStorage: brokenStorage }).clear.open()
+  assert.equal(opened.replayed, true)
+  assert.equal(crashed.fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+  assert.equal(metaValue(crashed.fake, CLEAR_INTENT_KEY), undefined)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// The old layout while a clear is pending (3.11, as built)
+
+test('old-layout writes (storage.ts) are refused while an intent is pending, or a v2 marker has no receipt; reads still work', async () => {
+  const { browser, fake } = await seeded({ authoritative: false, localStorage: false })
+  installWindow(browser)
+  // An intent.
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: SEEDED_AT, mode: 'not-authoritative' })
+  await assert.rejects(updateArchive((memoirs) => memoirs), LibraryClearPendingError)
+  fake.view(LIBRARY_DB_NAME, STORE_META).delete(CLEAR_INTENT_KEY)
+  await updateArchive((memoirs) => memoirs)
+  // A marker with no receipt (and no intent).
+  browser.localStorage.data.set(LIBRARY_PENDING_CLEAR_KEY, `v2:${newId()}`)
+  await assert.rejects(updateArchive((memoirs) => memoirs), LibraryClearPendingError)
+  // A marker beside a receipt is a finished Delete all's leftover.
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_RECEIPT_KEY, { marker: `v2:${newId()}`, at: SEEDED_AT })
+  await updateArchive((memoirs) => memoirs)
+})
+
+test('looking for a pending clear never creates memoir.library', async () => {
+  const browser = createFakeBrowser()
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [] }] })
+  installWindow(browser)
+  await updateArchive(() => [memoir('a')])
+  assert.deepEqual(browser.idb.databaseNames(), [CLIENT])
+})
+
+// ---------------------------------------------------------------------------------------------------
+// What a pending clear shows (3.11, as built)
+
+test('while an intent is pending list() says clearPending and shows nothing; load, loadAsset, readSalvage and each refuse', async () => {
+  const { browser, fake } = await seeded()
   const one = page(browser)
-  await assert.rejects(one.clear.deleteAll())
+  const before = await one.library.list()
+  assert.equal(before.summaries.length, 1)
+  assert.equal(before.clearPending, undefined)
+  const [salvaged] = await one.library.listSalvage()
+  assert.ok(salvaged)
+  fake.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: SEEDED_AT, mode: 'authoritative' })
   const report = await one.library.list()
-  assert.equal(report.summaries.length, 1)
-  await assert.rejects(one.library.merge([memoir('m')]), LibraryClearPendingError)
-  await assert.rejects(one.library.salvage([{ kind: 'unparsed-archive', source: 'inbox', reason: 'x', raw: 1 }]), LibraryClearPendingError)
-  const only = report.summaries[0]
-  await assert.rejects(one.library.remove(only.id, only.updatedAt, only.rev), LibraryClearPendingError)
+  assert.equal(report.clearPending, true)
+  assert.deepEqual(report.summaries, [])
+  assert.deepEqual(report.unreadable, [])
+  assert.deepEqual(report.notices, [])
+  assert.deepEqual(await one.library.listSalvage(), [])
+  await assert.rejects(one.library.load('a'), LibraryClearPendingError)
+  await assert.rejects(one.library.loadAsset('a', 'asset-1'), LibraryClearPendingError)
+  await assert.rejects(one.library.readSalvage(salvaged.key), LibraryClearPendingError)
+  await assert.rejects(async () => {
+    for await (const item of one.library.each()) void item
+  }, LibraryClearPendingError)
+  await one.clear.open()
+  const after = await one.library.list()
+  assert.equal(after.clearPending, undefined)
+  assert.deepEqual(after.summaries, [])
+})
+
+// ---------------------------------------------------------------------------------------------------
+// A library record this build cannot read (3.11, as built)
+
+test('Delete all in a library whose record cannot be read clears both layouts, writes no sentinel and leaves a fresh not-authoritative record', async () => {
+  for (const damage of [{ format: 1 }, 'junk', { format: 1, authoritative: true }] as const) {
+    const { browser, fake } = await seeded()
+    fake.view(LIBRARY_DB_NAME, STORE_META).set('library', damage)
+    const result = await page(browser).clear.deleteAll()
+    assert.equal(result.mode, 'not-authoritative')
+    await assertCleared(browser, 'not-authoritative', JSON.stringify(damage))
+    const meta = metaValue(fake, 'library') as LibraryMeta
+    assert.equal(meta.origin, 'fresh')
+    assert.equal(meta.format, 1)
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// A stale tab (3.6 watermark)
+
+test('a save of a memoir that Delete all removed, from a copy older than clearedAt, is refused; a newer copy is a deliberate new write', async () => {
+  const { browser, fake } = await seeded()
+  const stale = page(browser)
+  const base = await stale.library.load('a')
+  assert.ok(base)
+  await page(browser).clear.deleteAll()
+  await assert.rejects(stale.library.save({ draft: { ...base, title: 'Edited in a stale tab', updatedAt: '2030-01-01T00:00:00.000Z' }, base }), (error: unknown) => {
+    assert.ok(error instanceof LibraryClearedBaseError)
+    assert.equal((error as LibraryClearedBaseError).id, 'a')
+    return true
+  })
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0, 'nothing came back')
+  // A new memoir (no base) is fine, and so is a copy made after the Delete all, after someone removed it.
+  const fresh = (await stale.library.save({ draft: memoir('fresh', { updatedAt: '2031-01-01T00:00:00.000Z' }), base: null })).saved
+  const listed = (await stale.library.list()).summaries.find(({ id }) => id === 'fresh')
+  assert.ok(listed)
+  await stale.library.remove('fresh', listed.updatedAt, listed.rev)
+  await stale.library.save({ draft: { ...fresh, title: 'Again', updatedAt: '2032-01-01T00:00:00.000Z' }, base: fresh })
+  assert.deepEqual((await stale.library.list()).summaries.map(({ id }) => id), ['fresh'])
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -808,4 +1096,26 @@ test('clearedAt is the watermark: nothing at or before it is imported (3.6), and
   assert.equal(isOlderThanClear(meta, meta.clearedAt), true, 'at the moment itself counts as before')
   assert.equal(isOlderThanClear(meta, new Date(Date.parse(meta.clearedAt) + 1).toISOString()), false)
   assert.equal(isOlderThanClear(null, 'x'), false)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// A residual risk of the old-delete-all rule (3.11, as built)
+
+test('pinned: memoir.client removed wholesale and recreated, empty, by an older tab before open() looks, is taken for an older Delete all (Keep is the default and loses nothing)', async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  await new Promise<void>((resolve, reject) => {
+    const request = fake.indexedDB.deleteDatabase(CLIENT)
+    request.onsuccess = () => resolve()
+    request.onerror = () => reject(request.error)
+  })
+  // The older tab's own open: version 1, an empty `archive` store, before the new build's open() has run.
+  fake.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [] }] })
+  const clear = page(browser).clear
+  const opened = await clear.open()
+  assert.equal(opened.sentinelWritten, false)
+  assert.equal(opened.raised, true, 'it cannot tell this from an older build\'s Delete all')
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1, 'and does nothing but ask')
+  await clear.keepAfterOldDeleteAll()
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1)
+  assert.deepEqual(parseArchiveReport(fake.view(CLIENT, ARCHIVE).get(LIVE)).memoirs.map(({ id }) => id), [NOTICE_MEMOIR_ID])
 })

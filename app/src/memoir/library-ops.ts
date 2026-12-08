@@ -9,11 +9,14 @@ import type { MergeOptions, RenamedMemoir } from './library-backup.ts'
 import {
   assetHash,
   audioAssetKey,
+  CLEAR_INTENT_KEY,
   hydrateBody,
   idbRequest,
   idbTransactionDone,
+  isOlderThanClear,
   isStoredAsset,
   LIBRARY_META_KEY,
+  LibraryClearPendingError,
   LibraryCodecError,
   libraryGate,
   LibraryOpenError,
@@ -120,6 +123,12 @@ export type LibraryReport = {
   mode: 'v4'
   /** Set when the library is closed to writes for a reason the person can act on. A newer format: "Update the app". */
   readOnly?: 'newer-format' | 'unreadable-meta'
+  /**
+   * A Delete all has begun and is not finished (`meta['clear-intent']`, 3.11). Everything of the library's is
+   * withheld until the replay (`LibraryClear.open`) has finished it: no summaries, no unreadable titles, no notices.
+   * Writes are refused meanwhile.
+   */
+  clearPending?: true
   /** The gate as read in the same transaction. `no-meta` means nobody has claimed this library yet (`ensure`). */
   gate: LibraryGate
   /** From `meta['library']`, when it can be read. */
@@ -252,6 +261,21 @@ export class LibraryRecordError extends Error {
       : `The stored memoir ${id} refers to an asset that is not there${detail ? ` (${detail})` : ''}, so it is left as it is.`)
     this.name = 'LibraryRecordError'
     this.reason = reason
+    this.id = id
+  }
+}
+
+/**
+ * A save refused because the memoir it was editing was removed by Delete all (3.11): the record is gone and the
+ * copy being saved is older than `clearedAt`, so it comes from a tab that opened before the Delete all. Saving it
+ * would bring a deleted memoir back. Nothing was written; the facade says so and drops the draft.
+ */
+export class LibraryClearedBaseError extends Error {
+  readonly id: string
+
+  constructor(id: string) {
+    super(`The memoir ${id} was removed by Delete all, so this copy of it is not saved.`)
+    this.name = 'LibraryClearedBaseError'
     this.id = id
   }
 }
@@ -703,6 +727,10 @@ export function createLibrary(options: LibraryOptions): Library {
       }
       // A library that is closed to this build (or not claimed yet) is not interpreted at all.
       if (!gate.writable) return { summaries: [], unreadable: [], notices: [], ...base }
+      // A Delete all that has begun: nothing of the library is shown while it waits to finish.
+      if ((await idbRequest(metas.get(CLEAR_INTENT_KEY))) !== undefined) {
+        return { summaries: [], unreadable: [], notices: [], ...base, clearPending: true as const }
+      }
 
       const noticeRecord: unknown = await idbRequest(metas.get(NOTICES_KEY))
       const records = (await idbRequest(tx.objectStore(STORE_MEMOIRS).getAll())) as unknown[]
@@ -770,6 +798,7 @@ export function createLibrary(options: LibraryOptions): Library {
       const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
       const gate = libraryGate(meta)
       if (!gate.writable) return { ok: false, reason: 'unavailable', gate } as const
+      if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
       const record: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(id))
       if (record === undefined) return { ok: false, reason: 'missing' } as const
       if (!isRecord(record) || !isRecord(record.body)) return { ok: false, reason: 'unreadable' } as const
@@ -1087,6 +1116,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return locked((handle) => read(handle, [STORE_META, STORE_MEMOIRS, STORE_ASSETS], async (tx) => {
         const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return null
+        if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
         const record: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(memoirId))
         if (!isRecord(record) || !isRecord(record.body)) return null
         const item = readStoredRecord(placeholderBody(record.body), SEAL_AWARE)
@@ -1115,6 +1145,11 @@ export function createLibrary(options: LibraryOptions): Library {
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
+          // A stale tab's copy of a memoir that Delete all removed must not bring it back (3.11 watermark). A copy
+          // made after the Delete all is a deliberate new write and goes through, as after a single delete.
+          if (stored === undefined && input.base !== null && isOlderThanClear(meta, input.base.updatedAt)) {
+            throw new LibraryClearedBaseError(input.draft.id)
+          }
           const { built: result, created, real } = await buildSave(tx, input, placeholders, memo, stored, signal)
           // Fail closed: a stand-in of the merge must never be written as data. The draft is kept.
           if (findPlaceholderLeak(result.assets, created, real) !== null) {
@@ -1246,6 +1281,7 @@ export function createLibrary(options: LibraryOptions): Library {
           const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
           const gate = libraryGate(meta)
           if (!gate.writable) throw new LibraryReadOnlyError(gate)
+          if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
           return (await idbRequest(tx.objectStore(STORE_MEMOIRS).getAllKeys())) as unknown[]
         }), signal)
         for (const id of ids) {
@@ -1332,6 +1368,8 @@ export function createLibrary(options: LibraryOptions): Library {
         const metas = tx.objectStore(STORE_META)
         const meta: unknown = await idbRequest(metas.get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return []
+        // Titles of what a Delete all is about to remove are not listed (as `list` does not).
+        if ((await idbRequest(metas.get(CLEAR_INTENT_KEY))) !== undefined) return []
         return salvageIndexEntries(await idbRequest(metas.get(SALVAGE_INDEX_KEY)))
       }))
     },
@@ -1340,6 +1378,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return locked((handle) => read(handle, [STORE_META, STORE_SALVAGE], async (tx) => {
         const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return null
+        if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
         const record: unknown = await idbRequest(tx.objectStore(STORE_SALVAGE).get(key))
         return isRecord(record) && typeof record.key === 'string' ? (record as unknown as SalvageRecord) : null
       }))

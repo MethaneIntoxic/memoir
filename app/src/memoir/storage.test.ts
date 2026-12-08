@@ -194,7 +194,11 @@ test('an archive read error still falls back on load and rejects strict reads an
   assert.deepEqual(local.writes, [])
 })
 
-test('Delete all defers an unavailable IndexedDB clear, and the next read finishes it', async () => {
+test('Delete all defers an unavailable IndexedDB clear, and the next read finishes it', async (t) => {
+  // The write, the read and the read are started together. Without Web Locks nothing orders them, and a write now
+  // checks for an unfinished Delete all of the new layout first (an extra IndexedDB round trip), so the test
+  // takes the locks every browser it targets has.
+  t.after(installFakeNavigator({ locks: createFakeNavigator().parts.locks }))
   const { good, records } = brokenRecords()
   const { env, indexedDB } = memoryIndexedDb(records)
   env.failOpen = true

@@ -11,9 +11,13 @@ import {
   CLEAR_RECEIPT_KEY,
   idbRequest,
   idbTransactionDone,
+  isLibraryPendingClearMarker,
+  isOlderThanClear,
   LIBRARY_META_KEY,
+  LIBRARY_PENDING_CLEAR_KEY,
   libraryGate,
   LibraryOpenError,
+  LibraryReadOnlyError,
   MIGRATION_KEY,
   newLibraryMeta,
   STORE_ASSETS,
@@ -25,6 +29,7 @@ import {
 } from './library-store.ts'
 import type {
   ClearIntent,
+  ImportsState,
   ClearMarker,
   LibraryHandle,
   LibraryMeta,
@@ -57,24 +62,22 @@ import { NOTICE_MEMOIR_ID } from './stored-records.ts'
  *   5. remove the v2 marker.
  *
  * Every step can be repeated, so a crash anywhere is finished by `open()` (the replay). Until it has finished, no
- * write to the library is accepted (`LibraryClearPendingError` from `handle.write`).
+ * write to either layout is accepted (`LibraryClearPendingError` from `handle.write`, and from `storage.ts`'s
+ * writers), and `list()` reports `clearPending` with nothing in it.
+ *
+ * Nothing may keep the library's own copy alive: a step 2 key that cannot be removed is reported, not waited on;
+ * a `memoir.client` that cannot be cleared is deleted instead (`deleteDatabase`); and if that fails too, step 4 still
+ * clears `memoir.library` but leaves the intent in place (`clientPending`), so the replay tries step 3 again and
+ * the old layout stays closed to writes until it has worked.
  */
 
 // ---------------------------------------------------------------------------------------------------
 // Names
 
-/** localStorage: the v2 marker. A key no older build reads or removes; never write `v1:` into it. */
-export const LIBRARY_PENDING_CLEAR_KEY = 'memoir.library.pending-clear'
+export { isLibraryPendingClearMarker, isOlderThanClear, LIBRARY_PENDING_CLEAR_KEY }
 /** localStorage mirrors of the migration state (3.5, 4a). A not-authoritative Delete all resets them with the state. */
 export const MIGRATION_ATTEMPTS_KEY = 'memoir.migration.attempts.v1'
 export const MIGRATION_BLOCKED_KEY = 'memoir.migration.blocked.v1'
-
-const MARKER_V2 = /^v2:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
-
-/** True for a marker of the new layout (`v2:<uuid>`). */
-export function isLibraryPendingClearMarker(value: unknown): value is string {
-  return typeof value === 'string' && MARKER_V2.test(value)
-}
 
 /** The meta records a Delete all deletes by name (the stores are cleared whole). */
 const CLEARED_META_KEYS = [IMPORTS_KEY, NOTICES_KEY, SCRUB_KEY, SALVAGE_INDEX_KEY, RESTORED_COPIES_KEY] as const
@@ -121,22 +124,6 @@ export function buildSentinel({ at, migrationId }: { at: string; migrationId: st
 }
 
 // ---------------------------------------------------------------------------------------------------
-// The watermark (3.6)
-
-/**
- * True when a memoir last changed at or before `meta.clearedAt`: the import rules of 4b (3.6 "Watermark") hold such
- * a snapshot instead of adding it back, so a stale tab cannot bring a deleted diary back. `false` when no Delete
- * all has run. `merge` (a restore the person asked for) does not use this: restoring after Delete all is the point.
- */
-export function isOlderThanClear(meta: Pick<LibraryMeta, 'clearedAt'> | null | undefined, updatedAt: string): boolean {
-  const cleared = meta?.clearedAt
-  if (typeof cleared !== 'string') return false
-  const left = Date.parse(updatedAt)
-  const right = Date.parse(cleared)
-  return Number.isNaN(left) || Number.isNaN(right) ? updatedAt <= cleared : left <= right
-}
-
-// ---------------------------------------------------------------------------------------------------
 // Public types
 
 export type LibraryClearOptions = {
@@ -155,9 +142,28 @@ export type DeleteAllMode = ClearIntent['mode']
 
 export type DeleteAllResult = {
   marker: string
+  /** The mode it ran in: the library's own, which is the recorded one unless the library changed in between. */
   mode: DeleteAllMode
   /** True when this call found a Delete all that was already begun and finished that one. */
   resumed: boolean
+  /**
+   * localStorage keys that could not be removed (step 2). The Delete all is finished anyway: a localStorage that
+   * throws cannot be read for the library either, and waiting for it would keep the library closed forever.
+   */
+  localKeysLeft: string[]
+}
+
+/**
+ * Delete all has begun (the intent is in the database) and could not finish, and nothing had been cleared when it
+ * stopped. It is not "nothing changed": the replay on the next open finishes it, as the person asked, and until
+ * then writes are refused. `cause` is what stopped it. (When something was already cleared the error is
+ * `PartialArchiveClearError` instead, with the same promise.)
+ */
+export class LibraryClearIncompleteError extends Error {
+  constructor(cause: unknown) {
+    super('Delete all has begun but could not finish. It will finish the next time Memoir opens.', { cause })
+    this.name = 'LibraryClearIncompleteError'
+  }
 }
 
 export type LibraryClearOpenResult = {
@@ -177,7 +183,13 @@ export type LibraryClearOpenResult = {
 }
 
 export type LibraryClear = {
-  /** Delete all (3.11). Rejects with `PartialArchiveClearError` when part of it was done and it stopped; the replay finishes it. */
+  /**
+   * Delete all (3.11). Once its intent is written it never fails with "nothing changed": it rejects with
+   * `PartialArchiveClearError` when something was cleared and it stopped, or `LibraryClearIncompleteError` when not,
+   * and either way the replay (`open()`) finishes it. An error before the intent is written is the plain error and
+   * nothing has changed. Rejects with `LibraryReadOnlyError` for a library at a newer format. A library whose record
+   * this build cannot read is cleared as a fresh not-authoritative one.
+   */
   deleteAll(): Promise<DeleteAllResult>
   /**
    * Run on every open, before the first read or write: completes a pending Delete all, then looks for an older
@@ -200,6 +212,9 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 const ZERO_STATS: LibraryMeta['stats'] = { memoirs: 0, photoBytes: 0, audioBytes: 0, textBytes: 0 }
+
+/** What `meta['imports']` says after Delete all in an authoritative library: no `pre-v4`, nothing collected, nothing held. */
+const EMPTY_IMPORTS = (): ImportsState => ({ preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [] })
 
 type Progress = { changed: boolean }
 
@@ -346,19 +361,30 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
   // --- the five steps
 
   /**
-   * Step 1. Puts the intent, in one transaction, and then the v2 marker. A Delete all that is already begun is
-   * not begun again: its intent is returned and finished. `meta['library']` is created (not authoritative) when
-   * nobody has claimed the library yet, because the intent needs a meta record to be written under.
+   * The library's own record, made fit to hold an intent: created (not authoritative) when nobody has claimed the
+   * library yet, replaced by a fresh not-authoritative one when this build cannot read it (it held nothing this
+   * build could use, and Delete all must not be impossible), refused for a newer format.
    */
+  async function claim(handle: LibraryHandle): Promise<LibraryMeta> {
+    const meta = await readMetaKey(handle, LIBRARY_META_KEY)
+    const gate = libraryGate(meta)
+    if (gate.writable) return meta as LibraryMeta
+    if (gate.reason === 'newer-format') throw new LibraryReadOnlyError(gate)
+    return handle.replaceUnreadableMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: false, now: now().toISOString() }))
+  }
+
+  function modeOf(meta: LibraryMeta): DeleteAllMode {
+    return meta.authoritative === true ? 'authoritative' : 'not-authoritative'
+  }
+
+  /** Step 1. Puts the intent, in one transaction, and then the v2 marker. A Delete all that is already begun is not begun again: its intent is returned and finished. */
   async function begin(handle: LibraryHandle): Promise<{ intent: ClearIntent; resumed: boolean }> {
-    if (handle.gate.writable === false && handle.gate.reason === 'no-meta') {
-      await handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: false, now: now().toISOString() }))
-    }
+    await claim(handle)
     const { intent, resumed } = await handle.write([STORE_META], async (tx) => {
       const metas = tx.objectStore(STORE_META)
       const pending: unknown = await idbRequest(metas.get(CLEAR_INTENT_KEY))
       const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
-      const mode: DeleteAllMode = meta.authoritative ? 'authoritative' : 'not-authoritative'
+      const mode = modeOf(meta)
       if (pending !== undefined) {
         return { intent: intentFrom(pending, mode, now().toISOString(), () => `v2:${newId()}`), resumed: true }
       }
@@ -367,104 +393,161 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
       return { intent: fresh, resumed: false }
     }, { clearing: true })
     // The intent in the database is what counts. The marker covers a database that cannot be opened when the
-    // replay runs, and a localStorage that is full or missing does not stop the Delete all.
+    // replay runs, and a localStorage that is full or missing does not stop the Delete all. When the marker cannot
+    // be written, an older marker is removed: it would no longer be this Delete all's.
     try {
       storage()?.setItem(LIBRARY_PENDING_CLEAR_KEY, intent.marker)
     } catch {
-      // The intent is enough.
+      try {
+        storage()?.removeItem(LIBRARY_PENDING_CLEAR_KEY)
+      } catch {
+        // The receipt says which marker is stale.
+      }
     }
     return { intent, resumed }
   }
 
-  /** Step 2. */
-  function removeLocalKeys(mode: DeleteAllMode, progress: Progress): void {
+  /** Step 2. A key that cannot be removed is reported, not waited on: nothing here may keep the library closed for ever. */
+  function removeLocalKeys(mode: DeleteAllMode, progress: Progress): string[] {
     const local = storage()
-    if (!local) return
+    if (!local) return []
     const keys: string[] = [...OLD_LAYOUT.localStorageKeys, OLD_LAYOUT.pendingClearKey]
     if (mode === 'not-authoritative') keys.push(MIGRATION_ATTEMPTS_KEY, MIGRATION_BLOCKED_KEY)
+    const left: string[] = []
     for (const key of keys) {
-      const existed = local.getItem(key) !== null
-      local.removeItem(key)
-      progress.changed ||= existed
+      let existed = false
+      try {
+        existed = local.getItem(key) !== null
+      } catch {
+        // Unknown; remove it anyway.
+      }
+      try {
+        local.removeItem(key)
+        progress.changed ||= existed
+      } catch {
+        left.push(key)
+      }
+    }
+    return left
+  }
+
+  /** `memoir.client` deleted whole, for a database that cannot be opened or cleared. */
+  function deleteClient(idb: IDBFactory): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let request: IDBOpenDBRequest
+      try {
+        request = idb.deleteDatabase(OLD_LAYOUT.databaseName)
+      } catch (error) {
+        reject(error)
+        return
+      }
+      request.onsuccess = () => resolve()
+      request.onerror = () => reject(request.error ?? new Error('Archive database delete failed'))
+      request.onblocked = () => reject(new Error('Archive database delete blocked'))
+    })
+  }
+
+  /**
+   * Step 3. Without a sentinel in the not-authoritative mode: a sentinel would tell every build the library has moved.
+   * If the database cannot be opened or cleared it is deleted and, for the authoritative mode, made again with its
+   * sentinel. Rejects only when neither worked.
+   */
+  async function clearClient(mode: DeleteAllMode, migrationId: string, progress: Progress): Promise<void> {
+    const idb = factory()
+    if (!idb) throw new LibraryOpenError('unavailable')
+    const clearAndSeal = () => withClient(idb, 'readwrite', (records) => {
+      records.clear()
+      if (mode === 'authoritative') records.put(buildSentinel({ at: now().toISOString(), migrationId }), OLD_LAYOUT.recordKey)
+    })
+    try {
+      await clearAndSeal()
+      progress.changed = true
+      return
+    } catch (first) {
+      try {
+        await deleteClient(idb)
+      } catch {
+        throw first
+      }
+      progress.changed = true
+      if (mode === 'authoritative') await clearAndSeal()
     }
   }
 
-  /** Step 3. Without a sentinel in the not-authoritative mode: a sentinel would tell every build the library has moved. */
-  async function clearClient(mode: DeleteAllMode, migrationId: string, at: string, progress: Progress): Promise<void> {
-    const idb = factory()
-    if (!idb) throw new LibraryOpenError('unavailable')
-    await withClient(idb, 'readwrite', (records) => {
-      records.clear()
-      if (mode === 'authoritative') records.put(buildSentinel({ at, migrationId }), OLD_LAYOUT.recordKey)
-    })
-    progress.changed = true
-  }
-
-  /** Step 4. */
-  async function clearLibrary(handle: LibraryHandle, intent: ClearIntent, mode: DeleteAllMode): Promise<void> {
+  /**
+   * Step 4. With `complete` false (step 3 did not work) it clears everything of the library's own and leaves the
+   * intent, marked `clientPending`, with no receipt and no `sentinelAt`: the replay does step 3 again.
+   */
+  async function clearLibrary(handle: LibraryHandle, intent: ClearIntent, mode: DeleteAllMode, complete: boolean): Promise<void> {
     const at = now().toISOString()
     await handle.write([STORE_META, ...CLEARED_STORES], async (tx) => {
       const metas = tx.objectStore(STORE_META)
       const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
       for (const name of CLEARED_STORES) tx.objectStore(name).clear()
       for (const key of CLEARED_META_KEYS) metas.delete(key)
-      const { sentinelAt, ...rest } = meta
-      void sentinelAt
-      // The fresh sentinel is part of this Delete all, so its time is this one's: a receipt newer than `sentinelAt`
-      // is how a later run knows a sentinel is missing for a reason other than an older build's Delete all (3.11).
-      metas.put({
-        ...rest,
-        ...(mode === 'authoritative' ? { sentinelAt: at } : {}),
-        clearedAt: at,
-        stats: { ...ZERO_STATS },
-      } satisfies LibraryMeta, LIBRARY_META_KEY)
+      // Authoritative: an explicit empty `imports`, so 4b has nothing to special-case (no `pre-v4`, no inbox, nothing
+      // held). Not authoritative: none, because 4a writes `imports.source` once at migration and an existing record
+      // would look like that.
+      if (mode === 'authoritative') metas.put(EMPTY_IMPORTS(), IMPORTS_KEY)
+      const next: LibraryMeta = { ...meta, clearedAt: at, stats: { ...ZERO_STATS } }
+      if (complete) {
+        delete next.sentinelAt
+        // The fresh sentinel is part of this Delete all, so its time is this one's: a receipt newer than `sentinelAt`
+        // is how a later run knows a sentinel is missing for a reason other than an older build's Delete all (3.11).
+        if (mode === 'authoritative') next.sentinelAt = at
+      }
+      metas.put(next, LIBRARY_META_KEY)
       if (mode === 'not-authoritative') metas.put({ state: 'idle' }, MIGRATION_KEY)
-      metas.put({ marker: intent.marker, at } satisfies ClearMarker, CLEAR_RECEIPT_KEY)
-      metas.delete(CLEAR_INTENT_KEY)
+      if (complete) {
+        metas.put({ marker: intent.marker, at } satisfies ClearMarker, CLEAR_RECEIPT_KEY)
+        metas.delete(CLEAR_INTENT_KEY)
+      } else {
+        metas.put({ ...intent, clientPending: true } satisfies ClearIntent, CLEAR_INTENT_KEY)
+      }
     }, { clearing: true })
   }
 
-  /** Step 5. */
-  function removeMarker(value: string): void {
+  /** Step 5. Whatever the key holds: this Delete all is the last one, so no marker is still waiting for anything. */
+  function removeMarker(): void {
     try {
-      const local = storage()
-      if (local && local.getItem(LIBRARY_PENDING_CLEAR_KEY) === value) local.removeItem(LIBRARY_PENDING_CLEAR_KEY)
+      storage()?.removeItem(LIBRARY_PENDING_CLEAR_KEY)
     } catch {
       // The receipt makes a finished clear safe to find again; the next run removes it.
     }
   }
 
   /** Steps 2 to 5 from the intent, in the mode the library is in. Every step can be repeated. */
-  async function finish(handle: LibraryHandle, intent: ClearIntent): Promise<void> {
+  async function finish(handle: LibraryHandle, intent: ClearIntent): Promise<{ mode: DeleteAllMode; localKeysLeft: string[] }> {
     const progress: Progress = { changed: false }
+    const wrap = (error: unknown) => (error instanceof PartialArchiveClearError || error instanceof LibraryClearIncompleteError
+      ? error
+      : progress.changed ? new PartialArchiveClearError(error) : new LibraryClearIncompleteError(error))
+    // The recorded mode is what the library was when the Delete all began. A library that says otherwise now
+    // (one that was recreated, or a migration that committed in between) is cleared as what it is: a sentinel is
+    // only ever written into an authoritative library.
+    let mode: DeleteAllMode
+    let localKeysLeft: string[]
+    let clientError: unknown = null
     try {
-      const meta = await readMetaKey(handle, LIBRARY_META_KEY)
-      // The recorded mode is what the library was when the Delete all began. A library that says otherwise now
-      // (one that was recreated, or a migration that committed in between) is cleared as what it is: a sentinel is
-      // only ever written into an authoritative library.
-      const mode: DeleteAllMode = isRecord(meta)
-        ? (meta.authoritative === true ? 'authoritative' : 'not-authoritative')
-        : intent.mode
-      const migrationId = isRecord(meta) && typeof meta.migrationId === 'string' ? meta.migrationId : 'fresh'
-      removeLocalKeys(mode, progress)
-      await clearClient(mode, migrationId, now().toISOString(), progress)
-      await clearLibrary(handle, intent, mode)
-      removeMarker(intent.marker)
+      const meta = await claim(handle)
+      mode = modeOf(meta)
+      const migrationId = typeof meta.migrationId === 'string' ? meta.migrationId : 'fresh'
+      localKeysLeft = removeLocalKeys(mode, progress)
+      try {
+        await clearClient(mode, migrationId, progress)
+      } catch (error) {
+        clientError = error
+      }
+      await clearLibrary(handle, intent, mode, clientError === null)
+      progress.changed = true
     } catch (error) {
-      // One part cleared and the other not. The intent is still in the database (or the receipt is), so the replay
-      // on the next open finishes it.
-      if (progress.changed && !(error instanceof PartialArchiveClearError)) throw new PartialArchiveClearError(error)
-      throw error
+      // The intent is still in the database, so the replay on the next open finishes it.
+      throw wrap(error)
     }
-  }
-
-  /** The mode of a library that nobody told us a mode for: what its meta says. Creates the record when there is none. */
-  async function modeOf(handle: LibraryHandle): Promise<DeleteAllMode> {
-    if (handle.gate.writable === false && handle.gate.reason === 'no-meta') {
-      await handle.ensureMeta(() => newLibraryMeta({ origin: 'fresh', authoritative: false, now: now().toISOString() }))
-    }
-    const meta = await readMetaKey(handle, LIBRARY_META_KEY)
-    return isRecord(meta) && meta.authoritative === true ? 'authoritative' : 'not-authoritative'
+    // One part cleared and the other not: the intent stays, and so does the refusal to write.
+    if (clientError !== null) throw wrap(clientError)
+    removeMarker()
+    return { mode, localKeysLeft }
   }
 
   /** Completes what a crash or a failure left. Returns whether there was anything to complete. */
@@ -472,21 +555,22 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
     const pending: unknown = await readMetaKey(handle, CLEAR_INTENT_KEY)
     const local = marker()
     if (pending !== undefined) {
-      const mode = await modeOf(handle)
-      await finish(handle, intentFrom(pending, mode, now().toISOString(), () => (local ?? `v2:${newId()}`)))
+      const meta = await claim(handle)
+      await finish(handle, intentFrom(pending, modeOf(meta), now().toISOString(), () => local ?? `v2:${newId()}`))
       return true
     }
     if (local === null) return false
     const receipt: unknown = await readMetaKey(handle, CLEAR_RECEIPT_KEY)
-    if (isRecord(receipt) && receipt.marker === local) {
-      // Finished, and only the last step is missing.
-      removeMarker(local)
+    if (receipt !== undefined) {
+      // A receipt and no intent: a Delete all has finished, so a marker beside it is its own leftover or an older
+      // one's (a stale marker must never wipe what was saved since). Nothing is replayed.
+      removeMarker()
       return false
     }
-    // A v2 marker no receipt answers, and no intent: the Delete all was asked for, so it is finished, in the mode
-    // the library is in.
-    const mode = await modeOf(handle)
-    await finish(handle, { marker: local, at: now().toISOString(), mode })
+    // A v2 marker with no intent and no receipt: the Delete all was asked for, so it is finished, in the mode the
+    // library is in.
+    const meta = await claim(handle)
+    await finish(handle, { marker: local, at: now().toISOString(), mode: modeOf(meta) })
     return true
   }
 
@@ -558,8 +642,8 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
     deleteAll() {
       return locked(async (handle) => {
         const { intent, resumed } = await begin(handle)
-        await finish(handle, intent)
-        return { marker: intent.marker, mode: intent.mode, resumed }
+        const { mode, localKeysLeft } = await finish(handle, intent)
+        return { marker: intent.marker, mode, resumed, localKeysLeft }
       })
     },
 
