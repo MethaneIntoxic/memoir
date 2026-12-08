@@ -56,8 +56,8 @@ import type { Asset, Memoir } from './types.ts'
  * (restore, 4.2), `each` (backup, 4.2 and 4.3) and the salvage store (3.2, 3.4).
  *
  * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is off;
- * `D` adds Delete all (and the replay of a clear intent that opens a save), 5a puts
- * a facade in front.
+ * Delete all (`library-clear.ts`, phase D) is a separate module; while its intent is pending every write here is
+ * refused (`LibraryClearPendingError`, from `handle.write`). 5a puts a facade in front.
  *
  * Every operation takes the Web Lock `memoir.archive` (not reentrant: an operation never calls another locked
  * one) and, for a write, one `readwrite` transaction through `handle.write`, which reads `meta['library']` first
@@ -547,13 +547,13 @@ function placeholderBody(body: Record<string, unknown>): Record<string, unknown>
 // ---------------------------------------------------------------------------------------------------
 // The library
 
-const NOTICES_KEY = 'notices'
-const IMPORTS_KEY = 'imports'
+export const NOTICES_KEY = 'notices'
+export const IMPORTS_KEY = 'imports'
 /**
  * Ids removed before `meta['imports']` exists (4a writes it once, at migration). They wait here and 4a moves them
  * into `imports.scrub`; see docs/19 3.6.
  */
-const SCRUB_KEY = 'scrub'
+export const SCRUB_KEY = 'scrub'
 /**
  * `meta['salvage-index']`: the `SalvageSummary` of every salvage record, written in the same transaction as the
  * record it describes. `list` and `listSalvage` read only this, never a `raw` value (a salvaged archive can be
@@ -563,14 +563,14 @@ const SCRUB_KEY = 'scrub'
  * `salvage` rebuilds it with one cursor pass when it is missing, is not an array or lists fewer records than the
  * store holds.
  */
-const SALVAGE_INDEX_KEY = 'salvage-index'
+export const SALVAGE_INDEX_KEY = 'salvage-index'
 /**
  * `meta['restored-copies']`: the copies a restore added under a new id, so that running the same restore again
  * does not add them again. Not `imports.renamed`: that list means something else to the imports of 4b (an entry
  * there makes later edits of its id new memoirs). Delete all (3.11) deletes it by name, in the same
  * transaction that clears the stores, next to `meta['salvage-index']`.
  */
-const RESTORED_COPIES_KEY = 'restored-copies'
+export const RESTORED_COPIES_KEY = 'restored-copies'
 
 /**
  * The guard against a stand-in of the merge (4.2) being written as data: the id of the first asset whose data

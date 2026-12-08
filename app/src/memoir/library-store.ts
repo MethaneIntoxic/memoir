@@ -41,6 +41,12 @@ export const LIBRARY_FORMAT = 1
 export const LIBRARY_LOCK_NAME = ARCHIVE_LOCK_NAME
 /** The key of the library's own record in `meta`. */
 export const LIBRARY_META_KEY = 'library'
+/** `meta['clear-intent']`: a Delete all that has begun and is not finished (3.11). While it is there nothing else writes. */
+export const CLEAR_INTENT_KEY = 'clear-intent'
+/** `meta['clear-receipt']`: the last Delete all that finished (3.11). */
+export const CLEAR_RECEIPT_KEY = 'clear-receipt'
+/** `meta['migration']`: the migration state machine (3.2). */
+export const MIGRATION_KEY = 'migration'
 
 export const STORE_META = 'meta'
 export const STORE_MEMOIRS = 'memoirs'
@@ -134,8 +140,13 @@ export type Notice =
 
 /** meta['lease'], only when navigator.locks is missing. */
 export type LibraryLease = { holder: string; token: number; until: number }
-/** meta['clear-intent'] and meta['clear-receipt'] */
+/** meta['clear-receipt']: the marker of the Delete all that finished, and when. */
 export type ClearMarker = { marker: string; at: string }
+/**
+ * meta['clear-intent']: a Delete all that has begun (3.11). `mode` is what the library was when it began:
+ * `authoritative` writes a fresh sentinel to `memoir.client`, `not-authoritative` writes none.
+ */
+export type ClearIntent = ClearMarker & { mode: 'authoritative' | 'not-authoritative' }
 
 /**
  * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record: the
@@ -295,6 +306,18 @@ export class LibraryReadOnlyError extends Error {
   }
 }
 
+/**
+ * Thrown by a write while a Delete all is unfinished (`meta['clear-intent']` is there). Whatever the write
+ * would add, the replay of that Delete all would remove it again, so nothing is written until it has finished.
+ * The facade replays on open (`LibraryClear.open`) and again on this error, then retries.
+ */
+export class LibraryClearPendingError extends Error {
+  constructor() {
+    super('A Delete all has not finished yet, so nothing is written until it has.')
+    this.name = 'LibraryClearPendingError'
+  }
+}
+
 export type LibraryOpenFailure =
   /** There is no IndexedDB. */
   | 'unavailable'
@@ -437,10 +460,18 @@ export class LibraryHandle {
    * opened cannot be written into by this tab. (Such a build must also raise `LIBRARY_DB_VERSION`, which makes
    * this tab close; this check is the second line of defence.)
    *
+   * The same transaction reads `meta['clear-intent']` and refuses with `LibraryClearPendingError` while one is
+   * there (3.11: a write made between the intent and its replay would be wiped by the replay). Only Delete all's
+   * own steps pass `{ clearing: true }`.
+   *
    * `run` gets the transaction and may await only IndexedDB requests of it. The result of `run` is returned
    * once the transaction has committed; if `run` throws, the transaction is aborted and nothing is written.
    */
-  async write<T>(stores: LibraryStoreName | readonly LibraryStoreName[], run: (tx: IDBTransaction) => Promise<T> | T): Promise<T> {
+  async write<T>(
+    stores: LibraryStoreName | readonly LibraryStoreName[],
+    run: (tx: IDBTransaction) => Promise<T> | T,
+    { clearing = false }: { clearing?: boolean } = {},
+  ): Promise<T> {
     const wanted = typeof stores === 'string' ? [stores] : stores
     const tx = this.transaction([...new Set<LibraryStoreName>([STORE_META, ...wanted])], 'readwrite')
     const done = idbTransactionDone(tx)
@@ -449,6 +480,9 @@ export class LibraryHandle {
       const existing = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
       this.metaRecord = existing
       this.assertWritable()
+      if (!clearing && (await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) {
+        throw new LibraryClearPendingError()
+      }
       const result = await run(tx)
       await done
       return result

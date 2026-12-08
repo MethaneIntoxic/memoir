@@ -236,7 +236,7 @@ type Notice =
   | { kind: 'quota'; at: string; level: 'amber' | 'red' }
 
 // meta['lease']  { holder: string; token: number; until: number }   only when navigator.locks is missing (3.5)
-// meta['clear-intent']  { marker: string; at: string }              written before a Delete all clears anything (3.11)
+// meta['clear-intent']  { marker: string; at: string; mode: 'authoritative' | 'not-authoritative' }   written before a Delete all clears anything (3.11)
 // meta['clear-receipt'] { marker: string; at: string }
 
 // memoirs
@@ -923,6 +923,69 @@ v1 marker is `v1:<uuid>` in `memoir.archive.pending-clear`. An old build replays
 - **Watermark.** `clearedAt` feeds the import rules in 3.6, so a stale tab cannot bring a cleared diary back.
 - `PartialArchiveClearError` stays and covers "one database cleared, the other not".
 
+**As built (D)** (`library-clear.ts`; clarifications and the few places where the build chose, none of them a
+change to the order above):
+
+- *API.* `createLibraryClear({ store, locks, indexedDB, localStorage, now, createId })` returns `deleteAll()`,
+  `open()`, `keepAfterOldDeleteAll()` and `removeAfterOldDeleteAll()` (which is `deleteAll()`). Each takes the
+  Web Lock once and uses lock-free steps inside, so it touches both databases under one lock. `open()` is what
+  the facade (5a) calls before its first read or write: it replays, then looks for an older build's Delete all,
+  and returns `{ replayed, checked, sentinelWritten, raised, notices }`; the notice is also in
+  `meta['notices']`, so `list().notices` carries it. The notice's UI is 5a's.
+- *Intent.* `meta['clear-intent']` is `{ marker, at, mode }`; the mode is what the library was when the Delete all
+  began (`authoritative` is `meta['library'].authoritative`). When the replay finds a library whose meta
+  disagrees with the recorded mode (recreated, or a migration committed in between) it clears it as what it is
+  now, so a sentinel is only ever written into an authoritative library. A library with no `meta['library']`
+  yet gets a not-authoritative one first, because the intent has to be written under a meta record (a fresh B
+  install is claimed by the facade before this, so it is authoritative by then).
+- *Writes wait for the replay.* While the intent is there every other write transaction is refused with
+  `LibraryClearPendingError` (checked in `handle.write`, in the same transaction as the writes), because the
+  replay would wipe what it wrote. Reads still work. `save`'s "replay a clear intent" step (4.1) is therefore
+  the facade's `open()` before it, and a retry after this error.
+- *Step 4 also deletes* `meta['notices']` and `meta['scrub']` (ids; the same reason as `imports`). It clears the
+  stores whole. In **both** modes it sets `clearedAt = at` and resets `stats`; in the not-authoritative mode it
+  puts `meta['migration'] = { state: 'idle' }` and step 2 also removes the localStorage mirrors
+  `memoir.migration.attempts.v1` and `memoir.migration.blocked.v1` (3.5). The receipt carries the same `at`.
+- *`sentinelAt` is refreshed by an authoritative Delete all* (to the receipt's `at`). Without that, the receipt
+  would always be newer than `sentinelAt` after the first Delete all, and the `old-delete-all` rule below could
+  never fire again: "a receipt newer than `sentinelAt`" now means a receipt whose clear did not write a sentinel.
+- *Replay.* Intent present: finish it. No intent, a v2 marker and a receipt with that marker: only step 5. No
+  intent, a v2 marker and no matching receipt: finish it from step 2 in the mode the library is in. A value in
+  `memoir.library.pending-clear` that is not `v2:<uuid v4>` is ignored. If the library cannot be opened at all
+  the replay does nothing and rejects (it does not touch localStorage without being able to read the receipt: a
+  stale marker would otherwise delete a fallback copy written after the clear). **For 5a:** while a v2 marker is
+  in localStorage and the library cannot open, the facade must not read the localStorage fallback as the library.
+- *Failure after step 1.* The intent stays and the replay finishes it. The error is `PartialArchiveClearError`
+  (with the cause) when something was already cleared in this call (a localStorage key, or `memoir.client`),
+  and the plain error when nothing was; either way the next `open()` completes the Delete all, as the person
+  asked.
+- *Detecting an older build's Delete all.* `open()` only looks when `meta['library'].authoritative` is true and
+  the gate is open. It opens `memoir.client` itself and reads `onupgradeneeded` (`oldVersion` 0) to know whether
+  the database existed: **nothing else in the page may open `memoir.client` before `open()` has run**, or the
+  upgrade it triggers is mistaken for an existing, emptied database. If this run created it, it writes the
+  sentinel in the same transaction and sets `sentinelAt` (also when `sentinelAt` was not set: the old key is
+  present in every healthy authoritative state). Otherwise it raises `old-delete-all` when the live record is
+  missing, `sentinelAt` is set and no receipt is newer than it. A v1 marker in localStorage raises the same
+  notice whatever the live record holds, only when the library is authoritative (otherwise the old layout is the
+  library and the marker is the old code's business), and is never replayed into the new library or removed
+  until the person answers. A notice that was answered (`kept`) is replaced by a new `open` one when it
+  happens again; one that is open is left as it is (no new `at`).
+- *Keep* removes the v1 marker first (so an older build started again cannot replay it), then puts the sentinel
+  in `memoir.client` **only if the live record is missing** (whatever an older build saved there since is a
+  snapshot for 4b to collect; a sentinel over it would destroy it), then sets `sentinelAt` and the notice's state
+  to `kept`. The notice stays `open` until the last step, so a crash in between is repeated by pressing Keep
+  again. *Remove all* is `deleteAll()`; it removes every notice and the v1 marker with everything else.
+- *The sentinel* is built by `buildSentinel` in `library-clear.ts` (version 3, the notice memoir under
+  `NOTICE_MEMOIR_ID`, one placeholder photo, no seal, `v4: { migrationId, at }`; `migrationId` is the library's, or
+  `'fresh'`). 4b reuses it for the retire step.
+- *For 4b.* (1) The watermark is `meta['library'].clearedAt`; `isOlderThanClear(meta, updatedAt)` is the
+  comparison (at or before). The merge of 3c does not use it (a restore the person asked for ignores it), and
+  there are no imports yet, so nothing else reads it. (2) Delete all deletes `meta['imports']` and wipes `pre-v4`
+  and the inbox with the rest of `memoir.client`, so 4b must read "`imports` missing and no `pre-v4` and no inbox
+  key" after a Delete all as nothing pending, whatever 3.6 says about not treating a missing `imports` as
+  `preV4: 'none'` (that rule is about a library that has not had its first migration written, and has no
+  `clearedAt`/receipt).
+
 ### 3.12 Quota handling and early warning
 
 - **Our own accounting.** `meta['library'].stats` is updated in each save transaction. It gives the library
@@ -993,7 +1056,9 @@ interface Library {
 ```
 
 Transaction boundary for `save`: one `readwrite` over `meta`, `memoirs`, `assets`, `tombstones` inside the Web
-Lock: (1) replay a clear intent, (2) `get` the current `MemoirRecord`, (3) run the merge (4.2) against its
+Lock: (1) replay a clear intent (**as built (D):** `save` does not replay, it refuses: every write transaction
+reads `meta['clear-intent']` and throws `LibraryClearPendingError` while one is there; the facade runs
+`LibraryClear.open()` first, 3.11), (2) `get` the current `MemoirRecord`, (3) run the merge (4.2) against its
 body, (4) `put` the record with `rev + 1`, written through the P1a pass-through rules, (5) `put` only asset
 records that do not exist, `delete` those no longer referenced, (6) update `stats` and `lastWrite`,
 (7) `delete` any tombstone for this id (a save after a delete is a deliberate new write). `remove` is one

@@ -24,6 +24,29 @@ const archiveObjectStoreName = 'archive'
 const archiveRecordKey = 'memoir.archive'
 const pendingClearKey = 'memoir.archive.pending-clear'
 
+/**
+ * The names of the old layout, for the Delete all of the new one (`library-clear.ts`, docs/19 3.11), which has to
+ * clear `memoir.client` and the localStorage fallback without going through this file's locked helpers.
+ */
+export const OLD_LAYOUT = {
+  databaseName: archiveDatabaseName,
+  databaseVersion: archiveDatabaseVersion,
+  storeName: archiveObjectStoreName,
+  /** The live record's key in the store. It is also the name of the Web Lock. */
+  recordKey: archiveRecordKey,
+  /** The spare copy's key in the store. */
+  corruptKey: corruptArchiveKey,
+  /** localStorage: the v1 marker, and the receipt's key in the store. */
+  pendingClearKey,
+  /** localStorage fallback keys, plus the spare copy. */
+  localStorageKeys: [archiveKey, legacyArchiveKey, corruptArchiveKey],
+} as const
+
+/** True for a marker an old build wrote (`v1:<uuid>`). */
+export function isOldPendingClearMarker(value: unknown): value is string {
+  return typeof value === 'string' && /^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value)
+}
+
 type ArchiveStoreV2 = {
   version: 2
   updatedAt: string
@@ -285,7 +308,7 @@ function indexedCorruptArchives(value: unknown): unknown[] {
 
 function readPendingClear(storage: Storage | null): string | null {
   const marker = storage?.getItem(pendingClearKey) ?? ''
-  return /^v1:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(marker) ? marker : null
+  return isOldPendingClearMarker(marker) ? marker : null
 }
 
 function removePendingClear(storage: Storage | null, marker: string | null) {
