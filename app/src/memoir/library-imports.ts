@@ -1715,6 +1715,12 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         const next = await withoutIds(value, ids, scope)
         if (next === value) continue
         const count = await stillWaiting(handle, next, entry.reason, lib, gate.imports)
+        if (count === 0) {
+          // Nothing readable waits in it any more, so the key goes; what could not be read must not go with it (a held snapshot
+          // keeps its unreadable records in place, they were never salvaged). The same records, the same salvage keys: a repeat adds nothing.
+          const unreadable = splitSnapshot(next, 'inbox').salvage
+          if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'scrub') })
+        }
         const target = (await inboxCandidates('scrub', `${entry.inboxKey}\n${[...ids].sort().join(',')}`))[0]
         // The new key is held before it exists and the old entry is dropped after the old key is gone: a crash anywhere
         // leaves every key that holds something either held or absent.

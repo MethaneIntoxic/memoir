@@ -1140,6 +1140,28 @@ test('scrub moves a held snapshot to a new key without the ids (never edited in 
   assert.deepEqual(inboxKeys(browser.idb), [])
 })
 
+test('a scrub that takes the last readable memoir out of a held snapshot keeps the unreadable records of it in salvage', async () => {
+  // Fuzz seed 1599 (locks and lease), invariant unreadable-kept: the rewritten snapshot was dropped with its junk, which had never been salvaged.
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER }), { id: 'junk-1', title: 'words only the snapshot holds' }, 42]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey === `${INBOX}x1`), true, 'the snapshot is held for the person')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('words only the snapshot holds'), false, 'a held snapshot keeps its unreadable records where they are')
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: ['inboxed'] })
+  await one.imports.scrub()
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey !== PRE_V4), false, 'nothing readable waits in it any more')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'so the key is gone')
+  const kept = JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values())
+  assert.equal(kept.includes('words only the snapshot holds'), true, 'and what could not be read is in salvage')
+  assert.equal(kept.includes('inboxed'), false, 'the memoir the person removed is not')
+})
+
 test('scrub leaves an inbox key that is waiting for its import alone (the import keeps a tombstone\'d memoir out)', async () => {
   const browser = createFakeBrowser()
   const one = await retired(browser, STANDARD())
