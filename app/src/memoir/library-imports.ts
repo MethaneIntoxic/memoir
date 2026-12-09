@@ -1718,6 +1718,10 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         if (count === 0) {
           // Nothing readable waits in it any more, so the key goes; what could not be read must not go with it (a held snapshot
           // keeps its unreadable records in place, they were never salvaged). The same records, the same salvage keys: a repeat adds nothing.
+          // This is written before `writeClient` checks that the key is still `value` (`sameRaw`), on purpose and safely: salvage is keyed by
+          // content, so a pass that then finds the key gone or changed (and redoes it next run) adds the same records again as nothing, and
+          // nothing is lost if the next lines never run (the key then still holds them). A Delete all cannot slip in between: it holds the
+          // library lock, or with no Web Locks the lease, which `fence` reads in this very transaction (a lost lease ends the run before the write).
           const unreadable = splitSnapshot(next, 'inbox').salvage
           if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'scrub') })
         }
@@ -1830,6 +1834,13 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           // The key goes first, then the entry: a crash between leaves an entry for a key that is gone, which is dropped.
           if (!isPreV4 && value !== undefined) await deleteInbox(entry.inboxKey)
         } else if (!isPreV4) {
+          // Removing the held memoirs removes what was readable in the snapshot. What could not be read was never the person's answer
+          // to give (the notice speaks of memoirs): it goes to salvage before the key goes, the same call the import and the scrub make.
+          const value = await readClientKey(entry.inboxKey)
+          if (value !== undefined) {
+            const unreadable = splitSnapshot(value, 'inbox').salvage
+            if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'answer') })
+          }
           await deleteInbox(entry.inboxKey)
         } else {
           // `pre-v4` stays (it is the archive until C), but what the person removed must not stay in it: the held memoirs

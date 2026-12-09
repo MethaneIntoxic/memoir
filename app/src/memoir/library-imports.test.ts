@@ -1162,6 +1162,30 @@ test('a scrub that takes the last readable memoir out of a held snapshot keeps t
   assert.equal(kept.includes('inboxed'), false, 'the memoir the person removed is not')
 })
 
+test('answering Remove to a held snapshot takes its memoirs out but keeps the unreadable records of it in salvage', async () => {
+  // Review of 4d: the answer deleted the whole key, and the records that could not be read went with it.
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER }), { id: 'junk-1', title: 'words only the snapshot holds' }, 42]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey === `${INBOX}x1`), true, 'the snapshot is held for the person')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('words only the snapshot holds'), false, 'a held snapshot keeps its unreadable records where they are')
+  const answer = await one.imports.answerOldHeld('remove')
+  assert.equal(answer.result, 'done')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'the held snapshot is gone')
+  const kept = JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values())
+  assert.equal(kept.includes('words only the snapshot holds'), true, 'and what could not be read is in salvage')
+  assert.equal(kept.includes('inboxed'), false, 'the memoir the person removed is not')
+  // Answering again changes nothing.
+  await one.imports.answerOldHeld('remove')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()), kept)
+})
+
 test('scrub leaves an inbox key that is waiting for its import alone (the import keeps a tombstone\'d memoir out)', async () => {
   const browser = createFakeBrowser()
   const one = await retired(browser, STANDARD())
