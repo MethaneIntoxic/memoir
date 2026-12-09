@@ -123,6 +123,18 @@ export function buildSentinel({ at, migrationId }: { at: string; migrationId: st
   }
 }
 
+/**
+ * Whether an old-layout live record is a sentinel: version 3, `v4.migrationId`, and the notice memoir as its only
+ * memoir (3.6, "Peek at the live record"). An older build that saves over a sentinel drops `v4` (its `parseMemoir`
+ * path rewrites the envelope), so what it leaves is not one: that is a snapshot for 4b to collect. The migration (4a)
+ * and the retire step (4b) both ask, so it lives next to `buildSentinel`.
+ */
+export function isSentinel(value: unknown): boolean {
+  if (!isRecord(value) || value.version !== 3 || !isRecord(value.v4) || typeof value.v4.migrationId !== 'string') return false
+  const memoirs = value.memoirs
+  return Array.isArray(memoirs) && memoirs.length === 1 && isRecord(memoirs[0]) && memoirs[0].id === NOTICE_MEMOIR_ID
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Public types
 

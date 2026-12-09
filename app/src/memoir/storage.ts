@@ -46,6 +46,10 @@ export const OLD_LAYOUT = {
   pendingClearKey,
   /** localStorage fallback keys, plus the spare copy. */
   localStorageKeys: [archiveKey, legacyArchiveKey, corruptArchiveKey],
+  /** The copy of the live record taken when it is retired (docs/19 3.6, 4b). Unknown to every older build. */
+  preV4Key: 'memoir.archive.pre-v4',
+  /** `memoir.archive.inbox.<uuid>`: one snapshot of an older build's write, append-only (3.6, 4b). */
+  inboxPrefix: 'memoir.archive.inbox.',
 } as const
 
 /** True for a marker an old build wrote (`v1:<uuid>`). */
@@ -126,7 +130,8 @@ export type ArchiveReport = {
   indexedDbUnavailable?: true
 }
 
-function storedRecords(value: unknown): unknown[] | null {
+/** The memoir records of an old-layout value (a bare array or a version 2 or 3 envelope), or null when it is neither. */
+export function storedRecords(value: unknown): unknown[] | null {
   if (Array.isArray(value)) {
     return value
   }
@@ -565,6 +570,14 @@ export async function readArchiveWithReport({ migrateLegacy = false, strict = fa
 }
 
 /**
+ * `readArchiveWithReport` for a caller that already holds the Web Lock `memoir.archive` (not reentrant: see
+ * `updateArchiveLockHeld`). The same body without the lock request, for the facade (5a) and the migration (4a).
+ */
+export function readArchiveWithReportLockHeld({ migrateLegacy = false, strict = false } = {}): Promise<ArchiveReport> {
+  return loadArchive(migrateLegacy, strict)
+}
+
+/**
  * Refuses an old-layout write while a Delete all of the new layout is unfinished (docs/19 3.11): its replay would
  * wipe what is written now, and the person was told the library was deleted. Pending means `meta['clear-intent']`
  * is there, or a v2 marker is in localStorage with no receipt to say it finished (a marker beside a receipt is
@@ -596,27 +609,47 @@ function withArchiveLock<T>(run: () => Promise<T> | T, signal?: AbortSignal): Pr
 export async function updateArchive(
   transform: ArchiveTransform,
   signal?: AbortSignal,
-  { derivedFrom = 'edit' }: { derivedFrom?: DerivedFrom } = {},
+  options: { derivedFrom?: DerivedFrom } = {},
 ): Promise<ArchiveReport> {
   signal?.throwIfAborted()
-  return withArchiveLock(async () => {
-    signal?.throwIfAborted()
-    await assertNoClearPending()
-    signal?.throwIfAborted()
-    if (getIndexedDb()) {
-      // An IndexedDB failure may mean the live library is temporarily inaccessible.
-      // Writing a fallback in that case could hide work from another tab.
-      return updateIndexedArchive(await openArchiveDatabase(), transform, signal, derivedFrom)
-    }
+  return withArchiveLock(() => updateArchiveWithoutLock(transform, signal, options), signal)
+}
 
-    const storage = getLocalStorage()
-    if (!storage) throw new Error('Archive storage unavailable')
-    return updateLocalArchive(storage, (memoirs, context) => {
-      const next = transform(memoirs, context)
-      signal?.throwIfAborted()
-      return next
-    }, derivedFrom)
-  }, signal)
+/**
+ * `updateArchive` for a caller that **already holds** the Web Lock `memoir.archive` (docs/19 3.1 lock note for 4a and
+ * 5a). Web Locks are not reentrant, so a migration or a facade step that touches both layouts under one lock cannot
+ * call `updateArchive`: it would wait behind itself for ever. This is the same body without the lock request;
+ * calling it without holding the lock gives up the exclusion with older builds.
+ */
+export function updateArchiveLockHeld(
+  transform: ArchiveTransform,
+  signal?: AbortSignal,
+  options: { derivedFrom?: DerivedFrom } = {},
+): Promise<ArchiveReport> {
+  return updateArchiveWithoutLock(transform, signal, options)
+}
+
+async function updateArchiveWithoutLock(
+  transform: ArchiveTransform,
+  signal: AbortSignal | undefined,
+  { derivedFrom = 'edit' }: { derivedFrom?: DerivedFrom },
+): Promise<ArchiveReport> {
+  signal?.throwIfAborted()
+  await assertNoClearPending()
+  signal?.throwIfAborted()
+  if (getIndexedDb()) {
+    // An IndexedDB failure may mean the live library is temporarily inaccessible.
+    // Writing a fallback in that case could hide work from another tab.
+    return updateIndexedArchive(await openArchiveDatabase(), transform, signal, derivedFrom)
+  }
+
+  const storage = getLocalStorage()
+  if (!storage) throw new Error('Archive storage unavailable')
+  return updateLocalArchive(storage, (memoirs, context) => {
+    const next = transform(memoirs, context)
+    signal?.throwIfAborted()
+    return next
+  }, derivedFrom)
 }
 
 export async function writeArchive(memoirs: Memoir[]): Promise<void> {

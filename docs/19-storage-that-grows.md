@@ -418,6 +418,120 @@ So a run that stalled (a backgrounded tab) cannot write after another run took o
 | A **pre-A** tab (today's app, step 1, step 2) is open during or after the migration | It never looks at `memoir.library`. Before the commit it keeps writing the old record, and the retire step picks that up. After the retire step it sees an empty library and writes only what it saves (3.7). Step-1 builds take no lock, so the migration never assumes the old record stood still while it copied: the retire/import step is the safety net, not the lock. |
 | A tab loses the Web Lock mid-save (browser quirk) | Each save is one transaction on `memoirs`/`assets` keyed by id; the worst case is last writer wins on one memoir, resolved by `mergeDraftForSave` against the stored record as today. |
 
+**As built (4a)** (`library-migrate.ts`, `library-migrate.test.ts`; clarifications, the places where the build
+chose, and what 4b, 4c and 5a pick up). Steps 1 to 5 above exist. Step 6 (retire) and the lease do not.
+
+- *Shape.* `createLibraryMigration({store, locks, indexedDB, IDBKeyRange, localStorage, estimate, ...})` gives
+  `migrate({retry?, signal?})` and `status()`. `migrate` resolves with `committed`, `skipped` (reasons:
+  `authoritative`, `clear-pending`, `old-clear-pending`, `newer-format`, `unreadable-meta`, `unavailable`,
+  `superseded`), `waiting {attempts, retryAfter}` or `blocked {reason, attempts, detail?}`. It rejects for what
+  is not expected (a read that fails, a connection that keeps dropping); that run stays counted as unfinished.
+- *One lock, no reentry.* `memoir.archive` is not reentrant, and today's `updateArchive` takes it. The run takes
+  it once (`withLibraryLock`) and everything inside uses lock-held forms: `storage.ts` now exports
+  `updateArchiveLockHeld` (the body `updateArchive` ran, which `updateArchive` still wraps in the lock) and
+  `readArchiveWithReportLockHeld`; the old layout is read by the migration itself with plain, non-creating
+  reads (a missing `memoir.client` is not created by looking); salvage goes through an internal
+  `createLibrary({locks: null})`. A test installs the fake navigator as the page's own and asserts exactly one
+  grant for a run with a reconcile pass in it. 4b must do the same: its retire runs from `onCommitted`, under
+  this lock, or takes the lock itself after the migration returned, never inside.
+- *The commit writes everything that is "after the commit" for the library, in the one transaction:*
+  `meta['imports']` (so there is no moment where a library is authoritative and `imports` is missing; 4b treats
+  a missing `imports` on an authoritative library as damage, never as `preV4: 'none'`), the
+  `library-rebuilt` or `library-not-found` notice, `meta['library']` (`authoritative: true`, `origin`
+  `migrated` or, for a missing source, `fresh`; `migrationId`; the stats) and `meta['migration'] = committed`.
+  `meta['scrub']` (ids `remove` left while there was no `imports`) is merged into `imports.scrub` and deleted in
+  that transaction. `imports.preV4` is `pending` when `memoir.archive.pre-v4` exists (a sentinel source has it unless
+  it was lost; a live source has it only after an earlier retire whose library was lost and an old build that
+  then saved over the sentinel) and `none` otherwise: the retire step (4b) makes `pre-v4` later and sets it.
+- *No sentinel here.* 4a does not write the sentinel and does not set `sentinelAt`; `meta['library']` has neither
+  after 4a. The seam is `onCommitted({migrationId, source, sourceKind, origin})`, called under the same lock
+  after the mirrors are removed; an error in it is swallowed because the commit is durable. 4b's retire (which
+  must write the sentinel and `sentinelAt` in the order 3.11 gives) hangs there, and the same 4b function must
+  also run at a later launch for a library that is authoritative with no `sentinelAt`. `fingerprintOldRecord`
+  is exported for 4b's re-check of the live record at retire time; the migration's `source` is that value.
+- *Fresh install.* A missing `memoir.archive` commits an empty authoritative library with `origin: 'fresh'` and
+  creates nothing in `memoir.client`. Writing the sentinel at creation (the table above) is 4b's.
+- *Source selection as built.* Reads `meta['library']`, the clear intent and receipt, and `meta['migration']`
+  first, in one transaction, and writes nothing until the gates pass (an old build's v1 marker is the one
+  exception: the empty, not authoritative `meta['library']` record the gate needs may be created). Gates, in
+  order: a clear intent, or a v2 marker in localStorage without its receipt, gives `clear-pending`; a newer
+  `format` or an unreadable record gives `newer-format` or `unreadable-meta`; an authoritative library gives
+  `authoritative` (and removes the localStorage mirrors); an old build's unreplayed v1 marker gives
+  `old-clear-pending`. A live record that is a sentinel is never the source: the source is `pre-v4` plus the
+  inbox keys, and `library-rebuilt` carries the copy's date (`from`). `imports` emptied by Delete all is not a
+  source and not a reason to skip: an authoritative library is `authoritative` before any of this, and a library
+  lost after Delete all finds a sentinel with nothing behind it and says `library-not-found`.
+- *Notice memoir.* A record with `NOTICE_MEMOIR_ID` is never copied, from any container (merge and each refuse it
+  too). It stays in the fingerprint (`count`, `ids`), so an old build editing it shows up at the retire re-check.
+- *Duplicate ids* (the rule step 2 only named). The first record of an id keeps it. A later record that is
+  byte-identical (same canonical JSON) needs nothing. A later, different one gets a fresh id derived from the
+  migration source (a deterministic uuid-shaped id, so a resume after a crash finds its own copy and a second
+  device migrating the same file names it the same), is recorded in `imports.renamed` (`{oldId, newId, updatedAt,
+  key}`; the keeper has `newId: null`), and both originals are kept verbatim in `salvage` as `duplicate-id`.
+- *Assets.* Photos use the entry's own id as the key. If the same id appears with different data in one memoir,
+  every such entry gets a content key `<id>#<hash>:<length>`; identical data under one id is one record. Audio is
+  always `audio:<memoirId>#<hash>:<length>`. Rerunning a batch writes the same keys, so there are no duplicates.
+- *Salvage.* Unreadable records, the spare-copy values (`memoir.archive.corrupt`) and the originals above go
+  through the 3c `salvage()` with their `source` (`idb:memoir.archive`, `pre-v4`, an inbox key). A record that
+  carries a seal never shows a title in the index. Raw values are written verbatim and checked by
+  `readSalvage`. A record that turned unreadable only inside a batch (a sealed envelope this build cannot open)
+  is salvaged late, and the accounting equation (`readable = notice memoirs + identical copies + superseded copies + copied + late salvage`)
+  is checked before the commit.
+- *Verification.* Per batch: write transaction (with the guard that aborts if the library became authoritative
+  or the migration id is not ours), then a short read-only transaction that rebuilds each memoir from the
+  stored body and its assets and compares it **raw against raw** with the source (sealed memoirs through
+  `oldFormatRecord`, so the exact envelope is rebuilt), then the batch's source slots are released. Final: id
+  list, asset keys and salvage keys against the plan. Nothing awaits `crypto.subtle` or `estimate()` inside a
+  transaction (they settle in later tasks).
+- *Stats.* A copied memoir's numbers are `footprint()` (now exported from `library-ops.ts`), the same function
+  saves use, so the first save after a migration moves exact numbers, not estimates. Salvage is not in the stats.
+- *Attempts and back-off as built.* `startAttempt` first writes the localStorage mirror
+  `memoir.migration.attempts.v1` (`{"v":1,"attempts":n,"at":iso,"id":migrationId}`; a bare number is read too), then
+  one meta transaction sets `copying` with `attempts` and `lastAttemptAt`. The count used is the larger of the
+  state and the mirror, so a lost `meta['migration']` still backs off. A run that finds `copying` resumes the same
+  migration id. 2 unfinished attempts wait 1 day and 3 wait 3 days (counted from `lastAttemptAt`;
+  `BACKOFF_DAYS`), and 4 or more is `blocked: 'memory'`, which also keeps the count in the mirror. A run
+  that only waits, or skips, counts nothing. `retry: true` ("Try again") removes both mirrors and starts a new
+  count. A source whose fingerprint changed between attempts discards the earlier copy in one transaction;
+  nothing of it is mixed in.
+- *Quota as built.* The pre-flight needs `quota - usage >= 2.2 x` the bytes of the plan (`QUOTA_FACTOR`);
+  with no `estimate()` it is skipped. A short pre-flight, or a `QuotaExceededError` anywhere in the run, goes
+  to one block routine: write the localStorage flag `memoir.migration.blocked.v1` first (`{"v":1,"reason":"quota",
+  "at":iso}`), then one transaction that, only if the library is still not authoritative, clears `memoirs`,
+  `assets`, `salvage`, `salvage-index`, `restored-copies` and sets `blocked: 'quota'`. If that transaction
+  itself fails (a full disk), the flag stands: the next run finds it, clears the copy and blocks without trying
+  to copy again, until the person presses Try again. A copy that became authoritative meanwhile is reported as
+  `authoritative` and is never cleared.
+- *`fence` (for 4c).* `fence(tx, 'start' | 'batch' | 'commit')` is called inside the start, each batch and the
+  commit transaction; a throw aborts the transaction and counts as an unfinished attempt. A lease check reads
+  `meta['lease']` there. With `locks: null` the run is unlocked and relies on `fence` and on the guard in each
+  transaction (`authoritative`, migration id). 4c adds the lease itself and the `renew`.
+- *Tests.* 56 tests on the fake IndexedDB: the cases above, and crash sweeps that cut every commit (before and
+  after) and every localStorage write of a live source with junk, sealed, duplicate and audio records, a small
+  single-batch source, the M3 sentinel source, a missing source and a localStorage fallback with reconcile, plus
+  every commit of a retry after a quota block. After every cut the old record is unchanged and an old build's own
+  `readArchiveWithReport` reads it as before, an authoritative library is a whole one, and the rerun ends in the
+  state of an uninterrupted run (and a second run writes nothing). The number of cut points is pinned per
+  scenario. The crashed page is given a moment to run into the dead browser before `restart()` (the reconcile pass
+  swallows errors by design, so it would otherwise carry on in the restarted browser).
+
+*Open questions and notes for later phases.*
+
+- *4b, `preV4`.* When the sentinel source is rebuilt from `pre-v4` the library already holds `pre-v4`'s records
+  and `imports.preV4` is still `pending`. 4b's import of it should be a no-op by the watermark and `source` rules;
+  say so in its tests, or set `done` here if 4b prefers. `preV4Fingerprint` is not written by 4a.
+- *4b, the edited notice memoir.* If an old build saved over the sentinel and the notice memoir was edited, 4a
+  neither copies nor renames it; the retire re-check sees the changed fingerprint and 4b decides.
+- *Memory.* The whole source is read in one `get` of the live key, as the plan says; a sentinel source has up to
+  three containers (pre-v4 and inbox keys) in memory at once before release begins. The `memory` block exists for
+  iOS kills, but nothing here reduces that peak; 5d's measurements should say whether it matters.
+- *5a.* `clear.open()` (the replay of a Delete all) must run before `migrate()` on every launch, and nothing may
+  open `memoir.client` before it; a pending clear is only refused by the migration, never finished by it. The
+  facade also needs to decide what `blocked` and `waiting` show (the Settings lines are in 3.5; Try again is
+  `migrate({retry: true})`), and `status()` is the read for it, with no lock.
+- *4c.* The no-lock path has no mutual exclusion beyond `fence` and the per-transaction guard until the lease
+  exists; `superseded` is what a run reports when another run changed its state under it.
+
 ### 3.6 Retire, inbox and imports
 
 After the commit the old record is a **sentinel** and the old builds' later writes are collected as

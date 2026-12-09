@@ -446,8 +446,8 @@ function textLength(record: unknown): number {
   }
 }
 
-/** What a stored record adds to the library's statistics. */
-function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
+/** What a stored record adds to the library's statistics. Exported for the migration (4a), which must write the same totals. */
+export function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
   const seen = new Set<string>()
   let photoBytes = 0
   let audioBytes = 0
