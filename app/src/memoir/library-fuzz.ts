@@ -607,9 +607,8 @@ class World {
    * millisecond later than the last, so two writes never share a time.
    */
   private installGlobals(): () => void {
-    const world = this
     const RealDate = Date
-    const readNow = () => world.clockMs + (world.reads += 1)
+    const readNow = () => this.clockMs + (this.reads += 1)
     class WorldDate extends RealDate {
       constructor(...args: unknown[]) {
         if (args.length === 0) super(readNow())
@@ -629,18 +628,18 @@ class World {
     target.Date = WorldDate
     // A timer fires in the page context that set it (a page that died keeps its epoch), whichever step moves the clock.
     target.setTimeout = (fire: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
-      const timer = { id: (world.timerIds += 1), at: world.clockMs + Number(ms), fire: AsyncResource.bind(() => fire(...args)) }
-      world.timers.push(timer)
+      const timer = { id: (this.timerIds += 1), at: this.clockMs + Number(ms), fire: AsyncResource.bind(() => fire(...args)) }
+      this.timers.push(timer)
       return { id: timer.id, ref() { return this }, unref() { return this }, hasRef: () => true }
     }
     target.clearTimeout = (handle: { id?: number } | undefined) => {
-      const at = world.timers.findIndex((timer) => timer.id === handle?.id)
-      if (at >= 0) world.timers.splice(at, 1)
+      const at = this.timers.findIndex((timer) => timer.id === handle?.id)
+      if (at >= 0) this.timers.splice(at, 1)
     }
     Object.defineProperty(cryptoApi, 'randomUUID', {
       configurable: true,
       writable: true,
-      value: () => `00000000-0000-4000-8000-${String((world.uuids += 1)).padStart(12, '0')}`,
+      value: () => `00000000-0000-4000-8000-${String((this.uuids += 1)).padStart(12, '0')}`,
     })
     return () => {
       target.Date = RealDate
