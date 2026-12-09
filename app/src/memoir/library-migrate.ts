@@ -275,7 +275,7 @@ export function sameRaw(left: unknown, right: unknown): boolean {
 }
 
 /** About how many bytes a value takes: the length of every string, plus a little for each node. Cheap: no serialising. */
-function approxBytes(value: unknown): number {
+export function approxBytes(value: unknown): number {
   let total = 0
   const stack: unknown[] = [value]
   while (stack.length > 0) {
@@ -326,11 +326,11 @@ export class MigrationInconsistentError extends Error {
 }
 
 /** A v4-shaped id from a hash, so a renamed memoir gets the same id on every attempt (a resume must find its own copy). */
-function uuidFromHash(hash: string): string {
+export function uuidFromHash(hash: string): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`
 }
 
-function withId(raw: unknown, id: string): unknown {
+export function withId(raw: unknown, id: string): unknown {
   if (!isRecord(raw)) return raw
   if (hasSealedKey(raw) && isRecord(raw.sealed) && isRecord(raw.sealed.memoir)) {
     return { ...raw, id, sealed: { ...raw.sealed, memoir: { ...raw.sealed.memoir, id } } }
@@ -342,7 +342,7 @@ function withId(raw: unknown, id: string): unknown {
  * What names a memoir by what the app can see of it: SHA-256 of the canonical text of the parsed memoir, each data
  * string standing as its size and content hash (never the data). The `key` of `imports.renamed` (3.2).
  */
-async function memoirKey(memoir: Memoir): Promise<string> {
+export async function memoirKey(memoir: Memoir): Promise<string> {
   const stand = { ...memoir, assets: memoir.assets.map((asset) => ({ ...asset, dataUrl: `asset:${asset.dataUrl.length}:${assetHash('photo', asset.dataUrl)}` })) }
   if (memoir.musicTrack?.kind === 'audio') {
     Object.assign(stand, { musicTrack: { ...memoir.musicTrack, dataUrl: `audio:${memoir.musicTrack.dataUrl.length}:${assetHash('audio', memoir.musicTrack.dataUrl)}` } })

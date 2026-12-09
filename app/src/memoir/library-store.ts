@@ -152,8 +152,19 @@ export type ImportsState = {
   seen: Record<string, string[]>
   lastFallbackRevision?: string
   renamed: Array<{ oldId: string; newId: string | null; updatedAt: string; key: string }>
-  held: Array<{ inboxKey: string; reason: 'older-than-clear'; count: number }>
+  /**
+   * Snapshots that were not imported and wait for an answer (the notice `old-held`). `inboxKey` is the key in
+   * `memoir.client` (an inbox key, or `memoir.archive.pre-v4`). `older-than-clear`: they were saved by an older build
+   * that still held a library Delete all had removed. `stale-source`: they were there before this library had a
+   * sentinel (an older build's Delete all replay removed the live record, so the library started empty; 3.5 table).
+   */
+  held: Array<{ inboxKey: string; reason: 'older-than-clear' | 'stale-source'; count: number }>
   scrub: string[]
+  /**
+   * What the person answered Keep to in `old-removed` (4b), as `<id>@<updatedAt of the library's copy>`: that version is
+   * not proposed again, a different one (the memoir was edited or restored since) is asked afresh. Absent until there is one.
+   */
+  declined?: string[]
 }
 
 /** meta['notices']: things Settings and the Library screen must ask the person, one record per kind. */

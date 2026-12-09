@@ -472,7 +472,7 @@ export function footprint(record: unknown): { photoBytes: number; audioBytes: nu
  * to zero rather than refused: the numbers are our own accounting (3.12), and a drifted one must not block a
  * save. 4a (migration) must write the right totals when it copies, since nothing here repairs them.
  */
-function nextStats(
+export function nextStats(
   stats: LibraryMeta['stats'],
   before: ReturnType<typeof footprint> | null,
   after: ReturnType<typeof footprint> | null,

@@ -95,7 +95,7 @@ const PLACEHOLDER_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAA
  * library is safe and an update is needed (3.7), under the reserved id, with no seal and no text of the person's.
  * `v4` is what tells a later run that this is a sentinel. Delete all and 4b both write it, so it lives here once.
  */
-export function buildSentinel({ at, migrationId }: { at: string; migrationId: string }) {
+export function buildSentinel({ at, migrationId, fallbackRevision }: { at: string; migrationId: string; fallbackRevision?: string }) {
   return {
     version: 3 as const,
     updatedAt: at,
@@ -119,6 +119,9 @@ export function buildSentinel({ at, migrationId }: { at: string; migrationId: st
       }],
       diagnostics: { backend: 'local-prototype', model: 'unknown', reason: 'Update notice' },
     }],
+    // The revision of the localStorage fallback the old record had applied: an older build compares it with the key it
+    // finds in localStorage, and must not prefer a stale fallback over the sentinel (3.6 step 4, 3.4).
+    ...(fallbackRevision === undefined ? {} : { fallbackRevision }),
     v4: { migrationId, at },
   }
 }
@@ -315,7 +318,7 @@ function openClient(factory: IDBFactory, timeoutMs: number): Promise<ClientOpen>
 }
 
 /** One `memoir.client` transaction. `run` may await only requests of it. */
-async function withClient<T>(
+export async function withClient<T>(
   factory: IDBFactory,
   timeoutMs: number,
   mode: IDBTransactionMode,
