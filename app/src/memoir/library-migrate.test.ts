@@ -7,13 +7,14 @@ import assert from 'node:assert/strict'
 import test, { afterEach, beforeEach } from 'node:test'
 import { createFakeBrowser, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
-import { buildSentinel, createLibraryClear, LIBRARY_PENDING_CLEAR_KEY, MIGRATION_ATTEMPTS_KEY, MIGRATION_BLOCKED_KEY } from './library-clear.ts'
+import { buildSentinel, ClientTimeoutError, createLibraryClear, LIBRARY_PENDING_CLEAR_KEY, MIGRATION_ATTEMPTS_KEY, MIGRATION_BLOCKED_KEY } from './library-clear.ts'
 import { createLibrary } from './library-ops.ts'
 import {
   BACKOFF_DAYS,
   createLibraryMigration,
   fingerprintOldRecord,
   MAX_ATTEMPTS,
+  MigrationInconsistentError,
   sameRaw,
 } from './library-migrate.ts'
 import type { LibraryMigrationOptions, MigrationOutcome } from './library-migrate.ts'
@@ -536,7 +537,9 @@ test('M3: with the sentinel in the live key and the library gone, the source is 
   const notices = metaValue(browser.idb, 'notices') as Notice[]
   assert.deepEqual(notices, [{ kind: 'library-rebuilt', at: new Date(T0).toISOString(), from: '2026-05-10T00:00:00.000Z' }])
   assert.deepEqual((await one.library.list()).notices, notices)
-  assert.equal((metaValue(browser.idb, 'imports') as ImportsState).preV4, 'pending', 'pre-v4 exists and 4b has not run on it')
+  const imports = metaValue(browser.idb, 'imports') as ImportsState
+  assert.equal(imports.preV4, 'done', 'pre-v4 was part of the source and was verified: nothing of it is left to import')
+  assert.deepEqual(imports.preV4Fingerprint, await fingerprintOldRecord(view(browser.idb, CLIENT, ARCHIVE).get(PRE_V4)))
   assert.equal((await one.library.listSalvage()).filter(({ source }) => source === 'pre-v4').length, 1, 'its unreadable record is salvaged with its source named')
   assert.deepEqual(clientSnapshot(browser.idb), before, 'the old keys are untouched')
 })
@@ -559,7 +562,7 @@ test('M3 after a real migration: retire by hand, wipe memoir.library, run again:
   assert.deepEqual(result.notices, ['library-rebuilt'])
   assert.deepEqual(await libraryIds(browser), [...first, 'late'].sort(), 'everything that was there, and what the inbox held')
   assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).has(NOTICE_MEMOIR_ID), false)
-  assert.equal((metaValue(browser.idb, 'imports') as ImportsState).preV4, 'pending')
+  assert.equal((metaValue(browser.idb, 'imports') as ImportsState).preV4, 'done')
 })
 
 test('M3, nothing left to rebuild from: the library starts empty and says it was not found; the sentinel is not copied', async () => {
@@ -574,16 +577,90 @@ test('M3, nothing left to rebuild from: the library starts empty and says it was
   assert.equal(await one.library.load(NOTICE_MEMOIR_ID), null)
 })
 
-test('a live record that is not a sentinel is a library, even with the notice memoir in it (an old build saved over the sentinel); the notice is not copied', async () => {
+test('a live record that is not a sentinel, with pre-v4 and inbox keys beside it (an old build saved over the sentinel): one source, the newest version of each id wins, the notice memoir is not copied', async () => {
   const browser = createFakeBrowser()
   const notice = buildSentinel({ at: SEEDED_AT, migrationId: 'm0' }).memoirs[0]
-  seedClient(browser.idb, [{ key: LIVE, value: oldRecord([notice, memoir('mine')]) }, { key: PRE_V4, value: oldRecord([memoir('older')]) }])
+  const preV4 = oldRecord([memoir('older'), memoir('both', { title: 'both, in pre-v4' }), memoir('shadow', { title: 'shadow, in pre-v4', updatedAt: '2026-05-01T00:00:00.000Z' })], '2026-05-05T00:00:00.000Z')
+  const inboxOne = oldRecord([memoir('inboxed'), memoir('both', { title: 'both, in the inbox', updatedAt: '2026-05-10T00:00:00.000Z' })], '2026-05-11T00:00:00.000Z')
+  const live = oldRecord([notice, memoir('mine'), memoir('shadow', { title: 'shadow, in live', updatedAt: '2026-05-20T00:00:00.000Z' })], '2026-05-21T00:00:00.000Z')
+  seedClient(browser.idb, [{ key: LIVE, value: live }, { key: PRE_V4, value: preV4 }, { key: `${INBOX}a`, value: inboxOne }])
+  installWindow(browser)
+  const before = clientSnapshot(browser.idb)
+  const one = page(browser)
+  const result = committed(await one.migration.migrate())
+  assert.equal(result.sourceKind, 'live')
+  assert.deepEqual(await libraryIds(browser), ['both', 'inboxed', 'mine', 'older', 'shadow'])
+  assert.equal((await one.library.load('both'))?.title, 'both, in the inbox', 'inbox over pre-v4')
+  assert.equal((await one.library.load('shadow'))?.title, 'shadow, in live', 'live over both')
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).has(NOTICE_MEMOIR_ID), false)
+  assert.deepEqual(result.notices, [], 'a live source rebuilds nothing, so it says nothing')
+  const imports = metaValue(browser.idb, 'imports') as ImportsState
+  assert.equal(imports.preV4, 'done')
+  assert.deepEqual(imports.preV4Fingerprint, await fingerprintOldRecord(preV4))
+  assert.equal(imports.source.shadow, '2026-05-20T00:00:00.000Z')
+  // What 4b compares at retire is the live record, and the report says exactly that.
+  assert.deepEqual(result.source, await fingerprintOldRecord(live))
+  assert.equal(result.source.count, 3, 'the notice memoir is in the fingerprint, so an edit of it shows at retire')
+  assert.deepEqual(clientSnapshot(browser.idb), before)
+})
+
+test('with no live record, pre-v4 and the inbox are not a source: what an old build deleted does not come back, and pre-v4 is marked ignored for 4b', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('deleted-by-the-person')]) },
+    { key: `${INBOX}a`, value: oldRecord([memoir('also-deleted')]) },
+  ])
   installWindow(browser)
   const result = committed(await migrated(browser))
-  assert.equal(result.sourceKind, 'live')
-  assert.deepEqual(await libraryIds(browser), ['mine'])
-  assert.equal((metaValue(browser.idb, 'imports') as ImportsState).preV4, 'pending', 'pre-v4 is there: 4b imports it, so the older data is not orphaned')
-  assert.equal(result.source.count, 2, 'the notice memoir is in the fingerprint, so an edit of it shows at retire')
+  assert.equal(result.sourceKind, 'missing')
+  assert.deepEqual(await libraryIds(browser), [])
+  assert.deepEqual(result.notices, [])
+  const imports = metaValue(browser.idb, 'imports') as ImportsState
+  assert.equal(imports.preV4, 'ignored')
+  assert.equal(imports.preV4Fingerprint, undefined)
+  assert.deepEqual(imports.held, [], '4a does not touch the inbox: 4b decides what the inbox keys mean')
+})
+
+test("the migration's source fingerprint is the one fingerprintOldRecord gives of the same old state, with and without a spare copy", async () => {
+  for (const spare of [undefined, ['a value an old build kept'], [{ raw: 1 }, 'two']] as const) {
+    const browser = createFakeBrowser()
+    const live = oldRecord([oldMemoir('a'), memoir('b'), { id: 'bad' }])
+    seedClient(browser.idb, [{ key: LIVE, value: live }, ...(spare ? [{ key: 'memoir.archive.corrupt', value: spare }] : [])])
+    installWindow(browser)
+    const result = committed(await migrated(browser))
+    assert.deepEqual(result.source, await fingerprintOldRecord(live, spare), JSON.stringify(spare))
+    assert.equal(result.source.unreadable, 1 + (spare?.length ?? 0))
+    assert.deepEqual((metaValue(browser.idb, 'migration') as { source: unknown }).source, result.source)
+  }
+  // A spare copy that changed is a change; one that did not is not.
+  const live = oldRecord([memoir('a')])
+  const base = await fingerprintOldRecord(live, ['x'])
+  assert.deepEqual(await fingerprintOldRecord(live, ['x']), base)
+  assert.notDeepEqual(await fingerprintOldRecord(live, ['y']), base)
+  assert.notDeepEqual(await fingerprintOldRecord(live), base)
+  assert.deepEqual(await fingerprintOldRecord(live, 'x'), await fingerprintOldRecord(live, ['x']), 'a single value is a list of one')
+})
+
+test('two versions of an id with the same time and different content: the later one is in the library, the other is kept verbatim as a duplicate; an identical copy needs nothing', async () => {
+  const browser = createFakeBrowser()
+  const same = memoir('same', { title: 'the same everywhere' })
+  const tie = memoir('tie', { title: 'tie, in pre-v4' })
+  const tieLive = memoir('tie', { title: 'tie, in live' })
+  const older = memoir('old', { title: 'older version', updatedAt: '2026-04-01T00:00:00.000Z' })
+  const newer = memoir('old', { title: 'newer version', updatedAt: '2026-04-02T00:00:00.000Z' })
+  seedClient(browser.idb, [
+    { key: LIVE, value: oldRecord([same, tieLive, newer]) },
+    { key: PRE_V4, value: oldRecord([same, tie, older]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  assert.equal((await one.library.load('tie'))?.title, 'tie, in live')
+  assert.equal((await one.library.load('old'))?.title, 'newer version')
+  const salvage = await one.library.listSalvage()
+  assert.deepEqual(salvage.map(({ kind, source, id }) => [kind, source, id]), [['duplicate-id', 'pre-v4', 'tie']], 'only the tie: an older copy is just older')
+  const raw = await one.library.readSalvage(salvage[0].key)
+  assert.deepEqual(raw?.raw, tie)
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -989,6 +1066,184 @@ test('status() reports the state for Settings and reads without the lock', async
   assert.equal(status.nextAttemptAt, null)
 })
 
+// ---------------------------------------------------------------------------------------------------
+// Review round 1: what counts as an attempt, a resumed quota check, a stale run, and the retire seam
+
+test('a resumed run counts what an earlier attempt already copied: it passes the quota check a fresh run of the same source would fail', async () => {
+  const withFree = (free: number): PageOptions => ({ ...SMALL, estimate: async () => ({ usage: 0, quota: free }) })
+  const freshBlocked = async (free: number) => {
+    const browser = createFakeBrowser()
+    seedBig(browser)
+    return (await page(browser, withFree(free)).migration.migrate()).result === 'blocked'
+  }
+  // The least free space with which a fresh run is not blocked (every record is about the same size).
+  let low = 1
+  let high = 1 << 28
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2)
+    if (await freshBlocked(middle)) low = middle + 1
+    else high = middle
+  }
+  const free = Math.floor(low * 0.7)
+  assert.equal(await freshBlocked(free), true, 'a fresh run is short of room at this size')
+
+  const browser = createFakeBrowser()
+  seedBig(browser)
+  await assert.rejects(migrated(browser, { ...SMALL, estimate: null, onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied === 4) throw new Error('killed') } }), /killed/)
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size, 4, 'four of six memoirs are in the library')
+  const outcome = await page(browser, withFree(free)).migration.migrate()
+  assert.equal(outcome.result, 'committed', `the run resumes instead of blocking and wiping its progress (${JSON.stringify(outcome)})`)
+  assert.equal((await libraryIds(browser)).length, 6)
+})
+
+test('a caller abort does not count as an unfinished attempt: after any number of them the next run goes ahead with no waiting', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  for (let round = 0; round < MAX_ATTEMPTS + 2; round += 1) {
+    const controller = new AbortController()
+    const one = page(browser, { ...SMALL, onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) controller.abort() } })
+    await assert.rejects(one.migration.migrate({ signal: controller.signal }), (error) => (error as { name?: string }).name === 'AbortError')
+    assert.equal((metaValue(browser.idb, 'migration') as { attempts: number }).attempts, 0, `round ${round}: the attempt was taken back`)
+    assert.equal(browser.localStorage.getItem(MIGRATION_ATTEMPTS_KEY), null, `round ${round}: and so was the mirror`)
+  }
+  assert.ok(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size > 0, 'the copy so far stays, and the next run resumes it')
+  committed(await migrated(browser, SMALL))
+})
+
+test('an abort that comes while earlier attempts are counted only takes back its own', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  await assert.rejects(migrated(browser, failing), /killed/)
+  const controller = new AbortController()
+  await assert.rejects(
+    page(browser, { ...SMALL, onProgress: ({ phase }) => { if (phase === 'copying') controller.abort() } }).migration.migrate({ signal: controller.signal }),
+    (error) => (error as { name?: string }).name === 'AbortError',
+  )
+  assert.equal((metaValue(browser.idb, 'migration') as { attempts: number }).attempts, 1)
+  assert.equal((JSON.parse(browser.localStorage.getItem(MIGRATION_ATTEMPTS_KEY) ?? 'null') as { attempts: number }).attempts, 1)
+})
+
+test('memoir.client not answering in time does not count as an attempt either', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const real = browser.idb.indexedDB
+  const hung = {
+    open: (name: string, version?: number) => (name === CLIENT ? ({} as IDBOpenDBRequest) : real.open(name, version)),
+    deleteDatabase: (name: string) => real.deleteDatabase(name),
+    cmp: (left: unknown, right: unknown) => real.cmp(left, right),
+    databases: () => real.databases(),
+  } as unknown as IDBFactory
+  for (let round = 0; round < MAX_ATTEMPTS + 1; round += 1) {
+    await assert.rejects(migrated(browser, { ...SMALL, indexedDB: hung, clientTimeoutMs: 10 }), (error) => error instanceof ClientTimeoutError)
+    assert.equal((metaValue(browser.idb, 'migration') as { attempts: number }).attempts, 0, `round ${round}`)
+    assert.equal(browser.localStorage.getItem(MIGRATION_ATTEMPTS_KEY), null)
+  }
+  committed(await migrated(browser, SMALL))
+})
+
+test('records that do not add up against their own plan block the run with reason error, the copy cleared; Try again is a new run', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const outcome = await migrated(browser, {
+    ...SMALL,
+    onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) throw new MigrationInconsistentError('The records of the old library were not all accounted for.') },
+  })
+  assert.equal(outcome.result, 'blocked')
+  assert.equal((outcome as { reason: string }).reason, 'error')
+  assert.match((outcome as { detail: string }).detail, /not all accounted for/)
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+  assert.equal((metaValue(browser.idb, 'migration') as { state: string; reason: string }).reason, 'error')
+  assert.equal((await migrated(browser, SMALL)).result, 'blocked', 'it stays blocked until the person says so')
+  committed(await migrated(browser, SMALL, true))
+})
+
+test('a failure of the storage itself still counts as an attempt (the run may have been killed)', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  await assert.rejects(migrated(browser, { ...SMALL, onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) throw new DOMException('gone', 'InvalidStateError') } }))
+  assert.equal((metaValue(browser.idb, 'migration') as { attempts: number }).attempts, 1)
+})
+
+test('a stale run cannot clear the copy of a run that took over: its block comes back as superseded and writes nothing', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const fake = browser.idb
+  const outcome = await migrated(browser, {
+    ...SMALL,
+    onProgress: ({ phase, copied }) => {
+      if (phase !== 'copying' || copied < 2) return
+      // Another run (a tab with no Web Locks) took over: the state now names it.
+      const metas = view(fake, LIBRARY_DB_NAME, STORE_META)
+      metas.set('migration', { ...(metas.get('migration') as object), id: 'someone-else' })
+      throw new DOMException('no room', 'QuotaExceededError')
+    },
+  })
+  assert.deepEqual(outcome, { result: 'skipped', reason: 'superseded' })
+  assert.ok(view(fake, LIBRARY_DB_NAME, STORE_MEMOIRS).size > 0, 'the other run keeps its copy')
+  assert.equal((metaValue(fake, 'migration') as { id: string; state: string }).id, 'someone-else')
+  assert.equal((metaValue(fake, 'migration') as { state: string }).state, 'copying')
+})
+
+test('the block-and-clear asks the fence, and a lease that is not ours stops it: it rejects instead of clearing', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const steps: string[] = []
+  await assert.rejects(migrated(browser, {
+    ...SMALL,
+    fence: (_tx, at) => {
+      steps.push(at)
+      if (at === 'block') throw new Error('lease lost')
+    },
+    onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) throw new DOMException('no room', 'QuotaExceededError') },
+  }), /lease lost/)
+  assert.equal(steps.at(-1), 'block')
+  assert.ok(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size > 0, 'nothing was cleared')
+  assert.equal((metaValue(browser.idb, 'migration') as { state: string }).state, 'copying')
+})
+
+test('the salvage writes go through the guard and the fence too: a lease lost at the first write leaves nothing in salvage', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  let calls = 0
+  await assert.rejects(migrated(browser, { ...SMALL, fence: (_tx, at) => { if (at === 'batch' && (calls += 1) === 1) throw new Error('lease lost') } }), /lease lost/)
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).size, 0)
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0, 'the first batch fence call was the salvage write: no memoir was written before it')
+  // And a salvage write of a run that is no longer the owner stops with superseded, not with a copy of its own.
+  const other = createFakeBrowser()
+  seedRich(other)
+  let seen = 0
+  const outcome = await migrated(other, {
+    ...SMALL,
+    fence: (tx, at) => {
+      if (at === 'batch' && (seen += 1) === 1) {
+        // The very first salvage transaction: the state is taken over before its guard reads it next time round.
+        const metas = view(other.idb, LIBRARY_DB_NAME, STORE_META)
+        metas.set('migration', { ...(metas.get('migration') as object), id: 'someone-else' })
+        void tx
+      }
+    },
+  })
+  assert.deepEqual(outcome, { result: 'skipped', reason: 'superseded' })
+})
+
+test('the result says whether the retire hook finished: retired false with the error name when it threw, true when it did, false when there is none', async () => {
+  const failed = createFakeBrowser()
+  seedRich(failed)
+  const one = committed(await migrated(failed, { ...SMALL, onCommitted: () => { throw new TypeError('4b failed') } }))
+  assert.equal(one.retired, false)
+  assert.equal(one.retireError, 'TypeError')
+  const done = createFakeBrowser()
+  seedRich(done)
+  const two = committed(await migrated(done, { ...SMALL, onCommitted: async () => undefined }))
+  assert.equal(two.retired, true)
+  assert.equal(two.retireError, undefined)
+  const none = createFakeBrowser()
+  seedRich(none)
+  const three = committed(await migrated(none, SMALL))
+  assert.equal(three.retired, false)
+  assert.equal(three.retireError, undefined)
+})
+
 
 // ---------------------------------------------------------------------------------------------------
 // Crash sweeps (5.2 "Migration crash sweep")
@@ -1153,6 +1408,18 @@ const scenarios: Scenario[] = [
     ids: [],
   },
   {
+    name: 'live record with pre-v4, inbox, a tie and a spare copy',
+    seed: (browser) => {
+      seedClient(browser.idb, [
+        { key: LIVE, value: oldRecord([memoir('mine'), memoir('tie', { title: 'tie, in live' }), { id: 'bad' }]) },
+        { key: PRE_V4, value: oldRecord([memoir('older'), memoir('tie', { title: 'tie, in pre-v4' })], '2026-05-05T00:00:00.000Z') },
+        { key: `${INBOX}a`, value: oldRecord([memoir('inboxed')], '2026-05-11T00:00:00.000Z') },
+        { key: 'memoir.archive.corrupt', value: ['spare'] },
+      ])
+    },
+    ids: ['inboxed', 'mine', 'older', 'tie'],
+  },
+  {
     name: 'localStorage fallback with reconcile',
     seed: (browser) => {
       seedClient(browser.idb, [{ key: LIVE, value: oldRecord([memoir('a')]) }])
@@ -1181,6 +1448,7 @@ const POINTS: Record<string, { commits: number; local: number }> = {
   'small live source, one batch': { commits: 7, local: 2 },
   'sentinel source (M3)': { commits: 7, local: 2 },
   'missing source': { commits: 5, local: 2 },
+  'live record with pre-v4, inbox, a tie and a spare copy': { commits: 7, local: 2 },
   'localStorage fallback with reconcile': { commits: 7, local: 3 },
 }
 

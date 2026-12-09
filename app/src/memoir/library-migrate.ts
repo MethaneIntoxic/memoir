@@ -124,6 +124,13 @@ export type MigrationOutcome =
       notices: Array<'library-rebuilt' | 'library-not-found'>
       /** The localStorage fallback keys that are still there: 4b collects them (3.6 step 4). */
       localFallbackKeys: string[]
+      /**
+       * `onCommitted` ran and finished. False when there was no hook or it failed (the commit stands either way; the
+       * error is swallowed). 5a reads it: a library that is authoritative with `retired: false` still owes the retire step.
+       */
+      retired: boolean
+      /** The name of the error `onCommitted` ended with, when it did. */
+      retireError?: string
     }
   | { result: 'skipped'; reason: MigrationSkipReason }
   /** Too soon after the last unfinished attempt (3.5 back-off). */
@@ -178,15 +185,18 @@ export type LibraryMigrationOptions = {
    */
   reconcile?: (() => Promise<unknown>) | null
   /**
-   * The seam for the lease of 4c: called inside the start, batch and commit transactions; throw to abort. A lease
-   * check reads `meta['lease']` there.
+   * The seam for the lease of 4c: called inside every transaction that writes the library for this run (start, each
+   * batch and each salvage write as `'batch'`, the block-and-clear as `'block'`, the commit); throw to abort. A lease
+   * check reads `meta['lease']` there. A throw counts as an unfinished attempt and rejects the run.
    */
-  fence?: (tx: IDBTransaction, step: 'start' | 'batch' | 'commit') => Promise<void> | void
+  fence?: (tx: IDBTransaction, step: 'start' | 'batch' | 'commit' | 'block') => Promise<void> | void
+  /** Runs under the library lock, like everything in a run: it must not call anything that takes the lock (not reentrant). */
   onProgress?: (progress: MigrationProgress) => Promise<void> | void
   /**
    * The seam for 4b: runs under the same lock, right after the commit and the removal of the mirrors, so the retire
    * step can run without asking for the lock again. It must write the sentinel with `sentinelAt` (3.11, as built).
-   * An error here is swallowed: the commit is durable and 4b's own run finishes the retire.
+   * Like `onProgress` it runs under the lock and must not take it again. An error here is swallowed: the commit is
+   * durable and 4b's own run finishes the retire; the result says so (`retired: false`, `retireError`).
    */
   onCommitted?: (info: CommittedInfo) => Promise<void> | void
 }
@@ -298,6 +308,23 @@ function isNewer(candidate: string, current: string): boolean {
   return left >= right
 }
 
+function sameTime(left: string, right: string): boolean {
+  const a = Date.parse(left)
+  const b = Date.parse(right)
+  return Number.isNaN(a) || Number.isNaN(b) ? left === right : a === b
+}
+
+/**
+ * The old data does not add up against its own plan: a bug or a source that changed under the run, never a state of the
+ * device. Retrying cannot help, so the run blocks (`'error'`, the copy cleared) instead of counting as an unfinished attempt.
+ */
+export class MigrationInconsistentError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'MigrationInconsistentError'
+  }
+}
+
 /** A v4-shaped id from a hash, so a renamed memoir gets the same id on every attempt (a resume must find its own copy). */
 function uuidFromHash(hash: string): string {
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-4${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`
@@ -323,13 +350,29 @@ async function memoirKey(memoir: Memoir): Promise<string> {
   return sha256Hex(canonicalJson(stand))
 }
 
+/** The values of the spare copy `memoir.archive.corrupt`: an array is its values, anything else is one value. */
+function corruptValues(corrupt: unknown): unknown[] {
+  return corrupt === undefined ? [] : Array.isArray(corrupt) ? [...corrupt] : [corrupt]
+}
+
+/** A spare-copy value as a line of the `ids` hash: a changed, added or removed value changes the fingerprint. */
+async function corruptLine(value: unknown): Promise<string> {
+  try {
+    return `corrupt@${await sha256Hex(canonicalJson(value))}`
+  } catch {
+    return 'corrupt@unhashable'
+  }
+}
+
 /**
  * The `SourceFingerprint` of an old-layout record (a version 2 or 3 envelope or a bare array): the newest
  * `updatedAt`, the number of readable and of unreadable records, and a hash of the sorted `id@updatedAt` lines of
- * the readable ones, the reserved notice memoir included. 4b computes the same for the live record at retire
- * (3.6 "Re-check at retire"): equal to the migration's means nothing was written since.
+ * the readable ones, the reserved notice memoir included. `corrupt` is the raw value of `memoir.archive.corrupt`
+ * (the old build's spare copy), when there is one: each of its values counts as unreadable and adds a
+ * `corrupt@<hash of the value>` line, so a spare copy that changed is a change. 4b computes the same for the live
+ * record at retire (3.6 "Re-check at retire"): equal to the migration's means nothing was written since.
  */
-export async function fingerprintOldRecord(value: unknown): Promise<SourceFingerprint> {
+export async function fingerprintOldRecord(value: unknown, corrupt?: unknown): Promise<SourceFingerprint> {
   const records = storedRecords(value) ?? []
   const lines: string[] = []
   let unreadable = 0
@@ -339,11 +382,13 @@ export async function fingerprintOldRecord(value: unknown): Promise<SourceFinger
     else unreadable += 1
   }
   if (storedRecords(value) === null && value !== undefined) unreadable += 1
+  const spare = corruptValues(corrupt)
+  const extra = await Promise.all(spare.map(corruptLine))
   return {
     updatedAt: isRecord(value) && typeof value.updatedAt === 'string' ? value.updatedAt : '',
     count: lines.length,
-    unreadable,
-    ids: await sha256Hex(lines.sort().join('\n')),
+    unreadable: unreadable + spare.length,
+    ids: await sha256Hex([...lines, ...extra].sort().join('\n')),
   }
 }
 
@@ -449,8 +494,10 @@ async function buildPlan(containers: readonly Container[], corrupt: readonly unk
       })
     }
   }
+  const spareLines: string[] = []
   for (const value of corrupt) {
     salvage.push({ kind: 'unparsed-archive', source: 'idb:memoir.archive.corrupt', reason: 'A value the old build kept as a spare copy.', raw: value })
+    spareLines.push(await corruptLine(value))
     unreadable += 1
   }
 
@@ -464,8 +511,27 @@ async function buildPlan(containers: readonly Container[], corrupt: readonly unk
   const consider = (entry: PlanEntry) => {
     const held = winners.get(entry.libraryId)
     accounting.superseded += held ? 1 : 0
+    if (!held) {
+      winners.set(entry.libraryId, entry)
+      return
+    }
     // The newer version of one id wins, a tie goes to the later container; the other is an older copy of the same memoir.
-    if (!held || isNewer(entry.updatedAt, held.updatedAt)) winners.set(entry.libraryId, entry)
+    // An older copy is dropped. A tie with different content is two versions nobody can order: the loser is kept verbatim.
+    const wins = isNewer(entry.updatedAt, held.updatedAt)
+    if (sameTime(entry.updatedAt, held.updatedAt)) {
+      const heldRaw = held.slot.list[held.slot.index]
+      const entryRaw = entry.slot.list[entry.slot.index]
+      if (!sameRaw(heldRaw, entryRaw)) {
+        const loser = wins ? held : entry
+        salvage.push({
+          kind: 'duplicate-id',
+          source: loser.origin,
+          reason: 'Two copies of this memoir had the same time but differ; the other one is in the library.',
+          raw: wins ? heldRaw : entryRaw,
+        })
+      }
+    }
+    if (wins) winners.set(entry.libraryId, entry)
   }
 
   for (const lights of perContainer) {
@@ -499,11 +565,11 @@ async function buildPlan(containers: readonly Container[], corrupt: readonly unk
       seenBefore.push(light)
       distinct.set(light.id, seenBefore)
       const memoir = readStoredRecord(raw)?.memoir
-      if (!memoir) throw new Error('A record that read as a memoir a moment ago no longer does.')
+      if (!memoir) throw new MigrationInconsistentError('A record that read as a memoir a moment ago no longer does.')
       const key = await memoirKey(memoir)
       if (!keeperKeys.has(light.id)) {
         const keeper = readStoredRecord(earlier.slot.list[earlier.slot.index])?.memoir
-        if (!keeper) throw new Error('A record that read as a memoir a moment ago no longer does.')
+        if (!keeper) throw new MigrationInconsistentError('A record that read as a memoir a moment ago no longer does.')
         const keeperKey = await memoirKey(keeper)
         keeperKeys.set(light.id, keeperKey)
         const marker = `${light.id}\n${keeperKey}\n`
@@ -554,7 +620,7 @@ async function buildPlan(containers: readonly Container[], corrupt: readonly unk
       updatedAt,
       count: lines.length,
       unreadable,
-      ids: await sha256Hex([...lines].sort().join('\n')),
+      ids: await sha256Hex([...lines, ...spareLines].sort().join('\n')),
     },
     source,
     seen,
@@ -574,7 +640,7 @@ type OldRead = {
   corrupt: unknown
   /** The key of `memoir.archive.pre-v4` is present. */
   hasPreV4: boolean
-  /** Only read when the live record is a sentinel (3.5 source table). */
+  /** Read when there is a live record (a sentinel or not); with no live record `pre-v4` is not a source (3.5 source table). */
   preV4: unknown
   inbox: Array<{ key: string; value: unknown }>
 }
@@ -781,26 +847,44 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
    * meanwhile become authoritative is never cleared. The localStorage flag is written first, in case the meta write
    * itself fails (a transaction that stores anything can hit the same quota).
    */
-  async function block(reason: 'quota' | 'memory' | 'verify-failed' | 'error', attempts: number, detail?: string): Promise<'blocked' | 'authoritative'> {
+  async function block(
+    reason: 'quota' | 'memory' | 'verify-failed' | 'error',
+    attempts: number,
+    detail: string | undefined,
+    /** The migration this block belongs to (`null`: none was running when the state was read). A stale run must not clear a live run's copy. */
+    owner: string | null,
+  ): Promise<'blocked' | 'authoritative' | 'superseded'> {
     if (reason === 'quota') setBlockedFlag(reason)
-    let outcome: 'blocked' | 'authoritative' = 'blocked'
+    let outcome: 'blocked' | 'authoritative' | 'superseded' = 'blocked'
+    const refused = { is: false }
     try {
       outcome = await step(async (handle) => handle.write(COPY_STORES, async (tx) => {
         const metas = tx.objectStore(STORE_META)
         const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
         if (lib.authoritative) return 'authoritative' as const
         const current: unknown = await idbRequest(metas.get(MIGRATION_KEY))
-        const id = isRecord(current) && typeof current.id === 'string' ? current.id : 'unknown'
+        const held = isRecord(current) && typeof current.id === 'string' ? current.id : null
+        // Another run took over (or the state was replaced): this one has no say over the copy any more.
+        if (held !== owner) return 'superseded' as const
+        try {
+          await options.fence?.(tx, 'block')
+        } catch (error) {
+          refused.is = true
+          throw error
+        }
         clearCopy(tx)
         metas.put({
-          state: 'blocked', id, reason, at: now().toISOString(), attempts,
+          state: 'blocked', id: held ?? 'unknown', reason, at: now().toISOString(), attempts,
           ...(detail !== undefined ? { detail } : {}),
         } satisfies MigrationState, MIGRATION_KEY)
         return 'blocked' as const
       }))
-    } catch {
+    } catch (error) {
+      // A lease that is not ours is not "no room": the run is stale, and it says so.
+      if (refused.is) throw error
       // Even this can be refused (no room for a few bytes). The localStorage flag stands, and the next run does it again.
     }
+    if (outcome === 'superseded') return outcome
     if (outcome === 'authoritative') {
       // The copy became the library while this ran (a tab without Web Locks): nothing is blocked, and nothing was cleared.
       removeMirrors()
@@ -809,6 +893,19 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     // The count of unfinished attempts means something else once the migration has stopped on purpose; 'memory' keeps its.
     if (reason !== 'memory') removeMirrors({ attempts: true, blocked: false })
     return outcome
+  }
+
+  /** `block`, as the outcome of a run. */
+  async function blockOutcome(
+    reason: 'quota' | 'memory' | 'verify-failed' | 'error',
+    attempts: number,
+    detail: string | undefined,
+    owner: string | null,
+  ): Promise<MigrationOutcome> {
+    const done = await block(reason, attempts, detail, owner)
+    if (done === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
+    if (done === 'superseded') return { result: 'skipped', reason: 'superseded' }
+    return { result: 'blocked', reason, attempts, ...(detail !== undefined ? { detail } : {}) }
   }
 
   // --- the old layout
@@ -891,8 +988,10 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
         const hasPreV4 = (await idbRequest(records.getKey(OLD_LAYOUT.preV4Key))) !== undefined
         let preV4: unknown
         const inbox: OldRead['inbox'] = []
-        if (isSentinel(live)) {
-          // The sentinel is never the source (3.5): `pre-v4` and every inbox key are.
+        if (live !== undefined) {
+          // A sentinel is never the source (3.5): `pre-v4` and every inbox key are. A live record that is not one (an old
+          // build saved over the sentinel) is the newest of them, so they are read as well. With no live record at all
+          // (an old build's Delete all removed it) they are not a source: what was deleted must not come back.
           if (hasPreV4) preV4 = await idbRequest(records.get(OLD_LAYOUT.preV4Key))
           const range = keyRange().bound(OLD_LAYOUT.inboxPrefix, `${OLD_LAYOUT.inboxPrefix}￿`)
           const keys = (await idbRequest(records.getAllKeys(range))) as unknown[]
@@ -917,26 +1016,33 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
   }
 
   /** The containers the source is made of, and the spare copy's values (3.5 source table). */
-  function containersOf(old: OldRead): { kind: 'live' | 'sentinel' | 'missing'; containers: Container[]; corrupt: unknown[]; preV4Date: string | null } {
-    const corrupt = old.corrupt === undefined ? [] : Array.isArray(old.corrupt) ? [...old.corrupt] : [old.corrupt]
-    if (isSentinel(old.live)) {
-      const containers: Container[] = []
-      let preV4Date: string | null = null
-      if (old.hasPreV4) {
-        containers.push({ origin: 'pre-v4', value: old.preV4, records: storedRecords(old.preV4) })
-        if (isRecord(old.preV4) && typeof old.preV4.updatedAt === 'string') preV4Date = old.preV4.updatedAt
-      }
-      // Oldest snapshot first, so a newer one wins an id (a tie goes to the later container).
-      const snapshots = [...old.inbox].sort((left, right) => {
-        const a = isRecord(left.value) && typeof left.value.updatedAt === 'string' ? left.value.updatedAt : ''
-        const b = isRecord(right.value) && typeof right.value.updatedAt === 'string' ? right.value.updatedAt : ''
-        return a === b ? (left.key < right.key ? -1 : 1) : isNewer(a, b) ? 1 : -1
-      })
-      for (const snapshot of snapshots) containers.push({ origin: 'inbox', value: snapshot.value, records: storedRecords(snapshot.value) })
-      return { kind: 'sentinel', containers, corrupt, preV4Date }
+  function containersOf(old: OldRead): {
+    kind: 'live' | 'sentinel' | 'missing'
+    containers: Container[]
+    corrupt: unknown[]
+    preV4Date: string | null
+    /** `pre-v4` is one of the containers. */
+    usesPreV4: boolean
+  } {
+    const corrupt = corruptValues(old.corrupt)
+    if (old.live === undefined) return { kind: 'missing', containers: [], corrupt, preV4Date: null, usesPreV4: false }
+    const containers: Container[] = []
+    let preV4Date: string | null = null
+    if (old.hasPreV4) {
+      containers.push({ origin: 'pre-v4', value: old.preV4, records: storedRecords(old.preV4) })
+      if (isRecord(old.preV4) && typeof old.preV4.updatedAt === 'string') preV4Date = old.preV4.updatedAt
     }
-    if (old.live === undefined) return { kind: 'missing', containers: [], corrupt, preV4Date: null }
-    return { kind: 'live', containers: [{ origin: 'idb:memoir.archive', value: old.live, records: storedRecords(old.live) }], corrupt, preV4Date: null }
+    // Oldest snapshot first, so a newer one wins an id (a tie goes to the later container).
+    const snapshots = [...old.inbox].sort((left, right) => {
+      const a = isRecord(left.value) && typeof left.value.updatedAt === 'string' ? left.value.updatedAt : ''
+      const b = isRecord(right.value) && typeof right.value.updatedAt === 'string' ? right.value.updatedAt : ''
+      return a === b ? (left.key < right.key ? -1 : 1) : isNewer(a, b) ? 1 : -1
+    })
+    for (const snapshot of snapshots) containers.push({ origin: 'inbox', value: snapshot.value, records: storedRecords(snapshot.value) })
+    if (isSentinel(old.live)) return { kind: 'sentinel', containers, corrupt, preV4Date, usesPreV4: old.hasPreV4 }
+    // A live record that is not a sentinel (an old build saved over it) is the newest version of everything: last, so it wins a tie.
+    containers.push({ origin: 'idb:memoir.archive', value: old.live, records: storedRecords(old.live) })
+    return { kind: 'live', containers, corrupt, preV4Date: null, usesPreV4: old.hasPreV4 }
   }
 
   // --- the quota check (3.5)
@@ -1065,36 +1171,63 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       migration = { state: 'idle' }
     }
     if (isRecord(migration) && migration.state === 'blocked') return blockedOutcome(migration)
+    // Whatever state was read here is the one a block may replace: another run that started meanwhile has the say.
+    const stored = first[MIGRATION_KEY]
+    const readOwner = isRecord(stored) && typeof stored.id === 'string' ? stored.id : null
     if (!retry && blockedFlag()) {
       // The flag outlived a meta write that never happened: do the block now, so the copy is cleared and the state says so.
-      const attempts = known(migration).attempts
-      if ((await block('quota', attempts)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-      return { result: 'blocked', reason: 'quota', attempts }
+      return blockOutcome('quota', known(migration).attempts, undefined, readOwner)
     }
     const prior = known(migration)
     if (prior.attempts >= MAX_ATTEMPTS) {
-      const detail = 'Memoir could not finish in four tries.'
-      if ((await block('memory', prior.attempts, detail)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-      return { result: 'blocked', reason: 'memory', attempts: prior.attempts, detail }
+      return blockOutcome('memory', prior.attempts, 'Memoir could not finish in four tries.', readOwner)
     }
     const retryAfter = retryAfterOf(prior.attempts, prior.lastAt)
     if (retryAfter !== null && now().getTime() < Date.parse(retryAfter)) {
       return { result: 'waiting', attempts: prior.attempts, retryAfter }
     }
 
+    signal?.throwIfAborted()
     let counted = prior.attempts + 1
+    let attemptId: string | null = null
     try {
       const attempt = await startAttempt(migration, prior.attempts, signal)
+      attemptId = attempt.id
       counted = attempt.attempts
       return await copyAndCommit(attempt.id, attempt.attempts, signal)
     } catch (error) {
       if (error instanceof MigrationStop) return { result: 'skipped', reason: error.reason }
-      if (isQuotaError(error)) {
-        if ((await block('quota', counted)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-        return { result: 'blocked', reason: 'quota', attempts: counted }
+      if (signal?.aborted || error instanceof ClientTimeoutError) {
+        // The caller gave up, or `memoir.client` did not answer in time: neither says the run was killed or the storage
+        // failed, so neither moves the person toward "couldn't finish". The copy so far stays and a later run resumes it.
+        await forgiveAttempt(prior, attemptId)
+        throw error
       }
+      if (error instanceof MigrationInconsistentError) {
+        // The old data does not add up against its own plan. Another try reads the same data: say so now, with the copy cleared.
+        return blockOutcome('error', counted, error.message, attemptId ?? readOwner)
+      }
+      if (isQuotaError(error)) return blockOutcome('quota', counted, undefined, attemptId ?? readOwner)
       // Anything else leaves the state `copying`: the attempt stays counted, and the next launch resumes or backs off.
       throw error
+    }
+  }
+
+  /** Takes back the attempt a run counted before it began (best effort: if this cannot be written either, the attempt simply stays counted). */
+  async function forgiveAttempt(prior: Known, id: string | null): Promise<void> {
+    if (prior.attempts <= 0) removeMirrors({ attempts: true, blocked: false })
+    else writeMirror({ id: readMirror()?.id ?? id ?? '', attempts: prior.attempts, at: prior.lastAt ?? now().toISOString() })
+    if (id === null) return
+    try {
+      await step((handle) => handle.write([STORE_META], async (tx) => {
+        const metas = tx.objectStore(STORE_META)
+        const current: unknown = await idbRequest(metas.get(MIGRATION_KEY))
+        if (isCopying(current) && current.id === id) {
+          metas.put({ ...current, attempts: Math.max(0, current.attempts - 1) } satisfies MigrationState, MIGRATION_KEY)
+        }
+      }))
+    } catch {
+      // Counted, then. Nothing may hide the error that ended the run.
     }
   }
 
@@ -1111,28 +1244,51 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       if ((await reconcile()) === 'clear-pending') return { result: 'skipped', reason: 'clear-pending' }
       read.old = await readOld()
     }
-    const { kind, containers, corrupt, preV4Date } = containersOf(read.old)
+    const { kind, containers, corrupt, preV4Date, usesPreV4 } = containersOf(read.old)
     const hasPreV4 = read.old.hasPreV4
+    // What 4b compares the live record with at retire is the live record alone, spare copy included. With nothing but the
+    // live record in the source that is the plan's own fingerprint; with `pre-v4` or inbox keys beside it, it is computed
+    // here, before planning lets go of the records. `pre-v4`'s own is kept when it is a source (`imports.preV4Fingerprint`).
+    const liveFingerprint = kind === 'live' && containers.length > 1 ? await fingerprintOldRecord(read.old.live, read.old.corrupt) : null
+    const preV4Fingerprint = usesPreV4 ? await fingerprintOldRecord(read.old.preV4) : null
     read.old = NOTHING_OLD // the containers hold the records from here; the batches release them slot by slot
     const plan = await buildPlan(containers, corrupt)
+    corrupt.length = 0 // the plan's salvage list holds them now, and lets go of each as it is written
     const total = plan.entries.length
+    const reported = liveFingerprint ?? plan.fingerprint
     signal?.throwIfAborted()
 
-    // --- quota pre-flight: the new copy, then pre-v4 (3.5)
-    if (await quotaShort(plan.bytes)) {
-      if ((await block('quota', attempts)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-      return { result: 'blocked', reason: 'quota', attempts }
+    // --- the state this run resumes: what an earlier attempt of the same plan has already put in the library
+    const resumed = await step((handle) => readMeta(handle, [MIGRATION_KEY]), signal)
+    const earlier = resumed[MIGRATION_KEY]
+    const sameCopy = isCopying(earlier) && earlier.id === id && earlier.source.ids !== '' && sameFingerprint(earlier.source, plan.fingerprint)
+    let copiedBytes = 0
+    if (sameCopy && earlier.copied > 0) {
+      for (const entry of plan.entries.slice(0, earlier.copied)) copiedBytes += entry.bytes
+      // The verbatim copies are written before the first batch, so with a batch done they are done.
+      for (const item of plan.salvage) copiedBytes += approxBytes(item.raw)
+    }
+
+    // --- quota pre-flight: the new copy, then pre-v4 (3.5). What a resumed run has written is in `usage` already.
+    if (await quotaShort(Math.max(0, plan.bytes - copiedBytes))) {
+      return blockOutcome('quota', attempts, undefined, id)
     }
 
     // --- record the plan: a copy of a source that has changed since is thrown away, never mixed in
     await step((handle) => handle.write(COPY_STORES, async (tx) => {
       const { migration } = await guard(tx, id, 'start')
       const current = migration as Copying
-      if (current.source.ids !== '' && !sameFingerprint(current.source, plan.fingerprint)) clearCopy(tx)
-      tx.objectStore(STORE_META).put({ ...current, source: plan.fingerprint, copied: 0, total } satisfies MigrationState, MIGRATION_KEY)
+      const same = current.source.ids !== '' && sameFingerprint(current.source, plan.fingerprint)
+      if (current.source.ids !== '' && !same) clearCopy(tx)
+      // `copied` is a high-water mark of this plan: what is in the library stays counted when a later attempt is cut short.
+      tx.objectStore(STORE_META).put({ ...current, source: plan.fingerprint, copied: same ? current.copied : 0, total } satisfies MigrationState, MIGRATION_KEY)
     }), signal)
 
-    // --- verbatim copies first: unreadable records, the spare copy, the originals of renamed memoirs
+    // --- verbatim copies first: unreadable records, the spare copy, the originals of renamed memoirs. Each write checks, in
+    // its own transaction, that this run still owns the copy and that the lease (4c) is still ours, like every batch.
+    const salvageGuard = async (tx: IDBTransaction): Promise<void> => {
+      await guard(tx, id, 'batch')
+    }
     let salvaged = 0
     const wanted = new Set<string>()
     for (let from = 0; from < plan.salvage.length;) {
@@ -1144,7 +1300,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
         weight += approxBytes(item.raw)
         from += 1
       }
-      const result = await step(() => library.salvage(chunk, signal), signal)
+      const result = await step(() => library.salvage(chunk, signal, { inTransaction: salvageGuard }), signal)
       for (const key of result.keys) wanted.add(key)
       salvaged += chunk.length
       for (let index = from - chunk.length; index < from; index += 1) plan.salvage[index] = { ...plan.salvage[index], raw: undefined }
@@ -1169,7 +1325,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       const late: SalvageInput[] = []
       for (const entry of batch) {
         const original = entry.slot.list[entry.slot.index]
-        if (original === undefined) throw new Error('A source record was released before it was copied.')
+        if (original === undefined) throw new MigrationInconsistentError('A source record was released before it was copied.')
         const raw = entry.kind === 'renamed' ? withId(original, entry.libraryId) : original
         const built = recordFromStored(raw)
         if (!built || built.record.id !== entry.libraryId) {
@@ -1180,7 +1336,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
         items.push({ entry, raw, built })
       }
       if (late.length > 0) {
-        const result = await step(() => library.salvage(late, signal), signal)
+        const result = await step(() => library.salvage(late, signal, { inTransaction: salvageGuard }), signal)
         for (const key of result.keys) wanted.add(key)
         lateSalvage += late.length
         salvaged += late.length
@@ -1197,15 +1353,13 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
           memoirs.put(built.record)
           for (const asset of built.write) assets.put(asset)
         }
-        tx.objectStore(STORE_META).put({ ...(migration as Copying), copied: from } satisfies MigrationState, MIGRATION_KEY)
+        tx.objectStore(STORE_META).put({ ...(migration as Copying), copied: Math.max(from, (migration as Copying).copied) } satisfies MigrationState, MIGRATION_KEY)
       }), signal)
 
       await progress('verifying', from, total)
       const wrong = await step((handle) => verifyBatch(handle, items), signal)
       if (wrong !== null) {
-        const detail = `The copy of the memoir ${wrong} does not match the original.`
-        if ((await block('verify-failed', attempts, detail)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-        return { result: 'blocked', reason: 'verify-failed', attempts, detail }
+        return blockOutcome('verify-failed', attempts, `The copy of the memoir ${wrong} does not match the original.`, id)
       }
 
       for (const { built } of items) {
@@ -1226,12 +1380,9 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
 
     // --- 4. verify (final): counts, the ids, and the keys of what was written
     const accounted = plan.accounting.notice + plan.accounting.identical + plan.accounting.superseded + copied + lateSalvage
-    if (accounted !== plan.accounting.readable || copied + lateSalvage !== total) throw new Error('The records of the old library were not all accounted for.')
+    if (accounted !== plan.accounting.readable || copied + lateSalvage !== total) throw new MigrationInconsistentError('The records of the old library were not all accounted for.')
     const problem = await step((handle) => verifyFinal(handle, expectedIds, expectedAssets, wanted), signal)
-    if (problem !== null) {
-      if ((await block('verify-failed', attempts, problem)) === 'authoritative') return { result: 'skipped', reason: 'authoritative' }
-      return { result: 'blocked', reason: 'verify-failed', attempts, detail: problem }
-    }
+    if (problem !== null) return blockOutcome('verify-failed', attempts, problem, id)
 
     // --- 5. commit: one transaction
     await progress('committing', copied, total)
@@ -1240,6 +1391,11 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     const origin: LibraryMeta['origin'] = kind === 'missing' ? 'fresh' : 'migrated'
     const at = now().toISOString()
     const rebuiltFrom = preV4Date ?? plan.fingerprint.updatedAt
+    // `pre-v4` was read, copied and verified as part of the source: nothing of it is left to import. With no live record it
+    // is not a source (what was deleted must not come back) and is ignored; the retire step (4b) makes `pre-v4` otherwise.
+    const preV4State: Pick<ImportsState, 'preV4' | 'preV4Fingerprint'> = usesPreV4 && preV4Fingerprint !== null
+      ? { preV4: 'done', preV4Fingerprint }
+      : { preV4: hasPreV4 ? 'ignored' : 'none' }
     await step((handle) => handle.write([STORE_META], async (tx) => {
       const { lib } = await guard(tx, id, 'commit')
       const metas = tx.objectStore(STORE_META)
@@ -1249,8 +1405,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       // `remove` put ids here while there was no `imports` (3.6 "Where remove puts the id"): they move over, in this transaction.
       const scrub = [...new Set([...(isRecord(priorImports) ? list(priorImports.scrub) : []), ...list(waiting)])]
       const imports: ImportsState = {
-        // pre-v4 does not exist yet when the live record is the source: the retire step (4b) makes it and sets this.
-        preV4: hasPreV4 ? 'pending' : 'none',
+        ...preV4State,
         source: plan.source,
         seen: plan.seen,
         renamed: plan.renamed,
@@ -1269,29 +1424,37 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       }
       const next: LibraryMeta = { ...lib, authoritative: true, origin, migrationId: id, stats }
       metas.put(next, LIBRARY_META_KEY)
-      metas.put({ state: 'committed', id, at, source: plan.fingerprint } satisfies MigrationState, MIGRATION_KEY)
+      metas.put({ state: 'committed', id, at, source: reported } satisfies MigrationState, MIGRATION_KEY)
     }), signal)
 
     // Committed. What follows cannot undo it.
     removeMirrors()
-    const info: CommittedInfo = { migrationId: id, source: plan.fingerprint, sourceKind: kind, origin }
-    try {
-      await options.onCommitted?.(info)
-    } catch {
-      // 4b's own run finishes the retire.
+    const info: CommittedInfo = { migrationId: id, source: reported, sourceKind: kind, origin }
+    let retired = false
+    let retireError: string | undefined
+    if (options.onCommitted) {
+      try {
+        await options.onCommitted(info)
+        retired = true
+      } catch (error) {
+        // 4b's own run finishes the retire; the result says it is still owed.
+        retireError = errorName(error) || 'Error'
+      }
     }
     return {
       result: 'committed',
       migrationId: id,
       origin,
       sourceKind: kind,
-      source: plan.fingerprint,
+      source: reported,
       copied,
       renamed: plan.entries.filter((entry) => entry.kind === 'renamed').length,
       salvaged,
       stats,
       notices,
       localFallbackKeys: fallbackKeys(),
+      retired,
+      ...(retireError !== undefined ? { retireError } : {}),
     }
   }
 
