@@ -749,7 +749,11 @@ notice is shown and nothing calls this yet.
   contract: one `memoir.client` transaction (the copy to `pre-v4`, or to an inbox key when `pre-v4` is taken,
   and the sentinel with the copied `fallbackRevision`), then one library transaction (`sentinelAt`, the state of
   `pre-v4`). No live record and no sentinel yet installs the sentinel; no live record after one was written is
-  an older build's Delete all, which is 3.11's, so nothing is put back.
+  an older build's Delete all, which is 3.11's, so nothing is put back. `run` looks at the live record *before* it
+  imports anything (collect, then finish what is pending), so the stale keys of a library whose hook never ran are
+  held before any import can see them. The copy goes to `pre-v4` only while `imports.preV4` is `none`: once it is
+  `done`, `ignored` or `pending`, a later write of an older build (after its own Delete all wiped the key, say) is an
+  inbox key like any other and is imported.
 - *Verified, and what "verified" means.* If the fingerprint of the live record at retire equals the committed
   `migration.source`, `pre-v4` is `done` without an import, after a check that every `id@updatedAt` of it is in the
   library (`covered`). Otherwise `pre-v4` is `pending` and imported like any snapshot (M2). `preV4Fingerprint` is the
@@ -758,8 +762,8 @@ notice is shown and nothing calls this yet.
 - *Pending is the presence of a key.* `pre-v4` with `imports.preV4` none or pending, and every inbox key not in
   `imports.held`. Inbox keys are `uuidFromHash(sha256(label, text, counter))` with candidates 0 to 3 and the first
   free one taken inside the transaction; a taken key is never reused, a second identical snapshot gets the next
-  one. Fresh ids are the migration's formula (`oldId, key, bump`), notice copies use `derivedId(NOTICE_ID, key,
-  bump)`: two devices agree. No hashing happens inside a transaction: plan from a read, hash, write with a guard,
+  one. Fresh ids are the migration's formula (`oldId, key, bump`), notice copies use `derivedId(NOTICE_ID, createdAt,
+  0)`: two devices agree. No hashing happens inside a transaction: plan from a read, hash, write with a guard,
   `Replan` when the record's `rev` or absence moved.
 - *Stale keys at the first sentinel.* An inbox key that is there when the library has no live record (or `preV4` is
   `ignored`) is not an older build's write since the migration: it is held with the new reason `stale-source`,
@@ -768,7 +772,10 @@ notice is shown and nothing calls this yet.
   1. The watermark: X older than `clearedAt` is held, not imported; the other memoirs of that snapshot are imported
      at once and the snapshot is kept (`held` entry with `older-than-clear` and the count) until the answer.
   2. The notice memoir is ignored while unchanged (`createdAt === updatedAt` and the content equals the template).
-     Once edited it is imported as a copy under a fresh id, once (a second snapshot of the same edit is the same copy).
+     Once edited it is an ordinary memoir of the person's under the id of its copy, `derivedId(NOTICE_ID, createdAt)`:
+     the id comes from the notice's lineage, not from its content, so a second edit is the same memoir (replaced by
+     the newer one), and a copy the person deleted stays deleted (the tombstone applies) until a newer edit. The
+     watermark applies to it too, and the copy is recorded in `imports.renamed` (`oldId` the notice id).
   3. A renamed id matches on `id` plus `updatedAt`, then on the fingerprint (`memoirKey`); no match is a new
      memoir under a fresh id with a new `renamed` entry. Nothing of a renamed id is ever replaced.
   4. A tombstone with `updatedAt >= X.updatedAt` keeps X out (and puts the id in `imports.scrub`); a newer X is added
@@ -786,51 +793,73 @@ notice is shown and nothing calls this yet.
   that shares no id with `source` yields none (another lineage), and an unreadable record counts as present. A
   candidate must still be in the library with `updatedAt <= source`, not tombstoned, not in `imports.scrub`, and not
   in the new `imports.declined`. The `old-removed` notice unions open ids and replaces an answered notice. Remove
-  tombstones exactly the listed ids, and skips (counted in `skipped`) one that was edited since. Keep writes the ids
-  to `declined`, so the same absence is not asked again; a different absence is a new question. The base is never
-  replaced by a snapshot.
+  tombstones exactly the listed ids, and skips (counted in `skipped`) one that was edited since. Keep writes
+  `<id>@<updatedAt of the library's copy>` to `declined`: that version is not asked about again, a different one
+  (edited or restored since, still not newer than the source) is a new question. The base is never replaced by a
+  snapshot.
 - *`imports.held` and the answers.* A held entry is `{inboxKey, reason: 'older-than-clear' | 'stale-source', count}`.
   A snapshot that was only partly held keeps its key and its entry; Add imports it with the watermark ignored and
   deletes the key, then drops the entry, then marks the notice, so a crash leaves an entry for a key that is gone,
   which the next run drops (and the notice follows its count). A held `pre-v4` is not deleted by an answer: Add imports
-  it, Remove marks `preV4: 'ignored'`; the key waits for C. A new Delete all (3.11) clears held entries and their
-  notice; the held key goes with the stores that D already wipes.
+  it; Remove rewrites it in place without the memoirs the entry waits on (the ones the watermark kept out; ones that
+  were imported at once stay), so no title or text of what the person removed stays on disk, and marks
+  `preV4: 'ignored'` when it was still owed. The key itself waits for C. `contentCheck` (b) and (b2) do not look at a
+  `pre-v4` that is `ignored`: it was never meant to be in the library. A new Delete all (3.11) clears held entries
+  and their notice; the held key goes with the stores that D already wipes.
 - *localStorage keys.* `memoir.archive.v2` and `.v1`: one `memoir.client` transaction puts the inbox key (skipped if
   present) and rewrites the sentinel with `fallbackRevision`, and only if the live record is a sentinel; the local key
   is removed after that commit. A crash in between collects it again to the same key. `imports.lastFallbackRevision`
-  records an applied revision, and an already-applied one is only removed. A value that is not JSON is kept as text and
-  salvaged by the import.
+  records an applied revision, and an already-applied one is only removed, as is one whose revision the sentinel or
+  `pre-v4` already carries (3.6 step 4). `storage.ts`'s own rule decides what is stale: an unmarked v2 (its revision
+  is `local-v2:<updatedAt>`) that is not newer than the migrated record's `updatedAt` is a copy the old record
+  already superseded. It is held as `stale-source` (written before its key exists, never imported, never a base
+  for deletion proposals), and the person may still Add it. A marked one is a fallback by its revision alone. A
+  value that is not JSON is kept as text and salvaged by the import.
 - *Scrub.* Not called by `run`. Ids are `imports.scrub` plus `meta['scrub']`. `pre-v4` is rewritten in place (one
   put); a held snapshot is moved to a new key without the ids (meta entry first, then put and delete in one client
   transaction, then the old entry removed), never edited in place; salvage records and their `meta['salvage-index']`
   entries go in one library transaction (an index that lists fewer records than the store holds is checked
   against the store); processed ids then leave both lists. The list is a work queue and the tombstone is the long
-  memory. A pending inbox key is not scrubbed: its import will keep the id out. A held entry's count follows
-  what the key holds, so a run cut after the rewrite brings it right; a snapshot scrubbed to nothing ends its notice.
+  memory. A pending inbox key is not scrubbed: its import will keep the id out. A held entry's count is the number
+  of memoirs that still wait in the key (the watermark's, or all of a stale one), not the ones that were imported at
+  once, and follows what the key holds, so a run cut after the rewrite brings it right; a snapshot scrubbed to
+  nothing ends its notice. A deleted renamed memoir (a duplicate id kept under a fresh one) is scrubbed through
+  `imports.renamed`: the old copy in `pre-v4` and in held snapshots is the record with the entry's `oldId` and
+  fingerprint (the keeper's copy under the same id stays), and the `duplicate-id` salvage record is matched the
+  same way, in the one salvage transaction that also removes its index entry.
 - *Old builds.* The sentinel is read by the P1a build (the current `storage.ts`), by step 2 (master, 00d11b2, no
   P1a) and by step 1 (`deploy/step-1`, fb40176; the last two are vendored verbatim under `old-builds/` with their
   headers, only to be driven in tests). Tests pin, for each, that after the retire it reads one notice memoir, writes
   nothing to `memoir.library`, and that its first save is imported with no loss, no stripping and no resurrection.
-- *Crash sweeps.* Twelve scenarios (retire with no hook, a changed live record with several batches, inbox keys with
-  replace, add, notice copy and junk, held, localStorage, scrub of the stores, scrub of held snapshots, both answers of
-  old-held, the stale-source answer, both answers of old-removed). Each cut point count is pinned, each cut is
+- *Crash sweeps.* Sixteen scenarios (retire with no hook, a changed live record with several batches, inbox keys with
+  replace, add, notice copy and junk, held, localStorage, a stale localStorage fallback, scrub of the stores, scrub of
+  held snapshots, scrub of a deleted renamed memoir, no hook with stale inbox keys, a save after an older build's
+  Delete all, both answers of old-held, the stale-source answer, both answers of old-removed). Each cut point count is pinned, each cut is
   followed by a read in all three old builds (the old record or the notice memoir, nothing else), the rerun ends equal
   to an uninterrupted run, and a further run writes nothing. The sweeps found one bug (a scrub cut after the
-  in-place rewrite left a stale count), fixed above.
+  in-place rewrite left a stale count), fixed above. Round 1 of the review found ten more, each now a test:
+  stale inbox keys imported when the hook did not run, a save after an older build's Delete all never imported,
+  Remove on a held `pre-v4` leaving the text on disk, the edited notice memoir's copy coming back and ignoring the
+  watermark, stale localStorage fallbacks collected, a deleted duplicate-id memoir surviving in `pre-v4` and salvage,
+  held counts drifting, `declined` never expiring, and two documentation items.
 - *`contentCheck()`* is Release C's (a), (b) and (b2). (c) (the backup times) and (d) (the clock) are C's: it does
   not have those inputs.
 - *Judgment calls.* `declined` and the `stale-source` reason are new fields of `ImportsState` (no new store, no
   format change: an older value without them reads as empty). The retire is not held by the watermark (it moves
   data between two keys; the import decides).
-- *Not here, for 4c.* The lease: every library write of this module calls `options.fence(tx, step)` first, but the
-  salvage writes and `answerOldRemoved`'s removals go through the 3c library, which has no seam yet; 4c should give
-  `library.salvage` and `library.remove` the same `fence`. Without Web Locks nothing here is mutually exclusive.
+- *Not here, for 4c.* The lease: every library write of this module calls `options.fence(tx, step)` first, and the
+  salvage writes pass it to `library.salvage` as `inTransaction`. `answerOldRemoved`'s removals go through
+  `library.remove`, which has no such seam yet; 4c should give it the same `fence`. Without Web Locks nothing here is
+  mutually exclusive.
 - *For 4d.* `run` is idempotent and cut-safe at every commit; the fuzz can call it after any old-build write.
 - *For 5a.* Call `imports.run()` on every launch, after the migration (and `clear.open()`), and wire
   `migration.onCommitted` to `imports.onCommitted()`. Call `scrub()` when idle, never inside `run`. The two
   answers are the buttons of `old-held` and `old-removed` (Add or Remove; Keep or Remove); an answer to a notice
   that is not open returns `skipped: 'no-notice'`. Nothing here shows a notice or a count: it is the
-  notices record plus the `totals` of `run`.
+  notices record plus the `totals` of `run`. **Wording of `old-removed`.** The candidates are memoirs that a snapshot
+  of an older build no longer lists; that is not the same as the person deleting them (an older build may have lost
+  them, or never had them), so the copy must not say "you deleted". Say something like "these are no longer in an
+  older version's copy" and offer Keep (the default) and Remove.
 - *Open questions.* (1) A held snapshot has no age limit; should an unanswered `old-held` expire (and who deletes
   its key)? (2) An inbox that is never drained because the library is not authoritative keeps old writes forever;
   5a's copy should say so. (3) `run` takes at most 8 rounds of collect-and-import per call; an old tab that writes

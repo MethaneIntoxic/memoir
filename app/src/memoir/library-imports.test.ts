@@ -812,7 +812,7 @@ test('N1: Keep is remembered: the same absence in the next snapshot is not propo
   await step1Write(browser, stale.filter(({ id }) => id !== 'm07'))
   done(await one.imports.run())
   assert.deepEqual(await one.imports.answerOldRemoved('keep'), { result: 'done', count: 1, skipped: 0 })
-  assert.deepEqual(importsOf(browser.idb).declined, ['m07'])
+  assert.deepEqual(importsOf(browser.idb).declined, [`m07@${(record(browser.idb, 'm07') as MemoirRecord).updatedAt}`], 'the version that was kept')
   assert.equal(libraryIds(browser.idb).includes('m07'), true)
   await step1Write(browser, stale.filter(({ id }) => id !== 'm07'))
   done(await one.imports.run())
@@ -1192,6 +1192,244 @@ test('old-build pin, the step 1 build (deploy/step-1): a stale tab that edits a 
   assert.equal(noticesOf(browser.idb).some((notice) => notice.kind === 'old-removed'), false)
 })
 
+
+// ---------------------------------------------------------------------------------------------------
+// Review round 1: probes
+
+async function step1Clear(browser: Browser): Promise<void> {
+  installWindow(browser)
+  await step1.clearArchiveStorage()
+}
+
+test('A: with no hook, the launch-time run holds the stale inbox keys before anything can import them', async () => {
+  const { browser } = staleSourceBrowser()
+  const one = page(browser, { hook: false })
+  committed(await one.migration.migrate())
+  assert.equal(importsOf(browser.idb).preV4, 'ignored')
+  assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), false, 'no sentinel yet: the hook did not run')
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.retire, 'sentinel-installed')
+  assert.equal(outcome.snapshots, 0, 'nothing was imported')
+  assert.deepEqual(libraryIds(browser.idb), [], 'the stale key did not come back')
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 1 }])
+  assert.ok(inboxKeys(browser.idb).includes(`${INBOX}x1`))
+  assert.equal(noticesOf(browser.idb).filter((notice) => notice.kind === 'old-held').length, 1)
+})
+
+test('B: a memoir saved in an older build after that build\'s own Delete all is imported (pre-v4 is done, so the write is an inbox key)', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  await step1Clear(browser)
+  await step1Write(browser, [memoir('new-after', { updatedAt: LATER })])
+  await one.clear.open()
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.retire, 'collected')
+  assert.equal(outcome.snapshots, 1)
+  assert.equal(body(browser.idb, 'new-after').title, 'Title of new-after')
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), true)
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4) ?? null).includes('new-after'), false, 'pre-v4 is the first retire\'s copy only')
+})
+
+test('C: Remove on a held pre-v4 takes the removed memoirs off the disk; the content check passes', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord([memoir('a', { title: 'Secret A' }), memoir('b'), memoir('c')]) }])
+  installWindow(browser)
+  const tab = await step1Load(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  await one.clear.deleteAll()
+  await step1Write(browser, tab)
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held[0].inboxKey, PRE_V4, 'the held copy is pre-v4')
+  assert.ok(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('Secret A'))
+
+  assert.deepEqual(await one.imports.answerOldHeld('remove'), { result: 'done', count: 1, skipped: 0 })
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('Secret A'), false, 'no title or text of it is left')
+  assert.deepEqual(importsOf(browser.idb).held, [])
+  await one.imports.scrub()
+  assert.deepEqual(await one.imports.contentCheck(), { result: 'done', ok: true, problems: [] })
+})
+
+test('C: Remove keeps the memoirs of a partly held pre-v4 that were imported at once', async () => {
+  const browser = createFakeBrowser()
+  const one = await seedHeld(browser)
+  done(await one.imports.run())
+  await one.imports.answerOldHeld('remove')
+  const rest = (clientView(browser.idb).get(PRE_V4) as { memoirs: Array<{ id: string }> }).memoirs.map(({ id }) => id)
+  assert.deepEqual(rest, ['after'])
+  assert.deepEqual(libraryIds(browser.idb), ['after'])
+})
+
+test('a pre-v4 that was ignored (a stale source) is not asked to be covered by the library: the content check passes', async () => {
+  const { page: one } = staleSourceBrowser()
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  await one.imports.answerOldHeld('remove')
+  assert.deepEqual(await one.imports.contentCheck(), { result: 'done', ok: true, problems: [] })
+})
+
+function noticeEdit(notes: string, updatedAt: string): Record<string, unknown> {
+  return { ...noticeMemoir(), notes, updatedAt }
+}
+
+test('D: a deleted copy of the edited notice memoir stays deleted when the same tab saves again', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  const typed = noticeEdit('My own words, typed in an old build.', LATER)
+  writeLive(browser, [typed])
+  done(await one.imports.run())
+  const copies = libraryIds(browser.idb).filter((id) => !['a', 'b', 'c'].includes(id))
+  assert.equal(copies.length, 1)
+  const copy = await summaryOf(one, copies[0])
+  await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'])
+
+  writeLive(browser, [typed])
+  const again = done(await one.imports.run())
+  assert.equal(again.totals.deleted, 1, 'the tombstone keeps it out')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'])
+  // A later edit of it is a deliberate new write and comes back, under the same id.
+  writeLive(browser, [noticeEdit('And then more.', '2026-06-05T00:00:00.000Z')])
+  done(await one.imports.run())
+  assert.deepEqual(libraryIds(browser.idb).filter((id) => !['a', 'b', 'c'].includes(id)), copies)
+  assert.equal(body(browser.idb, copies[0]).notes, 'And then more.')
+})
+
+test('D: two different edits of the notice memoir are one memoir, not two, and the copy is recorded like a renamed id', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  writeLive(browser, [noticeEdit('first', LATER)])
+  done(await one.imports.run())
+  writeLive(browser, [noticeEdit('second', '2026-06-04T00:00:00.000Z')])
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.totals.updated, 1)
+  assert.equal(outcome.totals.noticeCopies, 0)
+  const copies = libraryIds(browser.idb).filter((id) => !['a', 'b', 'c'].includes(id))
+  assert.equal(copies.length, 1)
+  assert.equal(body(browser.idb, copies[0]).notes, 'second')
+  assert.deepEqual(importsOf(browser.idb).renamed.map(({ oldId, newId }) => ({ oldId, newId })), [{ oldId: NOTICE_MEMOIR_ID, newId: copies[0] }])
+})
+
+test('D: the notice memoir edited before a Delete all is held by the watermark like any memoir', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  await one.clear.deleteAll()
+  writeLive(browser, [noticeEdit('from before the Delete all', '2026-05-01T00:00:00.000Z')])
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.totals.held, 1)
+  assert.equal(outcome.totals.noticeCopies, 0)
+  assert.deepEqual(libraryIds(browser.idb), [])
+  assert.equal(importsOf(browser.idb).held[0].count, 1)
+})
+
+test('1: an unmarked v2 older than the migrated record is stale: held, never imported, and nothing is proposed for removal', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  // Older than the old record the migration read (SEEDED_AT).
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('a'), memoir('d')] }))
+  done(await one.imports.run())
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'], 'd did not come back')
+  assert.equal(browser.localStorage.data.has(LS_V2), false)
+  assert.equal(noticesOf(browser.idb).some((notice) => notice.kind === 'old-removed'), false, 'b and c are not proposed for removal')
+  assert.equal(importsOf(browser.idb).held.length, 1)
+  assert.equal(importsOf(browser.idb).held[0].reason, 'stale-source')
+  assert.equal(importsOf(browser.idb).lastFallbackRevision, undefined)
+  // The person may still add it.
+  await one.imports.answerOldHeld('add')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c', 'd'])
+})
+
+test('1: a fallback whose revision the old record or the sentinel already carries is only removed (3.6 step 4)', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: { ...oldRecord(STANDARD()), fallbackRevision: 'rev-7' } }])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  browser.localStorage.data.set(LS_V2, fallback([memoir('x1', { updatedAt: LATER })], 'rev-7'))
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.localCollected, 0)
+  assert.equal(browser.localStorage.data.has(LS_V2), false)
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'])
+  assert.deepEqual(importsOf(browser.idb).held, [])
+  // The unmarked form of the same revision: `local-v2:<updatedAt>` equal to what the sentinel carries.
+  const other = createFakeBrowser()
+  seedClient(other.idb, [{ key: LIVE, value: { ...oldRecord(STANDARD()), fallbackRevision: `local-v2:${LATER}` } }])
+  installWindow(other)
+  const two = page(other)
+  committed(await two.migration.migrate())
+  other.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: LATER, memoirs: [memoir('x2', { updatedAt: LATER })] }))
+  assert.equal(done(await two.imports.run()).localCollected, 0)
+  assert.deepEqual(libraryIds(other.idb), ['a', 'b', 'c'])
+})
+
+test('2: deleting a renamed (duplicate-id) memoir and scrubbing leaves no title or text of it in pre-v4 or salvage; the keeper\'s copy stays', async () => {
+  const browser = createFakeBrowser()
+  const dupA = memoir('dup', { title: 'First of dup' })
+  const dupB = memoir('dup', { title: 'Second of dup', updatedAt: '2026-04-26T12:00:00.000Z', assets: [photo('asset-1', 'otherphoto')] })
+  const one = await retired(browser, [dupA, dupB, memoir('z')])
+  const moved = importsOf(browser.idb).renamed.find((entry) => entry.newId !== null)?.newId as string
+  assert.ok(moved)
+  assert.ok(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('Second of dup'))
+  assert.ok(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('Second of dup'))
+  const copy = await summaryOf(one, moved)
+  await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+
+  const outcome = await one.imports.scrub()
+  assert.equal(outcome.result, 'done')
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('Second of dup'), false)
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('Second of dup'), false)
+  assert.equal(JSON.stringify(await one.library.listSalvage()).includes('Second of dup'), false)
+  assert.equal(JSON.stringify(metaValue(browser.idb, 'salvage-index')).includes('Second of dup'), false)
+  assert.ok(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('First of dup'), 'the keeper\'s copy is still there')
+  assert.ok(libraryIds(browser.idb).includes('dup'))
+  // A stale tab that still has the second copy does not bring it back: the renamed entry matches it.
+  writeLive(browser, [dupA, dupB])
+  done(await one.imports.run())
+  assert.equal(libraryIds(browser.idb).includes(moved), false)
+  assert.equal(libraryIds(browser.idb).length, 2)
+})
+
+test('3: the held count after a scrub counts what is still held, not the memoirs that were imported at once', async () => {
+  const browser = createFakeBrowser()
+  const one = await seedHeld(browser)
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held[0].count, 3)
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: ['a'] })
+  await one.imports.scrub()
+  assert.equal(importsOf(browser.idb).held[0].count, 2, 'b and c wait; "after" was imported')
+  assert.equal((noticesOf(browser.idb).find((notice) => notice.kind === 'old-held') as { count: number }).count, 2)
+  // The same for a held inbox key that is moved.
+  writeLive(browser, [...STANDARD(), memoir('after2', { updatedAt: LATER })])
+  done(await one.imports.run())
+  const inbox = importsOf(browser.idb).held.find((entry) => entry.inboxKey !== PRE_V4)
+  assert.equal(inbox?.count, 3)
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: ['c'] })
+  await one.imports.scrub()
+  assert.deepEqual(importsOf(browser.idb).held.map((entry) => entry.count).sort(), [1, 2])
+})
+
+test('4: a Keep is for the version that was kept: a different version of the same id is asked again', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(thirty()) }])
+  installWindow(browser)
+  const stale = await step1Load(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  const without = stale.filter(({ id }) => id !== 'm07')
+  await step1Write(browser, without)
+  done(await one.imports.run())
+  await one.imports.answerOldRemoved('keep')
+  await step1Write(browser, without)
+  done(await one.imports.run())
+  assert.equal(noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed')?.state, 'kept', 'the same version: not asked again')
+  // The library's copy is now another version (restored from a backup, say), still not newer than the source.
+  const held = record(browser.idb, 'm07') as MemoirRecord
+  view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).set('m07', { ...held, updatedAt: '2026-04-02T00:00:00.000Z' })
+  await step1Write(browser, without)
+  done(await one.imports.run())
+  assert.deepEqual(noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed'), { kind: 'old-removed', at: new Date(T0).toISOString(), ids: ['m07'], state: 'open' })
+})
 // ---------------------------------------------------------------------------------------------------
 // Crash sweeps (5.2): every commit of a scenario is cut before and after, the page restarts, an older build reads
 // memoir.client, the work is finished by the next run, and the end state is the one of an uninterrupted run.
@@ -1288,7 +1526,40 @@ async function seedStale(browser: Browser): Promise<void> {
   done(await one.imports.run())
 }
 
+async function seedStaleNoHook(browser: Browser): Promise<void> {
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER })]) },
+  ])
+  installWindow(browser)
+  committed(await page(browser, { hook: false }).migration.migrate())
+}
+
+async function seedOldDeleteAll(browser: Browser): Promise<void> {
+  await retired(browser, STANDARD())
+  await step1Clear(browser)
+  await step1Write(browser, [memoir('new-after', { updatedAt: LATER })])
+}
+
+async function seedRenamedScrub(browser: Browser): Promise<void> {
+  const dupA = memoir('dup', { title: 'First of dup' })
+  const dupB = memoir('dup', { title: 'Second of dup', updatedAt: '2026-04-26T12:00:00.000Z', assets: [photo('asset-1', 'otherphoto')] })
+  const one = await retired(browser, [dupA, dupB, memoir('z')])
+  const moved = importsOf(browser.idb).renamed.find((entry) => entry.newId !== null)?.newId as string
+  const copy = await summaryOf(one, moved)
+  await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+}
+
+async function seedStaleLocal(browser: Browser): Promise<void> {
+  await retired(browser, STANDARD())
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('a'), memoir('d')] }))
+}
+
 const importScenarios: ImportScenario[] = [
+  { name: 'no hook and stale inbox keys (A)', seed: seedStaleNoHook, act: (browser) => page(browser, { hook: false }).imports.run() },
+  { name: 'a save after an older build\'s Delete all (B)', seed: seedOldDeleteAll, act: (browser) => page(browser).imports.run() },
+  { name: 'scrub of a deleted renamed memoir', seed: seedRenamedScrub, act: (browser) => page(browser).imports.scrub() },
+  { name: 'a stale localStorage fallback', seed: seedStaleLocal, act: (browser) => page(browser).imports.run() },
   { name: 'launch-time retire with no hook', seed: seedRetireLaunch, act: (browser) => page(browser, { hook: false }).imports.run() },
   { name: 'changed live record with a pending pre-v4, one memoir a batch', seed: seedChangedLive, options: { imports: { batchMemoirs: 1 } }, act: (browser) => page(browser, { imports: { batchMemoirs: 1 } }).imports.run() },
   { name: 'inbox keys: replace, add, notice copy, junk', seed: seedInboxKeys, act: (browser) => page(browser, { imports: { batchMemoirs: 2 } }).imports.run() },
@@ -1313,10 +1584,14 @@ const IMPORT_POINTS: Record<string, { commits: number; local: number }> = {
   'scrub of pre-v4, salvage and the lists': { commits: 3, local: 0 },
   'scrub of held snapshots': { commits: 7, local: 0 },
   'answer old-held Add': { commits: 8, local: 0 },
-  'answer old-held Remove': { commits: 4, local: 0 },
+  'answer old-held Remove': { commits: 5, local: 0 },
   'answer old-held Add, stale source': { commits: 5, local: 0 },
   'answer old-removed Remove': { commits: 2, local: 0 },
   'answer old-removed Keep': { commits: 1, local: 0 },
+  'no hook and stale inbox keys (A)': { commits: 3, local: 0 },
+  'a save after an older build\'s Delete all (B)': { commits: 5, local: 0 },
+  'scrub of a deleted renamed memoir': { commits: 3, local: 0 },
+  'a stale localStorage fallback': { commits: 2, local: 1 },
 }
 
 async function readsOfOldBuilds(browser: Browser) {
@@ -1395,7 +1670,7 @@ async function importSweep(scenario: ImportScenario, kind: 'before' | 'after' | 
 
 for (const scenario of importScenarios) {
   for (const kind of ['before', 'after', 'local'] as const) {
-    if (kind === 'local' && scenario.name !== 'localStorage fallback') continue
+    if (kind === 'local' && !scenario.name.includes('localStorage')) continue
     test(`crash sweep, ${scenario.name}: every ${kind === 'local' ? 'localStorage write' : `commit ${kind}`} ends whole, an older build reads memoir.client, a rerun ends where an uninterrupted run ends`, async () => {
       await importSweep(scenario, kind)
     })

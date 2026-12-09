@@ -160,7 +160,10 @@ export type ImportsState = {
    */
   held: Array<{ inboxKey: string; reason: 'older-than-clear' | 'stale-source'; count: number }>
   scrub: string[]
-  /** Ids the person answered Keep to in `old-removed` (4b): they are not proposed again. Absent until there is one. */
+  /**
+   * What the person answered Keep to in `old-removed` (4b), as `<id>@<updatedAt of the library's copy>`: that version is
+   * not proposed again, a different one (the memoir was edited or restored since) is asked afresh. Absent until there is one.
+   */
   declined?: string[]
 }
 
