@@ -1042,7 +1042,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     if (isSentinel(old.live)) return { kind: 'sentinel', containers, corrupt, preV4Date, usesPreV4: old.hasPreV4 }
     // A live record that is not a sentinel (an old build saved over it) is the newest version of everything: last, so it wins a tie.
     containers.push({ origin: 'idb:memoir.archive', value: old.live, records: storedRecords(old.live) })
-    return { kind: 'live', containers, corrupt, preV4Date: null, usesPreV4: old.hasPreV4 }
+    return { kind: 'live', containers, corrupt, preV4Date, usesPreV4: old.hasPreV4 }
   }
 
   // --- the quota check (3.5)
@@ -1223,7 +1223,11 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
         const metas = tx.objectStore(STORE_META)
         const current: unknown = await idbRequest(metas.get(MIGRATION_KEY))
         if (isCopying(current) && current.id === id) {
-          metas.put({ ...current, attempts: Math.max(0, current.attempts - 1) } satisfies MigrationState, MIGRATION_KEY)
+          // The back-off counts from the last attempt that was not forgiven, so the time of the one taken back goes too.
+          const next: Copying = { ...current, attempts: Math.max(0, current.attempts - 1) }
+          if (prior.lastAt !== null) next.lastAttemptAt = prior.lastAt
+          else delete next.lastAttemptAt
+          metas.put(next satisfies MigrationState, MIGRATION_KEY)
         }
       }))
     } catch {
@@ -1261,7 +1265,17 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     // --- the state this run resumes: what an earlier attempt of the same plan has already put in the library
     const resumed = await step((handle) => readMeta(handle, [MIGRATION_KEY]), signal)
     const earlier = resumed[MIGRATION_KEY]
-    const sameCopy = isCopying(earlier) && earlier.id === id && earlier.source.ids !== '' && sameFingerprint(earlier.source, plan.fingerprint)
+    const recorded = isCopying(earlier) && earlier.id === id && earlier.source.ids !== ''
+    const sameCopy = recorded && sameFingerprint(earlier.source, plan.fingerprint)
+    if (recorded && !sameCopy) {
+      // The old data changed since the earlier attempt: that copy is stale and goes now, not at the next write, so the
+      // quota check below sees the room it will really have (the stale copy is in `usage`).
+      await step((handle) => handle.write(COPY_STORES, async (tx) => {
+        const { migration } = await guard(tx, id, 'start')
+        clearCopy(tx)
+        tx.objectStore(STORE_META).put({ ...(migration as Copying), source: PLACEHOLDER_FINGERPRINT, copied: 0, total: 0 } satisfies MigrationState, MIGRATION_KEY)
+      }), signal)
+    }
     let copiedBytes = 0
     if (sameCopy && earlier.copied > 0) {
       for (const entry of plan.entries.slice(0, earlier.copied)) copiedBytes += entry.bytes
@@ -1387,7 +1401,10 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     // --- 5. commit: one transaction
     await progress('committing', copied, total)
     // A library rebuilt from the retired copy says so (3.5 source table); one with nothing to rebuild from says that.
-    const notices: Array<'library-rebuilt' | 'library-not-found'> = kind === 'sentinel' ? [containers.length > 0 ? 'library-rebuilt' : 'library-not-found'] : []
+    // A live record that was merged with `pre-v4` or inbox keys is a rebuild too: the person should know it holds older data.
+    const notices: Array<'library-rebuilt' | 'library-not-found'> = kind === 'sentinel'
+      ? [containers.length > 0 ? 'library-rebuilt' : 'library-not-found']
+      : kind === 'live' && containers.length > 1 ? ['library-rebuilt'] : []
     const origin: LibraryMeta['origin'] = kind === 'missing' ? 'fresh' : 'migrated'
     const at = now().toISOString()
     const rebuiltFrom = preV4Date ?? plan.fingerprint.updatedAt
@@ -1396,7 +1413,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     const preV4State: Pick<ImportsState, 'preV4' | 'preV4Fingerprint'> = usesPreV4 && preV4Fingerprint !== null
       ? { preV4: 'done', preV4Fingerprint }
       : { preV4: hasPreV4 ? 'ignored' : 'none' }
-    await step((handle) => handle.write([STORE_META], async (tx) => {
+    const committing = step((handle) => handle.write([STORE_META], async (tx) => {
       const { lib } = await guard(tx, id, 'commit')
       const metas = tx.objectStore(STORE_META)
       const priorImports: unknown = await idbRequest(metas.get(IMPORTS_KEY))
@@ -1426,6 +1443,16 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       metas.put(next, LIBRARY_META_KEY)
       metas.put({ state: 'committed', id, at, source: reported } satisfies MigrationState, MIGRATION_KEY)
     }), signal)
+    try {
+      await committing
+    } catch (error) {
+      // A connection dropped under the commit after it had landed: the step was repeated and found the library
+      // authoritative. When it is this run's own commit (`migrationId`), this run committed; anything else is another run's.
+      if (!(error instanceof MigrationStop) || error.reason !== 'authoritative') throw error
+      const found = await step((handle) => readMeta(handle, [LIBRARY_META_KEY]), signal)
+      const lib = found[LIBRARY_META_KEY]
+      if (!(isRecord(lib) && lib.authoritative === true && lib.migrationId === id)) throw error
+    }
 
     // Committed. What follows cannot undo it.
     removeMirrors()

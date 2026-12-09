@@ -31,7 +31,7 @@ import {
   STORE_TOMBSTONES,
 } from './library-store.ts'
 import type { ImportsState, LibraryMeta, MigrationState, Notice } from './library-store.ts'
-import { createArchiveStore, readArchiveWithReport } from './storage.ts'
+import { createArchiveStore, readArchiveWithReport, updateArchiveLockHeld } from './storage.ts'
 import { NOTICE_MEMOIR_ID, readStoredRecord } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -101,6 +101,25 @@ function installWindow(browser: Browser): void {
 
 type PageOptions = Partial<LibraryMigrationOptions>
 
+/**
+ * The reconcile pass of a page that dies with the browser. A crash makes the pass's own transaction fail, and the pass
+ * swallows every error on purpose, so without this the dead page would carry on and find the restarted browser working.
+ * The fake's `epoch` moves at every crash and restart: a pass that finds it moved never gives control back.
+ */
+function reconcileOf(fake: FakeIdb): () => Promise<unknown> {
+  return async () => {
+    const epoch = fake.epoch
+    try {
+      await updateArchiveLockHeld((memoirs) => memoirs)
+    } catch (error) {
+      if (fake.epoch !== epoch) return new Promise<never>(() => undefined)
+      throw error
+    }
+    if (fake.epoch !== epoch) return new Promise<never>(() => undefined)
+    return undefined
+  }
+}
+
 /** A page: its own connections, the browser's locks and localStorage. */
 function page(browser: Browser, options: PageOptions = {}) {
   const store = createLibraryStore({ indexedDB: browser.idb.indexedDB })
@@ -123,6 +142,7 @@ function page(browser: Browser, options: PageOptions = {}) {
     today: () => '2026-06-01',
     createId: () => 'mig-1',
     build: 'test',
+    reconcile: reconcileOf(browser.idb),
     ...options,
   })
   return { store, library, clear, migration }
@@ -593,7 +613,8 @@ test('a live record that is not a sentinel, with pre-v4 and inbox keys beside it
   assert.equal((await one.library.load('both'))?.title, 'both, in the inbox', 'inbox over pre-v4')
   assert.equal((await one.library.load('shadow'))?.title, 'shadow, in live', 'live over both')
   assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).has(NOTICE_MEMOIR_ID), false)
-  assert.deepEqual(result.notices, [], 'a live source rebuilds nothing, so it says nothing')
+  assert.deepEqual(result.notices, ['library-rebuilt'], 'the library holds older data than the live record: the person is told')
+  assert.deepEqual(metaValue(browser.idb, 'notices'), [{ kind: 'library-rebuilt', at: new Date(T0).toISOString(), from: '2026-05-05T00:00:00.000Z' }], 'dated by the copy it was completed from')
   const imports = metaValue(browser.idb, 'imports') as ImportsState
   assert.equal(imports.preV4, 'done')
   assert.deepEqual(imports.preV4Fingerprint, await fingerprintOldRecord(preV4))
@@ -1141,6 +1162,100 @@ test('memoir.client not answering in time does not count as an attempt either', 
   committed(await migrated(browser, SMALL))
 })
 
+test('an abort after two killed runs, once the day has passed, leaves nothing to wait for: the next run goes ahead at once', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  await assert.rejects(migrated(browser, failing), /killed/)
+  await assert.rejects(migrated(browser, failing), /killed/)
+  clockMs = T0 + 86_400_000
+  const controller = new AbortController()
+  await assert.rejects(
+    page(browser, { ...SMALL, onProgress: ({ phase }) => { if (phase === 'copying') controller.abort() } }).migration.migrate({ signal: controller.signal }),
+    (error) => (error as { name?: string }).name === 'AbortError',
+  )
+  const state = metaValue(browser.idb, 'migration') as { attempts: number; lastAttemptAt: string }
+  assert.equal(state.attempts, 2)
+  assert.equal(state.lastAttemptAt, new Date(T0).toISOString(), 'the time of the attempt that was taken back is taken back too')
+  const mirror = JSON.parse(browser.localStorage.getItem(MIGRATION_ATTEMPTS_KEY) ?? 'null') as { attempts: number; at: string }
+  assert.deepEqual([mirror.attempts, mirror.at], [2, new Date(T0).toISOString()])
+  const next = await migrated(browser, SMALL)
+  assert.notEqual(next.result, 'waiting')
+  committed(next)
+})
+
+test('a live record merged with only inbox keys is a rebuild too, dated by the newest data it holds', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: LIVE, value: oldRecord([memoir('mine')], '2026-05-21T00:00:00.000Z') },
+    { key: `${INBOX}a`, value: oldRecord([memoir('inboxed')], '2026-05-11T00:00:00.000Z') },
+  ])
+  installWindow(browser)
+  const result = committed(await migrated(browser))
+  assert.deepEqual(result.notices, ['library-rebuilt'])
+  assert.deepEqual(await libraryIds(browser), ['inboxed', 'mine'])
+  assert.equal((metaValue(browser.idb, 'imports') as ImportsState).preV4, 'none')
+})
+
+test('a copy of a source that has changed is cleared before the quota check, so the check sees the room it will really have', async () => {
+  const browser = createFakeBrowser()
+  const records = Array.from({ length: 6 }, (_, index) => memoir(`m${index}`, {}, 2000))
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(records) }])
+  installWindow(browser)
+  await assert.rejects(migrated(browser, { ...SMALL, estimate: null, onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied === 4) throw new Error('killed') } }), /killed/)
+  assert.equal(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size, 4)
+  // An old build saves again: the source is not the one the copy was made from.
+  view(browser.idb, CLIENT, ARCHIVE).set(LIVE, oldRecord([...records, memoir('m6', {}, 2000)], '2026-05-02T00:00:00.000Z'))
+  const held: number[] = []
+  const outcome = await migrated(browser, {
+    ...SMALL,
+    estimate: async () => {
+      held.push(view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).size)
+      return { usage: browser.idb.usageBytes(), quota: browser.idb.usageBytes() + (1 << 30) }
+    },
+  })
+  committed(outcome)
+  assert.deepEqual(held, [0], 'the stale copy was gone when the room was measured')
+  assert.equal((await libraryIds(browser)).length, 7)
+})
+
+test('a commit that landed before a dropped connection is this run\'s own: it finishes as committed, the hook runs, the mirrors go', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const fake = browser.idb
+  let hooked = 0
+  const outcome = await migrated(browser, {
+    ...SMALL,
+    onCommitted: () => { hooked += 1 },
+    onProgress: ({ phase }) => {
+      if (phase !== 'committing') return
+      // The commit of this very run is already there when the step is (re)tried: the state a repeated step finds.
+      const metas = view(fake, LIBRARY_DB_NAME, STORE_META)
+      metas.set('library', { ...(metas.get('library') as LibraryMeta), authoritative: true, migrationId: 'mig-1' })
+    },
+  })
+  committed(outcome)
+  assert.equal(hooked, 1)
+  assert.deepEqual(localKeys(browser), [])
+})
+
+test('an authoritative library with another run\'s id is not this run\'s commit: skipped, the hook does not run', async () => {
+  const browser = createFakeBrowser()
+  seedRich(browser)
+  const fake = browser.idb
+  let hooked = 0
+  const outcome = await migrated(browser, {
+    ...SMALL,
+    onCommitted: () => { hooked += 1 },
+    onProgress: ({ phase }) => {
+      if (phase !== 'committing') return
+      const metas = view(fake, LIBRARY_DB_NAME, STORE_META)
+      metas.set('library', { ...(metas.get('library') as LibraryMeta), authoritative: true, migrationId: 'someone-else' })
+    },
+  })
+  assert.deepEqual(outcome, { result: 'skipped', reason: 'authoritative' })
+  assert.equal(hooked, 0)
+})
+
 test('records that do not add up against their own plan block the run with reason error, the copy cleared; Try again is a new run', async () => {
   const browser = createFakeBrowser()
   seedRich(browser)
@@ -1296,15 +1411,6 @@ async function assertConsistent(browser: Browser, scenario: Scenario, label: str
   }
 }
 
-/**
- * A crashed page runs no more code, but the fake only stops what the page asks of the browser afterwards. A step that
- * swallows the crash error (the reconcile pass swallows every error, on purpose) would go on, and would find the
- * restarted browser working. Letting its pending continuations run into the dead browser first keeps the test honest.
- */
-async function deadPageSettles(): Promise<void> {
-  for (let tick = 0; tick < 5; tick += 1) await new Promise<void>((resolve) => setTimeout(resolve, 2))
-}
-
 type Cut = { kind: 'none' } | { kind: 'before' | 'after' | 'local'; n: number }
 
 async function runScenario(scenario: Scenario, cut: Cut) {
@@ -1356,7 +1462,6 @@ async function sweep(scenario: Scenario, kind: 'before' | 'after' | 'local', exp
       break
     }
     points += 1
-    await deadPageSettles()
     run.fake.restart()
     const { browser, fake } = run
     // Whatever the cut, the old record is what it was, and an older build reads it.
@@ -1491,8 +1596,7 @@ test('crash sweep, quota ran out and the person tries again: every cut of the re
       else fake.crashAfterCommit(n)
       const run = await fake.runUntilCrash(page(browser, scenario.options).migration.migrate({ retry: true }))
       if (!run.crashed) break
-      await deadPageSettles()
-      fake.restart()
+        fake.restart()
       assert.deepEqual(clientSnapshot(fake), before, `${kind} ${n}: the old record is untouched`)
       assert.deepEqual(await oldBuildReads(browser), scenario.ids.slice().sort().filter((id) => id.startsWith('m')), `${kind} ${n}: an older build reads it`)
       await assertConsistent(browser, scenario, `${kind} ${n}`)
