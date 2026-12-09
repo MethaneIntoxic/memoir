@@ -400,7 +400,7 @@ function chunk(items: readonly ParsedItem[], count: number, bytes: number): Pars
 }
 
 /** What `withoutWhere` asks about a record: its id (readable or not), and the memoir when it can be read. */
-type DropQuestion = (id: string | null, memoir: Memoir | null) => boolean | Promise<boolean>
+type DropQuestion = (id: string | null, memoir: Memoir | null, raw: unknown) => boolean | Promise<boolean>
 
 /** `value` without the records `drop` says to remove, in the same shape (a bare array stays one, an envelope keeps its other keys). */
 async function withoutWhere(value: unknown, drop: DropQuestion): Promise<unknown> {
@@ -410,32 +410,53 @@ async function withoutWhere(value: unknown, drop: DropQuestion): Promise<unknown
   for (const raw of records) {
     const item = readStoredRecord(raw)
     const id = item?.memoir.id ?? describeUnreadableRecord(raw).id
-    if (!(await drop(id, item?.memoir ?? null))) kept.push(raw)
+    if (!(await drop(id, item?.memoir ?? null, raw))) kept.push(raw)
   }
   if (kept.length === records.length) return value
   return Array.isArray(value) ? kept : { ...(value as Record<string, unknown>), memoirs: kept }
 }
 
+/** What a scrub knows about the deleted renamed memoirs: their entries, all the entries, and the verbatim copies kept in salvage. */
+type RenamedScope = {
+  /** The entries whose `newId` is being scrubbed. */
+  doomed: readonly RenamedEntry[]
+  /** Every entry (the keeper of a duplicate id has one with `newId: null`). */
+  all: readonly RenamedEntry[]
+  /** The `duplicate-id` salvage records of the doomed entries: the exact value the migration kept of each old copy. */
+  verbatim: ReadonlyArray<{ oldId: string; key: string; raw: unknown }>
+}
+
 /**
- * `value` without the records of `ids`, and without the old copy a deleted renamed memoir stands for: a duplicate-id memoir
- * lives in the library under a fresh id and in the old copies under the old id, which the keeper still uses, so that
- * copy is told apart by the time or the fingerprint the `renamed` entry recorded.
+ * `value` without the records of `ids`, and without the old copy a deleted renamed memoir stands for. A duplicate-id memoir
+ * lives in the library under a fresh id and in the old copies under the old id, which the keeper still uses. The entry's
+ * `key` is the fingerprint of what the app can see, so two old copies that differ only in a field the app does not know
+ * have the same one: when salvage holds the old copy verbatim, only a record equal to it, key by key, goes; with no
+ * verbatim copy the fingerprint decides, unless the keeper's own fingerprint is the same (then nothing can tell them apart,
+ * and the keeper's copy is not touched).
  */
-function withoutIds(value: unknown, ids: ReadonlySet<string>, renamed: readonly RenamedEntry[]): Promise<unknown> {
-  return withoutWhere(value, async (id, memoir) => {
+function withoutIds(value: unknown, ids: ReadonlySet<string>, scope: RenamedScope): Promise<unknown> {
+  return withoutWhere(value, async (id, memoir, raw) => {
     if (id === null) return false
     if (ids.has(id)) return true
     if (!memoir) return false
-    const entries = renamed.filter((entry) => entry.oldId === id)
+    const entries = scope.doomed.filter((entry) => entry.oldId === id)
     if (entries.length === 0) return false
     const key = await memoirKey(memoir)
-    return entries.some((entry) => entry.key === key)
+    if (!entries.some((entry) => entry.key === key)) return false
+    const copies = scope.verbatim.filter((copy) => copy.oldId === id && copy.key === key)
+    if (copies.length > 0) return copies.some((copy) => sameRaw(copy.raw, raw))
+    return !scope.all.some((entry) => entry.oldId === id && entry.newId === null && entry.key === key)
   })
+}
+
+/** Every memoir but the notice memoir as the sentinel put it there: an edited one holds the person's own words. */
+function isPersonsMemoir(memoir: Memoir): boolean {
+  return memoir.id !== NOTICE_MEMOIR_ID || !noticeUnchanged(memoir)
 }
 
 /** Whether a memoir of a snapshot is one that a held entry waits on: the watermark's (`older-than-clear`), or any (`stale-source`). */
 function isHeldMemoir(reason: 'older-than-clear' | 'stale-source', lib: LibraryMeta | null, memoir: Memoir): boolean {
-  return memoir.id !== NOTICE_MEMOIR_ID && (reason === 'stale-source' || isOlderThanClear(lib, memoir.updatedAt))
+  return isPersonsMemoir(memoir) && (reason === 'stale-source' || isOlderThanClear(lib, memoir.updatedAt))
 }
 
 /** The memoirs of a snapshot that are still waiting (a partly held snapshot also holds ones that were imported at once). */
@@ -453,7 +474,7 @@ function memoirCount(value: unknown): number {
   let count = 0
   for (const raw of storedRecords(value) ?? []) {
     const item = readStoredRecord(raw)
-    if (item && item.memoir.id !== NOTICE_MEMOIR_ID) count += 1
+    if (item && isPersonsMemoir(item.memoir)) count += 1
   }
   return count
 }
@@ -796,6 +817,15 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
    * back (3.5 table). They are held with the reason `stale-source` (`old-held`); the person decides. Written before the
    * sentinel, so a crash leaves them held.
    */
+  /**
+   * What was there before this library had a sentinel and is not an older build's write since: the inbox keys, and a
+   * `pre-v4` that was ignored (the migration found no live record: an older build's Delete all). The person answers for
+   * them, so Release C never deletes a copy nobody asked about.
+   */
+  function staleKeys(view: ClientView, imports: ImportsState): string[] {
+    return [...(view.hasPreV4 && imports.preV4 === 'ignored' ? [PRE_V4] : []), ...view.inboxKeys]
+  }
+
   async function holdStale(handle: LibraryHandle, keys: readonly string[]): Promise<void> {
     const entries: ImportsState['held'] = []
     for (const key of keys) {
@@ -864,7 +894,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       if (view.live === undefined) {
         // An older build's Delete all removed it, or there never was one. After a sentinel was written, that is for 3.11.
         if (lib.sentinelAt !== undefined) return 'gone'
-        if (view.exists) await holdStale(handle, view.inboxKeys)
+        if (view.exists) await holdStale(handle, staleKeys(view, imports))
         const at = now().toISOString()
         const done = await writeClient(async (records) => {
           if ((await idbRequest(records.get(LIVE))) !== undefined) return false
@@ -903,7 +933,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const fallbackRevision = isRecord(view.live) && typeof view.live.fallbackRevision === 'string' ? view.live.fallbackRevision : undefined
       const sentinel = buildSentinel({ at, migrationId: lib.migrationId ?? 'fresh', ...(fallbackRevision !== undefined ? { fallbackRevision } : {}) })
       // Stale inbox keys (3.5 table): held before the sentinel exists, so a crash cannot import them.
-      if (lib.sentinelAt === undefined && imports.preV4 === 'ignored') await holdStale(handle, view.inboxKeys)
+      if (lib.sentinelAt === undefined && imports.preV4 === 'ignored') await holdStale(handle, staleKeys(view, imports))
 
       const outcome = await writeClient(async (records) => {
         const current: unknown = await idbRequest(records.get(LIVE))
@@ -985,15 +1015,20 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       if (verdict === 'stale') {
         // Older than what was migrated (storage.ts's own rule for an unmarked v2): not a write since, so it must not come
         // back (3.5 table). It waits for the person like any stale snapshot; the key is held before it exists.
-        const count = memoirCount(value)
+        // Only what the library does not have at that version or a newer one is a question; a copy that holds nothing the
+        // person lacks is dropped, its unreadable values kept in salvage.
+        const count = state.imports ? await waitingCount(handle, value, state.imports) : memoirCount(value)
         if (count > 0) {
           await addHeld(handle, [{ inboxKey: target, reason: 'stale-source', count }])
           await writeClient(async (records) => {
             if ((await idbRequest(records.getKey(target))) === undefined) records.put(value, target)
           })
+          collected += 1
+        } else {
+          const unreadable = splitSnapshot(value, 'inbox').salvage
+          if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => options.fence?.(tx, 'import') })
         }
         drop(key)
-        collected += 1
         continue
       }
       const wrote = await writeClient(async (records) => {
@@ -1008,6 +1043,17 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       collected += 1
     }
     return collected
+  }
+
+  /** The memoirs of a stale snapshot the library lacks (not there at that version or a newer one, no tombstone, no renamed match), and the edited notice memoirs. */
+  async function waitingCount(handle: LibraryHandle, value: unknown, imports: ImportsState): Promise<number> {
+    const edited = splitSnapshot(value, 'inbox').items.filter((item) => item.memoir.id === NOTICE_MEMOIR_ID && !noticeUnchanged(item.memoir)).length
+    return (await covered(handle, value, imports)).missing.length + edited
+  }
+
+  /** The count a held entry shows for what is in `value` now. */
+  async function stillWaiting(handle: LibraryHandle, value: unknown, reason: 'older-than-clear' | 'stale-source', lib: LibraryMeta | null, imports: ImportsState): Promise<number> {
+    return reason === 'stale-source' ? waitingCount(handle, value, imports) : heldCount(value, reason, lib)
   }
 
   /**
@@ -1476,12 +1522,13 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   // --- scrub (3.6 "Privacy of deleted memoirs")
 
   /**
-   * The salvage keys of the old copies a deleted renamed memoir stands for: a record kept verbatim under the old id (the
-   * `duplicate-id` copy of the migration) that is the same memoir as the `renamed` entry, by its time or its fingerprint.
-   * Read and matched before the transaction that deletes them (the match needs hashing).
+   * The old copies a deleted renamed memoir stands for that salvage keeps verbatim (the `duplicate-id` record of the
+   * migration): their salvage keys (to delete) and their exact values (to find the same record in `pre-v4`). A record
+   * under the old id that is the same memoir as the `renamed` entry, by its fingerprint. Read and matched before the
+   * transaction that deletes them (the match needs hashing).
    */
-  async function renamedCopies(handle: LibraryHandle, entries: readonly RenamedEntry[]): Promise<string[]> {
-    if (entries.length === 0) return []
+  async function renamedCopies(handle: LibraryHandle, entries: readonly RenamedEntry[]): Promise<{ keys: string[]; verbatim: RenamedScope['verbatim'] }> {
+    if (entries.length === 0) return { keys: [], verbatim: [] }
     const oldIds = new Set(entries.map((entry) => entry.oldId))
     const candidates = await readTx(handle, [STORE_SALVAGE], async (tx) => {
       const found: Array<{ key: string; raw: unknown; id: string }> = []
@@ -1496,13 +1543,17 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       return found
     })
     const keys: string[] = []
+    const verbatim: Array<{ oldId: string; key: string; raw: unknown }> = []
     for (const { key, raw, id } of candidates) {
       const memoir = readStoredRecord(raw)?.memoir
       if (!memoir) continue
       const fingerprint = await memoirKey(memoir)
-      if (entries.some((entry) => entry.oldId === id && entry.key === fingerprint)) keys.push(key)
+      if (entries.some((entry) => entry.oldId === id && entry.key === fingerprint)) {
+        keys.push(key)
+        verbatim.push({ oldId: id, key: fingerprint, raw })
+      }
     }
-    return keys
+    return { keys, verbatim }
   }
 
   async function scrubLocked(handle: LibraryHandle, signal?: AbortSignal): Promise<ScrubOutcome> {
@@ -1520,13 +1571,15 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       // still what it was made from.
       const lib = gate.state.library
       const doomedRenames = gate.imports.renamed.filter((entry) => entry.newId !== null && ids.has(entry.newId))
+      const copies = await renamedCopies(handle, doomedRenames)
+      const scope: RenamedScope = { doomed: doomedRenames, all: gate.imports.renamed, verbatim: copies.verbatim }
       let remaining: number | null = null
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const value = await readClientKey(PRE_V4)
         if (value === undefined) break
-        const next = await withoutIds(value, ids, doomedRenames)
+        const next = await withoutIds(value, ids, scope)
         const heldHere = gate.imports.held.find((entry) => entry.inboxKey === PRE_V4)
-        remaining = heldHere ? heldCount(next, heldHere.reason, lib) : null
+        remaining = heldHere ? await stillWaiting(handle, next, heldHere.reason, lib, gate.imports) : null
         if (next === value) break
         const wrote = await writeClient(async (records) => {
           if (!sameRaw(await idbRequest(records.get(PRE_V4)), value)) return false
@@ -1556,9 +1609,9 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         if (entry.inboxKey === PRE_V4) continue
         const value = await readClientKey(entry.inboxKey)
         if (value === undefined) continue
-        const next = await withoutIds(value, ids, doomedRenames)
+        const next = await withoutIds(value, ids, scope)
         if (next === value) continue
-        const count = heldCount(next, entry.reason, lib)
+        const count = await stillWaiting(handle, next, entry.reason, lib, gate.imports)
         const target = (await inboxCandidates('scrub', `${entry.inboxKey}\n${[...ids].sort().join(',')}`))[0]
         // The new key is held before it exists and the old entry is dropped after the old key is gone: a crash anywhere
         // leaves every key that holds something either held or absent.
@@ -1581,14 +1634,13 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
 
       // Salvage: the matching records and their entries in `meta['salvage-index']`, in one transaction.
       signal?.throwIfAborted()
-      const copies = await renamedCopies(handle, doomedRenames)
       outcome.salvage = await handle.write([STORE_SALVAGE], async (tx) => {
         await options.fence?.(tx, 'scrub')
         const metas = tx.objectStore(STORE_META)
         const salvage = tx.objectStore(STORE_SALVAGE)
         const listed: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))
         const index = Array.isArray(listed) ? listed.filter((entry): entry is Record<string, unknown> => isRecord(entry) && typeof entry.key === 'string') : []
-        const doomed = new Set<string>(copies)
+        const doomed = new Set<string>(copies.keys)
         for (const entry of index) if (typeof entry.id === 'string' && ids.has(entry.id)) doomed.add(entry.key as string)
         // An index that lists fewer records than the store holds (3c rebuilds it on the next salvage) must not hide one.
         const count = (await idbRequest(salvage.count())) as number
@@ -1750,8 +1802,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         problems.push({ check: 'a', detail: `the notice ${notice.kind} is open` })
       }
     }
-    // A `pre-v4` that was ignored (an older build's Delete all, or the person said Remove) was never meant to be in the library: nothing to cover.
-    const value = view.hasPreV4 && gate.imports.preV4 !== 'ignored' ? await readClientKey(PRE_V4) : undefined
+    const value = view.hasPreV4 ? await readClientKey(PRE_V4) : undefined
     if (value !== undefined) {
       const missing = (await covered(handle, value, gate.imports)).missing
       if (missing.length > 0) problems.push({ check: 'b', detail: `not in the library: ${missing.join(', ')}` })

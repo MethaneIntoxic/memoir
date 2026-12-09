@@ -477,11 +477,11 @@ test('no live record before any sentinel: what was in the inbox is stale and is 
   committed(await one.migration.migrate())
   assert.equal(importsOf(browser.idb).preV4, 'ignored')
   assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), true, 'the sentinel was installed')
-  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 1 }])
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: PRE_V4, reason: 'stale-source', count: 1 }, { inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 1 }], 'the ignored pre-v4 is asked about too')
   const outcome = done(await one.imports.run())
   assert.equal(outcome.snapshots, 0)
   assert.deepEqual(libraryIds(browser.idb), [])
-  assert.deepEqual(noticesOf(browser.idb).filter((notice) => notice.kind === 'old-held'), [{ kind: 'old-held', at: new Date(T0).toISOString(), count: 1, state: 'open' }])
+  assert.deepEqual(noticesOf(browser.idb).filter((notice) => notice.kind === 'old-held'), [{ kind: 'old-held', at: new Date(T0).toISOString(), count: 2, state: 'open' }])
   assert.ok(inboxKeys(browser.idb).includes(`${INBOX}x1`), 'the key stays until the person answers')
 })
 
@@ -944,9 +944,10 @@ test('stale-source snapshots are the person\'s: Add imports them, Remove deletes
     committed(await one.migration.migrate())
     done(await one.imports.run())
     assert.deepEqual(libraryIds(browser.idb), [])
-    assert.deepEqual(await one.imports.answerOldHeld(answer), { result: 'done', count: 1, skipped: 0 })
-    assert.deepEqual(libraryIds(browser.idb), answer === 'add' ? ['inboxed'] : [])
+    assert.deepEqual(await one.imports.answerOldHeld(answer), { result: 'done', count: 2, skipped: 0 })
+    assert.deepEqual(libraryIds(browser.idb), answer === 'add' ? ['inboxed', 'old-a'] : [])
     assert.deepEqual(inboxKeys(browser.idb), [])
+    if (answer === 'remove') assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('old-a'), false, 'Remove takes the old copy off the disk too')
     assert.deepEqual(importsOf(browser.idb).held, [])
     assert.equal((noticesOf(browser.idb).find((notice) => notice.kind === 'old-held') as { state: string }).state, answer === 'add' ? 'added' : 'removed')
     assert.deepEqual(await one.imports.answerOldHeld(answer), { result: 'skipped', reason: 'no-notice' })
@@ -1211,7 +1212,7 @@ test('A: with no hook, the launch-time run holds the stale inbox keys before any
   assert.equal(outcome.retire, 'sentinel-installed')
   assert.equal(outcome.snapshots, 0, 'nothing was imported')
   assert.deepEqual(libraryIds(browser.idb), [], 'the stale key did not come back')
-  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 1 }])
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: PRE_V4, reason: 'stale-source', count: 1 }, { inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 1 }])
   assert.ok(inboxKeys(browser.idb).includes(`${INBOX}x1`))
   assert.equal(noticesOf(browser.idb).filter((notice) => notice.kind === 'old-held').length, 1)
 })
@@ -1261,12 +1262,34 @@ test('C: Remove keeps the memoirs of a partly held pre-v4 that were imported at 
   assert.deepEqual(libraryIds(browser.idb), ['after'])
 })
 
-test('a pre-v4 that was ignored (a stale source) is not asked to be covered by the library: the content check passes', async () => {
-  const { page: one } = staleSourceBrowser()
+test('N1: an ignored pre-v4 is asked about like the inbox keys, and the content check blocks until the person answers', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: PRE_V4, value: oldRecord([memoir('old-a')]) }])
+  installWindow(browser)
+  const one = page(browser)
   committed(await one.migration.migrate())
+  assert.equal(importsOf(browser.idb).preV4, 'ignored')
   done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: PRE_V4, reason: 'stale-source', count: 1 }])
+  assert.deepEqual(noticesOf(browser.idb).filter((notice) => notice.kind === 'old-held'), [{ kind: 'old-held', at: new Date(T0).toISOString(), count: 1, state: 'open' }])
+  assert.deepEqual(libraryIds(browser.idb), [])
+  const blocked = await one.imports.contentCheck()
+  assert.ok(blocked.result === 'done' && !blocked.ok && blocked.problems.some((problem) => problem.check === 'a'), 'C may not delete a copy nobody was asked about')
+  // Remove: the rewrite in place, and the check passes. Add: imported, and it passes.
   await one.imports.answerOldHeld('remove')
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('old-a'), false)
   assert.deepEqual(await one.imports.contentCheck(), { result: 'done', ok: true, problems: [] })
+
+  const other = createFakeBrowser()
+  seedClient(other.idb, [{ key: PRE_V4, value: oldRecord([memoir('old-a')]) }])
+  installWindow(other)
+  const two = page(other, { hook: false })
+  committed(await two.migration.migrate())
+  done(await two.imports.run())
+  assert.equal(importsOf(other.idb).held.length, 1, 'held by the launch-time run too')
+  await two.imports.answerOldHeld('add')
+  assert.deepEqual(libraryIds(other.idb), ['old-a'])
+  assert.deepEqual(await two.imports.contentCheck(), { result: 'done', ok: true, problems: [] })
 })
 
 function noticeEdit(notes: string, updatedAt: string): Record<string, unknown> {
@@ -1409,6 +1432,78 @@ test('3: the held count after a scrub counts what is still held, not the memoirs
   assert.deepEqual(importsOf(browser.idb).held.map((entry) => entry.count).sort(), [1, 2])
 })
 
+
+// ---------------------------------------------------------------------------------------------------
+// Review round 2: probes
+
+test('N2: a scrub through renamed does not drop the keeper\'s pre-v4 copy when the two differ only in a field the app does not know', async () => {
+  const browser = createFakeBrowser()
+  const keeper = memoir('dup', { title: 'Keeper of dup' })
+  const twin = { ...keeper, extraUnknown: 'only the twin has this' }
+  const one = await retired(browser, [keeper, twin, memoir('z')])
+  const renamed = importsOf(browser.idb).renamed
+  const moved = renamed.find((entry) => entry.newId !== null)
+  assert.ok(moved, 'the twin was added under a fresh id')
+  const keeperEntry = renamed.find((entry) => entry.newId === null)
+  assert.equal(keeperEntry?.key, moved.key, 'the two have the same fingerprint: only the verbatim copy tells them apart')
+  const copy = await summaryOf(one, moved.newId as string)
+  await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+
+  assert.equal((await one.imports.scrub()).result, 'done')
+  const rest = (clientView(browser.idb).get(PRE_V4) as { memoirs: Array<Record<string, unknown>> }).memoirs
+  assert.deepEqual(rest.map(({ id }) => id).sort(), ['dup', 'z'], 'the keeper stays')
+  assert.equal(JSON.stringify(rest).includes('only the twin has this'), false, 'the twin does not')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('only the twin has this'), false)
+  assert.ok(libraryIds(browser.idb).includes('dup'))
+})
+
+test('N3: an edited notice memoir held by the watermark is taken out of pre-v4 by Remove, and counted like the others', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  await one.clear.deleteAll()
+  writeLive(browser, [noticeEdit('my private words', '2026-05-01T00:00:00.000Z')])
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: PRE_V4, reason: 'older-than-clear', count: 1 }])
+  assert.ok(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('my private words'))
+  await one.imports.answerOldHeld('remove')
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('my private words'), false)
+  assert.deepEqual(await one.imports.contentCheck(), { result: 'done', ok: true, problems: [] })
+
+  // And a scrub of such a held snapshot counts it the same way.
+  const other = createFakeBrowser()
+  const two = await retired(other, STANDARD())
+  await two.clear.deleteAll()
+  writeLive(other, [noticeEdit('my private words', '2026-05-01T00:00:00.000Z'), memoir('q')])
+  done(await two.imports.run())
+  assert.equal(importsOf(other.idb).held[0].count, 2)
+  view(other.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(other.idb), scrub: ['q'] })
+  await two.imports.scrub()
+  assert.equal(importsOf(other.idb).held[0].count, 1)
+})
+
+test('N4: a stale fallback the library already covers opens no old-held; the key is dropped and an unreadable value kept in salvage', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('a'), memoir('b'), { id: 'broken', title: 'Secret of a broken one' }] }))
+  const outcome = done(await one.imports.run())
+  assert.equal(outcome.localCollected, 0)
+  assert.equal(browser.localStorage.data.has(LS_V2), false)
+  assert.deepEqual(importsOf(browser.idb).held, [])
+  assert.equal(noticesOf(browser.idb).some((notice) => notice.kind === 'old-held'), false)
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  assert.deepEqual(salvageIds(browser.idb), ['broken'], 'what could not be read is kept')
+
+  // One memoir the library lacks: only that one is a question.
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('a'), memoir('b'), memoir('d')] }))
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held.map((entry) => entry.count), [1])
+  // A memoir the person deleted is covered by its tombstone: not a question either.
+  const c = await summaryOf(one, 'c')
+  await one.library.remove('c', c.updatedAt, c.rev)
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('c')] }))
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held.map((entry) => entry.count), [1])
+})
 test('4: a Keep is for the version that was kept: a different version of the same id is asked again', async () => {
   const browser = createFakeBrowser()
   seedClient(browser.idb, [{ key: LIVE, value: oldRecord(thirty()) }])
@@ -1585,7 +1680,7 @@ const IMPORT_POINTS: Record<string, { commits: number; local: number }> = {
   'scrub of held snapshots': { commits: 7, local: 0 },
   'answer old-held Add': { commits: 8, local: 0 },
   'answer old-held Remove': { commits: 5, local: 0 },
-  'answer old-held Add, stale source': { commits: 5, local: 0 },
+  'answer old-held Add, stale source': { commits: 8, local: 0 },
   'answer old-removed Remove': { commits: 2, local: 0 },
   'answer old-removed Keep': { commits: 1, local: 0 },
   'no hook and stale inbox keys (A)': { commits: 3, local: 0 },
