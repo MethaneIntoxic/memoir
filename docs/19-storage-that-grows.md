@@ -983,6 +983,17 @@ change to the order above):
   the intent stays, marked `clientPending: true`, with no receipt and no `sentinelAt`; the old layout stays closed
   to writes, and `open()` tries step 3 again each time. So no persistent failure can leave `memoir.library`
   holding what was deleted, and none can leave the old layout open to a write the replay would wipe.
+- *A `memoir.client` that does not answer.* IndexedDB queues an open behind a delete that another connection is
+  blocking, and the queue does not move until that connection closes; waiting for it would hold the Web Lock, and
+  with it the whole tab, for as long as the other tab does. Every open and delete of `memoir.client` in
+  `library-clear.ts` therefore gives up after `clientTimeoutMs` (default 5 seconds, `ClientTimeoutError`; a
+  connection that comes through late is closed again). In the replay that is a failed step 3: the fallback
+  delete times out too, step 4 still clears the library's own copy, the intent stays (`clientPending`), and
+  `open()` rejects with `PartialArchiveClearError` (cause `ClientTimeoutError`) and releases the lock, so
+  `list()` answers with `clearPending` and the next `open()` tries again. In the detection it is `checked: false`
+  and nothing is raised. (A queued open that did get through after the other tab let go would have created
+  `memoir.client`, so the run after that can see an existing, empty database: the residual risk below, answered by
+  Keep.)
 - *Replay.* Intent present: finish it. No intent and a `v2:` marker: if any `clear-receipt` exists the marker is
   stale (its Delete all finished, or an older one's leftover): it is removed and **nothing is replayed**; only
   with neither an intent nor a receipt is the marker replayed, from step 2, in the library's mode. Step 5 removes
@@ -1021,14 +1032,24 @@ change to the order above):
   snapshot for 4b to collect; a sentinel over it would destroy it), then sets `sentinelAt` and the notice's state
   to `kept`. The notice stays `open` until the last step, so a crash in between is repeated by pressing Keep
   again. *Remove all* is `deleteAll()`; it removes every notice and the v1 marker with everything else.
+- *For 5a: reads of the old layout are not withheld.* `loadArchive` and `readArchive` (the legacy path) still
+  return the old record while a clear is pending; that is kept. 5a must call `peekClearState` before it shows
+  the old list and, when it says a clear is pending (`intent`, or a v2 marker with no receipt), show "Delete all
+  not finished" with a way to retry (`open()`) instead of the list. It must tell the person when
+  `DeleteAllResult.localKeysLeft` is not empty ("Some copies on this device could not be removed"), and it must
+  explain the case where a v2 marker exists but the library cannot be opened: the clear cannot be finished or
+  checked, the old list must not be shown as current, and the person should try again later or restart.
 - *The sentinel* is built by `buildSentinel` in `library-clear.ts` (version 3, the notice memoir under
   `NOTICE_MEMOIR_ID`, one placeholder photo, no seal, `v4: { migrationId, at }`; `migrationId` is the library's, or
   `'fresh'`). 4b reuses it for the retire step.
 - *The watermark.* `meta['library'].clearedAt` is set by every Delete all; `isOlderThanClear(meta, updatedAt)`
   (in `library-store.ts`, re-exported by `library-clear.ts`) is the comparison (at or before). `save` uses it
   today: a save with a non-null `base` whose record is missing and whose `base.updatedAt` is at or before
-  `clearedAt` is refused with `LibraryClearedBaseError` (a stale tab's copy of a memoir Delete all removed; a
-  copy made after the Delete all is a deliberate new write, as after a single delete). The merge of 3c does not
+  `clearedAt`, **and which has no tombstone**, is refused with `LibraryClearedBaseError` (a stale tab's copy of a
+  memoir Delete all removed; a copy made after the Delete all is a deliberate new write, as after a single delete).
+  A tombstone means the id was deleted the ordinary way since (for example Delete all, a restore that brought the
+  memoir back with its old `updatedAt`, then a delete in another tab), and the single-delete rule applies:
+  the save is a deliberate new write. The merge of 3c does not
   use it (a restore the person asked for ignores it). The import rules of 3.6 (4b) are the other reader.
 - *For 4b.* Delete all wipes `pre-v4` and the inbox with the rest of `memoir.client` and, in an authoritative
   library, leaves `meta['imports']` explicitly empty (see step 4), so "nothing pending" is a record, not a

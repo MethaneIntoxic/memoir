@@ -136,6 +136,11 @@ export type LibraryClearOptions = {
   localStorage?: Storage | null
   now?: () => Date
   createId?: () => string
+  /**
+   * How long to wait for an open or a delete of `memoir.client` before giving that step up for now (default
+   * `CLIENT_TIMEOUT_MS`). The Web Lock is held meanwhile, so this is how long a tab can be frozen by another one.
+   */
+  clientTimeoutMs?: number
 }
 
 export type DeleteAllMode = ClearIntent['mode']
@@ -220,8 +225,56 @@ type Progress = { changed: boolean }
 
 type ClientOpen = { db: IDBDatabase; created: boolean }
 
-function openClient(factory: IDBFactory): Promise<ClientOpen> {
-  return new Promise((resolve, reject) => {
+/** How long an open or a delete of `memoir.client` is waited for, by default. */
+export const CLIENT_TIMEOUT_MS = 5000
+
+/** An open or a delete of `memoir.client` that did not answer in time (another connection never lets go). */
+export class ClientTimeoutError extends Error {
+  constructor(what: 'open' | 'delete') {
+    super(`memoir.client did not ${what} in time. Another tab may be holding it.`)
+    this.name = 'ClientTimeoutError'
+  }
+}
+
+/**
+ * A request that is given up on after `ms`. IndexedDB queues an open behind a delete that another connection is
+ * blocking, and the queue does not move until that connection closes, so waiting for it would hold the Web Lock
+ * (and so the tab) for as long as the other tab does. The request is not cancelled: `onLate` gets what it
+ * produces if it does come through, so a connection that opens late is closed again.
+ */
+function withTimeout<T>(
+  ms: number,
+  what: 'open' | 'delete',
+  start: (settle: { resolve: (value: T) => void; reject: (error: unknown) => void; late: () => boolean }) => void,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let over = false
+    let done = false
+    const timer = setTimeout(() => {
+      if (done) return
+      over = true
+      reject(new ClientTimeoutError(what))
+    }, ms)
+    start({
+      resolve: (value) => {
+        if (over) return
+        done = true
+        clearTimeout(timer)
+        resolve(value)
+      },
+      reject: (error) => {
+        if (over) return
+        done = true
+        clearTimeout(timer)
+        reject(error)
+      },
+      late: () => over,
+    })
+  })
+}
+
+function openClient(factory: IDBFactory, timeoutMs: number): Promise<ClientOpen> {
+  return withTimeout<ClientOpen>(timeoutMs, 'open', ({ resolve, reject, late }) => {
     let request: IDBOpenDBRequest
     try {
       request = factory.open(OLD_LAYOUT.databaseName, OLD_LAYOUT.databaseVersion)
@@ -237,7 +290,8 @@ function openClient(factory: IDBFactory): Promise<ClientOpen> {
       if (!database.objectStoreNames.contains(OLD_LAYOUT.storeName)) database.createObjectStore(OLD_LAYOUT.storeName)
     }
     request.onsuccess = () => {
-      if (blocked) request.result.close()
+      // Given up on already (or blocked): a connection that comes through late is closed again.
+      if (blocked || late()) request.result.close()
       else resolve({ db: request.result, created })
     }
     request.onerror = () => reject(request.error ?? new Error('Archive database open failed'))
@@ -251,10 +305,11 @@ function openClient(factory: IDBFactory): Promise<ClientOpen> {
 /** One `memoir.client` transaction. `run` may await only requests of it. */
 async function withClient<T>(
   factory: IDBFactory,
+  timeoutMs: number,
   mode: IDBTransactionMode,
   run: (store: IDBObjectStore, created: boolean) => Promise<T> | T,
 ): Promise<T> {
-  const { db, created } = await openClient(factory)
+  const { db, created } = await openClient(factory, timeoutMs)
   try {
     const tx = db.transaction(OLD_LAYOUT.storeName, mode, mode === 'readwrite' ? { durability: 'strict' } : undefined)
     const done = idbTransactionDone(tx)
@@ -309,6 +364,7 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
   const { store } = options
   const now = options.now ?? (() => new Date())
   const newId = options.createId ?? createId
+  const clientTimeout = options.clientTimeoutMs ?? CLIENT_TIMEOUT_MS
 
   function storage(): Storage | null {
     if (options.localStorage !== undefined) return options.localStorage
@@ -433,7 +489,7 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
 
   /** `memoir.client` deleted whole, for a database that cannot be opened or cleared. */
   function deleteClient(idb: IDBFactory): Promise<void> {
-    return new Promise((resolve, reject) => {
+    return withTimeout<void>(clientTimeout, 'delete', ({ resolve, reject }) => {
       let request: IDBOpenDBRequest
       try {
         request = idb.deleteDatabase(OLD_LAYOUT.databaseName)
@@ -455,7 +511,7 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
   async function clearClient(mode: DeleteAllMode, migrationId: string, progress: Progress): Promise<void> {
     const idb = factory()
     if (!idb) throw new LibraryOpenError('unavailable')
-    const clearAndSeal = () => withClient(idb, 'readwrite', (records) => {
+    const clearAndSeal = () => withClient(idb, clientTimeout, 'readwrite', (records) => {
       records.clear()
       if (mode === 'authoritative') records.put(buildSentinel({ at: now().toISOString(), migrationId }), OLD_LAYOUT.recordKey)
     })
@@ -606,7 +662,7 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
       // created it. Nothing else in the page may open it first (5a).
       const migrationId = typeof meta.migrationId === 'string' ? meta.migrationId : 'fresh'
       const at = now().toISOString()
-      const seen = await withClient(idb, 'readwrite', async (records, wasCreated) => {
+      const seen = await withClient(idb, clientTimeout, 'readwrite', async (records, wasCreated) => {
         const value: unknown = await idbRequest(records.get(OLD_LAYOUT.recordKey))
         if (wasCreated && value === undefined) records.put(buildSentinel({ at, migrationId }), OLD_LAYOUT.recordKey)
         return { value, wasCreated }
@@ -676,7 +732,7 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
           const migrationId = typeof meta.migrationId === 'string' ? meta.migrationId : 'fresh'
           // Only into an old record that is missing: whatever an older build has saved there since is a snapshot for
           // the imports (4b) to collect, and a sentinel over it would destroy it.
-          wroteSentinel = await withClient(idb, 'readwrite', async (records) => {
+          wroteSentinel = await withClient(idb, clientTimeout, 'readwrite', async (records) => {
             if ((await idbRequest(records.get(OLD_LAYOUT.recordKey))) !== undefined) return false
             records.put(buildSentinel({ at, migrationId }), OLD_LAYOUT.recordKey)
             return true

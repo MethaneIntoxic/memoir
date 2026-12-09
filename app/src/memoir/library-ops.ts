@@ -1147,7 +1147,10 @@ export function createLibrary(options: LibraryOptions): Library {
           signal?.throwIfAborted()
           // A stale tab's copy of a memoir that Delete all removed must not bring it back (3.11 watermark). A copy
           // made after the Delete all is a deliberate new write and goes through, as after a single delete.
-          if (stored === undefined && input.base !== null && isOlderThanClear(meta, input.base.updatedAt)) {
+          // An id with a tombstone was deleted the ordinary way since (the single-delete rule applies, as for any
+          // memoir whose record is gone): this only guards what Delete all removed, which leaves no tombstone.
+          if (stored === undefined && input.base !== null && isOlderThanClear(meta, input.base.updatedAt)
+            && (await idbRequest(tx.objectStore(STORE_TOMBSTONES).get(input.draft.id))) === undefined) {
             throw new LibraryClearedBaseError(input.draft.id)
           }
           const { built: result, created, real } = await buildSave(tx, input, placeholders, memo, stored, signal)

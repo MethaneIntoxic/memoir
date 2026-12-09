@@ -11,6 +11,7 @@ import {
   createLibraryClear,
   isLibraryPendingClearMarker,
   isOlderThanClear,
+  ClientTimeoutError,
   LibraryClearIncompleteError,
   LIBRARY_PENDING_CLEAR_KEY,
   MIGRATION_ATTEMPTS_KEY,
@@ -59,6 +60,8 @@ type LocalOption = {
   localStorage?: Storage | null
   /** What Delete all opens `memoir.client` through, when it should differ from the browser's. */
   client?: IDBFactory
+  /** How long Delete all waits for `memoir.client` to open or be deleted. The default is seconds; a test that expects a timeout shortens it. */
+  clientTimeoutMs?: number
 }
 
 /** A page: its own connections, the browser's locks and localStorage. */
@@ -80,6 +83,7 @@ function page(browser: Browser, options: LocalOption = {}) {
     localStorage: local,
     now,
     createId: newId,
+    ...(options.clientTimeoutMs !== undefined ? { clientTimeoutMs: options.clientTimeoutMs } : {}),
   })
   return { store, library, clear }
 }
@@ -752,6 +756,67 @@ test('a localStorage that throws does not stop Delete all; the keys it could not
   assert.equal(metaValue(crashed.fake, CLEAR_INTENT_KEY), undefined)
 })
 
+/** A connection that never closes by itself: no `versionchange` handler, as a tab that is stuck or busy has. */
+function openRaw(fake: FakeIdb, name: string): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = fake.indexedDB.open(name, 1)
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+}
+
+/** Resolves with what `promise` settles with, or with 'frozen' if it has not settled in `ms`. */
+function orFrozen<T>(promise: Promise<T>, ms = 3000): Promise<{ value: T } | { error: unknown } | 'frozen'> {
+  return Promise.race([
+    promise.then((value) => ({ value }), (error: unknown) => ({ error })),
+    new Promise<'frozen'>((resolve) => setTimeout(() => resolve('frozen'), ms)),
+  ])
+}
+
+test('a memoir.client that another connection never lets go of does not freeze open(): the step times out, the clear stays pending, the lock is released', { timeout: 30_000 }, async () => {
+  const { browser, fake } = await seeded({ authoritative: false, localStorage: false })
+  const held = await openRaw(fake, CLIENT)
+  const rule = fake.failCommit({ db: CLIENT, mode: 'readwrite', count: Infinity, error: 'UnknownError' })
+  const one = page(browser, { clientTimeoutMs: 30 })
+  // Step 3 cannot commit, and deleting the database is blocked by the connection above (and stays queued).
+  await assert.rejects(one.clear.deleteAll(), PartialArchiveClearError)
+  // The next open() would wait behind the queued delete for ever; it gives that step up and says the clear is unfinished.
+  const outcome = await orFrozen(one.clear.open())
+  assert.notEqual(outcome, 'frozen', 'open() came back')
+  assert.ok(typeof outcome === 'object' && 'error' in outcome)
+  assert.ok(outcome.error instanceof PartialArchiveClearError)
+  assert.ok(((outcome.error as Error).cause) instanceof ClientTimeoutError)
+  // The Web Lock was released, so the tab is not frozen: the library answers, and says the clear is pending.
+  const listed = await orFrozen(one.library.list())
+  assert.notEqual(listed, 'frozen')
+  assert.ok(typeof listed === 'object' && 'value' in listed && listed.value.clearPending === true)
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY))
+  // The other tab lets go: the next open() finishes it.
+  held.close()
+  rule.remove()
+  const done = await orFrozen(page(browser, { clientTimeoutMs: 1000 }).clear.open())
+  assert.notEqual(done, 'frozen')
+  await assertCleared(browser, 'not-authoritative')
+})
+
+test('detection gives up on a memoir.client it cannot open in time and releases the lock', { timeout: 30_000 }, async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  const held = await openRaw(fake, CLIENT)
+  // Someone's delete is waiting for `held`, and every open queues behind it.
+  fake.indexedDB.deleteDatabase(CLIENT)
+  const one = page(browser, { clientTimeoutMs: 30 })
+  const outcome = await orFrozen(one.clear.open())
+  assert.notEqual(outcome, 'frozen', 'open() came back')
+  assert.ok(typeof outcome === 'object' && 'value' in outcome)
+  assert.equal(outcome.value.checked, false)
+  assert.equal(outcome.value.raised, false)
+  assert.equal(outcome.value.sentinelWritten, false)
+  const listed = await orFrozen(one.library.list())
+  assert.notEqual(listed, 'frozen')
+  assert.equal(fake.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 1, 'nothing was touched')
+  held.close()
+})
+
 // ---------------------------------------------------------------------------------------------------
 // The old layout while a clear is pending (3.11, as built)
 
@@ -1096,6 +1161,27 @@ test('clearedAt is the watermark: nothing at or before it is imported (3.6), and
   assert.equal(isOlderThanClear(meta, meta.clearedAt), true, 'at the moment itself counts as before')
   assert.equal(isOlderThanClear(meta, new Date(Date.parse(meta.clearedAt) + 1).toISOString()), false)
   assert.equal(isOlderThanClear(null, 'x'), false)
+})
+
+test('after Delete all and a restore (the memoirs keep their old updatedAt), an ordinary delete in one tab leaves the other tab\'s save a deliberate new write', async () => {
+  const { browser, fake } = await seeded()
+  await page(browser).clear.deleteAll()
+  const tabA = page(browser)
+  const tabB = page(browser)
+  const restored = memoir('r')
+  const outcome = await tabA.library.merge([restored], { tombstones: 'ignore' })
+  assert.equal(outcome.added, 1)
+  const base = await tabB.library.load('r')
+  assert.ok(base)
+  assert.ok(isOlderThanClear(metaValue(fake, 'library') as LibraryMeta, base.updatedAt), 'the copy is older than clearedAt')
+  const listed = (await tabA.library.list()).summaries.find(({ id }) => id === 'r')
+  assert.ok(listed)
+  assert.deepEqual((await tabA.library.remove('r', listed.updatedAt, listed.rev)).removed, true)
+  assert.ok(fake.view(LIBRARY_DB_NAME, STORE_TOMBSTONES).has('r'))
+  // Tab B's save is not refused: a tombstone is an ordinary delete, which the single-delete rule covers.
+  const saved = await tabB.library.save({ draft: { ...base, title: 'B edit', updatedAt: '2030-01-01T00:00:00.000Z' }, base })
+  assert.equal(saved.saved.title, 'B edit')
+  assert.deepEqual((await tabB.library.list()).summaries.map(({ id }) => id), ['r'])
 })
 
 // ---------------------------------------------------------------------------------------------------
