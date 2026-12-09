@@ -656,6 +656,12 @@ export type LibraryStore = {
   open(): Promise<LibraryHandle>
   /** Closes the connection (also one that is still opening). The next `open()` opens a new one. */
   close(): void
+  /**
+   * What names the database this store opens: the IndexedDB factory it uses (null when there is none). Stores over one factory
+   * open one database, so the page's lease is kept per database, not per store object (`libraryLeaseFor`). A stand-in
+   * without it is told apart by its own identity.
+   */
+  database?(): object | null
 }
 
 /**
@@ -762,6 +768,9 @@ export function createLibraryStore(options: LibraryStoreOptions = {}): LibrarySt
       if (!mine) return
       retire(mine, mine.db)
     },
+    database() {
+      return factory()
+    },
   }
 }
 
@@ -772,8 +781,9 @@ export type LockRequester = { request: (name: string, options: { signal?: AbortS
 
 /**
  * Runs `run` under the Web Lock `memoir.archive`, as `storage.ts` does for the old record, so new and old
- * builds exclude each other where the lock exists. Without Web Locks it just runs (the lease of 3.5 is a
- * later phase).
+ * builds exclude each other where the lock exists. Without Web Locks it just runs: the lease of 3.5
+ * (`library-lease.ts`) is what a migration or an import run takes there, while ordinary saves, restores and
+ * Delete all take neither (docs/19 "As built (4c)").
  *
  * NOT REENTRANT (for 4a and everything that copies between the two layouts): Web Locks are exclusive and a
  * request waits behind the holder even when the holder is the same page, so calling this from inside `run`,

@@ -251,6 +251,15 @@ export type SalvageResult = {
   kept: number
 }
 
+/**
+ * The seam of `remove`, like `SalvageOptions`: `inTransaction` runs first inside the removal's transaction with it, before
+ * anything is read or written; throw to abort. 4c's lease fence goes here (the imports' `answerOldRemoved` removes through
+ * this, and a stale run must not).
+ */
+export type RemoveOptions = {
+  inTransaction?: (tx: IDBTransaction) => Promise<void> | void
+}
+
 /** A salvage record without its `raw`, which can be large. */
 export type SalvageSummary = Omit<SalvageRecord, 'raw'>
 
@@ -281,6 +290,18 @@ export class LibraryClearedBaseError extends Error {
     super(`The memoir ${id} was removed by Delete all, so this copy of it is not saved.`)
     this.name = 'LibraryClearedBaseError'
     this.id = id
+  }
+}
+
+/**
+ * A save or a restore refused because the library is not the authoritative copy yet (a migration is still copying, or it
+ * stopped): the person's memoirs are in the old layout until the migration commits, so a write here would be a second,
+ * diverging copy. Nothing was written. Saves, restore and merge stay on the old layout until then (5a).
+ */
+export class LibraryNotAuthoritativeError extends Error {
+  constructor() {
+    super('The library is not the authoritative copy yet, so nothing is written to it.')
+    this.name = 'LibraryNotAuthoritativeError'
   }
 }
 
@@ -323,7 +344,7 @@ export type Library = {
    * Refuses (`changed`) unless the record still has the `updatedAt` and `rev` the person looked at
    * (`MemoirSummary.rev`, `loadResult().rev`). `rev` is there because two saves can share an `updatedAt`.
    */
-  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal): Promise<RemoveResult>
+  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal, options?: RemoveOptions): Promise<RemoveResult>
   /**
    * Restore (4.2). `incoming` is what `readLibraryBackup` returned: every memoir is validated first (one that
    * `parseMemoir` refuses throws before anything is written), then each one is decided and written in its own
@@ -1000,6 +1021,7 @@ export function createLibrary(options: LibraryOptions): Library {
     const metas = tx.objectStore(STORE_META)
     const tombstones = tx.objectStore(STORE_TOMBSTONES)
     const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+    if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
     const stored: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(candidate.id))
 
     let current: { record: MemoirRecord; memoir: Memoir } | null = null
@@ -1147,6 +1169,7 @@ export function createLibrary(options: LibraryOptions): Library {
         const built = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
           const metas = tx.objectStore(STORE_META)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+          if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
@@ -1191,9 +1214,10 @@ export function createLibrary(options: LibraryOptions): Library {
       }, signal)
     },
 
-    async remove(id, expectedUpdatedAt, expectedRev, signal) {
+    async remove(id, expectedUpdatedAt, expectedRev, signal, removeOptions) {
       return locked(async (handle) => {
         const outcome = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
+          await removeOptions?.inTransaction?.(tx)
           const metas = tx.objectStore(STORE_META)
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
