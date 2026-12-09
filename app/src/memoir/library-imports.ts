@@ -92,6 +92,12 @@ export type ImportsSkipReason =
   | 'unavailable'
   /** Another run holds the lease, or took it over from this one (4c, no Web Locks): nothing more is written; the next launch or focus tries again. */
   | 'superseded'
+  /**
+   * An older build wrote (or its Delete all wiped) the live record in the middle of a run, so the sentinel the run saw is gone.
+   * No Delete all is pending: the operation stopped before writing on the old layout, and the next run collects the new record.
+   * It means "try again" (4c review).
+   */
+  | 'sentinel-changed'
 
 export type ImportTotals = {
   added: number
@@ -804,7 +810,11 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     if (!seen) return
     if (isOldPendingClearMarker(marker(OLD_LAYOUT.pendingClearKey))) throw new ImportsStop('old-clear-pending')
     if (marker(LIBRARY_PENDING_CLEAR_KEY) !== seen.marker) throw new ImportsStop('clear-pending')
-    if (sentinelTime((await idbRequest(records.get(LIVE))) as unknown) !== seen.at) throw new ImportsStop('clear-pending')
+    const live = (await idbRequest(records.get(LIVE))) as unknown
+    const at = sentinelTime(live)
+    if (at === seen.at) return
+    // A fresh sentinel is a Delete all's (or another run's retire); a record that is no sentinel any more is an older build's write.
+    throw new ImportsStop(at !== null ? 'clear-pending' : 'sentinel-changed')
   }
 
   /**

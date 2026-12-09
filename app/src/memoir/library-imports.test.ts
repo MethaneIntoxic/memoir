@@ -2193,6 +2193,36 @@ test('4c review: without Web Locks collect-local does not accept the fresh senti
   void one
 })
 
+test('4c review: an older build that overwrites the sentinel in the middle of a run stops the write with its own reason, sentinel-changed (try again), not clear-pending; the next run collects the new record', async () => {
+  const browser = noLocksBrowser()
+  await retired(browser, STANDARD())
+  browser.localStorage.data.set(LS_V2, fallback([memoir('ls1', { updatedAt: LATER })], 'r9'))
+  let fired = false
+  const real = browser.localStorage
+  const trap = new Proxy(real, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown
+      if (prop !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return (key: string) => {
+        const text = target.getItem(key)
+        if (key === LS_V2 && text !== null && !fired) {
+          fired = true
+          // An older build saves: the sentinel is replaced by its record (no Delete all, no marker).
+          writeLive(browser, [...STANDARD(), memoir('older', { updatedAt: LATER })])
+        }
+        return text
+      }
+    },
+  }) as unknown as Storage
+  const tabA = page(browser, { imports: { localStorage: trap } })
+  assert.deepEqual(await tabA.imports.run(), { result: 'skipped', reason: 'sentinel-changed' })
+  assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), false, 'the older build\'s record was not written over')
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  // Try again: the record is retired and imported, and the fallback with it.
+  done(await page(browser).imports.run())
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c', 'ls1', 'older'])
+})
+
 test('4c review: a write on the old layout is refused while a Delete all has marked itself in localStorage since the run looked', async () => {
   const browser = noLocksBrowser()
   await retired(browser, STANDARD())

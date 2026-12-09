@@ -657,9 +657,10 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   start of a migration (it only ever creates the record, idempotently) and the localStorage mirrors. `forgiveAttempt`'s write was
   unfenced and now calls the fence (a stale run cannot take back an attempt; the call is best effort and its failure is swallowed).
   **A stale run no longer leaves the localStorage quota flag behind** (4a wrote it before the guarded transaction found the run
-  was superseded, and the next run took it for its own and blocked): the flag now carries the id of the migration that set it
-  (`{v: 1, reason, at, id}`), and a run takes back **only a flag that still carries its own id** (and puts back the one it
-  replaced): a live run that set its own flag in between keeps it. A bare flag with no id (an older build's) is no run's to take back.
+  was superseded, and the next run took it for its own and blocked): the flag now carries a random nonce of the run that set it
+  (`{v: 1, reason, at, id}`; not the migration id, because a run that takes over continues the same migration), and a run takes
+  back **only a flag that still carries its own nonce** (and puts back the one it replaced, a flag an earlier run left): a live
+  run that set its own flag in between keeps it. A bare flag with no id (an older build's) is no run's to take back.
 - *What is not leased, and how it is ordered against a run (decided here: the spec is silent).* Ordinary saves, restores
   (`merge`), Delete all and the old layout take no lease; without Web Locks they take nothing, as before. The safe option is to
   **not make saves wait for a run**: a save is one transaction keyed by id, a run's batch re-reads each record it is about to
@@ -679,10 +680,12 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   scrub of `pre-v4` and of a held snapshot, `dropHeldFromPreV4`) first checks, **in the same transaction**, that the live record
   is still the sentinel the operation saw when it began (its `v4.at`; a Delete all writes a fresh one), that the `v2:`
   pending-clear marker in localStorage is still what it was then (a Delete all that began since has set a new one), and that
-  the older build's pending-clear marker is not there; otherwise the operation stops as `clear-pending` (or
-  `old-clear-pending`) and writes nothing. The operation's own sentinel writes update what it expects. The scrub of a held
+  the older build's pending-clear marker is not there; otherwise the operation stops as `clear-pending` (a fresh sentinel, or a new
+  marker: a Delete all), `old-clear-pending` (the older build's marker) or **`sentinel-changed`** (the live record is no sentinel
+  any more) and writes nothing. The operation's own sentinel writes update what it expects. The scrub of a held
   snapshot also checks in the transaction that its source key still holds what it read, so it cannot write a key a Delete all
-  removed under a new name. An older build's overwrite of the sentinel counts as a change too, so such a run stops once and the
+  removed under a new name. An older build's overwrite of the sentinel (or its Delete all wiping the key) counts as a change too, with its own reason: **5a
+  must show `sentinel-changed` as "try again" (run again soon, say nothing to the person), never as "Delete all pending"**; the
   next run retires the new record as usual. What is still unguarded: **the migration's reconcile pass**
   (`updateArchiveLockHeld`, 3.5 step 1) is one more old-layout write that no check can sit in, because it is `storage.ts`'s own
   transaction (it asks `assertNoClearPending` before it, not in it). A Delete all in the one transaction's lifetime could be
@@ -693,11 +696,13 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   not the person's copy before that. `library.save` and `library.merge` now refuse a library that is not authoritative
   (`LibraryNotAuthoritativeError`, nothing written), so a facade that routes a save to the library early fails loudly
   instead of writing a second copy that the commit would not know about.
+  **For 5b (restore): a restore must stay on the old layout until the commit.** Before it, `library.merge` refuses with
+  `LibraryNotAuthoritativeError`, with nothing written (the check is in each step's transaction).
 - *The cost.* A run takes and releases the lease even when it finds nothing to do (a launch-time `imports.run()`): two small
   commits. It could not know before reading, and a run that read first and claimed at its first write could plan against a
   state that a run that finished in between had already changed. Where the library does not exist yet the claim is part of the
   first write, so the run costs one commit more than with the lock instead of two.
-- *Tests.* 9 new in this round (1179 before, 1188 after, in the app suite; the 73 of the first round included): the review items below, and `seeded()` in `library-clear.test.ts` now makes its not-authoritative copy authoritative while it saves and turns it back (saves refuse the other kind). `library-lease.test.ts` (21): take, renew, release, token,
+- *Tests.* 11 new in the two review rounds (1179 before, 1190 after, in the app suite; the 73 of the first round included): the review items below, and `seeded()` in `library-clear.test.ts` now makes its not-authoritative copy authoritative while it saves and turns it back (saves refuse the other kind). `library-lease.test.ts` (21): take, renew, release, token,
   expiry, the cap and its edges, a damaged record, fence after takeover (the transaction is aborted and nothing it wrote stays),
   release leaving a new holder's record alone, a released lease not coming back through a late fence, the queue (order, abort
   while queued with an explicit "first started" wait instead of a timer, a run asked from inside one), the
@@ -708,14 +713,14 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   lease (refused while live, taken over once expired, next token), clock skew (a table: expired, a lease ahead, at the allowance,
   past it, a day, a thousand years, released), a damaged record, tokens going up across killed runs, the block-and-clear and the
   take-back of a stale run, a Delete all in the middle of a run, a save beside a live lease, "locks present: no lease record
-  at all", the quota flag carrying its migration id and a stale run leaving a live run's flag alone. Imports (15): two runs together, a stale run (fenced out after the rival took over, finished by the next run from
+  at all", the quota flag carrying a nonce of its run, two real runs of one migration id (the stale one leaves the live one's flag alone), and a replaced flag being put back. Imports (16): two runs together, a stale run (fenced out after the rival took over, finished by the next run from
   the key that was left), `remove` and `answerOldRemoved` fenced (a fence that throws leaves the memoir, the notice and the
   tombstones as they were; also through a real lease held by another page), a save between two batches, Delete all in the
   middle of a run, Delete all finishing between a plan and its write, the migration and the retire sharing one token, and a
   migrate and an imports run on one page queueing, and the review's five: a scrub whose held snapshot a Delete all took
   (refused in its own transaction; nothing is left after the Delete all), the collect-local variant (a fresh sentinel is not
   accepted), the same refusal for a pending-clear marker that appeared meanwhile, Add stopping when the watermark moved, and
-  `onCommitted` reporting a lost lease as `retired: false` / `superseded`. `library-ops.test.ts` has one more: save and merge
+  `onCommitted` reporting a lost lease as `retired: false` / `superseded`, and `sentinel-changed` for an older build's overwrite. `library-ops.test.ts` has one more: save and merge
   refusing a library that is not authoritative. **Sweeps with the lease:** four migration scenarios (junk/sealed/duplicate/audio
   in batches of 2, one batch, the sentinel source, the localStorage fallback with its reconcile) and seven import scenarios (the
   launch-time retire, inbox keys with replace/add/notice/junk, held snapshots, the localStorage fallback, the scrub, old-held Add,
@@ -727,7 +732,7 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   once on a dropped connection, which would claim a lease there): the test pages of these sweeps get an IndexedDB factory that
   opens nothing after the epoch that made them has moved. The 77 + 93 earlier migration and import tests, sweeps included, pass with their
   expectations unchanged (only the `page()` and `everything()` helpers of the two files were extended). Mutation checks: a fence that does not throw fails seven tests, `remove` without its hook two, the `clearedAt` guard one, the
-  old-layout check three, the Add stop one, and the flag's id check one.
+  old-layout check three, the Add stop one, and the flag's nonce check two and its put-back one.
 - *Open questions, for 5a and 5d.* (1) The lease is not renewed in a stretch of a run that has no transaction (see Renewal); 5d
   should say whether any plan or hash on a device takes longer than a lease. (2) `selectExclusion` is decided when a module is built;
   the facade builds them once, so a `navigator.locks` that appears later is not seen (it never does). (3) The packaged desktop

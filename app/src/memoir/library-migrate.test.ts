@@ -1972,38 +1972,59 @@ test('4c: the block-and-clear of a run that lost the lease writes nothing: it is
   committed(await otherPage(browser).migration.migrate())
 })
 
-test('4c review: a stale run takes back only the quota flag it set (it carries its migration id): one a live run put meanwhile stays', async () => {
-  const LIVE_FLAG = JSON.stringify({ v: 1, reason: 'quota', at: '2026-06-01T10:00:00.000Z', id: 'live-run' })
-  const browser = noLocksBrowser()
-  seedRich(browser)
-  // The flag is set by the stale run and read again to be taken back: the live run's write lands between the two.
-  let armed = false
-  const real = browser.localStorage
-  const trap = new Proxy(real, {
+/** A localStorage whose reads of the quota flag go through `onRead` (a write by another run lands there), and which tells what was set. */
+function watchedFlag(browser: Browser, onRead: (target: Browser['localStorage']) => void, onSet?: (text: string) => void): Storage {
+  return new Proxy(browser.localStorage, {
     get(target, prop) {
       const value = Reflect.get(target, prop) as unknown
       if (prop === 'setItem') {
         return (key: string, text: string) => {
-          if (key === MIGRATION_BLOCKED_KEY) armed = true
+          if (key === MIGRATION_BLOCKED_KEY) onSet?.(text)
           target.setItem(key, text)
         }
       }
       if (prop === 'getItem') {
         return (key: string) => {
-          if (key === MIGRATION_BLOCKED_KEY && armed) {
-            armed = false
-            target.setItem(MIGRATION_BLOCKED_KEY, LIVE_FLAG)
-          }
+          if (key === MIGRATION_BLOCKED_KEY) onRead(target)
           return target.getItem(key)
         }
       }
       return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
     },
   }) as unknown as Storage
+}
+
+test('4c review: a stale run takes back only the quota flag it set: two real runs on the same migration id each carry a nonce of their own, and the live run\'s flag stays', async () => {
+  // The live run, in a browser of its own: it runs out of room and leaves its flag. Its migration id is the same ('mig-1'): a run that
+  // takes over continues the migration it found.
+  const live = noLocksBrowser()
+  seedRich(live)
+  const liveRun = otherPage(live, { onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) throw new DOMException('no room', 'QuotaExceededError') } })
+  assert.equal((await liveRun.migration.migrate()).result, 'blocked')
+  const LIVE_FLAG = live.localStorage.data.get(MIGRATION_BLOCKED_KEY) as string
+  const liveId = JSON.parse(LIVE_FLAG).id as string
+  assert.ok(liveId && liveId !== 'mig-1', 'the flag names the run, not the migration')
+
+  const browser = noLocksBrowser()
+  seedRich(browser)
+  // The stale run sets its flag; the live run's lands before the stale run reads it again to take it back.
+  let armed = false
+  let staleFlag = ''
+  const trap = watchedFlag(
+    browser,
+    (target) => {
+      if (!armed) return
+      armed = false
+      target.setItem(MIGRATION_BLOCKED_KEY, LIVE_FLAG)
+    },
+    (text) => {
+      staleFlag = text
+      armed = true
+    },
+  )
   const rival = otherPage(browser)
   let blocked = false
   const stale = otherPage(browser, {
-    createId: () => 'stale-run',
     localStorage: trap,
     onProgress: async ({ phase, copied }) => {
       if (phase !== 'copying' || copied < 2 || blocked) return
@@ -2014,10 +2035,36 @@ test('4c review: a stale run takes back only the quota flag it set (it carries i
     },
   })
   assert.deepEqual(await stale.migration.migrate(), { result: 'skipped', reason: 'superseded' })
+  const staleId = JSON.parse(staleFlag).id as string
+  assert.ok(staleId && staleId !== liveId, 'two runs of one migration, two nonces')
   assert.equal(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY), LIVE_FLAG, 'the live run\'s flag was not taken back')
 })
 
-test('4c review: the quota flag a run sets names its migration', async () => {
+test('4c review: a stale run that replaced a flag puts it back (a flag left by an earlier run, found at the start, is not this run\'s to remove)', async () => {
+  const browser = noLocksBrowser()
+  seedRich(browser)
+  // An earlier run is killed in the middle of its copy; a quota flag it had set is still there.
+  const first = otherPage(browser, { onProgress: ({ phase, copied }) => { if (phase === 'copying' && copied >= 2) throw new Error('killed') } })
+  await assert.rejects(first.migration.migrate(), /killed/)
+  const LEFT = JSON.stringify({ v: 1, reason: 'quota', at: '2026-06-01T09:00:00.000Z', id: 'earlier-run' })
+  browser.localStorage.data.set(MIGRATION_BLOCKED_KEY, LEFT)
+  clockMs += 60_000
+  // The next run finds the flag and blocks at once (the flag outlived a meta write). Another run replaces the migration's state in
+  // between (it took over), so this one is superseded and takes back what it set, which puts the earlier flag back.
+  let swapped = false
+  const trap = watchedFlag(browser, () => {
+    if (swapped) return
+    swapped = true
+    const metas = view(browser.idb, LIBRARY_DB_NAME, STORE_META)
+    metas.set('migration', { ...(metas.get('migration') as object), id: 'taken-over' })
+  })
+  const stale = otherPage(browser, { localStorage: trap })
+  assert.deepEqual(await stale.migration.migrate(), { result: 'skipped', reason: 'superseded' })
+  assert.equal(swapped, true)
+  assert.equal(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY), LEFT, 'the flag that was there is back as it was')
+})
+
+test('4c review: the quota flag a run sets carries a nonce of that run, not the migration id', async () => {
   const browser = noLocksBrowser()
   seedRich(browser)
   const one = otherPage(browser, {
@@ -2027,7 +2074,8 @@ test('4c review: the quota flag a run sets names its migration', async () => {
     },
   })
   assert.equal((await one.migration.migrate()).result, 'blocked')
-  assert.deepEqual(JSON.parse(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY) as string).id, 'quota-run')
+  const id = JSON.parse(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY) as string).id as string
+  assert.ok(id && id !== 'quota-run')
 })
 
 test('4c: an aborted run that lost the lease does not take its attempt back (the write is fenced)', async () => {

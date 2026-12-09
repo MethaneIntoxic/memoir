@@ -784,7 +784,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     }
   }
 
-  /** The migration that set the flag (`id`), or null for one that carries none (an older build's, or a bare mark). */
+  /** The nonce of the run that set the flag (`id`), or null for one that carries none (an older build's, or a bare mark). */
   function blockedFlagId(raw: string | null): string | null {
     if (raw === null) return null
     try {
@@ -795,7 +795,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     }
   }
 
-  /** The flag carries the id of the migration that set it, so that only that run takes it back (4c review). */
+  /** The flag carries a nonce of the run that set it, so that only that run takes it back (4c review). */
   function setBlockedFlag(reason: string, id: string): void {
     try {
       local()?.setItem(MIGRATION_BLOCKED_KEY, JSON.stringify({ v: 1, reason, at: now().toISOString(), id }))
@@ -909,7 +909,11 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
    * meanwhile become authoritative is never cleared. The localStorage flag is written first, in case the meta write
    * itself fails (a transaction that stores anything can hit the same quota).
    */
-  let blockSeq = 0
+  /** A random id per block: no two runs share one, even on the same migration id (a run that takes over continues it). */
+  function newNonce(): string {
+    const random = (globalThis as { crypto?: { randomUUID?: () => string } }).crypto?.randomUUID
+    return typeof random === 'function' ? random.call(globalThis.crypto) : `${now().getTime()}-${Math.random().toString(36).slice(2)}`
+  }
 
   async function block(
     reason: 'quota' | 'memory' | 'verify-failed' | 'error',
@@ -919,9 +923,9 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     owner: string | null,
   ): Promise<'blocked' | 'authoritative' | 'superseded'> {
     // A run that turns out not to be the owner must leave no flag behind: the next run would take it for its own and block. It
-    // takes back only the flag it set (tagged with its migration id), and puts back the one it replaced: a live run's flag,
-    // set after this one's, stays.
-    const flagId = owner ?? `unowned-${(blockSeq += 1)}`
+    // takes back only the flag it set (tagged with a nonce of its own, not the migration id: a run that took over continues the
+    // same migration), and puts back the one it replaced: a live run's flag, set after this one's, stays.
+    const flagId = newNonce()
     const before = blockedFlagRaw()
     const dropFlag = () => {
       if (reason === 'quota') dropBlockedFlag(flagId, before)
