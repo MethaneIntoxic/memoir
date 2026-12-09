@@ -25,6 +25,8 @@ const start = Number(option('start', '1'))
 const lock = option('lock', 'both')
 const actions = process.argv.includes('--actions') ? Number(option('actions', '0')) : undefined
 const stopAfter = Number(option('stop', '5'))
+// What a replay needs besides the seed and the lock mode.
+const replayFlags = [flag('no-stories') ? '--no-stories' : '', actions !== undefined ? `--actions ${actions}` : ''].filter(Boolean).join(' ')
 const modes: LockMode[] = lock === 'locks' ? ['locks'] : lock === 'lease' ? ['lease'] : ['locks', 'lease']
 
 let failures = 0
@@ -51,7 +53,7 @@ for (let seed = start; seed < start + seeds && failures < stopAfter; seed += 1) 
       if (flag('verbose')) console.log(`seed ${seed} ${mode}: ok (${outcome.result.stats.steps} steps, ${outcome.result.stats.crashes} crashes)`)
     } else {
       failures += 1
-      console.log(`${formatFailure(outcome.failure, flag('verbose'))}\n`)
+      console.log(`${formatFailure(outcome.failure, flag('verbose'), replayFlags)}\n`)
     }
   }
   if ((seed - start + 1) % 100 === 0) console.log(`... ${seed - start + 1} seeds, ${failures} failing, ${Math.round((Date.now() - began) / 1000)} s`)

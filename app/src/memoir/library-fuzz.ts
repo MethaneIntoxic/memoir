@@ -22,7 +22,7 @@
 //  * old builds: they never write the library, and they read one notice memoir once the sentinel is in.
 //  * the migration's own oracle (5.3): with a live source, the old loader's readable memoirs equal the library's, raw against raw.
 //  * Delete all leaves nothing; settling converges; a further run of everything changes nothing.
-import { AsyncLocalStorage } from 'node:async_hooks'
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
 import { createFakeBrowser, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { createLibraryClear, buildSentinel, isSentinel } from './library-clear.ts'
@@ -275,7 +275,7 @@ export async function snapshotOf(browser: Browser): Promise<Snapshot> {
     // While the old layout is the library, what the person has is what the old loader shows (a newer localStorage fallback
     // replaces the live record), not every container's records.
     try {
-      ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+      ;(globalThis as unknown as { window: unknown }).window = pageWindow(browser, true)
       const shown = (await readArchiveWithReport({ strict: true })).memoirs
       const old = new Set(['live', LS_V2, LS_V1])
       const found: Fact[] = []
@@ -326,12 +326,23 @@ class Ledger {
   /** Per id: the versions seen, and whether the library ever held that version (only those give a content that is dead when the id is removed). */
   readonly versions = new Map<string, Array<{ updatedAt: string; key: string; lib: boolean }>>()
   readonly deadPairs = new Set<string>()
+  /** `id` and content of a dead version the library held: the content counts for that id and for the ids it was renamed to (`renamed`), not for any memoir that happens to have the same content. */
   readonly deadKeys = new Set<string>()
+  /** The ids the imports gave to copies (a duplicate's other version, an edited notice): fresh id to the id it was a copy of. */
+  readonly renamed = new Map<string, string>()
+  /** The ids the imports found to be a twin of a memoir the library had (same content, another id): nothing was copied for them (`newId: null`), so their content counts wherever it is held. */
+  readonly twins = new Set<string>()
   /** Every id the person ever removed (one at a time or by Delete all): old copies of it may be scrubbed from salvage. */
   readonly removedIds = new Set<string>()
   /** Secrets of sealed memoirs: a token that some version of the memoir carried unsealed (an old build that does not know seals stripped it) is not secret any more. */
   readonly sealedTokens = new Set<string>()
   readonly openTokens = new Set<string>()
+  /** The library records (as stored, canonical) that an imports replace of an id the library already had produced: the only ones the lenient comparison of `checkFields` and `checkPhantoms` applies to. */
+  readonly replaced = new Set<string>()
+
+  isReplaced(fact: Fact): boolean {
+    return this.replaced.has(canon(fact.raw))
+  }
 
   get secrets(): string[] {
     return ['SECRET', ...[...this.sealedTokens].filter((token) => !this.openTokens.has(token))]
@@ -377,26 +388,37 @@ class Ledger {
     for (const entry of this.versions.get(id) ?? []) {
       if (atMs(entry.updatedAt) <= atMs(updatedAt)) {
         this.deadPairs.add(this.pair(id, entry.updatedAt))
-        if (entry.lib) this.deadKeys.add(entry.key)
+        if (entry.lib) this.deadKeys.add(this.keyOf(id, entry.key))
       }
     }
   }
 
   killAll(): void {
+    // Delete all removes everything on its own terms (`exemptAll`, `checkNothingLeft`): it does not make an id one the scrub may remove from an old copy.
     for (const [id, entries] of this.versions) for (const entry of entries) {
-      this.removedIds.add(id)
       this.deadPairs.add(this.pair(id, entry.updatedAt))
-      this.deadKeys.add(entry.key)
+      this.deadKeys.add(this.keyOf(id, entry.key))
     }
   }
 
   revive(fact: Fact): void {
     this.deadPairs.delete(this.pair(fact.id, fact.updatedAt))
-    this.deadKeys.delete(fact.key)
+    this.deadKeys.delete(this.keyOf(fact.id, fact.key))
+    // A twin (matched to another memoir by its content) lives or dies with that content: the person adding it back adds it back for every id that has it.
+    if (this.twins.has(fact.id) || this.renamed.has(fact.id)) for (const dead of [...this.deadKeys]) if (dead.endsWith(`\u0000${fact.key}`)) this.deadKeys.delete(dead)
   }
 
   isDead(fact: Fact): boolean {
-    return this.deadPairs.has(this.pair(fact.id, fact.updatedAt)) || this.deadKeys.has(fact.key)
+    if (this.deadPairs.has(this.pair(fact.id, fact.updatedAt)) || this.deadKeys.has(this.keyOf(fact.id, fact.key))) return true
+    const origin = this.renamed.get(fact.id)
+    if (origin !== undefined && this.deadKeys.has(this.keyOf(origin, fact.key))) return true
+    // The memoir a copy was made of goes with the copy (the person removed that memoir, in the copy's id).
+    for (const [copy, from] of this.renamed) if (from === fact.id && this.deadKeys.has(this.keyOf(copy, fact.key))) return true
+    return this.twins.has(fact.id) && [...this.deadKeys].some((dead) => dead.endsWith(`\u0000${fact.key}`))
+  }
+
+  private keyOf(id: string, key: string): string {
+    return `${id}\u0000${key}`
   }
 }
 
@@ -426,6 +448,35 @@ export type RunResult = {
  * old builds (which read `window.indexedDB` lazily) of a page that died cannot carry on in the browser that came back.
  */
 const pageContext = new AsyncLocalStorage<{ epoch: number }>()
+
+/** The same for localStorage: a page that died writes nothing and reads nothing from the browser that came back. */
+function mortalStorage<T extends object>(storage: T, fake: FakeIdb, epoch: number = fake.epoch): T {
+  return new Proxy(storage, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => (fake.epoch !== epoch ? (prop === 'getItem' || prop === 'key' ? null : undefined) : (value as (...a: unknown[]) => unknown).apply(target, args))
+    },
+    set(target, prop, value) {
+      if (fake.epoch === epoch) Reflect.set(target, prop, value)
+      return true
+    },
+  })
+}
+
+/**
+ * The `window` the code under test sees: its `localStorage` and `indexedDB` belong to the page that is running (the epoch of the action's
+ * context, or the current one for the harness's own reads), so that code of a page that died cannot reach the browser that came back,
+ * whichever of the harness's reads put this window in place.
+ */
+function pageWindow(browser: Browser, withIdb: boolean): Record<string, unknown> {
+  const fake = browser.idb
+  const win: Record<string, unknown> = {}
+  const epoch = () => pageContext.getStore()?.epoch ?? fake.epoch
+  Object.defineProperty(win, 'localStorage', { enumerable: true, get: () => mortalStorage(browser.localStorage, fake, epoch()) })
+  if (withIdb) Object.defineProperty(win, 'indexedDB', { enumerable: true, get: () => mortal(fake, epoch()) })
+  return win
+}
 
 function mortal(fake: FakeIdb, epoch: number = fake.epoch): IDBFactory {
   const real = fake.indexedDB
@@ -470,7 +521,7 @@ function makePage(env: PageEnv) {
     store,
     ...alone,
     indexedDB: factory,
-    localStorage: browser.localStorage as unknown as Storage,
+    localStorage: mortalStorage(browser.localStorage, browser.idb) as unknown as Storage,
     now: env.now,
     createId: () => `6f1c2a52-6f3e-4d0c-9b53-${String((markers += 1) + Math.floor(env.leaseNow() / 1000) % 1000000).padStart(12, '0')}`,
   })
@@ -479,7 +530,7 @@ function makePage(env: PageEnv) {
     ...locking,
     indexedDB: factory,
     IDBKeyRange: browser.idb.IDBKeyRange,
-    localStorage: browser.localStorage as unknown as Storage,
+    localStorage: mortalStorage(browser.localStorage, browser.idb) as unknown as Storage,
     now: env.now,
     today: () => TODAY,
     build: 'fuzz',
@@ -490,7 +541,7 @@ function makePage(env: PageEnv) {
     ...locking,
     indexedDB: factory,
     IDBKeyRange: browser.idb.IDBKeyRange,
-    localStorage: browser.localStorage as unknown as Storage,
+    localStorage: mortalStorage(browser.localStorage, browser.idb) as unknown as Storage,
     estimate: () => browser.storage.estimate(),
     now: env.now,
     today: () => TODAY,
@@ -576,8 +627,9 @@ class World {
     const hadOwnUuid = Object.hasOwn(cryptoApi, 'randomUUID')
     const ownUuid = Object.getOwnPropertyDescriptor(cryptoApi, 'randomUUID')
     target.Date = WorldDate
+    // A timer fires in the page context that set it (a page that died keeps its epoch), whichever step moves the clock.
     target.setTimeout = (fire: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
-      const timer = { id: (world.timerIds += 1), at: world.clockMs + Number(ms), fire: () => fire(...args) }
+      const timer = { id: (world.timerIds += 1), at: world.clockMs + Number(ms), fire: AsyncResource.bind(() => fire(...args)) }
       world.timers.push(timer)
       return { id: timer.id, ref() { return this }, unref() { return this }, hasRef: () => true }
     }
@@ -616,13 +668,7 @@ class World {
   }
 
   installWindow = (): void => {
-    const browser = this.browser
-    const fake = browser.idb
-    const win: Record<string, unknown> = { localStorage: browser.localStorage }
-    if (!this.noIdbWindow) {
-      Object.defineProperty(win, 'indexedDB', { enumerable: true, get: () => mortal(fake, pageContext.getStore()?.epoch ?? fake.epoch) })
-    }
-    ;(globalThis as unknown as { window: unknown }).window = win
+    ;(globalThis as unknown as { window: unknown }).window = pageWindow(this.browser, !this.noIdbWindow)
   }
 
   newPage(): void {
@@ -693,8 +739,15 @@ const EXPECTED_ERRORS = new Set([
   'UnknownError',
   'AbortError',
   'ClientTimeoutError',
-  'Error',
 ])
+
+/** The one plain `Error` an old build ends with on purpose: it has neither IndexedDB nor localStorage to write to (a window without IndexedDB). Any other plain `Error` is a bug. */
+const EXPECTED_MESSAGES = new Set(['Archive storage unavailable'])
+
+function expectedError(name: string, error: unknown): boolean {
+  if (name === 'Error') return EXPECTED_MESSAGES.has(String((error as Error | undefined)?.message))
+  return EXPECTED_ERRORS.has(name)
+}
 
 function oldBuildOf(build: Build) {
   if (build === 'p1a') return { read: () => p1aRead(), update: (fn: (memoirs: Memoir[]) => Memoir[]) => updateArchive(fn), write: (memoirs: Memoir[]) => p1aWrite(memoirs), clear: () => p1aClear() }
@@ -886,7 +939,7 @@ async function perform(world: World, action: Action): Promise<StepInfo> {
   } catch (error) {
     threw = describeError(error)
     world.stats.threw[threw] = (world.stats.threw[threw] ?? 0) + 1
-    if (!EXPECTED_ERRORS.has(threw)) {
+    if (!expectedError(threw, error)) {
       violate('unexpected-error', `${action.op} rejected with ${threw}: ${String((error as Error)?.message ?? error)}\n${String((error as Error)?.stack ?? '')}`)
     }
   } finally {
@@ -915,9 +968,22 @@ function describeFact(fact: Fact): string {
   return `${fact.id}@${fact.updatedAt} (${fact.where})`
 }
 
-function covered(fact: Fact, tiers: Fact[], copies: readonly string[] = []): boolean {
-  // An edited notice memoir lives on as a copy under its own id (3.6); a copy that is newer than the edit covers it.
-  return tiers.some((other) => other.key === fact.key || ((other.id === fact.id || (fact.id === NOTICE_MEMOIR_ID && copies.includes(other.id))) && newerOrSame(other.updatedAt, fact.updatedAt)))
+/**
+ * Whether some other record holds `fact`: the same id in the same or a newer version, or a copy the imports renamed from that id (a
+ * duplicate id's other version; the edited notice memoir, 3.6) with the same content, or, for an id the imports matched to a memoir the
+ * library had by its content (`newId: null`), that memoir. The same content under any other id is not it: losing one of two
+ * identical twins must be seen.
+ */
+function covered(fact: Fact, tiers: Fact[], ledger: Pick<Ledger, 'renamed' | 'twins'>): boolean {
+  const renamed = ledger.renamed
+  return tiers.some((other) => {
+    if (other.id === fact.id) return other.key === fact.key || newerOrSame(other.updatedAt, fact.updatedAt)
+    // A twin of a memoir the library had is held by that memoir.
+    if (ledger.twins.has(fact.id) && other.key === fact.key) return true
+    if (renamed.get(other.id) !== fact.id) return false
+    // An edited notice memoir lives on as a copy under its own id; a copy that is newer than the edit covers it.
+    return other.key === fact.key || (fact.id === NOTICE_MEMOIR_ID && newerOrSame(other.updatedAt, fact.updatedAt))
+  })
 }
 
 function coveredJunk(junk: Junk, others: Junk[]): boolean {
@@ -992,29 +1058,26 @@ function checkCustody(ctx: Context): void {
   const exemptAll = ctx.deleteAllStarted
   const custodyBefore = before.facts.filter((fact) => (before.authoritative ? true : fact.tier === 'O') && !fact.notice && !fact.redundant)
   const afterAll = after.facts.filter((fact) => !fact.notice)
-  const noticeCopies = (after.imports?.renamed ?? []).filter((entry) => entry.oldId === NOTICE_MEMOIR_ID).flatMap((entry) => (entry.newId ? [entry.newId] : []))
   const tombstoned = (fact: Fact) => after.tombstones.some((tomb) => tomb.id === fact.id && newerOrSame(tomb.updatedAt, fact.updatedAt))
   const heldRemoved = new Set(ctx.heldRemoved.map((fact) => `${fact.id}@${fact.updatedAt}`))
   for (const fact of custodyBefore) {
     if (exemptAll || ledger.isDead(fact) || tombstoned(fact)) continue
     if (heldRemoved.has(`${fact.id}@${fact.updatedAt}`)) continue
     // The scrub removes an id the person removed from every old copy, held snapshots included, whatever the version (3.6 privacy; judgment call in 19 as built 4d).
-    if (op === 'scrub' && fact.tier === 'O' && ledger.removedIds.has(fact.id)) continue
+    if (op === 'scrub' && fact.tier === 'O' && (before.held.has(fact.where) || fact.where === PRE_V4) && ledger.removedIds.has(fact.id)) continue
     if (oldOp) {
       // An old build changes what it owns (the old record, the localStorage keys). The library is not its to change.
       if (fact.tier !== 'L') continue
-      if (!covered(fact, after.facts.filter((other) => other.tier === 'L'))) violate('library-untouched-by-old-builds', `${describeFact(fact)} was in the library and is gone after ${op}`)
+      if (!covered(fact, after.facts.filter((other) => other.tier === 'L'), ledger)) violate('library-untouched-by-old-builds', `${describeFact(fact)} was in the library and is gone after ${op}`)
       continue
     }
     if (!before.authoritative && step.action.op === 'migrate' && !after.authoritative && ledger.isDead(fact)) continue
-    if (!covered(fact, afterAll, noticeCopies)) violate('no-memoir-lost', `${describeFact(fact)} is held nowhere after ${op} (${JSON.stringify(step.outcome ?? step.threw ?? (step.crashed ? 'crashed' : null)).slice(0, 200)}); afterwards held=${JSON.stringify([...after.held])} notices=${JSON.stringify(after.notices.map((notice) => `${notice.kind}:${'state' in notice ? notice.state : ''}`))} keys=${JSON.stringify([...new Set(after.facts.map((other) => other.where))])} local=${JSON.stringify(after.localKeys)} imports=${JSON.stringify(after.imports)?.slice(0, 400)}`)
+    if (!covered(fact, afterAll, ledger)) violate('no-memoir-lost', `${describeFact(fact)} is held nowhere after ${op} (${JSON.stringify(step.outcome ?? step.threw ?? (step.crashed ? 'crashed' : null)).slice(0, 200)}); afterwards held=${JSON.stringify([...after.held])} notices=${JSON.stringify(after.notices.map((notice) => `${notice.kind}:${'state' in notice ? notice.state : ''}`))} keys=${JSON.stringify([...new Set(after.facts.map((other) => other.where))])} local=${JSON.stringify(after.localKeys)} imports=${JSON.stringify(after.imports)?.slice(0, 400)}`)
   }
   const junkBefore = before.junk.filter((junk) => (before.authoritative ? true : junk.tier === 'O'))
   for (const junk of junkBefore) {
     if (exemptAll) continue
     if (oldOp && junk.tier !== 'L') continue
-    // Remove on a held snapshot removes the snapshot, junk included (judgment call, listed in 19 as built 4d).
-    if (step.action.op === 'answerHeld' && step.action.answer === 'remove' && before.held.has(junk.where)) continue
     if (junk.id && (ledger.removedIds.has(junk.id) || after.tombstones.some((tomb) => tomb.id === junk.id))) continue
     // A copy of a memoir the person removed, kept in salvage (a duplicate id's other version): the scrub removes it with the memoir.
     const readable = isRecord(junk.raw) ? factOf('O', '', junk.raw) : null
@@ -1033,8 +1096,8 @@ function checkResurrection(world: World, before: Snapshot, after: Snapshot): voi
 }
 
 /**
- * `seen` as a reader of the replaced version would have it next to `like`: strings trimmed (parseMemoir does), and nested keys `like` lacks
- * left out. A newer version's own nested unknown keys are not carried by the imports' replace (3.6 promises the stored record's, and the
+ * For a record the imports replaced only. `seen` as a reader of the replaced version would have it next to `like`: strings trimmed
+ * (parseMemoir does), and nested keys `like` lacks left out. A newer version's own nested unknown keys are not carried by the imports' replace (3.6 promises the stored record's, and the
  * pass-through itself replaces `diagnostics` whole and does not merge lists with repeated ids): a known limit, listed in 19 as built (4d).
  */
 function normalised(seen: unknown, like: unknown): unknown {
@@ -1052,25 +1115,59 @@ function normalised(seen: unknown, like: unknown): unknown {
   return seen
 }
 
-/** Every key name inside a value, at any depth (a nested unknown key kept from an older version sits in a newer version's list entry). */
-function deepKeys(value: unknown, into: Set<string> = new Set()): Set<string> {
-  if (Array.isArray(value)) for (const entry of value) deepKeys(entry, into)
-  else if (isRecord(value)) for (const [key, entry] of Object.entries(value)) { into.add(key); deepKeys(entry, into) }
-  return into
+/**
+ * `sameValue` for one top-level field. The one exception on every path: `ownWords` is compared trimmed (parseMemoir trims it and the library
+ * stores the parsed value, so a trailing space of the old record is not there; every old loader shows it trimmed too). Listed in 19 as built (4d).
+ */
+function sameField(key: string, stored: unknown, written: unknown): boolean {
+  if (key === 'ownWords' && typeof stored === 'string' && typeof written === 'string') return stored.trim() === written.trim()
+  return sameValue(stored, written)
+}
+
+/** Strings trimmed and orphan `assetId`s left out (parseMemoir's repairs), nothing else. */
+function plain(value: unknown): unknown {
+  if (typeof value === 'string') return value.trim()
+  if (Array.isArray(value)) return value.map(plain)
+  if (isRecord(value)) return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'assetId').map(([key, entry]) => [key, plain(entry)]))
+  return value
+}
+
+/**
+ * Whether `value` is made of parts of `versions` (each one a value some version of the memoir had for the same field): equal to one of
+ * them, or an object whose every key's value is, or a list whose every entry is (entries with an id are matched against the entries with
+ * that id, the others as a whole). The imports' merge of two versions of a memoir (3.6 keeps the fields and the nested unknown keys the
+ * stale build did not know) gives such a mix; an empty list or object needs a version that had one.
+ */
+function madeOf(value: unknown, versions: unknown[]): boolean {
+  if (versions.some((version) => canon(plain(version)) === canon(plain(value)))) return true
+  if (Array.isArray(value)) {
+    if (!versions.some((version) => Array.isArray(version))) return false
+    const pool = versions.flatMap((version) => (Array.isArray(version) ? version : []))
+    return value.every((entry) => {
+      const id = isRecord(entry) && typeof entry.id === 'string' ? entry.id : null
+      return id === null ? madeOf(entry, pool) : madeOf(entry, pool.filter((other) => isRecord(other) && other.id === id))
+    })
+  }
+  if (isRecord(value)) {
+    if (!versions.some((version) => isRecord(version))) return false
+    // (An orphan `assetId` is repaired by position by parseMemoir: whatever it is now, it is not a value that must come from a version.)
+    return Object.entries(value).every(([key, entry]) => key === 'assetId' || madeOf(entry, versions.flatMap((version) => (isRecord(version) && key in version ? [version[key]] : []))))
+  }
+  return false
 }
 
 function checkPhantoms(world: World, after: Snapshot): void {
   for (const fact of after.facts) {
     if (fact.tier !== 'L' || world.ledger.seenKeys.has(fact.key)) continue
-    // The imports merge a stale tab's version with what the library holds (fields the older build does not know are kept from the
-    // library, 3.6): such a record is a mix, and every one of its fields has to come from some version seen for that id.
     const sameId = [...world.ledger.raws].filter(([pair]) => pair.startsWith(`${fact.id}@`)).flatMap(([, raws]) => raws)
+    // Only a record the imports replaced is a mix of versions (3.6: the fields and nested keys of the library's record that the stale
+    // build did not know are kept, and its strings are trimmed); every other record is some version, byte for byte.
+    const mix = world.ledger.isReplaced(fact)
     for (const [field, value] of Object.entries(fact.raw)) {
       if (field === '_w') continue
-      const mixOfVersions = typeof value === 'object' && value !== null && [...deepKeys(value)].every((key) => sameId.some((raw) => deepKeys(raw[field]).has(key)))
-      if (!mixOfVersions && !sameId.some((raw) => field in raw && (canon(raw[field]) === canon(value) || canon(normalised(raw[field], value)) === canon(normalised(value, raw[field]))))) {
-        violate('nothing-from-nowhere', `${describeFact(fact)} has the field ${field} (${JSON.stringify(value)?.slice(0, 200)}), which no old build wrote and the person did not save`)
-      }
+      const versions = sameId.filter((raw) => field in raw).map((raw) => raw[field])
+      const fine = mix ? madeOf(value, versions) : versions.some((version) => (field === 'ownWords' ? sameField(field, value, version) : canon(version) === canon(value)))
+      if (!fine) violate('nothing-from-nowhere', `${describeFact(fact)} has the field ${field} (${JSON.stringify(value)?.slice(0, 200)}), which no old build wrote and the person did not save${mix ? ' (not as a mix of versions either)' : ''}; the versions seen had ${JSON.stringify(versions)?.slice(0, 600)}`)
     }
   }
 }
@@ -1081,7 +1178,9 @@ function checkFields(world: World, before: Snapshot, after: Snapshot, step: Step
     if (fact.tier !== 'L') continue
     const candidates = ledger.raws.get(ledger.pair(fact.id, fact.updatedAt))
     if (!candidates?.length) continue
-    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameValue(fact.raw[key], value) || canon(normalised(value, fact.raw[key])) === canon(normalised(fact.raw[key], value))))
+    // Exactly, but for a record the imports replaced (what 3.6's replace does to a newer version's nested keys and strings).
+    const lenient = ledger.isReplaced(fact)
+    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameField(key, fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key])) === canon(normalised(fact.raw[key], value)))))
     if (!complete) violate('no-field-stripped', `${describeFact(fact)} lacks something of what was written: ${candidates.map((raw) => Object.keys(raw).filter((key) => key !== '_w' && !sameValue(fact.raw[key], raw[key])).join(',')).join(' | ')}`)
   }
   // A key that goes away between two library versions of one memoir did so by a writer's stamp or the step 1 field set.
@@ -1215,8 +1314,35 @@ async function checkOracle(world: World, outcome: Extract<MigrationOutcome, { re
 // One step
 
 function register(world: World, snap: Snapshot): void {
+  for (const entry of snap.imports?.renamed ?? []) {
+    if (entry.newId !== null) world.ledger.renamed.set(entry.newId, entry.oldId)
+    else world.ledger.twins.add(entry.oldId)
+  }
   for (const fact of snap.seen) world.ledger.see(fact, fact.tier === 'O')
   for (const fact of snap.facts) if (fact.tier === 'L') world.ledger.know(fact)
+}
+
+/**
+ * Notes the library records this step wrote by the imports' replace path (3.6: a newer version of an id the library has, merged with
+ * the library's record). Only those may differ from what was written in the accepted ways (see `normalised`); a record that was added,
+ * migrated or saved is compared exactly. A replace shows as a library record whose id the library already had and whose stored value
+ * changed in a step that is not a save of the library; an id the library did not have before the step (the migration commits and
+ * the imports run in one step, or one run adds a version and replaces it with a newer one) counts when the old layout held two
+ * different versions of it.
+ */
+function markReplaced(world: World, before: Snapshot, after: Snapshot, op: Action['op'], outcome: unknown): void {
+  if (op === 'newSave' || op === 'newAdd' || op === 'newDeleteAll' || op === 'oldSave' || op === 'oldLoad' || op === 'oldDeleteAll') return
+  const was = new Map(before.facts.filter((fact) => fact.tier === 'L').map((fact) => [fact.id, fact]))
+  // An id the library did not have is replaced in the same step only when the old layout held two versions of it, and (for a run of the imports) the run says it replaced something.
+  const totals = isRecord(outcome) && isRecord(outcome.totals) ? outcome.totals : null
+  const possible = op !== 'imports' || (totals !== null && Number(totals.updated) > 0)
+  const versions = new Map<string, Set<string>>()
+  for (const fact of before.seen) if (fact.tier === 'O') versions.set(fact.id, (versions.get(fact.id) ?? new Set()).add(canon(fact.raw)))
+  for (const fact of after.facts) {
+    if (fact.tier !== 'L') continue
+    const earlier = was.get(fact.id)
+    if (earlier ? canon(earlier.raw) !== canon(fact.raw) : possible && (versions.get(fact.id)?.size ?? 0) > 1) world.ledger.replaced.add(canon(fact.raw))
+  }
 }
 
 async function stepChecks(world: World, action: Action, info: StepInfo, before: Snapshot, after: Snapshot, extra: { libraryBefore: string; sourceHadExtras: boolean }): Promise<void> {
@@ -1239,6 +1365,7 @@ async function stepChecks(world: World, action: Action, info: StepInfo, before: 
   // Old builds are not the library's writers.
   if (oldOp && libraryBytes(world) !== extra.libraryBefore) violate('library-untouched-by-old-builds', `${op} changed memoir.library: ${libraryDifference(extra.libraryBefore, libraryBytes(world))}`)
   const ctx: Context = { world, before, after, step: info, heldRemoved, deleteAllStarted }
+  markReplaced(world, before, after, op, info.outcome)
   register(world, after)
   // A write that lands while a Delete all is pending is swept by the replay (3.11: writes wait for the replay; an old build cannot wait).
   if (oldOp && (before.pending || after.pending)) ledger.killAll()
@@ -1249,7 +1376,7 @@ async function stepChecks(world: World, action: Action, info: StepInfo, before: 
   checkWhole(world, after)
   if (op === 'newDeleteAll' && !info.crashed && !info.threw && !after.pending) checkNothingLeft(world, after)
   if (!after.authoritative && !before.authoritative && !deleteAllStarted && ['migrate', 'imports', 'scrub', 'open', 'answerHeld', 'answerRemoved', 'answerOldDeleteAll', 'relaunch'].includes(op) && before.localKeys.length === 0 && !after.pending && !before.pending) {
-    if (canon(before.live) !== canon(after.live)) violate('old-record-untouched', `the old live record changed during ${op} while the library is not authoritative`)
+    if (canon(before.live) !== canon(after.live)) violate('old-record-untouched', `the old live record changed during ${op} while the library is not authoritative: ${JSON.stringify(before.live)?.slice(0, 400)} -> ${JSON.stringify(after.live)?.slice(0, 400)}; localKeys ${JSON.stringify(before.localKeys)}/${JSON.stringify(after.localKeys)}`)
   }
   await checkSealed(world, after)
   await checkOldBuildsRead(world, after)
@@ -1548,11 +1675,12 @@ export async function runSeed(seed: number, lockMode: Scenario['lockMode'], genS
   }
 }
 
-export function formatFailure(failure: SeedFailure, verbose = false): string {
+/** `replayFlags`: the options of the run that the seed alone does not carry (`--no-stories`, `--actions N`), so the replay line is complete. */
+export function formatFailure(failure: SeedFailure, verbose = false, replayFlags = ''): string {
   const lines = [
     `FUZZ FAILURE  seed=${failure.seed}  locks=${failure.lockMode}  invariant=${failure.invariant}`,
     failure.detail,
-    `replay: npm run fuzz -- --seeds 1 --start ${failure.seed} --lock ${failure.lockMode}`,
+    `replay: npm run fuzz -- --seeds 1 --start ${failure.seed} --lock ${failure.lockMode}${replayFlags ? ` ${replayFlags}` : ''}`,
     `minimal trace (${failure.scenario.actions.length} of ${failure.originalActions} actions):`,
     ...failure.trace.map((line) => `  ${line}`),
   ]
