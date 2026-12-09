@@ -22,6 +22,7 @@
 //  * old builds: they never write the library, and they read one notice memoir once the sentinel is in.
 //  * the migration's own oracle (5.3): with a live source, the old loader's readable memoirs equal the library's, raw against raw.
 //  * Delete all leaves nothing; settling converges; a further run of everything changes nothing.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createFakeBrowser, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { createLibraryClear, buildSentinel, isSentinel } from './library-clear.ts'
@@ -420,8 +421,13 @@ export type RunResult = {
   stats: { steps: number; crashes: number; commits: number; blocked: number; threw: Record<string, number>; events: Record<string, number> }
 }
 
-function mortal(fake: FakeIdb): IDBFactory {
-  const epoch = fake.epoch
+/**
+ * The page that is running an action: its asynchronous continuations keep the epoch of the browser they started in, so that the
+ * old builds (which read `window.indexedDB` lazily) of a page that died cannot carry on in the browser that came back.
+ */
+const pageContext = new AsyncLocalStorage<{ epoch: number }>()
+
+function mortal(fake: FakeIdb, epoch: number = fake.epoch): IDBFactory {
   const real = fake.indexedDB
   const never = () => ({}) as IDBOpenDBRequest
   return new Proxy(real, {
@@ -526,19 +532,82 @@ class World {
   /** The `old-removed` ids and held keys as the last snapshot showed them, for the answers that follow. */
   committedOutcome: Extract<MigrationOutcome, { result: 'committed' }> | null = null
 
+  /** Timers of the code under test, which fire when the world's clock passes them and never by themselves. */
+  private readonly timers: Array<{ id: number; at: number; fire: () => void }> = []
+  private timerIds = 0
+  private reads = 0
+  private uuids = 0
+  private restoreGlobals: (() => void) | null = null
+
   constructor(scenario: Scenario) {
     this.scenario = scenario
     this.noLocks = scenario.lockMode === 'lease'
     this.browser = createFakeBrowser({ locks: !this.noLocks })
     this.restoreNavigator = installFakeNavigator(this.browser.navigator)
     this.last = EMPTY_SNAPSHOT
+    this.restoreGlobals = this.installGlobals()
   }
 
   now = () => new Date(this.clockMs)
 
+  /**
+   * The old builds stamp their records with `new Date()`, the clients wait with `setTimeout` and several ids come from
+   * `crypto.randomUUID()`: all three are the world's, so that a seed is the same run every time. Each read of the clock is a
+   * millisecond later than the last, so two writes never share a time.
+   */
+  private installGlobals(): () => void {
+    const world = this
+    const RealDate = Date
+    const readNow = () => world.clockMs + (world.reads += 1)
+    class WorldDate extends RealDate {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) super(readNow())
+        else super(...(args as [number]))
+      }
+
+      static override now(): number {
+        return readNow()
+      }
+    }
+    const target = globalThis as unknown as Record<string, unknown>
+    const realSetTimeout = target.setTimeout
+    const realClearTimeout = target.clearTimeout
+    const cryptoApi = globalThis.crypto as unknown as { randomUUID?: () => string }
+    const hadOwnUuid = Object.hasOwn(cryptoApi, 'randomUUID')
+    const ownUuid = Object.getOwnPropertyDescriptor(cryptoApi, 'randomUUID')
+    target.Date = WorldDate
+    target.setTimeout = (fire: (...args: unknown[]) => void, ms = 0, ...args: unknown[]) => {
+      const timer = { id: (world.timerIds += 1), at: world.clockMs + Number(ms), fire: () => fire(...args) }
+      world.timers.push(timer)
+      return { id: timer.id, ref() { return this }, unref() { return this }, hasRef: () => true }
+    }
+    target.clearTimeout = (handle: { id?: number } | undefined) => {
+      const at = world.timers.findIndex((timer) => timer.id === handle?.id)
+      if (at >= 0) world.timers.splice(at, 1)
+    }
+    Object.defineProperty(cryptoApi, 'randomUUID', {
+      configurable: true,
+      writable: true,
+      value: () => `00000000-0000-4000-8000-${String((world.uuids += 1)).padStart(12, '0')}`,
+    })
+    return () => {
+      target.Date = RealDate
+      target.setTimeout = realSetTimeout
+      target.clearTimeout = realClearTimeout
+      if (hadOwnUuid && ownUuid) Object.defineProperty(cryptoApi, 'randomUUID', ownUuid)
+      else delete (cryptoApi as { randomUUID?: unknown }).randomUUID
+    }
+  }
+
   advance(ms: number): void {
     this.clockMs += ms
     this.leaseMs += ms
+    for (;;) {
+      const due = this.timers.filter((timer) => timer.at <= this.clockMs).sort((a, b) => a.at - b.at || a.id - b.id)[0]
+      if (!due) break
+      this.timers.splice(this.timers.indexOf(due), 1)
+      due.fire()
+    }
   }
 
   stamp(): string {
@@ -548,9 +617,12 @@ class World {
 
   installWindow = (): void => {
     const browser = this.browser
-    ;(globalThis as unknown as { window: unknown }).window = this.noIdbWindow
-      ? { localStorage: browser.localStorage }
-      : { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+    const fake = browser.idb
+    const win: Record<string, unknown> = { localStorage: browser.localStorage }
+    if (!this.noIdbWindow) {
+      Object.defineProperty(win, 'indexedDB', { enumerable: true, get: () => mortal(fake, pageContext.getStore()?.epoch ?? fake.epoch) })
+    }
+    ;(globalThis as unknown as { window: unknown }).window = win
   }
 
   newPage(): void {
@@ -558,6 +630,8 @@ class World {
   }
 
   dispose(): void {
+    this.restoreGlobals?.()
+    this.restoreGlobals = null
     delete (globalThis as unknown as { window?: unknown }).window
     this.restoreNavigator?.()
     this.restoreNavigator = null
@@ -805,7 +879,8 @@ async function perform(world: World, action: Action): Promise<StepInfo> {
   let threw: string | null = null
   let crashed = false
   try {
-    const result = await fake.runUntilCrash(doAction(world, action))
+    world.installWindow()
+    const result = await fake.runUntilCrash(pageContext.run({ epoch: fake.epoch }, () => doAction(world, action)))
     if (result.crashed) crashed = true
     else outcome = result.value
   } catch (error) {
@@ -823,9 +898,7 @@ async function perform(world: World, action: Action): Promise<StepInfo> {
   }
   if (crashed) {
     world.stats.crashes += 1
-    // Let whatever the dead page still has queued run against the dead world before the browser comes back, so that it cannot
-    // carry on into the restarted one (the old builds read `window.indexedDB` lazily and have no epoch of their own).
-    for (let turn = 0; turn < 25; turn += 1) await new Promise((resolve) => setImmediate(resolve))
+    // Whatever the dead page still has queued stays in its own epoch (`pageContext`): it cannot reach the browser that comes back.
     fake.restart()
     world.advance(3 * 60 * 1000 + 1000)
     world.newPage()
