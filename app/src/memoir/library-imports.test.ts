@@ -670,6 +670,19 @@ test('a newer copy replaces the memoir with the P1a recursion: unknown keys, nes
   assert.deepEqual(record(browser.idb, 'a'), snapshot)
 })
 
+test('a newer copy that carries an unknown top-level key keeps its own value of it, not the older version\'s', async () => {
+  // Fuzz seed 1235 (locks and lease), invariant no-field-stripped: the library kept the older version's futureField.
+  const browser = createFakeBrowser()
+  const one = await retired(browser, seedWithUnknowns())
+  // A stale tab of a P1a build edited a and, as P1a does, wrote the key back with the value it holds now.
+  const x = { ...edited(memoir('a', { accentColor: '#aabbcc', dayDate: '2026-04-25' })), mystery: { deep: ['newer'] }, onlyNewer: 3 }
+  writeLive(browser, [x, memoir('b')])
+  done(await one.imports.run())
+  const stored = body(browser.idb, 'a')
+  assert.deepEqual(stored.mystery, { deep: ['newer'] }, 'the value of the newer version wins')
+  assert.equal(stored.onlyNewer, 3, 'and a key only it has is kept')
+})
+
 test('N2: a stamped record deletes a field that is in its writer stamp, and keeps one the writer did not know', async () => {
   const stamped = (fields: readonly string[]) => ({ build: 'p1a', fields: [...fields] })
   const browser = createFakeBrowser()

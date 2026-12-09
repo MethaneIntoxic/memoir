@@ -1180,11 +1180,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     return edited as unknown as Memoir
   }
 
-  /** Top-level keys X has that no field of this build covers and the new body lacks: kept (an older build that carried them knew them). */
+  /**
+   * Top-level keys X has that no field of this build covers: kept, and X's value is the one kept. X is the newer version, so a key
+   * the older record R also has (the pass-through put R's value there) takes X's value, not R's (an older build that carried them knew them).
+   */
   function carryUnknown(built: BuiltRecord, item: ParsedItem): void {
     const body = built.record.body
     for (const [key, value] of Object.entries(item.body)) {
-      if (key === '_w' || KNOWN_MEMOIR_FIELDS.includes(key) || Object.hasOwn(body, key)) continue
+      if (key === '_w' || KNOWN_MEMOIR_FIELDS.includes(key)) continue
       body[key] = value
     }
   }
