@@ -18,17 +18,27 @@ import {
   resolveDraftAfterSave,
   type SectionRewrite,
   type SectionField,
+  addMemoirName,
+  cleanOwnWordsForSave,
+  removeMemoirName,
   updateMemoir,
   updateMemoirDay,
+  updateMemoirFeeling,
+  updateMemoirOwnWords,
+  settleCapsule,
+  updateMemoirSealedUntil,
   updateMemoirSection,
   upsertMemoirInArchive,
 } from './memoir/document.ts'
+import { rewriteMayLand, type EditMeta } from './memoir/edit-history.ts'
 import {
   exportInstagramSlides,
   exportMemoirDiagnostics,
   exportMemoirHtml,
   exportPortableMemoir,
   importPortableMemoirFile,
+  NewerMemoirFileError,
+  NoticeMemoirFileError,
   openMemoirPrintPreview,
   prepareCinemaReelFile,
   prepareContactSheetPosterFile,
@@ -46,12 +56,16 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  readArchiveWithUnsavedMemoir,
+  describeKeptSealed,
+  describeSealedSkipped,
+  sealedClashKind,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
-import { resolveComposeDay } from './memoir/day-date.ts'
+import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
 import {
   applyPop,
   createHistoryRouter,
@@ -71,19 +85,42 @@ import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import {
   formatLastBackup,
+  readBackupSnoozedAt,
   readLastBackupAt,
   requestPersistentStorage,
+  writeBackupSnoozedAt,
   writeLastBackupAt,
 } from './memoir/storage-health.ts'
-import type { Asset, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
+import {
+  BACKUP_NUDGE_MESSAGE,
+  chooseMemoirToKeep,
+  followDraftAfterEdit,
+  isFailureForOpenDraft,
+  keepAfterNotice,
+  classifySaveError,
+  describeSaveFailureLine,
+  describeSaveProblem,
+  estimateArchiveBytes,
+  estimateArchiveBytesWith,
+  shouldNudgeBackup,
+  type FailedSave,
+  type SaveProblemKind,
+} from './memoir/save-problem.ts'
+import { NoticeBar } from './memoir/ui/NoticeBar.tsx'
+import type { Asset, Feeling, Memoir, MemoirMusicTrack, Theme, Tone } from './memoir/types.ts'
+import { collectNames, ownNames, suggestNames, type NameFilter, type NameKind } from './memoir/people-places.ts'
+import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.ts'
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
+import { startReminderService } from './platform/reminder-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
+import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
+import { useToday } from './memoir/ui/useToday.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
@@ -91,6 +128,7 @@ import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
 const EditorScreen = lazy(() => import('./memoir/ui/EditorScreen.tsx').then((mod) => ({ default: mod.EditorScreen })))
 const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then((mod) => ({ default: mod.SettingsScreen })))
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
+const UnlockBackupDialog = lazy(() => import('./memoir/ui/UnlockBackupDialog.tsx').then((mod) => ({ default: mod.UnlockBackupDialog })))
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
 const DEFAULT_THEME: Theme = 'soft-archive'
@@ -185,6 +223,10 @@ function App() {
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
+  // The person's own line. Kept on the new memoir; never part of a request to the AI.
+  const [ownWords, setOwnWords] = useState('')
+  // A field the Editor should put the cursor in when it opens (from "Add your own words" in the Reader).
+  const [editorFocus, setEditorFocus] = useState<'ownWords' | null>(null)
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   // The date the person typed. While it is null the date follows the photos.
@@ -194,11 +236,20 @@ function App() {
   const [draft, renderDraft] = useState<Memoir | null>(null)
   const draftRef = useRef<Memoir | null>(null)
   const draftSessionRef = useRef<{ base: Memoir | null }>({ base: null })
-  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null), base: Memoir | null = null) => {
-    draftRef.current = typeof next === 'function' ? next(draftRef.current) : next
+  // Undo history of the open editor, in memory only. Every change to the draft goes through setDraft:
+  // an `edit` becomes a history step, anything else (a save, a refresh from the archive) keeps the
+  // history and swaps the draft's object inside it.
+  const { state: historyState, controls: editHistory } = useEditHistory()
+  const setDraft = useCallback((next: Memoir | null | ((live: Memoir | null) => Memoir | null), base: Memoir | null = null, edit?: EditMeta) => {
+    const prev = draftRef.current
+    draftRef.current = typeof next === 'function' ? next(prev) : next
     if (typeof next !== 'function' || !draftRef.current) draftSessionRef.current = { base }
     renderDraft(draftRef.current)
-  }, [])
+    const live = draftRef.current
+    if (live === prev) return
+    if (edit && prev && live) editHistory.record(prev, live, edit)
+    else editHistory.replace(prev, live)
+  }, [editHistory])
   const [apiBase, setApiBase] = useState(() => readApiBase())
   // The health answer belongs to the API base it was asked of. Anything else reads as "checking".
   const [healthResult, setHealthResult] = useState<{ apiBase: string; runtimeKind: string; text: string } | null>(null)
@@ -210,9 +261,25 @@ function App() {
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
-  const shareOpen = view === 'reader' && draft !== null && overlay === 'share'
+  // The device's day, kept current, so a sealed memoir opens by itself at midnight while the app is open.
+  const today = useToday()
+  // A person or place picked in the Reader: the Library opens filtered to it once.
+  const [browseName, setBrowseName] = useState<NameFilter | null>(null)
+  const draftSealed = draft !== null && isSealed(draft, today)
+  // Names already used in the library (sealed memoirs add none), minus what this day already has.
+  const draftPeople = draft?.people
+  const draftPlaces = draft?.places
+  const browsableNames = useMemo(() => {
+    const all = collectNames(memoirs, today)
+    return { people: all.people.map((entry) => entry.name), places: all.places.map((entry) => entry.name) }
+  }, [memoirs, today])
+  const nameSuggestions = useMemo(() => ({
+    people: suggestNames(memoirs, 'people', ownNames({ people: draftPeople }, 'people'), today),
+    places: suggestNames(memoirs, 'places', ownNames({ places: draftPlaces }, 'places'), today),
+  }), [memoirs, draftPeople, draftPlaces, today])
+  const shareOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'share'
   const clearConfirmationOpen = view === 'settings' && overlay === 'clear'
-  const cinemaOpen = view === 'reader' && draft !== null && overlay === 'cinema'
+  const cinemaOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'cinema'
   const chooserDay = view === 'archive' ? yearChooserDay(overlay) : null
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
@@ -221,6 +288,16 @@ function App() {
   const [isBackingUp, setIsBackingUp] = useState(false)
   const [isRestoringBackup, setIsRestoringBackup] = useState(false)
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
+  // A save that failed because the library is too large or the device is full. The edit stays on screen.
+  const [saveProblem, setSaveProblem] = useState<{ token: number; kind: FailedSave['kind']; result: BackupNotice | null } | null>(null)
+  // The memoir behind the notice. It outlives "Not now", so a backup from Settings still holds the edit.
+  const failedSaveRef = useRef<FailedSave | null>(null)
+  const saveProblemTokenRef = useRef(0)
+  const doneButtonRef = useRef<HTMLButtonElement | null>(null)
+  const backingUpRef = useRef(false)
+  const [backupSnoozedAt, setBackupSnoozedAt] = useState<string | null>(() => readBackupSnoozedAt())
+  const libraryBytes = useMemo(() => estimateArchiveBytes(memoirs), [memoirs])
+  const [passwordPrompt, setPasswordPrompt] = useState<{ retry: boolean; answer: (password: string | null) => void } | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
   const [restoreGuard] = useState(createRestoreGuard)
@@ -243,7 +320,7 @@ function App() {
   // A draft is saved only while it is the very same object as its archive entry.
   const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = hasUnsavedComposeWork({
-    draft, assets, notes, musicCue, musicTrack, typedDay: dayDateOverride,
+    draft, assets, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride,
   })
 
   // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
@@ -261,6 +338,7 @@ function App() {
   const archiveLoadFailedRef = useRef(false)
   const handlePopRef = useRef<() => void>(() => {})
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
+  const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
   const healthState = readHealthState(health)
@@ -332,6 +410,13 @@ function App() {
   useEffect(() => {
     writeApiBase(resolvedApiBase)
   }, [resolvedApiBase])
+
+  // The history belongs to one visit to the editor: it starts from the draft as the editor opened it.
+  const editorDraftId = view === 'editor' ? draftId : null
+  useEffect(() => {
+    if (editorDraftId !== null && draftRef.current) editHistory.open(draftRef.current)
+    else editHistory.close()
+  }, [editorDraftId, editHistory])
 
   useEffect(() => {
     if (!hasUnsavedDraft && !hasUnsavedCompose) return
@@ -585,6 +670,7 @@ function App() {
         tone,
         theme: DEFAULT_THEME,
         notes,
+        ownWords,
         musicCue,
         musicTrack,
         dayDate: submittedDay,
@@ -627,8 +713,12 @@ function App() {
     setStage('Generation cancelled')
   }
 
-  async function commitArchive(transform: ArchiveTransform, signal?: AbortSignal): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal)
+  async function commitArchive(
+    transform: ArchiveTransform,
+    signal?: AbortSignal,
+    derivedFrom: 'edit' | 'replace' = 'edit',
+  ): Promise<Memoir[]> {
+    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
@@ -643,6 +733,71 @@ function App() {
     return stored
   }
 
+  // A failed save belongs to the memoir it was for. Once that one is no longer open, the notice goes.
+  useEffect(() => {
+    if (failedSaveRef.current && failedSaveRef.current.memoir.id !== draftId) {
+      failedSaveRef.current = null
+      setSaveProblem(null)
+    }
+  }, [draftId])
+
+  // A capsule whose day has come is written plain when the person opens it in the Reader (docs/19 3.10).
+  // Nothing else settles it except an edit of that memoir: not a backup, a restore, or a write of another
+  // memoir. The day is read again inside the write, so a day that is no longer past leaves it sealed.
+  const settledCapsuleRef = useRef('')
+  useEffect(() => {
+    if (view !== 'reader' || !draft || !archiveReady) return
+    if (sealDay(draft) === '' || isSealed(draft, today)) return
+    const key = `${draft.id}@${draft.updatedAt}`
+    if (settledCapsuleRef.current === key) return
+    settledCapsuleRef.current = key
+    const memoirId = draft.id
+    void queueArchive(() => commitArchive((current) => {
+      const live = current.find(({ id }) => id === memoirId)
+      if (!live || sealDay(live) === '' || isSealed(live, todayDay())) return current
+      return current.map((memoir) => (memoir === live ? settleCapsule(live) : memoir))
+    })).catch(() => {
+      settledCapsuleRef.current = ''
+    })
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view, draft, archiveReady, today])
+
+  // After a successful file backup the way forward is the Done button.
+  const saveProblemSucceeded = saveProblem?.result?.isError === false
+  useEffect(() => {
+    if (saveProblemSucceeded) doneButtonRef.current?.focus()
+  }, [saveProblemSucceeded])
+
+  function recordSaveFailure(failed: FailedSave) {
+    // A memoir that was discarded while it was saving must not ride along in later files.
+    if (!isFailureForOpenDraft(failed, draftRef.current)) return
+    failedSaveRef.current = failed
+    saveProblemTokenRef.current += 1
+    setSaveProblem({ token: saveProblemTokenRef.current, kind: failed.kind, result: null })
+    // The bar is at the top; this reaches a person who has scrolled down.
+    showToast(describeSaveFailureLine(failed.kind, ''), true)
+  }
+
+  function clearSaveFailure() {
+    failedSaveRef.current = null
+    setSaveProblem(null)
+  }
+
+  /** "Not now", or Done: hide the notice. A failed edit is still remembered; a failed seal is let go. */
+  function dismissSaveNotice() {
+    setSaveProblem(null)
+    if (failedSaveRef.current) failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
+  }
+
+  /** The failed edit as it is now, for a file: the draft on screen if it is the same memoir. */
+  function memoirToKeep() {
+    if (!failedSaveRef.current) return undefined
+    // Once the draft changes after a failed seal, the person has moved on: follow the draft from here.
+    const failed = followDraftAfterEdit(failedSaveRef.current, draftRef.current)
+    failedSaveRef.current = failed
+    return chooseMemoirToKeep(failed, draftRef.current, draftSessionRef.current.base, (memoir) => updateMemoir(cleanOwnWordsForSave(memoir), {}))
+  }
+
   // The browser is asked to keep this library after the first successful save, never on load.
   function askForPersistentStorage() {
     if (persistenceAskedRef.current) return
@@ -650,15 +805,27 @@ function App() {
     void requestPersistentStorage()
   }
 
-  async function persistMemoir() {
-    if (!draft) {
-      return
+  function persistMemoir() {
+    return persistDraft(draft)
+  }
+
+  /**
+   * Saves `source`. `replaces` is the draft on screen that `source` was made from, when the screen
+   * should only take the saved copy once the save has worked (sealing and opening early).
+   * `message` replaces "Saved to your library". Returns whether the save worked.
+   */
+  async function persistDraft(
+    source: Memoir | null,
+    options: { replaces?: Memoir; message?: string } = {},
+  ): Promise<boolean> {
+    if (!source) {
+      return false
     }
 
     // Persist a snapshot. Edits made while storage is writing must not be overwritten,
     // so the live draft is only replaced if it is still the one that was saved.
-    const savedFrom = draft
-    const nextSavedDraft = updateMemoir(savedFrom, {})
+    const savedFrom = source
+    const nextSavedDraft = updateMemoir(cleanOwnWordsForSave(savedFrom), {})
     const session = draftSessionRef.current
 
     try {
@@ -669,20 +836,36 @@ function App() {
         })
         const saved = stored.find(({ id }) => id === nextSavedDraft.id)
         if (saved) {
+          // Undo goes back to the stored copy, not the object that was handed to storage.
+          editHistory.rebase(options.replaces ?? savedFrom, saved)
           // A later edit still shows the pre-merge text. Use that snapshot as its base.
-          session.base = savedFrom
+          session.base = cleanOwnWordsForSave(savedFrom)
           const live = draftRef.current
-          const next = resolveDraftAfterSave(live, savedFrom, saved)
+          const next = resolveDraftAfterSave(live, options.replaces ?? savedFrom, saved)
           if (next !== live) setDraft(next, saved)
         }
       })
-      setStage('Saved to your library')
-      showToast('Saved to your library')
+      setStage(options.message ?? 'Saved to your library')
+      showToast(options.message ?? 'Saved to your library')
       askForPersistentStorage()
-    } catch {
+      if (failedSaveRef.current?.memoir.id === nextSavedDraft.id) clearSaveFailure()
+      return true
+    } catch (error) {
       setStage('Save failed')
-      showToast("Couldn't save. Your browser may be out of storage space.", true)
+      const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, nextSavedDraft) })
+      if (kind === 'other') {
+        showToast("Couldn't save. Your browser may be out of storage space.", true)
+      } else {
+        // The edit is still on screen. Offer a way to keep it that does not depend on this storage.
+        recordSaveFailure({ kind, memoir: nextSavedDraft, base: session.base, followsDraft: !options.replaces, screenDraft: options.replaces ?? null })
+      }
+      return false
     }
+  }
+
+  // The status line never names a sealed memoir.
+  function openedStage(memoir: Memoir): string {
+    return isSealed(memoir, todayDay()) ? 'Opened a sealed memoir' : `Opened ${memoir.title}`
   }
 
   // Returns whether the memoir was opened (false when the user kept their unsaved work).
@@ -703,7 +886,7 @@ function App() {
     setDraft(memoir, memoirsRef.current.includes(memoir) ? memoir : null)
     navigateTo('reader', memoir.id)
     setGenerationProgress(createIdleGenerationProgress())
-    setStage(`Opened ${memoir.title}`)
+    setStage(openedStage(memoir))
     return true
   }
 
@@ -731,7 +914,14 @@ function App() {
 
   async function deleteMemoir(memoirId: string) {
     const target = memoirs.find((entry) => entry.id === memoirId)
-    if (!target || !window.confirm(`Delete "${target.title}" from this device?`)) {
+    if (!target) {
+      return
+    }
+    const sealedNow = isSealed(target, todayDay())
+    const askText = sealedNow
+      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))} from this device?`
+      : `Delete "${target.title}" from this device?`
+    if (!window.confirm(askText)) {
       return
     }
 
@@ -753,19 +943,27 @@ function App() {
         return
       }
       setStage('Memoir deleted')
-      showToast(`Deleted “${target.title}”`)
+      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
     } catch {
       setStage('Delete failed')
       showToast("Couldn't delete that memoir. Try again.", true)
     }
   }
 
-  function editDraft(edit: (live: Memoir) => Memoir) {
-    setDraft((live) => live && live.id === draft?.id ? edit(live) : live)
+  // `meta.key` names the field being typed in, so a burst of typing is one undo step.
+  function editDraft(edit: (live: Memoir) => Memoir, meta: EditMeta = {}) {
+    setDraft((live) => live && live.id === draft?.id ? edit(live) : live, null, meta)
   }
 
   function moveSection(sectionId: string, direction: -1 | 1) {
     editDraft((live) => moveMemoirSection(live, sectionId, direction))
+  }
+
+  function moveThroughHistory(move: (live: Memoir | null) => Memoir | null) {
+    const next = move(draftRef.current)
+    if (!next) return
+    draftRef.current = next
+    renderDraft(next)
   }
 
   function startNewMemoir() {
@@ -779,6 +977,7 @@ function App() {
 
     setAssets([])
     setNotes('')
+    setOwnWords('')
     setMusicCue('')
     setMusicTrack(null)
     setDayDateOverride(null)
@@ -787,6 +986,12 @@ function App() {
     setGenerationProgress(createIdleGenerationProgress())
     setStage('Idle')
     navigateTo('compose')
+  }
+
+  // Tapping the evening reminder opens New memoir, unless that would put away something unsaved.
+  function openFromReminder() {
+    if (hasUnsavedCompose || hasUnsavedDraft || isGenerating) return
+    startNewMemoir()
   }
 
   function rememberModalOpener(selector: string) {
@@ -888,12 +1093,26 @@ function App() {
         if (live.isGenerating) cancelGeneration()
 
         let saved = false
+        let importFailure: SaveProblemKind = 'other'
+        let sealedClash: 'hidden' | 'kept' | null = null
         try {
-          await commitArchive((current) => upsertMemoirInArchive(current, importedMemoir), signal)
-          saved = true
+          await commitArchive((current, context) => {
+            // A sealed memoir, hidden or shown, has this id: replacing it would quietly undo the seal.
+            sealedClash = sealedClashKind(importedMemoir, current, context)
+            return sealedClash ? current : upsertMemoirInArchive(current, importedMemoir)
+          }, signal, 'replace')
+          saved = sealedClash === null
         } catch (error) {
           if (error instanceof RestoreCancelled) throw error
           signal.throwIfAborted()
+          importFailure = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, importedMemoir) })
+        }
+
+        if (sealedClash) {
+          const message = sealedClash === 'kept' ? describeKeptSealed(1) : describeSealedSkipped(1)
+          setStage(message)
+          showToast(message, true)
+          return
         }
 
         // Opening the import must not replace a draft edited during the write.
@@ -909,11 +1128,18 @@ function App() {
         }
         if (saved) {
           setStage('Memoir imported')
-          showToast(`Imported “${importedMemoir.title}”`)
+          showToast(isSealed(importedMemoir, todayDay()) ? 'Imported a sealed memoir' : `Imported “${importedMemoir.title}”`)
           askForPersistentStorage()
         } else if (canOpen) {
           setStage('Memoir opened, not saved')
-          showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
+          if (importFailure === 'other') {
+            showToast("Opened it, but couldn't save it to your library. Use Save to try again.", true)
+          } else {
+            recordSaveFailure({ kind: importFailure, memoir: importedMemoir, base: null, followsDraft: true })
+          }
+        } else if (importFailure !== 'other') {
+          setStage('Import failed')
+          showToast(`${describeSaveFailureLine(importFailure, '')} This memoir wasn't added.`, true)
         } else {
           setStage('Import failed')
           showToast("Couldn't save this memoir. Try importing it again.", true)
@@ -925,6 +1151,11 @@ function App() {
         const message = await failure.describe('imported')
         setStage(message)
         showToast(message, true)
+        return
+      }
+      if (error instanceof NewerMemoirFileError || error instanceof NoticeMemoirFileError) {
+        setStage(error.message)
+        showToast(error.message, true)
         return
       }
       setStage(error instanceof Error ? error.message : 'Import failed')
@@ -943,6 +1174,7 @@ function App() {
     }
 
     const request: SectionRewrite = { memoirId: draft.id, sectionId, field, original: target[field] }
+    const startedAt = editHistory.epoch()
     rewritePending.current = true
     setBusyRewrite(request)
     try {
@@ -962,6 +1194,20 @@ function App() {
         throw new Error('Section rewrite returned invalid text')
       }
 
+      // Undo, redo or "first draft" while this was running cancels it: its result is not applied.
+      if (!rewriteMayLand(startedAt, editHistory.epoch())) {
+        const message = 'Rewrite cancelled.'
+        setStage(message)
+        showToast(message)
+        return
+      }
+      // A memoir sealed while the rewrite ran stays untouched.
+      if (draftRef.current && isSealed(draftRef.current, todayDay())) {
+        const message = 'Rewrite cancelled.'
+        setStage(message)
+        showToast(message)
+        return
+      }
       const rewritten = applySectionRewrite(draftRef.current, request, text)
       if (!rewritten) {
         const message = "The text changed, so the rewrite wasn't used."
@@ -969,7 +1215,7 @@ function App() {
         showToast(message)
         return
       }
-      setDraft(() => rewritten)
+      setDraft(() => rewritten, null, {})
       setStage('Rewritten')
       showToast(field === 'caption' ? 'Caption rewritten' : 'Text rewritten')
     } catch (error) {
@@ -984,6 +1230,43 @@ function App() {
 
   function updateDraftAccentColor(hex: string) {
     editDraft((live) => updateMemoir(live, { theme: 'photo-chroma', accentColor: hex }))
+  }
+
+  // Focus has nowhere to stay when the Reader swaps between open and sealed, so it goes to the heading.
+  function focusReaderHeading() {
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.reader-screen h1')?.focus())
+  }
+
+  // Sealing and opening early save first and change the screen only once the save has worked, so the
+  // draft is never sealed or opened in memory alone. If the save fails the draft stays as it was.
+  async function sealDraft(day: string) {
+    if (!draft) return
+    const sealed = updateMemoirSealedUntil(draft, day)
+    if (sealed === draft) return
+    if (await persistDraft(sealed, { replaces: draft, message: `Sealed until ${formatSealDate(day)}` })) {
+      focusReaderHeading()
+    }
+  }
+
+  async function unsealDraft() {
+    if (!draft || !window.confirm('Open it now?')) return
+    const opened = updateMemoirSealedUntil(draft, null)
+    if (await persistDraft(opened, { replaces: draft, message: 'Opened' })) {
+      // Back and Forward entries made while it was sealed must not lead into the editor or the slideshow.
+      routerRef.current?.replace({ view: 'reader', memoirId: opened.id })
+      setView('reader')
+      setOverlay(null)
+      focusReaderHeading()
+    }
+  }
+
+  function browseByName(filter: NameFilter) {
+    setBrowseName(filter)
+    goToLibrary()
+  }
+
+  function updateDraftFeeling(feeling: Feeling | null) {
+    editDraft((live) => updateMemoirFeeling(live, feeling))
   }
 
   function toggleExportStamp() {
@@ -1103,7 +1386,7 @@ function App() {
       if (memoir) {
         setDraft(memoir, memoir)
         setGenerationProgress(createIdleGenerationProgress())
-        setStage(`Opened ${memoir.title}`)
+        setStage(openedStage(memoir))
       }
     }
     if (plan.dropDraft) {
@@ -1170,36 +1453,95 @@ function App() {
     }
     setDraft(memoir, memoir)
     setView(plan.location.view)
-    setStage(`Opened ${memoir.title}`)
+    setStage(openedStage(memoir))
   }
 
   useEffect(() => {
     handlePopRef.current = handlePop
     openRememberedMemoirRef.current = openRememberedMemoir
+    openFromReminderRef.current = openFromReminder
   })
 
-  async function handleBackupLibrary() {
-    if (isBackingUp || isRestoringBackup) return
-    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
-      setBackupNotice({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
-      return
-    }
+  // The evening reminder: phone apps only; elsewhere this does nothing.
+  useEffect(() => startReminderService(() => openFromReminderRef.current()), [])
+
+  /**
+   * Runs a backup and reports how it went. If a save failed and its edit is still open, the file holds
+   * that edit too. Returns null when a backup or restore is already running.
+   */
+  async function performBackup(options: { password?: string } = {}): Promise<BackupNotice | null> {
+    if (backingUpRef.current || isBackingUp || isRestoringBackup) return null
+    backingUpRef.current = true
     setIsBackingUp(true)
-    setBackupNotice(null)
     try {
+      const kept = memoirToKeep()
       const outcome = await runLibraryBackup({
+        password: options.password,
+        ...(kept ? { readArchive: readArchiveWithUnsavedMemoir(kept) } : {}),
         deliver: deliverBinaryFile,
         recordBackup: (at) => writeLastBackupAt(at),
       })
       if (outcome.ok && outcome.recordedAt) {
         setLastBackupAt(outcome.recordedAt)
       }
+      if (outcome.ok && kept && failedSaveRef.current) {
+        failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
+      }
+      if (outcome.ok) {
+        // A phone's share sheet can't confirm a save, so there is no backup time. Quiet the reminders anyway.
+        setBackupSnoozedAt(writeBackupSnoozedAt() ?? new Date().toISOString())
+      }
       const message = describeBackupOutcome(outcome)
-      setBackupNotice(message)
       setStage(message.message)
+      return message
     } finally {
+      backingUpRef.current = false
       setIsBackingUp(false)
     }
+  }
+
+  /** Returns false when the backup did not start, so the person's password stays in the form. */
+  function handleBackupLibrary(password?: string): boolean {
+    if (isBackingUp || isRestoringBackup) return false
+    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
+      setBackupNotice({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
+      return false
+    }
+    setBackupNotice(null)
+    void performBackup({ password }).then((message) => setBackupNotice(message))
+    return true
+  }
+
+  /** The way out of a failed save: the library plus this edit as it is now, in a file. */
+  async function saveProblemToFile() {
+    const problem = saveProblem
+    if (!problem || isBackingUp || isRestoringBackup) return
+    // A result only belongs to the notice it was asked from.
+    const attach = (result: BackupNotice) =>
+      setSaveProblem((current) => (current && current.token === problem.token ? { ...current, result } : current))
+    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
+      attach({ message: "Your library isn't ready yet. Try again in a moment.", isError: true })
+      return
+    }
+    setSaveProblem({ ...problem, result: null })
+    const message = await performBackup()
+    if (message) attach(message)
+  }
+
+  /** The quiet nudge on the Library screen. The result goes to a toast, since the bar goes away. */
+  async function backupFromNudge() {
+    if (!liveStateRef.current.archiveReady || archiveLoadFailedRef.current) {
+      showToast("Your library isn't ready yet. Try again in a moment.", true)
+      return
+    }
+    const message = await performBackup()
+    if (message) showToast(message.message, message.isError)
+  }
+
+  function dismissBackupNudge() {
+    const at = writeBackupSnoozedAt()
+    // If the time can't be kept, hide it for this visit only.
+    setBackupSnoozedAt(at ?? new Date().toISOString())
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1217,11 +1559,27 @@ function App() {
       const outcome = await runLibraryRestore({
         file,
         signal,
-        update: (transform) => queueArchive(() => commitArchive(transform, signal)),
+        askPassword: ({ retry }) => new Promise<string | null>((resolve) => {
+          const answer = (password: string | null) => {
+            signal.removeEventListener('abort', onAbort)
+            setPasswordPrompt(null)
+            resolve(password)
+          }
+          // Delete all can cancel the restore while the question is open; the question goes with it.
+          const onAbort = () => answer(null)
+          if (signal.aborted) return answer(null)
+          signal.addEventListener('abort', onAbort, { once: true })
+          setPasswordPrompt({ retry, answer })
+        }),
+        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
       })
       const message = describeRestoreOutcome(outcome)
-      setBackupNotice(message)
-      setStage(message.message)
+      if (!outcome.ok && outcome.cancelled) {
+        setBackupNotice(null)
+      } else {
+        setBackupNotice(message)
+        setStage(message.message)
+      }
       if (outcome.ok && outcome.wrote) {
         askForPersistentStorage()
       }
@@ -1268,10 +1626,48 @@ function App() {
         onCreate={startNewMemoir}
         onSettings={() => navigateTo('settings')}
       >
+        {saveProblem ? (
+          <NoticeBar
+            alert={saveProblem.result?.isError !== false}
+            label="Save problem"
+            title={describeSaveProblem(saveProblem.kind).title}
+            actions={
+              <>
+                {saveProblem.result?.isError === false ? null : (
+                  <button type="button" className="btn btn-primary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void saveProblemToFile()}>
+                    {isBackingUp ? 'Saving…' : 'Save to a file'}
+                  </button>
+                )}
+                <button type="button" className="btn btn-quiet btn-sm" ref={doneButtonRef} onClick={dismissSaveNotice}>
+                  {saveProblem.result?.isError === false ? 'Done' : 'Not now'}
+                </button>
+              </>
+            }
+          >
+            {saveProblem.result ? saveProblem.result.message : describeSaveProblem(saveProblem.kind).body}
+          </NoticeBar>
+        ) : null}
+        {view === 'archive' && archiveReady && !saveProblem && shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }) ? (
+          <NoticeBar
+            label="Backup suggestion"
+            actions={
+              <>
+                <button type="button" className="btn btn-secondary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void backupFromNudge()}>
+                  Back up
+                </button>
+                <button type="button" className="btn btn-quiet btn-sm" onClick={dismissBackupNudge}>
+                  Not now
+                </button>
+              </>
+            }
+          >
+            {BACKUP_NUDGE_MESSAGE}
+          </NoticeBar>
+        ) : null}
         {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
             <p>
-              <strong>{draft.title}</strong> isn't saved yet.
+              <strong>{memoirName(draft, today)}</strong> isn't saved yet.
             </p>
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
               Go back to it
@@ -1292,6 +1688,9 @@ function App() {
             onOpenSampleRoll={openSampleRoll}
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
             onImport={handlePortableImport}
+            includeExportStamp={includeExportStamp}
+            initialNameFilter={browseName}
+            onInitialNameFilterTaken={() => setBrowseName(null)}
           />
         ) : null}
 
@@ -1300,6 +1699,7 @@ function App() {
             assets={assets}
             tone={tone}
             notes={notes}
+            ownWords={ownWords}
             musicCue={musicCue}
             musicTrack={musicTrack}
             dayDate={composeDay}
@@ -1319,6 +1719,7 @@ function App() {
             onReorderAsset={reorderAsset}
             onToneChange={setTone}
             onNotesChange={setNotes}
+            onOwnWordsChange={setOwnWords}
             onMusicCueChange={setMusicCue}
             onMusicTrackChange={setMusicTrack}
             onDayDateChange={setDayDateOverride}
@@ -1329,7 +1730,7 @@ function App() {
           />
         ) : null}
 
-        {view === 'editor' && draft ? (
+        {view === 'editor' && draft && !draftSealed ? (
           <Suspense fallback={null}>
             <EditorScreen
               draft={draft}
@@ -1341,16 +1742,30 @@ function App() {
               rewriteBlockedNote={rewriteLimitNote}
               rewriteSiteNote={rewriteSiteNote}
               onDone={() => navigateTo('reader', draft.id)}
-              onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day))}
-              onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }))}
-              onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }))}
-              onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }))}
-              onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }))}
-              onMusicCueChange={(nextCue) => editDraft((live) => updateMemoir(live, { musicCue: nextCue }))}
-              onMusicTrackChange={(nextTrack) =>
-                editDraft((live) => updateMemoir(live, { musicTrack: nextTrack ?? undefined }))
+              history={historyState}
+              onUndo={() => moveThroughHistory(editHistory.undo)}
+              onRedo={() => moveThroughHistory(editHistory.redo)}
+              onRestoreFirstDraft={() => moveThroughHistory(editHistory.restoreFirst)}
+              onDayChange={(day) => editDraft((live) => updateMemoirDay(live, day), { key: 'day' })}
+              onFeelingChange={updateDraftFeeling}
+              nameSuggestions={nameSuggestions}
+              onAddName={(kind: NameKind, name) => editDraft((live) => addMemoirName(live, kind, name))}
+              onRemoveName={(kind: NameKind, name) => editDraft((live) => removeMemoirName(live, kind, name))}
+              onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
+              onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
+              onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
+              onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }), { key: 'notes' })}
+              onOwnWordsChange={(text) => editDraft((live) => updateMemoirOwnWords(live, text), { key: 'ownWords' })}
+              focusField={editorFocus}
+              onFocusHandled={() => setEditorFocus(null)}
+              onMusicCueChange={(nextCue, followUp) =>
+                editDraft((live) => updateMemoir(live, { musicCue: nextCue }), followUp ? { join: true } : { key: 'musicCue' })
               }
-              onSectionChange={(sectionId, field, value) => editDraft((live) => updateMemoirSection(live, sectionId, field, value))}
+              onMusicTrackChange={(nextTrack, followUp) =>
+                editDraft((live) => updateMemoir(live, { musicTrack: nextTrack ?? undefined }), followUp ? { join: true } : {})
+              }
+              onSectionChange={(sectionId, field, value) =>
+                editDraft((live) => updateMemoirSection(live, sectionId, field, value), { key: `${sectionId}:${field}` })}
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
               onSave={persistMemoir}
@@ -1359,18 +1774,25 @@ function App() {
           </Suspense>
         ) : null}
 
-        {view === 'reader' && draft ? (
+        {draft && (view === 'reader' || (view === 'editor' && draftSealed)) ? (
           <ReaderScreen
             draft={draft}
+            today={today}
             isSaved={!hasUnsavedDraft}
             cinemaOpen={cinemaOpen}
             onOpenCinema={openCinema}
             onCloseCinema={closeCurrentOverlay}
             onBack={goToLibrary}
-            onEdit={() => navigateTo('editor', draft.id)}
+            onEdit={() => { setEditorFocus(null); navigateTo('editor', draft.id) }}
+            onAddOwnWords={() => { setEditorFocus('ownWords'); navigateTo('editor', draft.id) }}
             onSave={persistMemoir}
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
+            onFeelingChange={updateDraftFeeling}
+            onBrowseName={browseByName}
+            browsableNames={browsableNames}
+            onSeal={(day) => void sealDraft(day)}
+            onUnseal={() => void unsealDraft()}
             onToast={showToast}
           />
         ) : null}
@@ -1391,7 +1813,7 @@ function App() {
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}
-              onBackupLibrary={() => void handleBackupLibrary()}
+              onBackupLibrary={handleBackupLibrary}
               onRestoreBackup={(event) => void handleRestoreBackup(event)}
               onRefreshHealth={refreshLocalAiHealth}
               onImport={handlePortableImport}
@@ -1430,6 +1852,17 @@ function App() {
             isDeleting={clearing}
             onCancel={closeCurrentOverlay}
             onConfirm={() => void confirmClearArchive()}
+          />
+        </Suspense>
+      ) : null}
+
+      {passwordPrompt ? (
+        <Suspense fallback={null}>
+          <UnlockBackupDialog
+            key={passwordPrompt.retry ? 'retry' : 'first'}
+            retry={passwordPrompt.retry}
+            onSubmit={passwordPrompt.answer}
+            onCancel={() => passwordPrompt.answer(null)}
           />
         </Suspense>
       ) : null}

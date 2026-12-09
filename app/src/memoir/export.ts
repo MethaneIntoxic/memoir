@@ -7,6 +7,7 @@ import {
   exportInstagramFeedSlides,
   parsePortableMemoirArchive,
   PORTABLE_MEMOIR_MIME,
+  PORTABLE_MEMOIR_NEWER_VERSION,
   renderInstagramFeedSlideFiles,
   renderMemoirDiagnosticsJson,
   renderMemoirHtml,
@@ -22,9 +23,11 @@ import {
   isNativeMobile,
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
+import { isSealed } from './capsule.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
 import { extractDayPalette } from './palette.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 
 export type ExportVisualOptions = {
   includeStamp?: boolean
@@ -75,7 +78,15 @@ async function resolveHtmlThemePalette(memoir: Memoir): Promise<HtmlThemeOverrid
 
 export const formatExportDate = formatDayDate
 
+/** Thrown by every single-memoir export while the memoir is sealed. A library backup is the way to keep it. */
+export const MEMOIR_SEALED = 'memoir-sealed'
+
+function assertNotSealed(memoir: Memoir) {
+  if (isSealed(memoir)) throw new Error(MEMOIR_SEALED)
+}
+
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
+  assertNotSealed(memoir)
   const themePalette = await resolveHtmlThemePalette(memoir)
   await deliverTextFile(
     buildMemoirFileName(memoir.title, 'html'),
@@ -84,8 +95,19 @@ export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOpti
   )
 }
 
+/**
+ * The memoir as a `.memoir` file holds it. One that is open carries no `sealedUntil` (a build that reads the
+ * key as a seal would refuse the file): the day moves to `capsuleOpenedOn`, as in storage.
+ */
+export function memoirForPortableFile(memoir: Memoir): Memoir {
+  if (memoir.sealedUntil === undefined) return memoir
+  const { sealedUntil, ...rest } = memoir
+  return { ...rest, capsuleOpenedOn: memoir.capsuleOpenedOn ?? sealedUntil }
+}
+
 export async function exportPortableMemoir(memoir: Memoir) {
-  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoir), PORTABLE_MEMOIR_MIME)
+  assertNotSealed(memoir)
+  await deliverBinaryFile(buildPortableMemoirFileName(memoir.title), buildPortableMemoirArchive(memoirForPortableFile(memoir)), PORTABLE_MEMOIR_MIME)
 }
 
 function loadImage(dataUrl: string): Promise<HTMLImageElement> {
@@ -309,6 +331,7 @@ export async function prepareInstagramSlideFiles(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile[]> {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
@@ -317,6 +340,7 @@ export async function prepareInstagramSlideFiles(
 }
 
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
@@ -336,6 +360,7 @@ export async function prepareContactSheetPosterFile(
   memoir: Memoir,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
+  assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
   const width = 1080
   const height = 1350
@@ -448,6 +473,7 @@ export async function prepareCinemaReelFile(
   onProgress?: (pct: number) => void,
   options: ExportVisualOptions = {},
 ): Promise<BinaryShareFile> {
+  assertNotSealed(memoir)
   const { renderCinemaReelMedia } = await import('./reel-export.ts')
   const output = await renderCinemaReelMedia(memoir, onProgress, options)
   return {
@@ -467,6 +493,7 @@ export async function exportCinemaReelVideo(
 }
 
 export async function exportMemoirDiagnostics(memoir: Memoir) {
+  assertNotSealed(memoir)
   await deliverTextFile(
     buildDiagnosticsFileName(memoir.title),
     renderMemoirDiagnosticsJson(memoir),
@@ -474,16 +501,56 @@ export async function exportMemoirDiagnostics(memoir: Memoir) {
   )
 }
 
-export async function importPortableMemoirFile(file: File): Promise<Memoir> {
-  const result = parsePortableMemoirArchive(await file.arrayBuffer())
-  return result.memoir
+export const NEWER_MEMOIR_FILE_MESSAGE = "This memoir was made with a newer version of Memoir and can't be opened here."
+
+/** The file is a memoir that a newer build sealed. It is refused whole, never opened as plain content. */
+export class NewerMemoirFileError extends Error {
+  constructor() {
+    super(NEWER_MEMOIR_FILE_MESSAGE)
+    this.name = 'NewerMemoirFileError'
+  }
 }
 
-export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
+export const NOTICE_MEMOIR_FILE_MESSAGE = 'This file only holds the update notice an older version of Memoir left. There is nothing to import.'
+
+/** The file holds the reserved notice memoir (docs/19 3.6), which is never added to a library. */
+export class NoticeMemoirFileError extends Error {
+  constructor() {
+    super(NOTICE_MEMOIR_FILE_MESSAGE)
+    this.name = 'NoticeMemoirFileError'
+  }
+}
+
+export async function importPortableMemoirFile(file: File): Promise<Memoir> {
+  let memoir: Memoir
+  try {
+    memoir = parsePortableMemoirArchive(await file.arrayBuffer()).memoir
+  } catch (error) {
+    if (error instanceof Error && error.message === PORTABLE_MEMOIR_NEWER_VERSION) throw new NewerMemoirFileError()
+    throw error
+  }
+  if (memoir.id === NOTICE_MEMOIR_ID) throw new NoticeMemoirFileError()
+  return memoir
+}
+
+export type PrintPreviewRequest = {
+  /** Title of the preview window. */
+  title: string
+  /** File name used instead of a window on the phone apps. */
+  fileName: string
+  /** Builds the page. May take a while; the window is already open by then. */
+  render: () => Promise<string>
+  /** Print anyway after this long if the page never reports that it has loaded. */
+  fallbackMs?: number
+}
+
+/**
+ * Shows a page in a new window and opens the print dialog, or on the phone apps hands the page over
+ * as a file. Returns false when the browser blocked the window.
+ */
+export async function openHtmlPrintPreview(request: PrintPreviewRequest): Promise<boolean> {
   if (isNativeMobile()) {
-    const themePalette = await resolveHtmlThemePalette(memoir)
-    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
-    await deliverTextFile(buildMemoirFileName(memoir.title, 'html'), html, 'text/html')
+    await deliverTextFile(request.fileName, await request.render(), 'text/html')
     return true
   }
 
@@ -502,11 +569,10 @@ export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisu
   }
 
   try {
-    preview.document.title = memoir.title
+    preview.document.title = request.title
     preview.document.body.textContent = 'Preparing print preview…'
 
-    const themePalette = await resolveHtmlThemePalette(memoir)
-    const html = renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+    const html = await request.render()
 
     let printed = false
     const printOnce = () => {
@@ -524,12 +590,24 @@ export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisu
     preview.addEventListener('load', printOnce, { once: true })
     preview.document.close()
     // Fallback in case the load event already fired or never arrives.
-    window.setTimeout(printOnce, 1500)
+    window.setTimeout(printOnce, request.fallbackMs ?? 1500)
     return true
   } catch (error) {
     preview.close()
     throw error
   }
+}
+
+export async function openMemoirPrintPreview(memoir: Memoir, options: ExportVisualOptions = {}): Promise<boolean> {
+  assertNotSealed(memoir)
+  return openHtmlPrintPreview({
+    title: memoir.title,
+    fileName: buildMemoirFileName(memoir.title, 'html'),
+    render: async () => {
+      const themePalette = await resolveHtmlThemePalette(memoir)
+      return renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette })
+    },
+  })
 }
 
 export {

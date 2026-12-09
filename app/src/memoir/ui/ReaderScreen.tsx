@@ -1,11 +1,16 @@
-﻿import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+﻿import { Fragment, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
+import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
-import type { Memoir } from '../types.ts'
+import type { Feeling, Memoir } from '../types.ts'
+import { ownWordsOf } from '../own-words.ts'
+import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
+import { FeelingPicker } from './FeelingPicker.tsx'
+import { SealDialog } from './SealDialog.tsx'
 import { BackIcon, CheckIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
@@ -13,6 +18,8 @@ const CinemaPlayer = lazy(() => import('./CinemaPlayer.tsx').then((mod) => ({ de
 
 type ReaderScreenProps = {
   draft: Memoir
+  /** The device's local day (YYYY-MM-DD). A sealed memoir opens by itself on its day. */
+  today: string
   isSaved: boolean
   /** The slideshow is open. The app owns this so that Back can close it. */
   cinemaOpen: boolean
@@ -20,16 +27,87 @@ type ReaderScreenProps = {
   onCloseCinema: () => void
   onBack: () => void
   onEdit: () => void
+  /** Opens the Editor with the cursor in the person's own words. */
+  onAddOwnWords: () => void
   onSave: () => void
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
+  onFeelingChange: (feeling: Feeling | null) => void
+  /** Opens the Library filtered to this person or place. */
+  onBrowseName: (filter: NameFilter) => void
+  /** The names the saved, open library has. A name outside it (only in an unsaved edit) is not a link. */
+  browsableNames: Record<NameKind, readonly string[]>
+  /** Seals the memoir until this day and saves it. */
+  onSeal: (day: string) => void
+  /** Opens a sealed memoir early (after the person has confirmed) and saves it. */
+  onUnseal: () => void
   onToast?: (message: string, isError?: boolean) => void
 }
 
-export function ReaderScreen({
-  draft, isSaved, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onSave, onShare, onSelectChromaAccent, onToast,
+/** "With Mum, Sam · In Tokyo": each name opens the Library filtered to it. Nothing when there are no names. */
+function ReaderCompany({ draft, today, onBrowseName, browsableNames }: Pick<ReaderScreenProps, 'draft' | 'today' | 'onBrowseName' | 'browsableNames'>) {
+  const groups = ([['people', 'With'], ['places', 'In']] as const)
+    .map(([kind, lead]) => ({ kind, lead, names: namesOf(draft, kind, today) }))
+    .filter((group) => group.names.length > 0)
+  if (groups.length === 0) return null
+  return (
+    <p className="reader-meta reader-company">
+      {groups.map((group, groupIndex) => (
+        <Fragment key={group.kind}>
+          {groupIndex > 0 ? ' · ' : null}
+          {group.lead}{' '}
+          {group.names.map((name, index) => (
+            <Fragment key={name}>
+              {index > 0 ? ', ' : null}
+              {browsableNames[group.kind].some((known) => nameKey(known) === nameKey(name)) ? (
+                <button type="button" className="link-btn" aria-label={`Show days ${group.kind === 'places' ? 'in' : 'with'} ${name}`} onClick={() => onBrowseName({ kind: group.kind, name })}>{name}</button>
+              ) : name}
+            </Fragment>
+          ))}
+        </Fragment>
+      ))}
+    </p>
+  )
+}
+
+/** A sealed memoir shows only its day, its colour and when it opens. Nothing of what is inside. */
+function SealedReader({ draft, onBack, onUnseal }: Pick<ReaderScreenProps, 'draft' | 'onBack' | 'onUnseal'>) {
+  const colour = useDayColour(draft.assets, draft.accentColor)
+  const day = memoirDay(draft)
+  const dateLabel = formatDayDate(day)
+
+  return (
+    <section className="screen is-page day reader-screen reader-sealed" style={dayColourVars(colour) as CSSProperties}>
+      <div className="reader-toolbar">
+        <button type="button" className="btn btn-quiet btn-sm" onClick={onBack}>
+          <BackIcon aria-hidden="true" /><span>Library</span>
+        </button>
+      </div>
+      <article>
+        <header className="reader-cover">
+          {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
+          <h1 tabIndex={-1}>{describeSeal(draft)}</h1>
+        </header>
+        <div className="reader-sealed-actions">
+          <button type="button" className="btn btn-secondary" onClick={onUnseal}>Open it now</button>
+        </div>
+      </article>
+    </section>
+  )
+}
+
+export function ReaderScreen(props: ReaderScreenProps) {
+  return isSealed(props.draft, props.today)
+    ? <SealedReader draft={props.draft} onBack={props.onBack} onUnseal={props.onUnseal} />
+    : <OpenReader {...props} />
+}
+
+function OpenReader({
+  draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
+  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
 }: ReaderScreenProps) {
+  const [sealing, setSealing] = useState(false)
+  const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
   const colour = useDayColour(draft.assets, draft.accentColor)
   const swatches = colour.swatches.slice(0, 5)
   const selectedSwatch = (draft.accentColor ?? swatches.find((hex) => {
@@ -61,6 +139,7 @@ export function ReaderScreen({
     ? draft.musicTrack?.name || parsedLink.label
     : musicCue)
   const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
+  const ownWords = ownWordsOf(draft, today)
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
   useEffect(() => {
@@ -116,6 +195,7 @@ export function ReaderScreen({
         <button type="button" className="btn btn-quiet btn-sm" data-reader-play onClick={onOpenCinema}>Play</button>
         <button type="button" className="btn btn-quiet btn-sm" onClick={onEdit}>Edit</button>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onShare}>Share</button>
+        <button type="button" className="btn btn-quiet btn-sm" ref={sealOpenerRef} aria-haspopup="dialog" onClick={() => setSealing(true)}>Seal until a date</button>
         <button type="button" className={`btn btn-sm ${isSaved ? 'btn-quiet' : 'btn-primary'}`} aria-disabled={isSaved || undefined} onClick={isSaved ? undefined : onSave}>
           {isSaved ? <CheckIcon aria-hidden="true" /> : null}<span>{isSaved ? 'Saved' : 'Save'}</span>
         </button>
@@ -124,8 +204,9 @@ export function ReaderScreen({
       <article>
         <header className="reader-cover">
           {dateLabel ? <time className="reader-date" dateTime={day}>{dateLabel}</time> : null}
-          <h1>{draft.title}</h1>
+          <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
+          <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
           <p className="reader-summary">{draft.summary}</p>
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>
@@ -145,7 +226,21 @@ export function ReaderScreen({
           </div>
         ) : null}
 
+        <div className="reader-feeling">
+          <FeelingPicker feeling={draft.feeling} onChange={onFeelingChange} />
+        </div>
+
         {draft.quote ? <blockquote className="reader-quote">{draft.quote}</blockquote> : null}
+        {ownWords ? (
+          <aside className="reader-detail reader-own-words">
+            <h2 className="label">In your words</h2>
+            <p>{ownWords}</p>
+          </aside>
+        ) : (
+          <div className="reader-own-words-add">
+            <button type="button" className="btn btn-quiet btn-sm" onClick={onAddOwnWords}>Add your own words</button>
+          </div>
+        )}
         {draft.notes.trim() ? (
           <aside className="reader-detail reader-note">
             <h2 className="label">Your note</h2>
@@ -218,6 +313,15 @@ export function ReaderScreen({
           {monthLabel ? <p>{monthLabel}</p> : null}
         </footer>
       </article>
+
+      {sealing ? (
+        <SealDialog
+          today={today}
+          hasUnsavedChanges={!isSaved}
+          onSeal={(day) => { setSealing(false); onSeal(day) }}
+          onCancel={() => { setSealing(false); window.requestAnimationFrame(() => sealOpenerRef.current?.focus()) }}
+        />
+      ) : null}
 
       {cinemaOpen ? (
         <Suspense fallback={<p className="hint" role="status">Opening slideshow…</p>}>

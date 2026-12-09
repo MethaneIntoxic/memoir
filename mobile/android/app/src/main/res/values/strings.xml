@@ -4,4 +4,6 @@
     <string name="title_activity_main">Memoir</string>
     <string name="package_name">local.memoir.mobile</string>
     <string name="custom_url_scheme">local.memoir.mobile</string>
+    <string name="reminder_body">Write today down?</string>
+    <string name="reminder_channel_name">Reminder</string>
 </resources>

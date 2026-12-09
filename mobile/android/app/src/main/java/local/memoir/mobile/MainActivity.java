@@ -7,6 +7,7 @@ public class MainActivity extends BridgeActivity {
     public void onCreate(android.os.Bundle savedInstanceState) {
         registerPlugin(MemoirRuntimePlugin.class);
         registerPlugin(MemoirFilesPlugin.class);
+        registerPlugin(MemoirReminderPlugin.class);
         super.onCreate(savedInstanceState);
     }
 }

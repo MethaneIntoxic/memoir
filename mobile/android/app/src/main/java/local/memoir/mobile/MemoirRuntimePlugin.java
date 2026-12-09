@@ -75,6 +75,14 @@ public class MemoirRuntimePlugin extends Plugin {
     private static final int MAX_LABEL_CHARS = 80;
     private static final float MIN_LABEL_CONFIDENCE = 0.55F;
     private static final long LABELING_TIMEOUT_SECONDS = 30L;
+    private static final int REWRITE_TEXT_MAX = 1_200;
+    // Covers the longest rewrite the grammar allows, at two or more characters per token.
+    static final int REWRITE_TOKEN_BUDGET = 32 + (REWRITE_TEXT_MAX + 16 + 1) / 2;
+    private static final int MEMOIR_TITLE_MAX = 60;
+    private static final int MEMOIR_SUMMARY_MAX = 100;
+    private static final int MEMOIR_QUOTE_MAX = 80;
+    private static final int MEMOIR_CAPTION_MAX = 40;
+    private static final int MEMOIR_BODY_MAX = 100;
     private static final long GENERATION_TIMEOUT_SECONDS = BuildConfig.MEMOIR_EMULATOR_SMOKE ? 420L : 120L;
     private static final long REWRITE_TIMEOUT_SECONDS = 60L;
     private static final long THERMAL_POLL_SECONDS = 5L;
@@ -288,7 +296,7 @@ public class MemoirRuntimePlugin extends Plugin {
                     buildRewritePrompt(request),
                     jobId,
                     buildRewriteGrammar(),
-                    224
+                    REWRITE_TOKEN_BUDGET
                 );
                 JSONObject payload = new JSONObject(extractJsonObject(rawResponse));
                 String text = payload.optString("text", "").trim();
@@ -669,10 +677,23 @@ public class MemoirRuntimePlugin extends Plugin {
         );
     }
 
+    // The memoir grammar caps every field, so the longest reply it allows is known. The token budget must cover
+    // that reply; a smaller budget cuts a long but valid reply off mid-JSON (native-ai-invalid-json-response).
+    // Assumes at least two characters per token, which holds for this text and its punctuation.
+    static int memoirTokenBudget(JSONArray assets) {
+        int maxChars = 64 + MEMOIR_TITLE_MAX + MEMOIR_SUMMARY_MAX + MEMOIR_QUOTE_MAX;
+        int count = assets == null ? 0 : assets.length();
+        for (int index = 0; index < count; index += 1) {
+            JSONObject asset = assets.optJSONObject(index);
+            String assetId = asset == null ? "" : asset.optString("id", "");
+            maxChars += 48 + assetId.length() + MEMOIR_CAPTION_MAX + MEMOIR_BODY_MAX;
+        }
+        // The native side clamps to 900 tokens to leave room for the prompt in a 2048-token context.
+        return Math.min(900, 32 + (maxChars + 1) / 2);
+    }
+
     private static int memoirTokenBudget(JSObject request) {
-        JSONArray assets = request.optJSONArray("assets");
-        int assetCount = assets == null ? 3 : Math.max(3, Math.min(10, assets.length()));
-        return 112 + (assetCount * 28);
+        return memoirTokenBudget(request.optJSONArray("assets"));
     }
 
     private static String buildMemoirGrammar(JSObject request) throws JSONException {
@@ -714,7 +735,7 @@ public class MemoirRuntimePlugin extends Plugin {
         grammar.append("root ::= ").append(grammarTerminal("{")).append(" ws ")
             .append(grammarTerminal("\"text\"")).append(" ws ").append(grammarTerminal(":")).append(" ws text ")
             .append(grammarTerminal("}")).append(" ws\n")
-            .append("text ::= ").append(grammarTerminal("\"")).append(" char{1,1200} ")
+            .append("text ::= ").append(grammarTerminal("\"")).append(" char{1," + REWRITE_TEXT_MAX + "} ")
             .append(grammarTerminal("\"")).append(" ws\n");
         appendGrammarTextRules(grammar, false);
         return grammar.toString();
@@ -722,21 +743,20 @@ public class MemoirRuntimePlugin extends Plugin {
 
     private static void appendGrammarTextRules(StringBuilder grammar, boolean memoirFields) {
         if (memoirFields) {
-            grammar.append("title ::= ").append(grammarTerminal("\"")).append(" char{1,60} ")
+            grammar.append("title ::= ").append(grammarTerminal("\"")).append(" char{1," + MEMOIR_TITLE_MAX + "} ")
                 .append(grammarTerminal("\"")).append(" ws\n")
-                .append("summary ::= ").append(grammarTerminal("\"")).append(" char{1,100} ")
+                .append("summary ::= ").append(grammarTerminal("\"")).append(" char{1," + MEMOIR_SUMMARY_MAX + "} ")
                 .append(grammarTerminal("\"")).append(" ws\n")
-                .append("quote ::= ").append(grammarTerminal("\"")).append(" char{1,80} ")
+                .append("quote ::= ").append(grammarTerminal("\"")).append(" char{1," + MEMOIR_QUOTE_MAX + "} ")
                 .append(grammarTerminal("\"")).append(" ws\n")
-                .append("caption ::= ").append(grammarTerminal("\"")).append(" char{1,40} ")
+                .append("caption ::= ").append(grammarTerminal("\"")).append(" char{1," + MEMOIR_CAPTION_MAX + "} ")
                 .append(grammarTerminal("\"")).append(" ws\n")
-                .append("body ::= ").append(grammarTerminal("\"")).append(" char{1,100} ")
+                .append("body ::= ").append(grammarTerminal("\"")).append(" char{1," + MEMOIR_BODY_MAX + "} ")
                 .append(grammarTerminal("\"")).append(" ws\n");
         }
         grammar.append("char ::= [^\"\\\\\\x7F\\x00-\\x1F] | ").append(grammarTerminal("\\"))
             .append(" ([\"\\\\bfnrt] | ").append(grammarTerminal("u")).append(" [0-9a-fA-F]{4})\n")
-            .append("ws ::= | ").append(grammarTerminal(" ")).append(" | ").append(grammarTerminal("\n"))
-            .append(" [ \\t]{0,20}\n");
+            .append("ws ::= | ").append(grammarTerminal(" ")).append(" | ").append(grammarTerminal("\n")).append('\n');
     }
 
     private static String grammarTerminal(String value) {

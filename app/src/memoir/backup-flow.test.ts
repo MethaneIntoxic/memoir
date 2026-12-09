@@ -7,6 +7,10 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
+  clashesWithSealedMemoir,
+  describeKeptSealed,
+  describeSealedSkipped,
+  sealedClashKind,
   runLibraryBackup,
   runLibraryRestore,
   RestoreCancelled,
@@ -14,6 +18,7 @@ import {
   type BackupOutcome,
 } from './backup-flow.ts'
 import { isDraftUnsaved, resolveDraftAfterArchiveUpdate } from './document.ts'
+import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import { mergeLibrary, type LibraryBackupResult } from './library-backup.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -406,4 +411,108 @@ test('a cancellation message is bounded when Delete all never settles', async (t
   const message = signal.reason.describe('imported')
   t.mock.timers.tick(10_000)
   assert.equal(await message, 'Nothing was imported because Delete all was started.')
+})
+
+test('S1: a restore leaves out memoirs whose id belongs to a hidden sealed record, and says so without a title', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('sealed-id', 'Secret'), memoir('b')], skippedSealed: 1 }),
+    update: async (transform) => transform([], { sealedIds: new Set(['sealed-id']) }),
+  })
+
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id), ['b'])
+  assert.equal(outcome.added, 1)
+  assert.equal(outcome.sealedSkipped, 2)
+  const message = describeRestoreOutcome(outcome)
+  assert.deepEqual(message.details, [{ text: '2 memoirs were skipped because a newer version of Memoir has sealed them.', items: [] }])
+  assert.equal(JSON.stringify(message).includes('Secret'), false)
+})
+
+test('S1: a restore with nothing sealed reports exactly what it did before', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a')] }),
+    update: async (transform) => transform([], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.equal('sealedSkipped' in outcome, false)
+  assert.deepEqual(describeRestoreOutcome(outcome), { message: 'Restored: 1 added, 0 updated, 0 unchanged.', isError: false })
+})
+
+test('S1: the skipped-sealed wording is singular for one memoir', () => {
+  assert.equal(describeSealedSkipped(1), '1 memoir was skipped because a newer version of Memoir has sealed it.')
+})
+
+test('a restore drops the reserved notice memoir an older build may have backed up, and says nothing about it', async () => {
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir(NOTICE_MEMOIR_ID, 'Update Memoir to see your library'), memoir('b')] }),
+    update: async (transform) => transform([], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id), ['b'])
+  assert.equal(outcome.added, 1)
+  assert.equal('sealedSkipped' in outcome, false)
+})
+
+test('a library backup with a sealed memoir restores it sealed', async () => {
+  let file: Uint8Array | null = null
+  const sealed = { ...memoir('sealed', 'Secret'), sealedUntil: '2031-01-01' }
+  const made = await runLibraryBackup({
+    readArchive: async () => ({ memoirs: [sealed, memoir('open')], unreadable: [] }),
+    deliver: async (_name, content) => { file = content; return 'download' },
+    recordBackup: () => null,
+  })
+  assert.ok(made.ok)
+
+  let restored: Memoir[] = []
+  const outcome = await runLibraryRestore({ file: new Blob([file as unknown as BlobPart]), update: async (transform) => (restored = transform([])) })
+  assert.ok(outcome.ok)
+  assert.deepEqual(restored.map(({ id, sealedUntil }) => [id, sealedUntil]), [['sealed', '2031-01-01'], ['open', undefined]])
+})
+
+test('a copy with no seal never replaces a sealed memoir that is stored, in an import or a restore', () => {
+  const stored = { ...memoir('a', 'Secret'), sealedUntil: '2999-01-01' }
+  const open = memoir('a', 'Open copy', '2030-01-01T00:00:00.000Z')
+  assert.equal(clashesWithSealedMemoir(open, [stored]), true)
+  assert.equal(clashesWithSealedMemoir(open, [memoir('a')]), false)
+  assert.equal(clashesWithSealedMemoir(memoir('b'), [stored]), false)
+  assert.equal(clashesWithSealedMemoir(open, [], { sealedIds: new Set(['a']) }), true)
+  // A restore merges a copy that carries its own seal by date, an import does not.
+  const sealedCopy = { ...open, sealedUntil: '2999-06-01' }
+  assert.equal(clashesWithSealedMemoir(sealedCopy, [stored]), true)
+  assert.equal(clashesWithSealedMemoir(sealedCopy, [stored], undefined, true), false)
+  // The two kinds are told apart: a hidden record this build cannot read, and a sealed memoir kept here.
+  assert.equal(sealedClashKind(open, [stored]), 'kept')
+  assert.equal(sealedClashKind(open, [], { sealedIds: new Set(['a']) }), 'hidden')
+  assert.equal(sealedClashKind(open, [stored], { sealedIds: new Set(['a']) }), 'hidden')
+  assert.equal(sealedClashKind(memoir('b'), [stored]), null)
+  assert.equal(sealedClashKind(sealedCopy, [stored], undefined, true), null)
+})
+
+test('the kept-sealed wording says the stored copy stayed and how to restore the other, singular and plural', () => {
+  assert.equal(describeKeptSealed(1), "1 memoir was kept sealed here, so the copy in this backup wasn't restored. Open it first to restore that copy.")
+  assert.equal(describeKeptSealed(3), "3 memoirs were kept sealed here, so the copies in this backup weren't restored. Open them first to restore those copies.")
+})
+
+test('a restore leaves a stored sealed memoir alone when the backup holds an open copy, and says so without a title', async () => {
+  const stored = { ...memoir('a', 'Secret'), sealedUntil: '2999-01-01' }
+  const outcome = await runLibraryRestore({
+    file: new Blob(),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('a', 'Open copy', '2030-01-01T00:00:00.000Z'), memoir('b')], skippedUnreadable: 2 }),
+    update: async (transform) => transform([stored], { sealedIds: new Set() }),
+  })
+  assert.ok(outcome.ok)
+  assert.deepEqual(outcome.memoirs.map(({ id }) => id).sort(), ['a', 'b'])
+  assert.equal(outcome.memoirs.find(({ id }) => id === 'a'), stored)
+  assert.equal(outcome.keptSealed, 1)
+  assert.equal('sealedSkipped' in outcome, false, 'a copy skipped because the stored one is sealed is not one a newer build sealed')
+  assert.equal(outcome.unreadableSkipped, 2)
+  const message = describeRestoreOutcome(outcome)
+  assert.deepEqual(message.details?.map(({ text }) => text), [
+    "1 memoir was kept sealed here, so the copy in this backup wasn't restored. Open it first to restore that copy.",
+    "2 sealed memoirs in this backup couldn't be read, so they were left out.",
+  ])
+  assert.equal(JSON.stringify(message).includes('Open copy'), false)
 })

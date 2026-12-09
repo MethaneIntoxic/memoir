@@ -1,4 +1,6 @@
 export type Tone = 'romantic' | 'playful' | 'diary' | 'editorial'
+/** How a day felt. Absent on a memoir means the person did not say. */
+export type Feeling = 'great' | 'good' | 'okay' | 'low' | 'rough'
 export type Theme = 'noir-journal' | 'soft-archive' | 'film-notes' | 'photo-chroma'
 
 export type MusicProvider = 'spotify' | 'apple' | 'youtube' | 'soundcloud' | 'web'
@@ -15,6 +17,15 @@ export type MemoirMusicTrack =
       url: string
       provider?: MusicProvider
     }
+
+/** The day colours the page reads: fill, text on the fill, day colour as text on white and on black, and the strip. */
+export type HtmlDayPalette = {
+  fill: string
+  onFill: string
+  ink: string
+  inkDark: string
+  swatches: string[]
+}
 
 export type HtmlThemeOverride = {
   bg: string
@@ -63,6 +74,18 @@ export type Memoir = {
   updatedAt: string
   /** The day this memoir is about, as plain YYYY-MM-DD with no time zone. */
   dayDate?: string
+  /** How the day felt. Absent when not set. */
+  feeling?: Feeling
+  /** The memoir is sealed until this day (plain YYYY-MM-DD, local, no time zone). Absent or past means open. */
+  sealedUntil?: string
+  /** The day a time capsule opened (YYYY-MM-DD). Set when a memoir whose seal day has passed is stored plain, or when it is opened early. */
+  capsuleOpenedOn?: string
+  /** Names of people in the day, typed by the person. Absent when there are none. */
+  people?: string[]
+  /** Names of places in the day, typed by the person. Absent when there are none. */
+  places?: string[]
+  /** The person's own line about the day, kept as typed (at most 280 characters). Never sent to the AI. Absent when empty. */
+  ownWords?: string
   title: string
   summary: string
   quote: string
@@ -148,6 +171,7 @@ export type PortableMemoirResult = {
 }
 
 export const PORTABLE_MEMOIR_FORMAT: 'com.memoir.portable'
+export const PORTABLE_MEMOIR_NEWER_VERSION: 'portable-memoir-newer-version'
 export const PORTABLE_MEMOIR_MIME: 'application/vnd.memoir+zip'
 export const PORTABLE_MEMOIR_VERSION: 1
 export const mobileRuntimeManifests: Record<
@@ -168,6 +192,10 @@ export const mobileRuntimeManifests: Record<
 >
 export const nativeBridgeContracts: Record<string, string[]>
 export const releaseArtifacts: Record<'windows' | 'android' | 'ios', { kind: string; extension: string; storeUpload: boolean }>
+export const feelings: Feeling[]
+export const MAX_NAME_COUNT: number
+export const MAX_NAME_LENGTH: number
+export const MAX_OWN_WORDS_LENGTH: number
 export const themes: Theme[]
 export const tones: Tone[]
 
@@ -197,12 +225,27 @@ export function renderInstagramFeedSlideFiles(
   options: InstagramFeedSlideExportOptions,
 ): Promise<InstagramFeedSlideFile[]>
 export function normalizeApiBase(value: string): string
+export function describeCompany(memoir: { people?: unknown; places?: unknown } | null | undefined): string
+export function describeFeeling(value: unknown): string
+export function nameKey(name: string): string
+export function parseNames(value: unknown): string[] | null
+export function parseOwnWords(value: unknown): string | null
+export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null
 export function parseMemoir(value: unknown): Memoir | null
+/** True when a record has a `sealed` key or a top-level `sealedUntil` key. */
+export function carriesSeal(value: unknown): boolean
+/** True when a record has a `sealed` key, or a `sealedUntil` key that is not a real day. A real day is read normally. */
+export function carriesUnreadableSeal(value: unknown): boolean
 export function parseMemoirList(value: unknown): Memoir[]
 export function parsePortableMemoirArchive(bytes: ArrayBuffer | Uint8Array): PortableMemoirResult
 export function parseRewriteText(value: unknown): string | null
 export function renderMemoirDiagnosticsJson(memoir: Memoir): string
+export function renderMemoirArticle(
+  memoir: Memoir,
+  options?: { includeStamp?: boolean; themePalette?: Partial<HtmlDayPalette>; headingLevel?: number },
+): string
+export function renderMemoirPageStyles(themePalette?: Partial<HtmlDayPalette>, extraCss?: string): string
 export function renderMemoirHtml(
   memoir: Memoir,
   options?: { includeStamp?: boolean; themePalette?: HtmlThemeOverride },

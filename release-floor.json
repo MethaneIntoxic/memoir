@@ -1,0 +1,7 @@
+{
+  "floorVersionId": null,
+  "floorCreatedOn": null,
+  "floorName": "step 2 plus P1a",
+  "since": null,
+  "note": "Oldest web build it is safe to roll back to. At release 3, set floorVersionId to the Cloudflare version id of step 2 plus P1a, floorCreatedOn to that version's metadata.created_on as a full UTC time with a Z (npx wrangler@4.170.0 versions view <id> --json), and since to the day (YYYY-MM-DD). Release 5 (B) raises it to the version id of A. While floorVersionId or floorCreatedOn is missing, npm run rollback:web refuses every rollback."
+}

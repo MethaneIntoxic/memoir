@@ -4,6 +4,7 @@ import { dayColourVars, type DayColour } from '../day-colour.ts'
 import { latestDay } from '../day-date.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
+import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import type { Asset, MemoirMusicTrack, Tone } from '../types.ts'
 import {
   ArrowLeftIcon,
@@ -24,6 +25,8 @@ type ComposeScreenProps = {
   assets: Asset[]
   tone: Tone
   notes: string
+  /** The person's own line about the day. Kept on the memoir; never sent to the AI. */
+  ownWords: string
   musicCue: string
   musicTrack: MemoirMusicTrack | null
   /** The day the memoir is about, as shown in the date field (YYYY-MM-DD, or '' while it is being typed). */
@@ -48,6 +51,7 @@ type ComposeScreenProps = {
   onReorderAsset: (fromIndex: number, toIndex: number) => void
   onToneChange: (tone: Tone) => void
   onNotesChange: (notes: string) => void
+  onOwnWordsChange: (ownWords: string) => void
   onMusicCueChange: (musicCue: string) => void
   onMusicTrackChange: (track: MemoirMusicTrack | null) => void
   /** The person set the date by hand; null puts the automatic date back. */
@@ -144,9 +148,9 @@ function ProgressView({
 
 export function ComposeScreen(props: ComposeScreenProps) {
   const {
-    assets, tone, notes, musicCue, musicTrack, dayDate, dayDateError, apiBase, runtimeNote, showAdvancedRuntimeSettings,
+    assets, tone, notes, ownWords, musicCue, musicTrack, dayDate, dayDateError, apiBase, runtimeNote, showAdvancedRuntimeSettings,
     isGenerating, generationProgress, usageSlot, writeBlocked = false, onBack, onFiles, onDropFiles, onRemoveAsset, onMoveAsset,
-    onReorderAsset, onToneChange, onNotesChange, onMusicCueChange, onMusicTrackChange, onDayDateChange,
+    onReorderAsset, onToneChange, onNotesChange, onOwnWordsChange, onMusicCueChange, onMusicTrackChange, onDayDateChange,
     onApiBaseChange, onGenerate, onCancel, onToast,
   } = props
   const dayErrorId = useId()
@@ -360,6 +364,17 @@ export function ComposeScreen(props: ComposeScreenProps) {
                     onChange={(event) => onNotesChange(event.target.value)}
                     rows={3}
                     placeholder="Names, places, what happened in between"
+                  />
+                </label>
+                <label className="field">
+                  <span className="field-label">In your own words</span>
+                  <textarea
+                    className="textarea"
+                    value={ownWords}
+                    onChange={(event) => onOwnWordsChange(event.target.value)}
+                    rows={2}
+                    maxLength={MAX_OWN_WORDS_LENGTH}
+                    placeholder="What do you want to remember about this day?"
                   />
                 </label>
                 <details className="compose-song" open={isSongOpen} onToggle={(event) => setIsSongOpen(event.currentTarget.open)}>

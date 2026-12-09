@@ -1,7 +1,9 @@
-import { normalizeStoredDay } from './dates.mjs'
+import { normalizeDay, normalizeStoredDay } from './dates.mjs'
 
 const tones = ['romantic', 'playful', 'diary', 'editorial']
 const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
+// How the day felt, best first. Absent on a memoir means the person did not say.
+const feelings = ['great', 'good', 'okay', 'low', 'rough']
 const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
 const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
 // Link text is checked before and after URL normalisation, which can turn one character into nine
@@ -36,6 +38,106 @@ function parseTone(value) {
 
 function parseTheme(value) {
   return typeof value === 'string' && themes.includes(value) ? value : null
+}
+
+function parseFeeling(value) {
+  return typeof value === 'string' && feelings.includes(value) ? value : null
+}
+
+/** "Felt good" for a feeling, or '' when there is none (or it is not one of the known words). */
+function describeFeeling(value) {
+  const feeling = parseFeeling(value)
+  return feeling ? `Felt ${feeling}` : ''
+}
+
+// People and places the person typed for a day. Plain text, never looked up and never a location.
+const MAX_NAME_LENGTH = 60
+const MAX_NAME_COUNT = 20
+
+/**
+ * What makes two names the same: composed (NFC) and case-folded, so "José" typed two ways, "Straße" and
+ * "STRASSE", and "İzmir" and "izmir" are each one name. Used to dedupe, filter, count and merge.
+ */
+function nameKey(name) {
+  return String(name ?? '')
+    .normalize('NFC')
+    .replace(/\u0130/g, 'i')
+    .toLowerCase()
+    .replace(/\u00df/g, 'ss')
+    .replace(/\u1e9e/g, 'ss')
+}
+
+const graphemes = typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null
+
+/**
+ * Cuts text to `limit` characters as a person sees them (a flag, an emoji with a skin tone or a joined
+ * family is one), never in the middle of one. Without Intl.Segmenter it cuts by code points.
+ * A hard limit on UTF-16 units keeps a pathological pile of combining marks small.
+ */
+function cutName(text, limit) {
+  const parts = graphemes ? Array.from(graphemes.segment(text), (part) => part.segment) : Array.from(text)
+  let out = ''
+  let count = 0
+  for (const part of parts) {
+    if (count >= limit || out.length + part.length > limit * 4) break
+    out += part
+    count += 1
+  }
+  return out
+}
+
+/**
+ * Cleans one list of names: only text entries, trimmed, inner whitespace collapsed to single spaces,
+ * empty ones dropped, each cut to MAX_NAME_LENGTH, repeats (ignoring case) dropped keeping the first
+ * spelling, and at most MAX_NAME_COUNT kept. Returns null (not an empty list) when nothing is left,
+ * so a memoir with no names carries no field.
+ */
+function parseNames(value) {
+  if (!Array.isArray(value)) return null
+  const seen = new Set()
+  const names = []
+  for (const entry of value) {
+    if (typeof entry !== 'string') continue
+    const name = cutName(entry.normalize('NFC').replace(/\s+/g, ' ').trim(), MAX_NAME_LENGTH).trim()
+    if (!name) continue
+    const key = nameKey(name)
+    if (seen.has(key)) continue
+    seen.add(key)
+    names.push(name)
+    if (names.length >= MAX_NAME_COUNT) break
+  }
+  return names.length ? names : null
+}
+
+/** "With Mum, Sam · In Tokyo" for a memoir's people and places, or '' when it has neither. */
+function describeCompany(memoir) {
+  const people = parseNames(memoir?.people)
+  const places = parseNames(memoir?.places)
+  return [people ? `With ${people.join(', ')}` : '', places ? `In ${places.join(', ')}` : '']
+    .filter(Boolean)
+    .join(' · ')
+}
+
+// The person's own line about a day, kept as typed. Never sent to the AI.
+const MAX_OWN_WORDS_LENGTH = 280
+
+/**
+ * Cleans the person's own words: only text, line endings made "\n", the ends trimmed, cut to
+ * MAX_OWN_WORDS_LENGTH characters (never in the middle of a surrogate pair). Everything inside is kept
+ * exactly as typed. Returns null (not '') when nothing is left, so a memoir without them carries no field.
+ */
+function parseOwnWords(value) {
+  if (typeof value !== 'string') return null
+  let text = value.replace(/\r\n?/g, '\n').trim()
+  if (text.length > MAX_OWN_WORDS_LENGTH) {
+    text = text.slice(0, MAX_OWN_WORDS_LENGTH)
+    // A cut between the two halves of a pair would leave a lone half.
+    if (/[\ud800-\udbff]/.test(text.at(-1))) text = text.slice(0, -1)
+    text = text.trimEnd()
+  }
+  return text ? text : null
 }
 
 function parseHexColor(value) {
@@ -211,6 +313,17 @@ function parseMemoir(value) {
   const musicTrack = parseMusicTrack(value.musicTrack)
   // An unusable day is dropped; the memoir falls back to the local day it was created.
   const dayDate = normalizeStoredDay(value.dayDate)
+  // An unknown feeling is dropped; the memoir keeps working with none set.
+  const feeling = parseFeeling(value.feeling)
+  // A capsule date is any real day, including one in the future. An unusable one is dropped; the memoir is then not sealed.
+  const sealedUntil = normalizeDay(value.sealedUntil)
+  // The day a time capsule opened, kept after the seal is gone from the stored record (docs/19 3.10).
+  const capsuleOpenedOn = normalizeDay(value.capsuleOpenedOn)
+  // Names of people and places are cleaned; a list that is not a list of text is dropped.
+  const people = parseNames(value.people)
+  const places = parseNames(value.places)
+  // The person's own words are trimmed and capped; anything that is not text is dropped.
+  const ownWords = parseOwnWords(value.ownWords)
 
   if (
     !id ||
@@ -250,6 +363,12 @@ function parseMemoir(value) {
     createdAt,
     updatedAt,
     ...(dayDate ? { dayDate } : {}),
+    ...(feeling ? { feeling } : {}),
+    ...(sealedUntil ? { sealedUntil } : {}),
+    ...(capsuleOpenedOn ? { capsuleOpenedOn } : {}),
+    ...(people ? { people } : {}),
+    ...(places ? { places } : {}),
+    ...(ownWords ? { ownWords } : {}),
     title,
     summary,
     quote,
@@ -263,6 +382,25 @@ function parseMemoir(value) {
     sections: repairedSections,
     diagnostics: parseDiagnostics(value.diagnostics),
   }
+}
+
+/**
+ * True for a record that carries a seal: a `sealed` key or a top-level `sealedUntil` key. A build
+ * without seal support must not show or edit such a record as plain content (docs/19 S1). This is not
+ * part of `parseMemoir`: callers on a storage or incoming-file path ask it separately.
+ */
+function carriesSeal(value) {
+  return isRecord(value) && (Object.hasOwn(value, 'sealed') || Object.hasOwn(value, 'sealedUntil'))
+}
+
+/**
+ * True for a record whose seal a build with seal support still cannot honour: it has the envelope's
+ * `sealed` key (an envelope belongs in a library, never in a single memoir file), or a `sealedUntil` key
+ * whose value is not a real day. A real day is fine: `parseMemoir` keeps it.
+ */
+function carriesUnreadableSeal(value) {
+  if (!isRecord(value)) return false
+  return Object.hasOwn(value, 'sealed') || (Object.hasOwn(value, 'sealedUntil') && normalizeDay(value.sealedUntil) === null)
 }
 
 function parseMemoirList(value) {
@@ -312,14 +450,26 @@ function normalizeApiBase(value) {
 }
 
 export {
+  MAX_NAME_COUNT,
+  MAX_OWN_WORDS_LENGTH,
+  MAX_NAME_LENGTH,
+  describeCompany,
+  describeFeeling,
+  feelings,
+  carriesSeal,
+  carriesUnreadableSeal,
   isRecord,
+  nameKey,
   normalizeApiBase,
   parseAsset,
   parseDiagnostics,
+  parseFeeling,
   parseGenerateMemoirPayload,
   parseMemoir,
   parseMemoirList,
   parseMusicTrack,
+  parseNames,
+  parseOwnWords,
   parseRewriteText,
   parseSection,
   themes,
