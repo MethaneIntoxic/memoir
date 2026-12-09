@@ -9,11 +9,14 @@ import type { MergeOptions, RenamedMemoir } from './library-backup.ts'
 import {
   assetHash,
   audioAssetKey,
+  CLEAR_INTENT_KEY,
   hydrateBody,
   idbRequest,
   idbTransactionDone,
+  isOlderThanClear,
   isStoredAsset,
   LIBRARY_META_KEY,
+  LibraryClearPendingError,
   LibraryCodecError,
   libraryGate,
   LibraryOpenError,
@@ -56,8 +59,8 @@ import type { Asset, Memoir } from './types.ts'
  * (restore, 4.2), `each` (backup, 4.2 and 4.3) and the salvage store (3.2, 3.4).
  *
  * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is off;
- * `D` adds Delete all (and the replay of a clear intent that opens a save), 5a puts
- * a facade in front.
+ * Delete all (`library-clear.ts`, phase D) is a separate module; while its intent is pending every write here is
+ * refused (`LibraryClearPendingError`, from `handle.write`). 5a puts a facade in front.
  *
  * Every operation takes the Web Lock `memoir.archive` (not reentrant: an operation never calls another locked
  * one) and, for a write, one `readwrite` transaction through `handle.write`, which reads `meta['library']` first
@@ -120,6 +123,12 @@ export type LibraryReport = {
   mode: 'v4'
   /** Set when the library is closed to writes for a reason the person can act on. A newer format: "Update the app". */
   readOnly?: 'newer-format' | 'unreadable-meta'
+  /**
+   * A Delete all has begun and is not finished (`meta['clear-intent']`, 3.11). Everything of the library's is
+   * withheld until the replay (`LibraryClear.open`) has finished it: no summaries, no unreadable titles, no notices.
+   * Writes are refused meanwhile.
+   */
+  clearPending?: true
   /** The gate as read in the same transaction. `no-meta` means nobody has claimed this library yet (`ensure`). */
   gate: LibraryGate
   /** From `meta['library']`, when it can be read. */
@@ -252,6 +261,21 @@ export class LibraryRecordError extends Error {
       : `The stored memoir ${id} refers to an asset that is not there${detail ? ` (${detail})` : ''}, so it is left as it is.`)
     this.name = 'LibraryRecordError'
     this.reason = reason
+    this.id = id
+  }
+}
+
+/**
+ * A save refused because the memoir it was editing was removed by Delete all (3.11): the record is gone and the
+ * copy being saved is older than `clearedAt`, so it comes from a tab that opened before the Delete all. Saving it
+ * would bring a deleted memoir back. Nothing was written; the facade says so and drops the draft.
+ */
+export class LibraryClearedBaseError extends Error {
+  readonly id: string
+
+  constructor(id: string) {
+    super(`The memoir ${id} was removed by Delete all, so this copy of it is not saved.`)
+    this.name = 'LibraryClearedBaseError'
     this.id = id
   }
 }
@@ -547,13 +571,13 @@ function placeholderBody(body: Record<string, unknown>): Record<string, unknown>
 // ---------------------------------------------------------------------------------------------------
 // The library
 
-const NOTICES_KEY = 'notices'
-const IMPORTS_KEY = 'imports'
+export const NOTICES_KEY = 'notices'
+export const IMPORTS_KEY = 'imports'
 /**
  * Ids removed before `meta['imports']` exists (4a writes it once, at migration). They wait here and 4a moves them
  * into `imports.scrub`; see docs/19 3.6.
  */
-const SCRUB_KEY = 'scrub'
+export const SCRUB_KEY = 'scrub'
 /**
  * `meta['salvage-index']`: the `SalvageSummary` of every salvage record, written in the same transaction as the
  * record it describes. `list` and `listSalvage` read only this, never a `raw` value (a salvaged archive can be
@@ -563,14 +587,14 @@ const SCRUB_KEY = 'scrub'
  * `salvage` rebuilds it with one cursor pass when it is missing, is not an array or lists fewer records than the
  * store holds.
  */
-const SALVAGE_INDEX_KEY = 'salvage-index'
+export const SALVAGE_INDEX_KEY = 'salvage-index'
 /**
  * `meta['restored-copies']`: the copies a restore added under a new id, so that running the same restore again
  * does not add them again. Not `imports.renamed`: that list means something else to the imports of 4b (an entry
  * there makes later edits of its id new memoirs). Delete all (3.11) deletes it by name, in the same
  * transaction that clears the stores, next to `meta['salvage-index']`.
  */
-const RESTORED_COPIES_KEY = 'restored-copies'
+export const RESTORED_COPIES_KEY = 'restored-copies'
 
 /**
  * The guard against a stand-in of the merge (4.2) being written as data: the id of the first asset whose data
@@ -703,6 +727,10 @@ export function createLibrary(options: LibraryOptions): Library {
       }
       // A library that is closed to this build (or not claimed yet) is not interpreted at all.
       if (!gate.writable) return { summaries: [], unreadable: [], notices: [], ...base }
+      // A Delete all that has begun: nothing of the library is shown while it waits to finish.
+      if ((await idbRequest(metas.get(CLEAR_INTENT_KEY))) !== undefined) {
+        return { summaries: [], unreadable: [], notices: [], ...base, clearPending: true as const }
+      }
 
       const noticeRecord: unknown = await idbRequest(metas.get(NOTICES_KEY))
       const records = (await idbRequest(tx.objectStore(STORE_MEMOIRS).getAll())) as unknown[]
@@ -770,6 +798,7 @@ export function createLibrary(options: LibraryOptions): Library {
       const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
       const gate = libraryGate(meta)
       if (!gate.writable) return { ok: false, reason: 'unavailable', gate } as const
+      if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
       const record: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(id))
       if (record === undefined) return { ok: false, reason: 'missing' } as const
       if (!isRecord(record) || !isRecord(record.body)) return { ok: false, reason: 'unreadable' } as const
@@ -1087,6 +1116,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return locked((handle) => read(handle, [STORE_META, STORE_MEMOIRS, STORE_ASSETS], async (tx) => {
         const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return null
+        if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
         const record: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(memoirId))
         if (!isRecord(record) || !isRecord(record.body)) return null
         const item = readStoredRecord(placeholderBody(record.body), SEAL_AWARE)
@@ -1115,6 +1145,14 @@ export function createLibrary(options: LibraryOptions): Library {
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
+          // A stale tab's copy of a memoir that Delete all removed must not bring it back (3.11 watermark). A copy
+          // made after the Delete all is a deliberate new write and goes through, as after a single delete.
+          // An id with a tombstone was deleted the ordinary way since (the single-delete rule applies, as for any
+          // memoir whose record is gone): this only guards what Delete all removed, which leaves no tombstone.
+          if (stored === undefined && input.base !== null && isOlderThanClear(meta, input.base.updatedAt)
+            && (await idbRequest(tx.objectStore(STORE_TOMBSTONES).get(input.draft.id))) === undefined) {
+            throw new LibraryClearedBaseError(input.draft.id)
+          }
           const { built: result, created, real } = await buildSave(tx, input, placeholders, memo, stored, signal)
           // Fail closed: a stand-in of the merge must never be written as data. The draft is kept.
           if (findPlaceholderLeak(result.assets, created, real) !== null) {
@@ -1246,6 +1284,7 @@ export function createLibrary(options: LibraryOptions): Library {
           const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
           const gate = libraryGate(meta)
           if (!gate.writable) throw new LibraryReadOnlyError(gate)
+          if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
           return (await idbRequest(tx.objectStore(STORE_MEMOIRS).getAllKeys())) as unknown[]
         }), signal)
         for (const id of ids) {
@@ -1332,6 +1371,8 @@ export function createLibrary(options: LibraryOptions): Library {
         const metas = tx.objectStore(STORE_META)
         const meta: unknown = await idbRequest(metas.get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return []
+        // Titles of what a Delete all is about to remove are not listed (as `list` does not).
+        if ((await idbRequest(metas.get(CLEAR_INTENT_KEY))) !== undefined) return []
         return salvageIndexEntries(await idbRequest(metas.get(SALVAGE_INDEX_KEY)))
       }))
     },
@@ -1340,6 +1381,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return locked((handle) => read(handle, [STORE_META, STORE_SALVAGE], async (tx) => {
         const meta: unknown = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
         if (!libraryGate(meta).writable) return null
+        if ((await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) throw new LibraryClearPendingError()
         const record: unknown = await idbRequest(tx.objectStore(STORE_SALVAGE).get(key))
         return isRecord(record) && typeof record.key === 'string' ? (record as unknown as SalvageRecord) : null
       }))

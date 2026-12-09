@@ -41,6 +41,35 @@ export const LIBRARY_FORMAT = 1
 export const LIBRARY_LOCK_NAME = ARCHIVE_LOCK_NAME
 /** The key of the library's own record in `meta`. */
 export const LIBRARY_META_KEY = 'library'
+/** `meta['clear-intent']`: a Delete all that has begun and is not finished (3.11). While it is there nothing else writes. */
+export const CLEAR_INTENT_KEY = 'clear-intent'
+/** `meta['clear-receipt']`: the last Delete all that finished (3.11). */
+export const CLEAR_RECEIPT_KEY = 'clear-receipt'
+/** `meta['migration']`: the migration state machine (3.2). */
+export const MIGRATION_KEY = 'migration'
+/** localStorage: the v2 marker of a Delete all. A key no older build reads or removes; never write `v1:` into it. */
+export const LIBRARY_PENDING_CLEAR_KEY = 'memoir.library.pending-clear'
+
+const MARKER_V2 = /^v2:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+
+/** True for a marker of the new layout (`v2:<uuid v4>`). */
+export function isLibraryPendingClearMarker(value: unknown): value is string {
+  return typeof value === 'string' && MARKER_V2.test(value)
+}
+
+/**
+ * True when a memoir last changed at or before `meta.clearedAt`: the import rules of 4b (3.6 "Watermark") hold such
+ * a snapshot instead of adding it back, and `save` refuses to bring back, from a stale tab's copy, a memoir that
+ * Delete all removed. `false` when no Delete all has run. `merge` (a restore the person asked for) does not use this:
+ * restoring after Delete all is the point.
+ */
+export function isOlderThanClear(meta: { clearedAt?: unknown } | null | undefined, updatedAt: string): boolean {
+  const cleared = meta?.clearedAt
+  if (typeof cleared !== 'string') return false
+  const left = Date.parse(updatedAt)
+  const right = Date.parse(cleared)
+  return Number.isNaN(left) || Number.isNaN(right) ? updatedAt <= cleared : left <= right
+}
 
 export const STORE_META = 'meta'
 export const STORE_MEMOIRS = 'memoirs'
@@ -134,8 +163,20 @@ export type Notice =
 
 /** meta['lease'], only when navigator.locks is missing. */
 export type LibraryLease = { holder: string; token: number; until: number }
-/** meta['clear-intent'] and meta['clear-receipt'] */
+/** meta['clear-receipt']: the marker of the Delete all that finished, and when. */
 export type ClearMarker = { marker: string; at: string }
+/**
+ * meta['clear-intent']: a Delete all that has begun (3.11). `mode` is what the library was when it began:
+ * `authoritative` writes a fresh sentinel to `memoir.client`, `not-authoritative` writes none.
+ */
+export type ClearIntent = ClearMarker & {
+  mode: 'authoritative' | 'not-authoritative'
+  /**
+   * Set when the library's own part is done but `memoir.client` could not be cleared: the intent stays, so the
+   * replay on the next open tries that step again, and writes stay refused until it has worked (3.11, as built).
+   */
+  clientPending?: true
+}
 
 /**
  * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record: the
@@ -295,6 +336,18 @@ export class LibraryReadOnlyError extends Error {
   }
 }
 
+/**
+ * Thrown by a write while a Delete all is unfinished (`meta['clear-intent']` is there). Whatever the write
+ * would add, the replay of that Delete all would remove it again, so nothing is written until it has finished.
+ * The facade replays on open (`LibraryClear.open`) and again on this error, then retries.
+ */
+export class LibraryClearPendingError extends Error {
+  constructor() {
+    super('A Delete all has not finished yet, so nothing is written until it has.')
+    this.name = 'LibraryClearPendingError'
+  }
+}
+
 export type LibraryOpenFailure =
   /** There is no IndexedDB. */
   | 'unavailable'
@@ -437,10 +490,18 @@ export class LibraryHandle {
    * opened cannot be written into by this tab. (Such a build must also raise `LIBRARY_DB_VERSION`, which makes
    * this tab close; this check is the second line of defence.)
    *
+   * The same transaction reads `meta['clear-intent']` and refuses with `LibraryClearPendingError` while one is
+   * there (3.11: a write made between the intent and its replay would be wiped by the replay). Only Delete all's
+   * own steps pass `{ clearing: true }`.
+   *
    * `run` gets the transaction and may await only IndexedDB requests of it. The result of `run` is returned
    * once the transaction has committed; if `run` throws, the transaction is aborted and nothing is written.
    */
-  async write<T>(stores: LibraryStoreName | readonly LibraryStoreName[], run: (tx: IDBTransaction) => Promise<T> | T): Promise<T> {
+  async write<T>(
+    stores: LibraryStoreName | readonly LibraryStoreName[],
+    run: (tx: IDBTransaction) => Promise<T> | T,
+    { clearing = false }: { clearing?: boolean } = {},
+  ): Promise<T> {
     const wanted = typeof stores === 'string' ? [stores] : stores
     const tx = this.transaction([...new Set<LibraryStoreName>([STORE_META, ...wanted])], 'readwrite')
     const done = idbTransactionDone(tx)
@@ -449,6 +510,9 @@ export class LibraryHandle {
       const existing = await idbRequest(tx.objectStore(STORE_META).get(LIBRARY_META_KEY))
       this.metaRecord = existing
       this.assertWritable()
+      if (!clearing && (await idbRequest(tx.objectStore(STORE_META).get(CLEAR_INTENT_KEY))) !== undefined) {
+        throw new LibraryClearPendingError()
+      }
       const result = await run(tx)
       await done
       return result
@@ -493,6 +557,82 @@ export class LibraryHandle {
     await done
     this.metaRecord = record
     return record
+  }
+
+  /**
+   * For Delete all only (3.11, as built): puts a fresh record over a `meta['library']` that this build cannot
+   * interpret (`unreadable-meta`), which would otherwise make Delete all impossible. A record that can be read is
+   * left alone and returned; a library at a newer format is never touched (`LibraryReadOnlyError`); a missing one is
+   * created. The unreadable record held nothing this build could use.
+   */
+  async replaceUnreadableMeta(make: () => LibraryMeta): Promise<LibraryMeta> {
+    const tx = this.transaction([STORE_META], 'readwrite')
+    const done = idbTransactionDone(tx)
+    done.catch(() => undefined)
+    const store = tx.objectStore(STORE_META)
+    const existing = await idbRequest(store.get(LIBRARY_META_KEY))
+    this.metaRecord = existing
+    const gate = libraryGate(existing)
+    if (gate.writable || (!gate.writable && gate.reason === 'newer-format')) {
+      tx.abort()
+      await done.catch(() => undefined)
+      if (!gate.writable) throw new LibraryReadOnlyError(gate)
+      return existing as LibraryMeta
+    }
+    const record = make()
+    store.put(record, LIBRARY_META_KEY)
+    await done
+    this.metaRecord = record
+    return record
+  }
+}
+
+/**
+ * What the old layout's writers (`storage.ts`) need to know before they write: whether a Delete all of the new
+ * layout is unfinished. Opens `memoir.library` only if it exists (an open that would create it is aborted, so
+ * looking never creates a database) and reads `meta['clear-intent']` and `meta['clear-receipt']`. `null` when the
+ * database cannot be opened or has no `meta` store.
+ */
+export async function peekClearState(factory: IDBFactory | null): Promise<{ intent: boolean; receipt: boolean } | null> {
+  if (!factory) return null
+  let db: IDBDatabase
+  try {
+    db = await new Promise<IDBDatabase>((resolve, reject) => {
+      let request: IDBOpenDBRequest
+      try {
+        request = factory.open(LIBRARY_DB_NAME)
+      } catch (error) {
+        reject(error)
+        return
+      }
+      request.onupgradeneeded = () => {
+        // It did not exist. Looking must not create it.
+        try {
+          request.transaction?.abort()
+        } catch {
+          // Already finished.
+        }
+      }
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error ?? new Error('open failed'))
+      request.onblocked = () => reject(new Error('open blocked'))
+    })
+  } catch {
+    return null
+  }
+  try {
+    if (!db.objectStoreNames.contains(STORE_META)) return null
+    const tx = db.transaction(STORE_META, 'readonly')
+    const metas = tx.objectStore(STORE_META)
+    const [intent, receipt] = await Promise.all([
+      idbRequest(metas.get(CLEAR_INTENT_KEY)),
+      idbRequest(metas.get(CLEAR_RECEIPT_KEY)),
+    ])
+    return { intent: intent !== undefined, receipt: receipt !== undefined }
+  } catch {
+    return null
+  } finally {
+    db.close()
   }
 }
 
