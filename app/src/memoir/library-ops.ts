@@ -251,6 +251,15 @@ export type SalvageResult = {
   kept: number
 }
 
+/**
+ * The seam of `remove`, like `SalvageOptions`: `inTransaction` runs first inside the removal's transaction with it, before
+ * anything is read or written; throw to abort. 4c's lease fence goes here (the imports' `answerOldRemoved` removes through
+ * this, and a stale run must not).
+ */
+export type RemoveOptions = {
+  inTransaction?: (tx: IDBTransaction) => Promise<void> | void
+}
+
 /** A salvage record without its `raw`, which can be large. */
 export type SalvageSummary = Omit<SalvageRecord, 'raw'>
 
@@ -323,7 +332,7 @@ export type Library = {
    * Refuses (`changed`) unless the record still has the `updatedAt` and `rev` the person looked at
    * (`MemoirSummary.rev`, `loadResult().rev`). `rev` is there because two saves can share an `updatedAt`.
    */
-  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal): Promise<RemoveResult>
+  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal, options?: RemoveOptions): Promise<RemoveResult>
   /**
    * Restore (4.2). `incoming` is what `readLibraryBackup` returned: every memoir is validated first (one that
    * `parseMemoir` refuses throws before anything is written), then each one is decided and written in its own
@@ -1191,9 +1200,10 @@ export function createLibrary(options: LibraryOptions): Library {
       }, signal)
     },
 
-    async remove(id, expectedUpdatedAt, expectedRev, signal) {
+    async remove(id, expectedUpdatedAt, expectedRev, signal, removeOptions) {
       return locked(async (handle) => {
         const outcome = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
+          await removeOptions?.inTransaction?.(tx)
           const metas = tx.objectStore(STORE_META)
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta

@@ -5,10 +5,11 @@
 // `old-builds/`, driven against memoir.client after the retire.
 import assert from 'node:assert/strict'
 import test, { afterEach, beforeEach } from 'node:test'
-import { createFakeBrowser } from '../test-support/fake-idb.ts'
+import { createFakeBrowser, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { buildSentinel, createLibraryClear, isSentinel, LIBRARY_PENDING_CLEAR_KEY } from './library-clear.ts'
 import { createLibraryImports, STEP1_FIELDS } from './library-imports.ts'
+import { createLibraryLease, LEASE_MS, LibraryLeaseLostError } from './library-lease.ts'
 import type { ImportsOutcome, LibraryImportsOptions } from './library-imports.ts'
 import { createLibraryMigration, fingerprintOldRecord } from './library-migrate.ts'
 import type { LibraryMigrationOptions, MigrationOutcome } from './library-migrate.ts'
@@ -43,13 +44,24 @@ const T0 = Date.parse('2026-06-01T10:00:00.000Z')
 
 let clockMs = T0
 const now = () => new Date(clockMs)
+/** The device clock the lease reads (4c). It is not `now`: a run restarted minutes later must not change what it writes. */
+let leaseMs = T0
+/** Every page of the test is in a browser with no Web Locks, and takes the lease (4c). Set by the no-locks sweeps. */
+let noLocksMode = false
+let restoreNavigator: (() => void) | null = null
+/** Run ids of the lease: unique across the pages of a test, so a rival is never mistaken for the holder it replaced. */
+let holderSeq = 0
 
 beforeEach(() => {
   clockMs = T0
+  leaseMs = T0
+  noLocksMode = false
 })
 
 afterEach(() => {
   delete (globalThis as unknown as { window?: unknown }).window
+  restoreNavigator?.()
+  restoreNavigator = null
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -85,7 +97,7 @@ function installWindow(browser: Browser): void {
   ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
 }
 
-type PageOptions = { imports?: Partial<LibraryImportsOptions>; migration?: Partial<LibraryMigrationOptions>; hook?: boolean }
+type PageOptions = { imports?: Partial<LibraryImportsOptions>; migration?: Partial<LibraryMigrationOptions>; hook?: boolean; noLocks?: boolean }
 
 /**
  * The reconcile pass of a page that dies with the browser (the migration's own test explains why): a pass that finds the
@@ -105,15 +117,41 @@ function reconcileOf(fake: FakeIdb): () => Promise<unknown> {
   }
 }
 
+/**
+ * The IndexedDB of a page that dies with the browser. The library's `step` repeats a step once when its connection was dropped, which
+ * is how a page whose browser crashed would carry on into the restarted browser and claim a lease there (the reconcile pass has the same
+ * wrapper for the same reason). A factory made before a crash or restart opens nothing after it: the dead page never gets control back.
+ */
+function mortal(fake: FakeIdb): IDBFactory {
+  const epoch = fake.epoch
+  const real = fake.indexedDB
+  const never = () => ({}) as IDBOpenDBRequest
+  return new Proxy(real, {
+    get(target, prop) {
+      if (prop === 'open' || prop === 'deleteDatabase') return (...args: unknown[]) => (fake.epoch !== epoch ? never() : (target[prop] as (...a: unknown[]) => IDBOpenDBRequest)(...args))
+      const value = Reflect.get(target, prop) as unknown
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    },
+  })
+}
+
 /** A page: its own connections, the browser's locks and localStorage. The migration's `onCommitted` is the imports' retire, as 5a wires it. */
 function page(browser: Browser, options: PageOptions = {}) {
-  const store = createLibraryStore({ indexedDB: browser.idb.indexedDB })
-  const library = createLibrary({ store, locks: browser.locks, IDBKeyRange: browser.idb.IDBKeyRange, now, today: () => '2026-06-01', build: 'test' })
+  const dying = options.noLocks ?? noLocksMode
+  // A page of a browser with no locks may carry on after a crash (see `mortal`); the others keep the plain factory.
+  const idbFactory = dying ? mortal(browser.idb) : browser.idb.indexedDB
+  const store = createLibraryStore({ indexedDB: idbFactory })
+  // One lease for the page's migration and imports (the retire runs under the migration's), with the test's clock.
+  const lease = options.noLocks ?? noLocksMode ? createLibraryLease({ store, now: () => leaseMs, createId: () => `holder-${(holderSeq += 1)}` }) : null
+  const locking = lease ? { lease } : { locks: browser.locks }
+  // The library and the Delete all of a browser with no locks take none (`navigator.locks` is missing there too).
+  const alone = dying ? {} : { locks: browser.locks }
+  const library = createLibrary({ store, ...alone, IDBKeyRange: browser.idb.IDBKeyRange, now, today: () => '2026-06-01', build: 'test' })
   let markers = 0
   const clear = createLibraryClear({
     store,
-    locks: browser.locks,
-    indexedDB: browser.idb.indexedDB,
+    ...alone,
+    indexedDB: idbFactory,
     localStorage: browser.localStorage as unknown as Storage,
     now,
     // Deterministic markers, so two browsers that did the same things hold the same bytes.
@@ -121,8 +159,8 @@ function page(browser: Browser, options: PageOptions = {}) {
   })
   const imports = createLibraryImports({
     store,
-    locks: browser.locks,
-    indexedDB: browser.idb.indexedDB,
+    ...locking,
+    indexedDB: idbFactory,
     IDBKeyRange: browser.idb.IDBKeyRange,
     localStorage: browser.localStorage as unknown as Storage,
     now,
@@ -132,8 +170,8 @@ function page(browser: Browser, options: PageOptions = {}) {
   })
   const migration = createLibraryMigration({
     store,
-    locks: browser.locks,
-    indexedDB: browser.idb.indexedDB,
+    ...locking,
+    indexedDB: idbFactory,
     IDBKeyRange: browser.idb.IDBKeyRange,
     localStorage: browser.localStorage as unknown as Storage,
     estimate: () => browser.storage.estimate(),
@@ -145,7 +183,16 @@ function page(browser: Browser, options: PageOptions = {}) {
     ...(options.hook === false ? {} : { onCommitted: () => imports.onCommitted() }),
     ...options.migration,
   })
-  return { store, library, clear, imports, migration }
+  return { store, library, clear, imports, migration, lease }
+}
+
+/** A browser with no `navigator.locks` for the whole test, whose pages take the lease. */
+function noLocksBrowser(): Browser {
+  const browser = createFakeBrowser({ locks: false })
+  restoreNavigator?.()
+  restoreNavigator = installFakeNavigator(browser.navigator)
+  noLocksMode = true
+  return browser
 }
 
 type Page = ReturnType<typeof page>
@@ -191,8 +238,14 @@ function librarySnapshot(fake: FakeIdb) {
   return fake.snapshot().databases.find(({ name }) => name === LIBRARY_DB_NAME) ?? null
 }
 
+/** Everything on disk, without `meta['lease']`: its token counts the runs, which says nothing about what they wrote. */
 function everything(browser: Browser) {
-  return { idb: browser.idb.snapshot(), local: [...browser.localStorage.data.entries()] }
+  const idb = browser.idb.snapshot()
+  for (const db of idb.databases) {
+    if (db.name !== LIBRARY_DB_NAME) continue
+    for (const store of db.stores) if (store.name === STORE_META) store.records = store.records.filter(({ key }) => key !== 'lease')
+  }
+  return { idb, local: [...browser.localStorage.data.entries()] }
 }
 
 function record(fake: FakeIdb, id: string): MemoirRecord | undefined {
@@ -1531,6 +1584,8 @@ test('4: a Keep is for the version that was kept: a different version of the sam
 
 type ImportScenario = {
   name: string
+  /** A browser with no Web Locks: every page takes the lease, and the sweep also cuts its commits (4c). */
+  noLocks?: boolean
   seed: (browser: Browser) => Promise<void>
   act: (browser: Browser) => Promise<unknown>
   options?: PageOptions
@@ -1694,7 +1749,8 @@ async function readsOfOldBuilds(browser: Browser) {
 }
 
 async function runImportScenario(scenario: ImportScenario, cut: Cut) {
-  const browser = createFakeBrowser()
+  noLocksMode = false
+  const browser = scenario.noLocks ? noLocksBrowser() : createFakeBrowser()
   await scenario.seed(browser)
   installWindow(browser)
   const fake = browser.idb
@@ -1729,6 +1785,10 @@ async function importSweep(scenario: ImportScenario, kind: 'before' | 'after' | 
   const reference = await runImportScenario(scenario, { kind: 'none' })
   assert.equal(reference.outcome.crashed, false)
   assert.equal(kind === 'local' ? reference.localWrites : reference.commits, expectedPoints, `${scenario.name} ${kind}: the number of cut points`)
+  if (scenario.noLocks) {
+    const lease = metaValue<{ token: number; until: number }>(reference.browser.idb, 'lease')
+    assert.ok(lease && lease.token >= 1 && lease.until === 0, `${scenario.name}: the run took the lease and released it (${JSON.stringify(lease)})`)
+  }
   await settle(reference.browser, scenario)
   const wanted = everything(reference.browser)
 
@@ -1743,6 +1803,8 @@ async function importSweep(scenario: ImportScenario, kind: 'before' | 'after' | 
     points += 1
     run.fake.restart()
     const { browser } = run
+    // A run that died holding the lease leaves it there; it is taken over once it has expired.
+    if (scenario.noLocks) leaseMs += LEASE_MS + 1_000
     // At every cut an older build reads memoir.client: what it read before, or the notice memoir once the sentinel is in.
     const reads = await readsOfOldBuilds(browser)
     for (const build of ['p1a', 'step2', 'step1'] as const) {
@@ -1772,6 +1834,31 @@ for (const scenario of importScenarios) {
   }
 }
 
+// 4c: the same sweeps in a browser with no Web Locks. Every public call takes the lease (the library exists, so the claim is
+// a commit of its own) and releases it (one more): two cut points more than with the lock. The retire inside the migration
+// runs under the migration's lease and adds none. A cut that leaves the lease held is taken over after it expires, and the end
+// states are compared without `meta['lease']`.
+const NO_LOCKS_IMPORT_SCENARIOS = [
+  'launch-time retire with no hook',
+  'inbox keys: replace, add, notice copy, junk',
+  'older than the clear: one added, three held',
+  'localStorage fallback',
+  'scrub of pre-v4, salvage and the lists',
+  'answer old-held Add',
+  'answer old-removed Remove',
+]
+
+for (const base of importScenarios.filter(({ name }) => NO_LOCKS_IMPORT_SCENARIOS.includes(name))) {
+  const scenario: ImportScenario = { ...base, name: `${base.name}, no Web Locks`, noLocks: true }
+  IMPORT_POINTS[scenario.name] = { commits: IMPORT_POINTS[base.name].commits + 2, local: IMPORT_POINTS[base.name].local }
+  for (const kind of ['before', 'after', 'local'] as const) {
+    if (kind === 'local' && !scenario.name.includes('localStorage')) continue
+    test(`crash sweep, ${scenario.name}: every ${kind === 'local' ? 'localStorage write' : `commit ${kind}`} ends whole, a cut lease is taken over, a rerun ends where an uninterrupted run ends`, async () => {
+      await importSweep(scenario, kind)
+    })
+  }
+}
+
 test('a run that has nothing to do writes nothing, in any of the scenarios\' end states', async () => {
   for (const scenario of importScenarios) {
     const { browser } = await runImportScenario(scenario, { kind: 'none' })
@@ -1780,4 +1867,276 @@ test('a run that has nothing to do writes nothing, in any of the scenarios\' end
     await settle(browser, scenario)
     assert.deepEqual(everything(browser), settled, scenario.name)
   }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// 4c: the lease, with no Web Locks. The unit tests of the lease itself are in library-lease.test.ts; the migration's are in
+// library-migrate.test.ts. These are the imports': two runs together, a stale run, `library.remove`'s fence, and what ordinary
+// saves and Delete all do next to a run.
+
+function leaseOf(fake: FakeIdb): { holder: string; token: number; until: number } | undefined {
+  return metaValue(fake, 'lease')
+}
+
+/** A library migrated and retired in a browser with no Web Locks, and an older build's save waiting in the inbox. */
+async function noLocksWithInbox(snapshotSize: number, updatedAt = LATER): Promise<{ browser: Browser; one: Page; ids: string[] }> {
+  const browser = noLocksBrowser()
+  const one = await retired(browser, STANDARD(), { imports: { batchMemoirs: 1 } })
+  const added = Array.from({ length: snapshotSize }, (_, index) => memoir(`n${index + 1}`, { updatedAt }))
+  await p1aSave(browser, (memoirs) => [...memoirs, ...added])
+  await one.imports.onCommitted()
+  assert.equal(inboxKeys(browser.idb).length, 1)
+  return { browser, one, ids: added.map(({ id }) => id) }
+}
+
+test('4c: without Web Locks two runs that start together are told apart: one imports, the other is superseded, and nothing is imported twice', async () => {
+  const { browser, ids } = await noLocksWithInbox(3)
+  const first = page(browser, { imports: { batchMemoirs: 1 } })
+  const second = page(browser, { imports: { batchMemoirs: 1 } })
+  const grants = browser.locks.grants
+  const [a, b] = await Promise.all([first.imports.run(), second.imports.run()])
+  assert.equal(browser.locks.grants, grants, 'no Web Lock was asked for')
+  assert.deepEqual([a.result, b.result].sort(), ['done', 'skipped'], JSON.stringify([a, b]))
+  const loser = a.result === 'skipped' ? a : b
+  assert.deepEqual(loser, { result: 'skipped', reason: 'superseded' })
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c', ...ids])
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  assert.equal(leaseOf(browser.idb)?.until, 0, 'released')
+  // The loser tries again at the next launch, finds nothing to do, and that is not an error.
+  assert.equal(done(await second.imports.run()).totals.added, 0)
+})
+
+test('4c: a run that stalled until its lease expired is fenced out after another run took over: it writes nothing more and says superseded', async () => {
+  const { browser, ids } = await noLocksWithInbox(4)
+  const rival = page(browser)
+  let rivalDone: Promise<unknown> | undefined
+  let release: () => void = () => undefined
+  const hold = new Promise<void>((resolve) => { release = resolve })
+  let imported = 0
+  const stale: Page = page(browser, {
+    imports: {
+      batchMemoirs: 1,
+      fence: async (tx, at) => {
+        await stale.lease?.fence(tx, at)
+        // After the second batch passed its fence the page stalls: the clock runs out the lease, and a rival takes it over.
+        if (at === 'import' && (imported += 1) === 2) {
+          leaseMs += LEASE_MS + 1_000
+          rivalDone = rival.lease?.run(() => hold)
+        }
+      },
+    },
+  })
+  const tokenBefore = leaseOf(browser.idb)?.token ?? 0
+  const outcome = await stale.imports.run()
+  assert.deepEqual(outcome, { result: 'skipped', reason: 'superseded' })
+  const there = libraryIds(browser.idb).filter((id) => ids.includes(id))
+  assert.ok(there.length >= 1 && there.length < ids.length, `only what was written before the takeover is there (${there.join(',')})`)
+  assert.equal(inboxKeys(browser.idb).length, 1, 'the key stays: its import did not finish')
+  const holder = leaseOf(browser.idb)
+  assert.equal(holder?.token, tokenBefore + 2, 'the stale run took one token and the rival the next')
+  assert.ok((holder?.until ?? 0) > leaseMs, 'the rival holds it: the stale run did not release over it')
+  release()
+  await rivalDone
+  assert.equal(leaseOf(browser.idb)?.until, 0)
+  // The work is finished by the next run, from the key that was left.
+  done(await page(browser, { imports: { batchMemoirs: 1 } }).imports.run())
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c', ...ids])
+  assert.deepEqual(inboxKeys(browser.idb), [])
+})
+
+test('4c: library.remove runs its inTransaction hook first, in the removal\'s own transaction, and a throw from it removes nothing', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  const b = await summaryOf(one, 'b')
+  const seen: string[] = []
+  await assert.rejects(
+    one.library.remove('b', b.updatedAt, b.rev, undefined, {
+      inTransaction: (tx) => {
+        seen.push([...tx.objectStoreNames].sort().join(','))
+        throw new LibraryLeaseLostError('taken-over')
+      },
+    }),
+    LibraryLeaseLostError,
+  )
+  assert.ok(seen[0]?.includes('memoirs') && seen[0].includes('tombstones') && seen[0].includes('meta'), `it ran in the removal's transaction (${seen[0]})`)
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'])
+  assert.deepEqual(tombstones(browser.idb), [])
+  assert.equal(libraryOf(browser.idb).stats.memoirs, 3, 'the statistics did not move')
+  // Not throwing, it removes as before.
+  assert.equal((await one.library.remove('b', b.updatedAt, b.rev, undefined, { inTransaction: (tx) => { seen.push(String(tx.mode)) } })).removed, true)
+  assert.equal(seen.at(-1), 'readwrite')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'c'])
+})
+
+test('4c: answerOldRemoved fences its removals (step answer, inside the removal\'s transaction), and a lost lease removes nothing and says superseded', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(thirty()) }])
+  installWindow(browser)
+  const tab = await step1Load(browser)
+  committed(await page(browser).migration.migrate())
+  await step1Write(browser, tab.filter(({ id }) => id !== 'm07'))
+  done(await page(browser).imports.run())
+  const open = noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed')
+  assert.equal(open?.kind === 'old-removed' ? open.state : null, 'open')
+
+  const steps: Array<{ at: string; memoirs: boolean }> = []
+  let lose = true
+  const fenced = page(browser, {
+    imports: {
+      fence: (tx, at) => {
+        const withMemoirs = [...tx.objectStoreNames].includes('memoirs')
+        steps.push({ at, memoirs: withMemoirs })
+        // The lease is gone when the removal's own transaction asks.
+        if (lose && at === 'answer' && withMemoirs) throw new LibraryLeaseLostError('taken-over')
+      },
+    },
+  })
+  assert.deepEqual(await fenced.imports.answerOldRemoved('remove'), { result: 'skipped', reason: 'superseded' })
+  assert.deepEqual(steps.filter((entry) => entry.memoirs), [{ at: 'answer', memoirs: true }], 'the removal asked the fence, in its own transaction')
+  assert.equal(libraryIds(browser.idb).includes('m07'), true, 'nothing was removed')
+  assert.deepEqual(tombstones(browser.idb), [])
+  assert.equal((noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed') as { state: string }).state, 'open', 'the notice is still open')
+
+  lose = false
+  steps.length = 0
+  assert.deepEqual(await fenced.imports.answerOldRemoved('remove'), { result: 'done', count: 1, skipped: 0 })
+  assert.deepEqual(steps.filter((entry) => entry.memoirs).map(({ at }) => at), ['answer'])
+  assert.equal(libraryIds(browser.idb).includes('m07'), false)
+  assert.deepEqual(tombstones(browser.idb).map(({ id }) => id), ['m07'])
+})
+
+test('4c: without Web Locks, answerOldRemoved goes through the lease: a live lease of another page stops it, a released one lets it through', async () => {
+  const browser = noLocksBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(thirty()) }])
+  installWindow(browser)
+  const tab = await step1Load(browser)
+  committed(await page(browser).migration.migrate())
+  await step1Write(browser, tab.filter(({ id }) => id !== 'm07'))
+  done(await page(browser).imports.run())
+  // Another page holds a live lease: this one does not even start.
+  const rival = page(browser)
+  let release: () => void = () => undefined
+  const hold = new Promise<void>((resolve) => { release = resolve })
+  const holding = rival.lease?.run(() => hold)
+  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  assert.deepEqual(await page(browser).imports.answerOldRemoved('remove'), { result: 'skipped', reason: 'superseded' })
+  assert.equal(libraryIds(browser.idb).includes('m07'), true)
+  release()
+  await holding
+  assert.deepEqual(await page(browser).imports.answerOldRemoved('remove'), { result: 'done', count: 1, skipped: 0 })
+  assert.equal(libraryIds(browser.idb).includes('m07'), false)
+})
+
+test('4c: ordinary saves take no lease: a live lease of another page does not hold one up, and a save between two batches of a run is neither lost nor stops the run', async () => {
+  const { browser, one, ids } = await noLocksWithInbox(3)
+  const rival = page(browser, { imports: { batchMemoirs: 1 } })
+  // (1) Another page holds a live lease and the save goes through: it takes the library's own transaction, not the lease.
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('lease', { holder: 'ghost', token: 9, until: leaseMs + LEASE_MS })
+  const before = await one.library.load('b')
+  assert.ok(before)
+  await one.library.save({ draft: { ...before, title: 'Edited while a lease was held', updatedAt: LATER }, base: before })
+  assert.equal((await one.library.load('b'))?.title, 'Edited while a lease was held')
+  assert.deepEqual(leaseOf(browser.idb), { holder: 'ghost', token: 9, until: leaseMs + LEASE_MS }, 'the save did not touch the lease')
+  // The imports run is the one that waits (the lease is the ghost's until it expires).
+  assert.deepEqual(await rival.imports.run(), { result: 'skipped', reason: 'superseded' })
+  leaseMs += LEASE_MS + 1_000
+
+  // (2) A save between two batches of a run: the run is not stopped by it, and the save is not lost.
+  const c = await one.library.load('c')
+  assert.ok(c)
+  let saved: Promise<unknown> | undefined
+  let imported = 0
+  const running: Page = page(browser, {
+    imports: {
+      batchMemoirs: 1,
+      fence: async (tx, at) => {
+        await running.lease?.fence(tx, at)
+        if (at === 'import' && (imported += 1) === 1) {
+          // Asked without waiting: the save's transaction queues behind this one, as a save from another tab would.
+          saved = one.library.save({ draft: { ...c, title: 'Edited between batches', updatedAt: LATER }, base: c })
+        }
+      },
+    },
+  })
+  done(await running.imports.run())
+  await saved
+  assert.equal((await one.library.load('c'))?.title, 'Edited between batches', 'the save is there')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c', ...ids], 'and so is everything the run imported')
+  assert.equal(libraryOf(browser.idb).stats.memoirs, 3 + ids.length, 'the statistics add up')
+  assert.equal(leaseOf(browser.idb)?.until, 0)
+})
+
+test('4c: Delete all takes no lease either: it goes through in the middle of a run, which then stops, and nothing of the old library comes back', async () => {
+  // The old build's memoirs are older than the Delete all (the person made them before pressing it).
+  const { browser, one } = await noLocksWithInbox(3, '2026-05-20T00:00:00.000Z')
+  let imported = 0
+  let clearing: Promise<unknown> | undefined
+  const running: Page = page(browser, {
+    imports: {
+      batchMemoirs: 1,
+      fence: async (tx, at) => {
+        await running.lease?.fence(tx, at)
+        // The person presses Delete all in another tab after the first batch.
+        if (at === 'import' && (imported += 1) === 1) clearing = one.clear.deleteAll()
+      },
+    },
+  })
+  const outcome = await running.imports.run()
+  await clearing
+  assert.deepEqual(outcome, { result: 'skipped', reason: 'clear-pending' }, 'the next write found the Delete all that had begun')
+  assert.deepEqual(libraryIds(browser.idb), [], 'the library is cleared, and what the run had imported with it')
+  assert.equal(metaValue(browser.idb, 'clear-intent'), undefined, 'the Delete all finished')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'and the inbox with it')
+  // The next launch finds the library as the Delete all left it.
+  assert.equal(done(await page(browser).imports.run()).totals.added, 0)
+  assert.deepEqual(libraryIds(browser.idb), [])
+})
+
+test('4c: a Delete all that finishes between a batch\'s plan and its write makes the plan stale: the batch is planned again against the new watermark, and the old memoirs are held, not added', async () => {
+  const { browser } = await noLocksWithInbox(2, '2026-05-20T00:00:00.000Z')
+  let writes = 0
+  const running: Page = page(browser, {
+    imports: {
+      batchMemoirs: 1,
+      fence: async (tx, at) => {
+        await running.lease?.fence(tx, at)
+        // The first batch has been planned and its write transaction has begun; a Delete all of another tab finished just
+        // before it (committed data, written straight in), so the watermark the plan used is out of date.
+        if (at === 'import' && (writes += 1) === 1) {
+          const lib = libraryOf(browser.idb)
+          view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('library', { ...lib, clearedAt: '2026-05-25T00:00:00.000Z' })
+        }
+      },
+    },
+  })
+  done(await running.imports.run())
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'], 'nothing from before the Delete all was added')
+  const held = noticesOf(browser.idb).find((notice) => notice.kind === 'old-held')
+  assert.ok(held && held.kind === 'old-held' && held.count === 2, JSON.stringify(held))
+  assert.equal(inboxKeys(browser.idb).length, 1, 'the snapshot waits for the person\'s answer')
+})
+
+test('4c: a migration and the imports of one page share the page\'s lease: the retire runs under the migration\'s, with one token for the whole run', async () => {
+  const browser = noLocksBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(STANDARD()) }])
+  installWindow(browser)
+  const one = page(browser)
+  const result = committed(await one.migration.migrate())
+  assert.equal(result.retired, true, 'the hook ran (a lease of its own would have been refused)')
+  assert.equal(leaseOf(browser.idb)?.token, 1, 'one run, one token')
+  assert.equal(leaseOf(browser.idb)?.until, 0)
+  assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), true)
+})
+
+test('4c: a migrate and an imports run started together on one page queue behind each other, as they would behind the Web Lock', async () => {
+  const browser = noLocksBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(STANDARD()) }])
+  installWindow(browser)
+  const one = page(browser, { hook: false })
+  const [migrated, launched] = await Promise.all([one.migration.migrate(), one.imports.run()])
+  assert.equal(migrated.result, 'committed', JSON.stringify(migrated))
+  // The imports run asked second and ran second: the library was authoritative by then, and it retired the old record.
+  assert.equal(launched.result, 'done', JSON.stringify(launched))
+  assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), true)
+  assert.equal(leaseOf(browser.idb)?.token, 2, 'two runs, two tokens')
 })

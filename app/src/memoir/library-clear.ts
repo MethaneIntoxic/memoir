@@ -143,7 +143,10 @@ export function isSentinel(value: unknown): boolean {
 
 export type LibraryClearOptions = {
   store: LibraryStore
-  /** `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. */
+  /**
+   * `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. Without Web Locks Delete
+   * all takes no lease either (4c): its intent is what stops a migration or an import run that is in the middle of its work.
+   */
   locks?: LockRequester | null
   /** Where `memoir.client` is. Default: the global `indexedDB`, when there is one. */
   indexedDB?: IDBFactory | null

@@ -772,8 +772,9 @@ export type LockRequester = { request: (name: string, options: { signal?: AbortS
 
 /**
  * Runs `run` under the Web Lock `memoir.archive`, as `storage.ts` does for the old record, so new and old
- * builds exclude each other where the lock exists. Without Web Locks it just runs (the lease of 3.5 is a
- * later phase).
+ * builds exclude each other where the lock exists. Without Web Locks it just runs: the lease of 3.5
+ * (`library-lease.ts`) is what a migration or an import run takes there, while ordinary saves, restores and
+ * Delete all take neither (docs/19 "As built (4c)").
  *
  * NOT REENTRANT (for 4a and everything that copies between the two layouts): Web Locks are exclusive and a
  * request waits behind the holder even when the holder is the same page, so calling this from inside `run`,

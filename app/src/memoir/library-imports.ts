@@ -2,6 +2,8 @@ import { buildSentinel, CLIENT_TIMEOUT_MS, ClientTimeoutError, isSentinel, withC
 import { approxBytes, fingerprintOldRecord, memoirKey, sameRaw, uuidFromHash, withId } from './library-migrate.ts'
 import { createLibrary, footprint, IMPORTS_KEY, NOTICES_KEY, nextStats, SALVAGE_INDEX_KEY, SCRUB_KEY } from './library-ops.ts'
 import type { SalvageInput } from './library-ops.ts'
+import { isLeaseError, LibraryLeaseBusyError, selectExclusion, withExclusion } from './library-lease.ts'
+import type { LeaseControl } from './library-lease.ts'
 import {
   CLEAR_INTENT_KEY,
   CLEAR_RECEIPT_KEY,
@@ -12,6 +14,7 @@ import {
   LIBRARY_META_KEY,
   LIBRARY_PENDING_CLEAR_KEY,
   libraryGate,
+  LibraryClearPendingError,
   LibraryCodecError,
   LibraryOpenError,
   MIGRATION_KEY,
@@ -23,7 +26,6 @@ import {
   STORE_META,
   STORE_SALVAGE,
   STORE_TOMBSTONES,
-  withLibraryLock,
 } from './library-store.ts'
 import type {
   AssetRecord,
@@ -88,6 +90,8 @@ export type ImportsSkipReason =
   /** An authoritative library that was migrated has no `imports` record: damage, never `preV4: 'none'` (4a). */
   | 'damaged'
   | 'unavailable'
+  /** Another run holds the lease, or took it over from this one (4c, no Web Locks): nothing more is written; the next launch or focus tries again. */
+  | 'superseded'
 
 export type ImportTotals = {
   added: number
@@ -148,8 +152,13 @@ export type ContentCheckOutcome =
 
 export type LibraryImportsOptions = {
   store: LibraryStore
-  /** `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. */
+  /**
+   * `navigator.locks` or a stand-in. Default: the global one; **when there is none every public operation takes the lease**
+   * (4c, 3.5). `null` says the caller excludes others already (`onCommitted` always does): no lock and no lease.
+   */
   locks?: LockRequester | null
+  /** Only with no lock manager: the lease to use (default the page's, `libraryLeaseFor(store)`, which the migration shares); `null` for none. */
+  lease?: LeaseControl | null
   /** Where `memoir.client` is. Default: the global `indexedDB`, when there is one. */
   indexedDB?: IDBFactory | null
   /** For the inbox range and the asset range. Default: the global one. */
@@ -165,9 +174,10 @@ export type LibraryImportsOptions = {
   /** How long an open of `memoir.client` is waited for (the lock is held meanwhile). Default `CLIENT_TIMEOUT_MS`. */
   clientTimeoutMs?: number
   /**
-   * The seam for the lease of 4c: called inside every transaction of this module that writes `memoir.library`; throw to
-   * abort. The salvage writes and `answerOldRemoved`'s removals go through the 3c library, which has no seam of its own
-   * yet (4c).
+   * Called inside every transaction of this module that writes `memoir.library` (the salvage writes and `answerOldRemoved`'s
+   * removals pass it to the 3c library as `inTransaction`); throw to abort. Default: with no Web Locks, the lease's fence
+   * (4c: reads `meta['lease']` in that transaction, throws unless it is this run's, and renews it); otherwise none. A lease
+   * error ends the call as `skipped: 'superseded'`.
    */
   fence?: (tx: IDBTransaction, step: 'retire' | 'import' | 'scrub' | 'answer') => Promise<void> | void
 }
@@ -491,6 +501,8 @@ function addTotals(into: ImportTotals, from: Partial<ImportTotals>): void {
 // The module
 
 type Plan = {
+  /** `meta['library'].clearedAt` as the plan saw it: a Delete all that finished since makes the plan stale (the watermark moved). */
+  clearedAt: string | undefined
   ops: Op[]
   counts: Partial<ImportTotals>
   /** Records that could not be built as a library record: kept verbatim. */
@@ -523,6 +535,21 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   const batchMemoirs = options.batchMemoirs ?? BATCH_MEMOIRS
   const batchBytes = options.batchBytes ?? BATCH_BYTES
   const clientTimeout = options.clientTimeoutMs ?? CLIENT_TIMEOUT_MS
+
+  // The Web Lock when there is one, the lease only when there is not (3.1, 3.5). `onCommitted` runs under the migration's.
+  const exclusion = selectExclusion({ store, ...(options.locks !== undefined ? { locks: options.locks } : {}), ...(options.lease !== undefined ? { lease: options.lease } : {}) })
+  const rawFence = options.fence ?? (exclusion.kind === 'lease' ? (tx: IDBTransaction, at: string) => exclusion.lease.fence(tx, at) : undefined)
+  /** `rawFence`, with a lease that is not this run's turned into the stop of a replaced run. */
+  const fence = rawFence
+    ? async (tx: IDBTransaction, at: 'retire' | 'import' | 'scrub' | 'answer'): Promise<void> => {
+        try {
+          await rawFence(tx, at)
+        } catch (error) {
+          if (isLeaseError(error)) throw new ImportsStop('superseded')
+          throw error
+        }
+      }
+    : undefined
 
   // The salvage store of 3c, lock-free: this module holds the lock already, and it is not reentrant.
   const library = createLibrary({
@@ -645,7 +672,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     if (state.imports) return state.imports
     if (!state.library || state.library.origin !== 'fresh' || state.rawImports !== undefined) return null
     return handle.write([STORE_META], async (tx) => {
-      await options.fence?.(tx, 'retire')
+      await fence?.(tx, 'retire')
       const metas = tx.objectStore(STORE_META)
       const there = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
       if (there) return there
@@ -664,7 +691,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     change: (current: { library: LibraryMeta; imports: ImportsState; notices: Notice[] }) => { library?: LibraryMeta; imports?: ImportsState; notices?: Notice[] } | null,
   ): Promise<void> {
     await handle.write([STORE_META], async (tx) => {
-      await options.fence?.(tx, stepName)
+      await fence?.(tx, stepName)
       const metas = tx.objectStore(STORE_META)
       const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
       if (!lib.authoritative) throw new ImportsStop('not-authoritative')
@@ -1026,7 +1053,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           collected += 1
         } else {
           const unreadable = splitSnapshot(value, 'inbox').salvage
-          if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => options.fence?.(tx, 'import') })
+          if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'import') })
         }
         drop(key)
         continue
@@ -1271,12 +1298,12 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       ops.push({ kind: 'replace', id, built, before: record, expectedRev: record.rev, fields: item.fields })
       bumpCount('updated')
     }
-    return { ops, counts, lateSalvage }
+    return { clearedAt: lib.clearedAt, ops, counts, lateSalvage }
   }
 
   async function writeBatch(handle: LibraryHandle, plan: Plan): Promise<void> {
     await handle.write([STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
-      await options.fence?.(tx, 'import')
+      await fence?.(tx, 'import')
       const metas = tx.objectStore(STORE_META)
       const memoirs = tx.objectStore(STORE_MEMOIRS)
       const assets = tx.objectStore(STORE_ASSETS)
@@ -1286,6 +1313,9 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const imports = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
       if (!imports) throw new ImportsStop('damaged')
       // The plan was made from a read: if a record is not as it was, plan again.
+      // With no Web Lock a Delete all can finish between the plan and this write: what was planned against the old watermark is
+      // planned again against the new one (items older than the clear are then held, not added).
+      if (lib.clearedAt !== plan.clearedAt) throw new Replan()
       for (const op of plan.ops) {
         const there: unknown = await idbRequest(memoirs.get(op.id))
         if (op.kind === 'replace') {
@@ -1331,7 +1361,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       }
       addTotals(ctx.totals, plan.counts)
       if (plan.lateSalvage.length > 0) {
-        await library.salvage(plan.lateSalvage, undefined, { inTransaction: (tx) => options.fence?.(tx, 'import') })
+        await library.salvage(plan.lateSalvage, undefined, { inTransaction: (tx) => fence?.(tx, 'import') })
         ctx.totals.salvaged += plan.lateSalvage.length
       }
       return
@@ -1370,7 +1400,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     const split = splitSnapshot(snapshot.value, snapshot.source)
     const fingerprint = snapshot.source === 'pre-v4' ? await fingerprintOldRecord(snapshot.value) : null
     if (split.salvage.length > 0) {
-      await library.salvage(split.salvage, undefined, { inTransaction: (tx) => options.fence?.(tx, 'import') })
+      await library.salvage(split.salvage, undefined, { inTransaction: (tx) => fence?.(tx, 'import') })
       totals.salvaged += split.salvage.length
     }
     const ctx: Ctx = { snapshot, ignoreWatermark, totals: emptyTotals() }
@@ -1381,7 +1411,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     // Progress is marked in the last transaction: the state of `pre-v4`, the revision applied, the held snapshot, the notices.
     const revision = fallbackRevisionOf(snapshot.value)
     await handle.write([STORE_MEMOIRS, STORE_TOMBSTONES], async (tx) => {
-      await options.fence?.(tx, 'import')
+      await fence?.(tx, 'import')
       const metas = tx.objectStore(STORE_META)
       const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
       if (!lib.authoritative) throw new ImportsStop('not-authoritative')
@@ -1462,8 +1492,25 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
 
   // --- the API
 
-  function locked<T>(run: (handle: LibraryHandle) => Promise<T>, signal?: AbortSignal): Promise<T> {
-    return withLibraryLock(async () => {
+  /**
+   * Under the Web Lock, or the lease where there is no Web Lock. A lease another run holds, or took over, ends the call as
+   * `skipped: 'superseded'`; so does a `ImportsStop` that no handler of the operation caught (a replaced run's first write).
+   */
+  async function locked<T extends { result: string }>(run: (handle: LibraryHandle) => Promise<T>, signal?: AbortSignal): Promise<T | { result: 'skipped'; reason: ImportsSkipReason }> {
+    try {
+      return await lockedRaw(run, signal)
+    } catch (error) {
+      if (error instanceof LibraryLeaseBusyError) return { result: 'skipped', reason: 'superseded' }
+      if (error instanceof ImportsStop) return { result: 'skipped', reason: error.reason }
+      // With no Web Lock a Delete all can begin in the middle of a run (with one it waits for the run): the run stops, and the
+      // next launch finds the library as the Delete all left it.
+      if (error instanceof LibraryClearPendingError) return { result: 'skipped', reason: 'clear-pending' }
+      throw error
+    }
+  }
+
+  function lockedRaw<T>(run: (handle: LibraryHandle) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return withExclusion(exclusion, async () => {
       for (let attempt = 0; ; attempt += 1) {
         try {
           signal?.throwIfAborted()
@@ -1635,7 +1682,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       // Salvage: the matching records and their entries in `meta['salvage-index']`, in one transaction.
       signal?.throwIfAborted()
       outcome.salvage = await handle.write([STORE_SALVAGE], async (tx) => {
-        await options.fence?.(tx, 'scrub')
+        await fence?.(tx, 'scrub')
         const metas = tx.objectStore(STORE_META)
         const salvage = tx.objectStore(STORE_SALVAGE)
         const listed: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))
@@ -1662,7 +1709,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
 
       // Done: these ids are off the lists (what stays is the tombstone, the long memory). An id added meanwhile stays.
       await handle.write([], async (tx) => {
-        await options.fence?.(tx, 'scrub')
+        await fence?.(tx, 'scrub')
         const metas = tx.objectStore(STORE_META)
         const imports = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
         if (!imports) throw new ImportsStop('damaged')
@@ -1774,7 +1821,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           skipped += 1
           continue
         }
-        const result = await library.remove(id, record.updatedAt, record.rev, signal)
+        const result = await library.remove(id, record.updatedAt, record.rev, signal, { inTransaction: (tx) => fence?.(tx, 'answer') })
         if (result.removed) count += 1
         else skipped += 1
       }

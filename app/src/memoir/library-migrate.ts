@@ -10,6 +10,8 @@ import {
   SCRUB_KEY,
 } from './library-ops.ts'
 import type { SalvageInput } from './library-ops.ts'
+import { isLeaseError, LibraryLeaseBusyError, selectExclusion, withExclusion } from './library-lease.ts'
+import type { LeaseControl } from './library-lease.ts'
 import {
   assetHash,
   CLEAR_INTENT_KEY,
@@ -21,6 +23,7 @@ import {
   LIBRARY_META_KEY,
   LIBRARY_PENDING_CLEAR_KEY,
   libraryGate,
+  LibraryClearPendingError,
   LibraryOpenError,
   LibraryReadOnlyError,
   MIGRATION_KEY,
@@ -32,7 +35,6 @@ import {
   STORE_META,
   STORE_SALVAGE,
   storedRefs,
-  withLibraryLock,
 } from './library-store.ts'
 import type {
   BuiltRecord,
@@ -69,7 +71,8 @@ import type { Memoir } from './types.ts'
  * **One lock.** The whole run takes the Web Lock `memoir.archive` once (`withLibraryLock`) and never again: Web Locks
  * are not reentrant (3.1). The old layout is touched through lock-free reads (`readOld`) and
  * `updateArchiveLockHeld`; the salvage store goes through a `Library` made with `locks: null`. Without
- * `navigator.locks` it runs unlocked; the lease that replaces the lock is 4c, and `fence` is where it plugs in.
+ * `navigator.locks` it runs under the lease of 4c (`library-lease.ts`): `fence` is the lease's fence unless the caller gave one,
+ * a run that finds another holder reports `skipped: 'superseded'`, and so does one that was taken over from.
  */
 
 // ---------------------------------------------------------------------------------------------------
@@ -161,8 +164,13 @@ export type MigrationProgress = { phase: 'reading' | 'copying' | 'verifying' | '
 
 export type LibraryMigrationOptions = {
   store: LibraryStore
-  /** `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. */
+  /**
+   * `navigator.locks` or a stand-in. Default: the global one; **when there is none the run takes the lease** (4c, 3.5).
+   * `null` says the caller excludes others already: no lock and no lease.
+   */
   locks?: LockRequester | null
+  /** Only with no lock manager: the lease to use (default the page's, `libraryLeaseFor(store)`); `null` for none. A test gives one with its own clock. */
+  lease?: LeaseControl | null
   /** Where `memoir.client` is. Default: the global `indexedDB`, when there is one. */
   indexedDB?: IDBFactory | null
   /** For the inbox keys of `memoir.client` and the asset range. Default: the global one. */
@@ -185,9 +193,11 @@ export type LibraryMigrationOptions = {
    */
   reconcile?: (() => Promise<unknown>) | null
   /**
-   * The seam for the lease of 4c: called inside every transaction that writes the library for this run (start, each
-   * batch and each salvage write as `'batch'`, the block-and-clear as `'block'`, the commit); throw to abort. A lease
-   * check reads `meta['lease']` there. A throw counts as an unfinished attempt and rejects the run.
+   * Called inside every transaction that writes the library for this run (start, each batch and each salvage write as
+   * `'batch'`, the block-and-clear as `'block'`, the commit, and the take-back of an attempt); throw to abort. Default: with
+   * no Web Locks, the lease's fence (4c: reads `meta['lease']` in that transaction, throws unless it is this run's, and
+   * renews it); otherwise none. A lease error ends the run as `skipped: 'superseded'`; any other throw counts as an
+   * unfinished attempt and rejects the run.
    */
   fence?: (tx: IDBTransaction, step: 'start' | 'batch' | 'commit' | 'block') => Promise<void> | void
   /** Runs under the library lock, like everything in a run: it must not call anything that takes the lock (not reentrant). */
@@ -659,6 +669,21 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
   const batchBytes = options.batchBytes ?? BATCH_BYTES
   const clientTimeout = options.clientTimeoutMs ?? CLIENT_TIMEOUT_MS
 
+  // The Web Lock when there is one, the lease only when there is not (3.1, 3.5).
+  const exclusion = selectExclusion({ store, ...(options.locks !== undefined ? { locks: options.locks } : {}), ...(options.lease !== undefined ? { lease: options.lease } : {}) })
+  const rawFence = options.fence ?? (exclusion.kind === 'lease' ? (tx: IDBTransaction, at: string) => exclusion.lease.fence(tx, at) : undefined)
+  /** `rawFence`, with a lease that is not this run's turned into the stop of a replaced run. */
+  const fence = rawFence
+    ? async (tx: IDBTransaction, at: 'start' | 'batch' | 'commit' | 'block'): Promise<void> => {
+        try {
+          await rawFence(tx, at)
+        } catch (error) {
+          if (isLeaseError(error)) throw new MigrationStop('superseded')
+          throw error
+        }
+      }
+    : undefined
+
   // The salvage store of 3c, lock-free: this module holds the lock already, and it is not reentrant.
   const library = createLibrary({
     store,
@@ -828,7 +853,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     if (lib.authoritative) throw new MigrationStop('authoritative')
     const migration: unknown = await idbRequest(metas.get(MIGRATION_KEY))
     if (id !== null && !(isCopying(migration) && migration.id === id)) throw new MigrationStop('superseded')
-    await options.fence?.(tx, at)
+    await fence?.(tx, at)
     return { lib, migration }
   }
 
@@ -854,6 +879,11 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     /** The migration this block belongs to (`null`: none was running when the state was read). A stale run must not clear a live run's copy. */
     owner: string | null,
   ): Promise<'blocked' | 'authoritative' | 'superseded'> {
+    // A run that turns out not to be the owner must leave no flag behind: the next run would take it for its own and block.
+    const hadFlag = blockedFlag()
+    const dropFlag = () => {
+      if (reason === 'quota' && !hadFlag) removeMirrors({ attempts: false, blocked: true })
+    }
     if (reason === 'quota') setBlockedFlag(reason)
     let outcome: 'blocked' | 'authoritative' | 'superseded' = 'blocked'
     const refused = { is: false }
@@ -867,7 +897,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
         // Another run took over (or the state was replaced): this one has no say over the copy any more.
         if (held !== owner) return 'superseded' as const
         try {
-          await options.fence?.(tx, 'block')
+          await fence?.(tx, 'block')
         } catch (error) {
           refused.is = true
           throw error
@@ -881,10 +911,16 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
       }))
     } catch (error) {
       // A lease that is not ours is not "no room": the run is stale, and it says so.
-      if (refused.is) throw error
+      if (refused.is) {
+        dropFlag()
+        throw error
+      }
       // Even this can be refused (no room for a few bytes). The localStorage flag stands, and the next run does it again.
     }
-    if (outcome === 'superseded') return outcome
+    if (outcome === 'superseded') {
+      dropFlag()
+      return outcome
+    }
     if (outcome === 'authoritative') {
       // The copy became the library while this ran (a tab without Web Locks): nothing is blocked, and nothing was cleared.
       removeMirrors()
@@ -1220,6 +1256,7 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     if (id === null) return
     try {
       await step((handle) => handle.write([STORE_META], async (tx) => {
+        await fence?.(tx, 'batch')
         const metas = tx.objectStore(STORE_META)
         const current: unknown = await idbRequest(metas.get(MIGRATION_KEY))
         if (isCopying(current) && current.id === id) {
@@ -1572,12 +1609,22 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
   // --- the API
 
   return {
-    migrate({ retry = false, signal } = {}) {
+    async migrate({ retry = false, signal } = {}) {
       signal?.throwIfAborted()
-      return withLibraryLock(() => runLocked(retry, signal), {
-        ...(signal ? { signal } : {}),
-        ...(options.locks !== undefined ? { locks: options.locks } : {}),
-      })
+      try {
+        return await withExclusion(exclusion, () => runLocked(retry, signal), {
+          ...(signal ? { signal } : {}),
+          ...(options.locks !== undefined ? { locks: options.locks } : {}),
+        })
+      } catch (error) {
+        // Another run holds the lease, or took it over: this one writes nothing more and says so. A stop thrown where
+        // no handler of the run caught it (the block-and-clear of a replaced run) ends the same way.
+        if (error instanceof LibraryLeaseBusyError) return { result: 'skipped', reason: 'superseded' }
+        if (error instanceof MigrationStop) return { result: 'skipped', reason: error.reason }
+        // With no Web Lock a Delete all can begin in the middle of a run (with one it waits for the run).
+        if (error instanceof LibraryClearPendingError) return { result: 'skipped', reason: 'clear-pending' }
+        throw error
+      }
     },
 
     async status() {
