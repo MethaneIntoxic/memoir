@@ -1972,6 +1972,64 @@ test('4c: the block-and-clear of a run that lost the lease writes nothing: it is
   committed(await otherPage(browser).migration.migrate())
 })
 
+test('4c review: a stale run takes back only the quota flag it set (it carries its migration id): one a live run put meanwhile stays', async () => {
+  const LIVE_FLAG = JSON.stringify({ v: 1, reason: 'quota', at: '2026-06-01T10:00:00.000Z', id: 'live-run' })
+  const browser = noLocksBrowser()
+  seedRich(browser)
+  // The flag is set by the stale run and read again to be taken back: the live run's write lands between the two.
+  let armed = false
+  const real = browser.localStorage
+  const trap = new Proxy(real, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown
+      if (prop === 'setItem') {
+        return (key: string, text: string) => {
+          if (key === MIGRATION_BLOCKED_KEY) armed = true
+          target.setItem(key, text)
+        }
+      }
+      if (prop === 'getItem') {
+        return (key: string) => {
+          if (key === MIGRATION_BLOCKED_KEY && armed) {
+            armed = false
+            target.setItem(MIGRATION_BLOCKED_KEY, LIVE_FLAG)
+          }
+          return target.getItem(key)
+        }
+      }
+      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+    },
+  }) as unknown as Storage
+  const rival = otherPage(browser)
+  let blocked = false
+  const stale = otherPage(browser, {
+    createId: () => 'stale-run',
+    localStorage: trap,
+    onProgress: async ({ phase, copied }) => {
+      if (phase !== 'copying' || copied < 2 || blocked) return
+      blocked = true
+      leaseMs += LEASE_MS + 1_000
+      await rival.lease?.run(async () => undefined)
+      throw new DOMException('no room', 'QuotaExceededError')
+    },
+  })
+  assert.deepEqual(await stale.migration.migrate(), { result: 'skipped', reason: 'superseded' })
+  assert.equal(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY), LIVE_FLAG, 'the live run\'s flag was not taken back')
+})
+
+test('4c review: the quota flag a run sets names its migration', async () => {
+  const browser = noLocksBrowser()
+  seedRich(browser)
+  const one = otherPage(browser, {
+    createId: () => 'quota-run',
+    onProgress: ({ phase, copied }) => {
+      if (phase === 'copying' && copied >= 2) throw new DOMException('no room', 'QuotaExceededError')
+    },
+  })
+  assert.equal((await one.migration.migrate()).result, 'blocked')
+  assert.deepEqual(JSON.parse(browser.localStorage.data.get(MIGRATION_BLOCKED_KEY) as string).id, 'quota-run')
+})
+
 test('4c: an aborted run that lost the lease does not take its attempt back (the write is fenced)', async () => {
   const browser = noLocksBrowser()
   seedRich(browser)

@@ -294,14 +294,18 @@ test('a run that gives up while it is queued (its signal aborts) leaves the queu
   const controller = new AbortController()
   let finish: () => void = () => undefined
   const gate = new Promise<void>((resolve) => { finish = resolve })
+  // Waited on, not guessed at with a timer: the first run begins only after it has taken the lease, which takes as long as it takes.
+  let started: () => void = () => undefined
+  const firstStarted = new Promise<void>((resolve) => { started = resolve })
   const first = one.lease.run(async () => {
     order.push('first begins')
+    started()
     await gate
     order.push('first ends')
   })
   const queued = one.lease.run(() => { order.push('queued runs') }, { signal: controller.signal })
   const behind = one.lease.run(() => { order.push('behind runs') })
-  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+  await firstStarted
   controller.abort(new Error('gave up'))
   await assert.rejects(queued, /gave up/)
   assert.deepEqual(order, ['first begins'], 'the one behind did not jump the queue')
@@ -311,12 +315,48 @@ test('a run that gives up while it is queued (its signal aborts) leaves the queu
   await assert.rejects(one.lease.run(() => undefined, { signal: AbortSignal.abort(new Error('already')) }), /already/)
 })
 
-test('libraryLeaseFor is one lease per store: the migration and the imports of a page share it', () => {
+test('libraryLeaseFor is one lease per database: the migration and the imports of a page share it, even over two store objects', () => {
   const browser = createFakeBrowser({ locks: false })
   const store = createLibraryStore({ indexedDB: browser.idb.indexedDB })
   const other = createLibraryStore({ indexedDB: browser.idb.indexedDB })
   assert.equal(libraryLeaseFor(store), libraryLeaseFor(store))
-  assert.notEqual(libraryLeaseFor(store), libraryLeaseFor(other))
+  assert.equal(libraryLeaseFor(store), libraryLeaseFor(other), 'two stores over one database: one lease (5a may build them apart)')
+  // Another database is another lease, and a stand-in store without `database()` is told apart by itself.
+  const elsewhere = createLibraryStore({ indexedDB: createFakeBrowser({ locks: false }).idb.indexedDB })
+  assert.notEqual(libraryLeaseFor(store), libraryLeaseFor(elsewhere))
+  const bare: LibraryStore = { open: () => store.open(), close: () => store.close() }
+  assert.equal(libraryLeaseFor(bare), libraryLeaseFor(bare))
+  assert.notEqual(libraryLeaseFor(bare), libraryLeaseFor(store))
+})
+
+test('a released lease is not brought back by a late fence: held() is null before the release is written, and renewal refuses a record with until: 0', async () => {
+  const browser = createFakeBrowser({ locks: false })
+  const one = page(browser.idb)
+  await claimed(one.store)
+  let late: Promise<void> | undefined
+  let ended: () => void = () => undefined
+  const over = new Promise<void>((resolve) => { ended = resolve })
+  await one.lease.run(async () => {
+    // A write of this run that is still in flight when the run ends: it asks the fence after the end.
+    late = (async () => {
+      await over
+      await fencedWrite(one.store, one.lease)
+    })()
+  })
+  ended()
+  assert.equal(one.lease.held(), null)
+  assert.equal(leaseOn(browser.idb)?.until, 0)
+  await assert.rejects(late!, (error: unknown) => error instanceof LibraryLeaseLostError && error.reason === 'not-held')
+  assert.equal(leaseOn(browser.idb)?.until, 0, 'still released')
+
+  // The record, released under a run that still has its token (a release that raced the run): renewal refuses it too.
+  const two = page(browser.idb)
+  await two.lease.run(async () => {
+    await fencedWrite(two.store, two.lease)
+    fakeStore(browser.idb).set(LEASE_KEY, { ...leaseOn(browser.idb)!, until: 0 })
+    await assert.rejects(fencedWrite(two.store, two.lease), (error: unknown) => error instanceof LibraryLeaseLostError && error.reason === 'not-held')
+    assert.equal(leaseOn(browser.idb)?.until, 0, 'the refused renewal wrote nothing')
+  })
 })
 
 // ---------------------------------------------------------------------------------------------------

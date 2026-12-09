@@ -615,7 +615,9 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   that moved must not stop the run that still is the holder. The migration's `guard` calls it after its own checks
   (`authoritative`, migration id) in every start, batch and commit transaction; the block-and-clear and the take-back of
   an attempt (new here, see below) call it too; the imports call it in every transaction that writes the library, as in 4b.
-- *Renewal* is the same call: a fence that passes pushes `until` to the clock plus two minutes in the same transaction,
+- *Renewal* is the same call: a fence that passes pushes `until` to the clock plus two minutes in the same transaction
+  (it refuses a record that is released, `until: 0`: a straggler write of a finished run does not bring the lease back, and
+  the run stops counting as the holder, `held()` is null, *before* the release is written),
   so the batches and steps of a run keep it alive and cost no extra commit. A stretch of a run with no transaction (building
   the plan of a very large source, hashing) is covered only by those 2 minutes; the next fence of a run that was taken
   over meanwhile aborts it, and a run that was not taken over just renews. (5d's device numbers should say whether any
@@ -633,8 +635,10 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   two runs from writing. A lease that is exactly `LEASE_MAX_AHEAD_MS` ahead is live, one millisecond more is not.
 - *Not reentrant, and one lease per page.* `lease.run` queues behind another `run` of the same page, as the Web Lock does
   (an abort of the signal while queued leaves the queue as it was), so calling an operation from inside another one waits for
-  it for ever: the lock-held forms are the way in. Every module built over one `LibraryStore` shares one lease
-  (`libraryLeaseFor(store)`), which is what lets the imports' `onCommitted` (the retire, called from the migration's own
+  it for ever: the lock-held forms are the way in. Every module built over one database shares one lease
+  (`libraryLeaseFor(store)`: it is kept per IndexedDB factory, `store.database()`, not per `LibraryStore` object, so the
+  migration and the imports share it even if 5a builds them over two store objects; a store without `database()`, a test's
+  stand-in, is told apart by itself), which is what lets the imports' `onCommitted` (the retire, called from the migration's own
   run) use the migration's lease with no lease of its own and no second claim: a migration with its retire is one run, one
   token. A test pins it, and one pins that a `migrate()` and an `imports.run()` started together on a page run one after the
   other.
@@ -642,14 +646,20 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   (a new `ImportsSkipReason`, an old `MigrationSkipReason`); the loser of two runs that started together sees `superseded`,
   or `authoritative` when the winner had already committed. A stale run's attempt stays counted (it did not finish). A
   Delete all that begins in the middle of a run (it cannot with the Web Lock, which makes it wait) ends the run as
-  `skipped: 'clear-pending'` instead of rejecting with `LibraryClearPendingError`.
+  `skipped: 'clear-pending'` instead of rejecting with `LibraryClearPendingError`. **`imports.onCommitted()` returns its
+  outcome** (`{result: 'done'}` or `{result: 'skipped', reason}`, `ImportsHookOutcome`), and the migration reads it: a retire
+  that was stopped (the lease went to another run: `superseded`; a Delete all began: `clear-pending`) is `retired: false`
+  with the reason as `retireError`, not `retired: true` as before (the hook used to swallow the stop). A hook that returns
+  nothing is finished, as it was (`CommittedHookResult`).
 - *`library.remove` is fenced.* It takes a new optional fifth argument `{inTransaction(tx)}` (`RemoveOptions`), run first inside
   the removal's transaction like `salvage`'s; `answerOldRemoved` passes the imports' fence (`'answer'`). With that, every
   write of the migration and the imports to `memoir.library` is fenced; the ones that are not are `ensureMeta` at the very
   start of a migration (it only ever creates the record, idempotently) and the localStorage mirrors. `forgiveAttempt`'s write was
   unfenced and now calls the fence (a stale run cannot take back an attempt; the call is best effort and its failure is swallowed).
   **A stale run no longer leaves the localStorage quota flag behind** (4a wrote it before the guarded transaction found the run
-  was superseded, and the next run took it for its own and blocked): it is removed again unless it was there before.
+  was superseded, and the next run took it for its own and blocked): the flag now carries the id of the migration that set it
+  (`{v: 1, reason, at, id}`), and a run takes back **only a flag that still carries its own id** (and puts back the one it
+  replaced): a live run that set its own flag in between keeps it. A bare flag with no id (an older build's) is no run's to take back.
 - *What is not leased, and how it is ordered against a run (decided here: the spec is silent).* Ordinary saves, restores
   (`merge`), Delete all and the old layout take no lease; without Web Locks they take nothing, as before. The safe option is to
   **not make saves wait for a run**: a save is one transaction keyed by id, a run's batch re-reads each record it is about to
@@ -659,30 +669,54 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   until the replay has finished every write transaction of the library refuses (`LibraryClearPendingError`), which now ends a
   run as `clear-pending`. The one gap that left, **a Delete all that finishes between a batch's plan and its write**, is
   closed here: a batch's plan records `clearedAt` and the write plans again when it moved (the old memoirs are then held by the
-  watermark, 3.6, and the person is asked). The old layout's writes (the retire's sentinel and inbox keys, the deletion of an
-  inbox key, the scrub of `pre-v4`) are in `memoir.client`, a database the lease cannot be read in, so they are not fenced;
-  they are idempotent or guarded by their own transaction as in 4b (the collect re-reads the live record in the same
-  transaction, a key is deleted only after its import committed), so a stale run that gets that far can only repeat what a
-  current one did.
+  watermark, 3.6, and the person is asked). **The same stop for Add:** the answer to a held snapshot ignores the watermark on
+  purpose (the person said Add), but only for the watermark the answer began with: when `clearedAt` has moved since (a Delete
+  all in the middle of it), the run stops as `clear-pending` instead of planning again, so memoirs the person has just deleted
+  are not added to the cleared library.
+  **The old layout's writes are guarded, not fenced** (the review of 4c found that without it a Delete all could be undone):
+  they are in `memoir.client`, a database the lease cannot be read in, so every transaction that writes there (the retire's
+  sentinel and inbox keys, the collect of a localStorage fallback and its `fallbackRevision`, the deletion of an inbox key, the
+  scrub of `pre-v4` and of a held snapshot, `dropHeldFromPreV4`) first checks, **in the same transaction**, that the live record
+  is still the sentinel the operation saw when it began (its `v4.at`; a Delete all writes a fresh one), that the `v2:`
+  pending-clear marker in localStorage is still what it was then (a Delete all that began since has set a new one), and that
+  the older build's pending-clear marker is not there; otherwise the operation stops as `clear-pending` (or
+  `old-clear-pending`) and writes nothing. The operation's own sentinel writes update what it expects. The scrub of a held
+  snapshot also checks in the transaction that its source key still holds what it read, so it cannot write a key a Delete all
+  removed under a new name. An older build's overwrite of the sentinel counts as a change too, so such a run stops once and the
+  next run retires the new record as usual. What is still unguarded: **the migration's reconcile pass**
+  (`updateArchiveLockHeld`, 3.5 step 1) is one more old-layout write that no check can sit in, because it is `storage.ts`'s own
+  transaction (it asks `assertNoClearPending` before it, not in it). A Delete all in the one transaction's lifetime could be
+  undone by it with a record it rewrote from a localStorage fallback; the window is a single transaction, and the next
+  Delete all or the retire's collect finds the record as a sentinel or an older build's write and handles it as any other.
+  It stays unfixed here (judgment call: moving the check into `storage.ts` is a change to the live save path).
+  **A precondition for 5a: saves, restore and merge stay on the old layout until the migration commits.** The library is
+  not the person's copy before that. `library.save` and `library.merge` now refuse a library that is not authoritative
+  (`LibraryNotAuthoritativeError`, nothing written), so a facade that routes a save to the library early fails loudly
+  instead of writing a second copy that the commit would not know about.
 - *The cost.* A run takes and releases the lease even when it finds nothing to do (a launch-time `imports.run()`): two small
   commits. It could not know before reading, and a run that read first and claimed at its first write could plan against a
   state that a run that finished in between had already changed. Where the library does not exist yet the claim is part of the
   first write, so the run costs one commit more than with the lock instead of two.
-- *Tests.* 73 new (1106 before, 1179 after, in the app suite). `library-lease.test.ts` (20): take, renew, release, token,
+- *Tests.* 9 new in this round (1179 before, 1188 after, in the app suite; the 73 of the first round included): the review items below, and `seeded()` in `library-clear.test.ts` now makes its not-authoritative copy authoritative while it saves and turns it back (saves refuse the other kind). `library-lease.test.ts` (21): take, renew, release, token,
   expiry, the cap and its edges, a damaged record, fence after takeover (the transaction is aborted and nothing it wrote stays),
-  release leaving a new holder's record alone, the queue (order, abort while queued, a run asked from inside one), the
-  one-lease-per-store sharing, and `selectExclusion` / `withExclusion` in all combinations. Migration (16 more, with no
+  release leaving a new holder's record alone, a released lease not coming back through a late fence, the queue (order, abort
+  while queued with an explicit "first started" wait instead of a timer, a run asked from inside one), the
+  one-lease-per-database sharing, and `selectExclusion` / `withExclusion` in all combinations. Migration (16 more, with no
   `navigator.locks`): two runs together (one commits, the other is `superseded`, or `authoritative` when it looked late), a stale run
   whose lease expired mid-run and was taken over (stops before its next batch writes, the rival's token stays), renewal keeping a
   run of 90 seconds a batch alive for several leases (a rival is told `superseded` at every batch), a crash that leaves the
   lease (refused while live, taken over once expired, next token), clock skew (a table: expired, a lease ahead, at the allowance,
   past it, a day, a thousand years, released), a damaged record, tokens going up across killed runs, the block-and-clear and the
-  take-back of a stale run, a Delete all in the middle of a run, a save beside a live lease, and "locks present: no lease record
-  at all". Imports (10): two runs together, a stale run (fenced out after the rival took over, finished by the next run from
+  take-back of a stale run, a Delete all in the middle of a run, a save beside a live lease, "locks present: no lease record
+  at all", the quota flag carrying its migration id and a stale run leaving a live run's flag alone. Imports (15): two runs together, a stale run (fenced out after the rival took over, finished by the next run from
   the key that was left), `remove` and `answerOldRemoved` fenced (a fence that throws leaves the memoir, the notice and the
   tombstones as they were; also through a real lease held by another page), a save between two batches, Delete all in the
   middle of a run, Delete all finishing between a plan and its write, the migration and the retire sharing one token, and a
-  migrate and an imports run on one page queueing. **Sweeps with the lease:** four migration scenarios (junk/sealed/duplicate/audio
+  migrate and an imports run on one page queueing, and the review's five: a scrub whose held snapshot a Delete all took
+  (refused in its own transaction; nothing is left after the Delete all), the collect-local variant (a fresh sentinel is not
+  accepted), the same refusal for a pending-clear marker that appeared meanwhile, Add stopping when the watermark moved, and
+  `onCommitted` reporting a lost lease as `retired: false` / `superseded`. `library-ops.test.ts` has one more: save and merge
+  refusing a library that is not authoritative. **Sweeps with the lease:** four migration scenarios (junk/sealed/duplicate/audio
   in batches of 2, one batch, the sentinel source, the localStorage fallback with its reconcile) and seven import scenarios (the
   launch-time retire, inbox keys with replace/add/notice/junk, held snapshots, the localStorage fallback, the scrub, old-held Add,
   old-removed Remove) are cut before and after every commit and every localStorage write exactly as with the lock. The lease adds
@@ -692,7 +726,8 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   released. A page that has died with the browser must not carry on into the restarted one (the library's `step` repeats a step
   once on a dropped connection, which would claim a lease there): the test pages of these sweeps get an IndexedDB factory that
   opens nothing after the epoch that made them has moved. The 77 + 93 earlier migration and import tests, sweeps included, pass with their
-  expectations unchanged (only the `page()` and `everything()` helpers of the two files were extended). Mutation checks: a fence that does not throw fails seven tests, `remove` without its hook two, and the `clearedAt` guard one.
+  expectations unchanged (only the `page()` and `everything()` helpers of the two files were extended). Mutation checks: a fence that does not throw fails seven tests, `remove` without its hook two, the `clearedAt` guard one, the
+  old-layout check three, the Add stop one, and the flag's id check one.
 - *Open questions, for 5a and 5d.* (1) The lease is not renewed in a stretch of a run that has no transaction (see Renewal); 5d
   should say whether any plan or hash on a device takes longer than a lease. (2) `selectExclusion` is decided when a module is built;
   the facade builds them once, so a `navigator.locks` that appears later is not seen (it never does). (3) The packaged desktop
@@ -978,9 +1013,12 @@ notice is shown and nothing calls this yet.
 - *The lease (done in 4c, see "As built (4c)" in 3.5).* Every library write of this module calls `options.fence(tx, step)`
   first, and the salvage writes and `answerOldRemoved`'s removals pass it to the 3c library as `inTransaction`. Without Web Locks
   the default `fence` is the lease's; a `superseded` skip is what a second run or a stale one reports, and a Delete all that
-  begins mid-run ends it as `clear-pending`. The writes to `memoir.client` are not fenced (idempotent, as above).
+  begins mid-run ends it as `clear-pending`. The writes to `memoir.client` are not fenced but guarded in their own transaction
+  (the live sentinel and the pending-clear markers are what they were when the operation began, as above).
 - *For 4d.* `run` is idempotent and cut-safe at every commit; the fuzz can call it after any old-build write.
-- *For 5a.* Call `imports.run()` on every launch, after the migration (and `clear.open()`), and wire
+- *For 5a.* **Saves, restore and merge stay on the old layout until the migration commits** (`library.save` and `merge` refuse a
+  library that is not authoritative). Build the migration and the imports over one `LibraryStore` if you can; a second store over the
+  same database still shares the lease. Call `imports.run()` on every launch, after the migration (and `clear.open()`), and wire
   `migration.onCommitted` to `imports.onCommitted()`. Call `scrub()` when idle, never inside `run`. The two
   answers are the buttons of `old-held` and `old-removed` (Add or Remove; Keep or Remove); an answer to a notice
   that is not open returns `skipped: 'no-notice'`. Nothing here shows a notice or a count: it is the

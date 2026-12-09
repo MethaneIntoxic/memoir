@@ -293,6 +293,18 @@ export class LibraryClearedBaseError extends Error {
   }
 }
 
+/**
+ * A save or a restore refused because the library is not the authoritative copy yet (a migration is still copying, or it
+ * stopped): the person's memoirs are in the old layout until the migration commits, so a write here would be a second,
+ * diverging copy. Nothing was written. Saves, restore and merge stay on the old layout until then (5a).
+ */
+export class LibraryNotAuthoritativeError extends Error {
+  constructor() {
+    super('The library is not the authoritative copy yet, so nothing is written to it.')
+    this.name = 'LibraryNotAuthoritativeError'
+  }
+}
+
 export type LibraryOptions = {
   store: LibraryStore
   /** `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. */
@@ -1009,6 +1021,7 @@ export function createLibrary(options: LibraryOptions): Library {
     const metas = tx.objectStore(STORE_META)
     const tombstones = tx.objectStore(STORE_TOMBSTONES)
     const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+    if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
     const stored: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(candidate.id))
 
     let current: { record: MemoirRecord; memoir: Memoir } | null = null
@@ -1156,6 +1169,7 @@ export function createLibrary(options: LibraryOptions): Library {
         const built = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
           const metas = tx.objectStore(STORE_META)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+          if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()

@@ -10,6 +10,7 @@ import type { FakeIdb } from '../test-support/fake-idb.ts'
 import {
   createLibrary,
   findPlaceholderLeak,
+  LibraryNotAuthoritativeError,
   LibraryRecordError,
 } from './library-ops.ts'
 import type { Library, MemoirSummary, OpenMemoirSummary } from './library-ops.ts'
@@ -951,4 +952,18 @@ test('photos and audio whose real data looks like a placeholder save and round t
   assert.deepEqual(again.assets.map((asset) => asset.dataUrl), draft.assets.map((asset) => asset.dataUrl))
   assert.equal(again.musicTrack?.kind === 'audio' && again.musicTrack.dataUrl, audio)
   assertNoOrphans(fake)
+})
+
+test('4c review: save and merge refuse a library that is not the authoritative copy yet (the memoirs are in the old layout until the migration commits), and write nothing', async () => {
+  const browser = createFakeBrowser()
+  const one = tab(browser)
+  await one.library.ensure({ origin: 'migrated', authoritative: false })
+  const before = JSON.stringify(browser.idb.snapshot())
+  await assert.rejects(one.library.save({ draft: memoir('m1'), base: null }), LibraryNotAuthoritativeError)
+  await assert.rejects(one.library.merge([memoir('m2')]), (error: unknown) => error instanceof LibraryNotAuthoritativeError || (error as { cause?: unknown }).cause instanceof LibraryNotAuthoritativeError)
+  assert.equal(JSON.stringify(browser.idb.snapshot()), before, 'nothing was written')
+  // The same library once it is authoritative saves as before.
+  const lib = browser.idb.view('memoir.library', 'meta')
+  lib.set('library', { ...(lib.get('library') as LibraryMeta), authoritative: true })
+  assert.equal((await one.library.save({ draft: memoir('m1'), base: null })).saved.id, 'm1')
 })

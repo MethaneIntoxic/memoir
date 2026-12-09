@@ -168,6 +168,8 @@ export function createLibraryLease(options: LibraryLeaseOptions): LeaseControl {
     const metas = tx.objectStore(STORE_META)
     const lease = readLease(await idbRequest(metas.get(LEASE_KEY)))
     if (!lease || lease.holder !== session.holder || lease.token !== session.token) throw new LibraryLeaseLostError('taken-over')
+    // Released (`until: 0`): a straggler of a run that has finished must not bring the lease back to life.
+    if (lease.until === 0) throw new LibraryLeaseLostError('not-held')
     metas.put({ holder: lease.holder, token: lease.token, until: clock() + ttl } satisfies LibraryLease, LEASE_KEY)
   }
 
@@ -250,12 +252,14 @@ export function createLibraryLease(options: LibraryLeaseOptions): LeaseControl {
         await acquire(session)
         return await run()
       } finally {
+        // The run is over before the lease is let go: a fence that arrives from here on (a write of this run that was still
+        // in flight) finds nothing held and fails, instead of renewing the lease that is being released.
+        if (current === session) current = null
         try {
           await release(session)
         } catch {
           // The lease simply expires: a failed release must not hide the run's own outcome.
         }
-        current = null
         open()
       }
     },
@@ -273,18 +277,21 @@ export function createLibraryLease(options: LibraryLeaseOptions): LeaseControl {
   }
 }
 
-const shared = new WeakMap<LibraryStore, LeaseControl>()
+const shared = new WeakMap<object, LeaseControl>()
 
 /**
- * The lease of a page: one per `LibraryStore`, so the migration and the imports that a page builds over the same
- * store share it. That is what lets the imports' `onCommitted` run under the migration's lease without taking a lease of
- * its own, and what makes two operations of one page queue instead of fighting.
+ * The lease of a page: one per database, so the migration and the imports that a page builds over it share it, even over
+ * two `LibraryStore` objects (the key is the store's IndexedDB factory, `store.database()`; a store without one is told
+ * apart by its own identity). That is what lets the imports' `onCommitted` run under the migration's lease without
+ * taking a lease of its own, and what makes two operations of one page queue instead of fighting. The lease itself is
+ * made over the first store that asked, which is only ever used to open the database.
  */
 export function libraryLeaseFor(store: LibraryStore): LeaseControl {
-  let found = shared.get(store)
+  const key = store.database?.() ?? store
+  let found = shared.get(key)
   if (!found) {
     found = createLibraryLease({ store })
-    shared.set(store, found)
+    shared.set(key, found)
   }
   return found
 }

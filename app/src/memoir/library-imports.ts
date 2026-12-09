@@ -124,6 +124,9 @@ export type RetireResult =
   /** The live record kept changing under the retire; the next run takes it. */
   | 'busy'
 
+/** What `onCommitted` tells the migration: it finished, or it stopped (the retire is then still owed, and 4b's own run finishes it). */
+export type ImportsHookOutcome = { result: 'done' } | { result: 'skipped'; reason: ImportsSkipReason }
+
 export type ImportsOutcome =
   | { result: 'skipped'; reason: ImportsSkipReason }
   | {
@@ -193,7 +196,7 @@ export type LibraryImports = {
    * The seam of the migration (`onCommitted`): the first look at the live record (retire it, or install the sentinel).
    * Runs under the migration's lock, so it never takes the lock. It imports nothing: `run` does, at launch.
    */
-  onCommitted(): Promise<void>
+  onCommitted(): Promise<ImportsHookOutcome>
   /** The idle task of 3.6 "Privacy of deleted memoirs". Not called by `run`. */
   scrub(options?: { signal?: AbortSignal }): Promise<ScrubOutcome>
   /** The answer to the notice `old-held`: `add` imports what was held, `remove` drops it. */
@@ -503,6 +506,11 @@ function addTotals(into: ImportTotals, from: Partial<ImportTotals>): void {
 type Plan = {
   /** `meta['library'].clearedAt` as the plan saw it: a Delete all that finished since makes the plan stale (the watermark moved). */
   clearedAt: string | undefined
+  /**
+   * Set when the plan ignores the watermark (a held snapshot the person said to add): the watermark the answer began with. A
+   * Delete all since then makes the held memoirs the person deleted, so the run stops instead of planning again (4c review).
+   */
+  answeredAt: { clearedAt: string | undefined } | null
   ops: Op[]
   counts: Partial<ImportTotals>
   /** Records that could not be built as a library record: kept verbatim. */
@@ -777,11 +785,40 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     }
   }
 
-  /** A write transaction on the old store (creating the database when it is not there: only the sentinel's install needs that). */
+  /**
+   * What this operation saw of `memoir.client` and of the clear markers before it decided anything (4c review): the `v4.at`
+   * of the live sentinel (null when the live record is not one) and the `v2:` pending-clear marker. Without a Web Lock a
+   * Delete all can run in the middle of an operation; it writes a fresh sentinel (and a new marker), so a transaction on
+   * the old layout that finds either changed is acting on a library the person has cleared since, and stops.
+   */
+  let seen: { at: string | null; marker: string | null } | null = null
+
+  async function observeClient(): Promise<void> {
+    const pending = marker(LIBRARY_PENDING_CLEAR_KEY)
+    const live = await readClient(async (records) => (await idbRequest(records.get(LIVE))) as unknown)
+    seen = { at: sentinelTime(live ?? undefined), marker: pending }
+  }
+
+  /** Inside the transaction that is about to write: still the sentinel this operation saw, and no Delete all has marked since. */
+  async function assertNotCleared(records: IDBObjectStore): Promise<void> {
+    if (!seen) return
+    if (isOldPendingClearMarker(marker(OLD_LAYOUT.pendingClearKey))) throw new ImportsStop('old-clear-pending')
+    if (marker(LIBRARY_PENDING_CLEAR_KEY) !== seen.marker) throw new ImportsStop('clear-pending')
+    if (sentinelTime((await idbRequest(records.get(LIVE))) as unknown) !== seen.at) throw new ImportsStop('clear-pending')
+  }
+
+  /**
+   * A write transaction on the old store (creating the database when it is not there: only the sentinel's install needs
+   * that). It first checks, in the same transaction, that no Delete all has happened since this operation looked
+   * (`assertNotCleared`): the old layout cannot be fenced by the lease, so this is its fence.
+   */
   function writeClient<T>(run: (records: IDBObjectStore) => Promise<T> | T): Promise<T> {
     const idb = factory()
     if (!idb) return Promise.reject(new LibraryOpenError('unavailable'))
-    return withClient(idb, clientTimeout, 'readwrite', run)
+    return withClient(idb, clientTimeout, 'readwrite', async (records) => {
+      await assertNotCleared(records)
+      return run(records)
+    })
   }
 
   async function inboxKeysOf(records: IDBObjectStore): Promise<string[]> {
@@ -929,6 +966,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           return true
         })
         if (!done) continue
+        if (seen) seen.at = at
         await setSentinelAt(handle, at)
         return 'sentinel-installed'
       }
@@ -983,6 +1021,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         return 'done' as const
       })
       if (outcome === 'retry') continue
+      if (seen) seen.at = at
       await setSentinelAt(handle, at, (current) => {
         if (!toPreV4 || current.preV4 !== 'none') return current
         return verified && preFingerprint ? { ...current, preV4: 'done', preV4Fingerprint: preFingerprint } : { ...current, preV4: 'pending' }
@@ -1103,7 +1142,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
 
   // --- the import engine (3.6 "Import rules")
 
-  type Ctx = { snapshot: Snapshot; ignoreWatermark: boolean; totals: ImportTotals }
+  type Ctx = { snapshot: Snapshot; ignoreWatermark: boolean; answeredAt: { clearedAt: string | undefined } | null; totals: ImportTotals }
 
   /** Fresh id candidates are the ones the migration derives (3.5), so a second device agrees. */
   async function derivedId(oldId: string, key: string, bump: number): Promise<string> {
@@ -1298,7 +1337,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       ops.push({ kind: 'replace', id, built, before: record, expectedRev: record.rev, fields: item.fields })
       bumpCount('updated')
     }
-    return { clearedAt: lib.clearedAt, ops, counts, lateSalvage }
+    return { clearedAt: lib.clearedAt, answeredAt: ctx.answeredAt, ops, counts, lateSalvage }
   }
 
   async function writeBatch(handle: LibraryHandle, plan: Plan): Promise<void> {
@@ -1315,6 +1354,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       // The plan was made from a read: if a record is not as it was, plan again.
       // With no Web Lock a Delete all can finish between the plan and this write: what was planned against the old watermark is
       // planned again against the new one (items older than the clear are then held, not added).
+      if (plan.answeredAt && lib.clearedAt !== plan.answeredAt.clearedAt) throw new ImportsStop('clear-pending')
       if (lib.clearedAt !== plan.clearedAt) throw new Replan()
       for (const op of plan.ops) {
         const there: unknown = await idbRequest(memoirs.get(op.id))
@@ -1396,14 +1436,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   type SnapshotReport = { held: number; kept: boolean }
 
   /** One snapshot, from the salvage of what cannot be read to the last transaction that marks it done. */
-  async function importSnapshot(handle: LibraryHandle, snapshot: Snapshot, ignoreWatermark: boolean, totals: ImportTotals): Promise<SnapshotReport> {
+  async function importSnapshot(handle: LibraryHandle, snapshot: Snapshot, answeredAt: { clearedAt: string | undefined } | null, totals: ImportTotals): Promise<SnapshotReport> {
     const split = splitSnapshot(snapshot.value, snapshot.source)
     const fingerprint = snapshot.source === 'pre-v4' ? await fingerprintOldRecord(snapshot.value) : null
     if (split.salvage.length > 0) {
       await library.salvage(split.salvage, undefined, { inTransaction: (tx) => fence?.(tx, 'import') })
       totals.salvaged += split.salvage.length
     }
-    const ctx: Ctx = { snapshot, ignoreWatermark, totals: emptyTotals() }
+    const ctx: Ctx = { snapshot, ignoreWatermark: answeredAt !== null, answeredAt, totals: emptyTotals() }
     for (const batch of chunk(split.items, batchMemoirs, batchBytes)) await runBatch(handle, batch, ctx)
     addTotals(totals, ctx.totals)
     const heldNow = ctx.totals.held
@@ -1415,6 +1455,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const metas = tx.objectStore(STORE_META)
       const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
       if (!lib.authoritative) throw new ImportsStop('not-authoritative')
+      if (answeredAt && lib.clearedAt !== answeredAt.clearedAt) throw new ImportsStop('clear-pending')
       const imports = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
       if (!imports) throw new ImportsStop('damaged')
       const before = noticesOf(await idbRequest(metas.get(NOTICES_KEY)))
@@ -1438,8 +1479,8 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   }
 
   /** Imports `snapshot`, then removes its inbox key (only after the last transaction has committed) unless part of it is held. */
-  async function importAndRelease(handle: LibraryHandle, snapshot: Snapshot, totals: ImportTotals, ignoreWatermark = false): Promise<void> {
-    const report = await importSnapshot(handle, snapshot, ignoreWatermark, totals)
+  async function importAndRelease(handle: LibraryHandle, snapshot: Snapshot, totals: ImportTotals): Promise<void> {
+    const report = await importSnapshot(handle, snapshot, null, totals)
     if (snapshot.source === 'inbox' && !report.kept) await deleteInbox(snapshot.key)
   }
 
@@ -1529,6 +1570,8 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   /** The gate of every public operation, with `imports` created for a fresh library. */
   async function ready(handle: LibraryHandle): Promise<{ state: State; imports: ImportsState } | ImportsSkipReason> {
     if (!factory()) return 'unavailable'
+    // Before anything is read that a write may rest on.
+    await observeClient()
     const state = await readState(handle)
     const reason = gateOf(state)
     if (reason) return reason
@@ -1668,10 +1711,15 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           const nextImports = { ...imports, held }
           return { imports: nextImports, notices: withHeldNotice(notices, nextImports) }
         })
-        await writeClient(async (records) => {
+        // The source is checked in the same transaction: a key that is gone (a Delete all took it) is not written back under a new name.
+        const rewritten = await writeClient(async (records) => {
+          if (!sameRaw(await idbRequest(records.get(entry.inboxKey)), value)) return false
           if (count > 0 && (await idbRequest(records.getKey(target))) === undefined) records.put(next, target)
           records.delete(entry.inboxKey)
+          return true
         })
+        // Gone or changed: nothing was written, and the entries the two steps made are dropped by the next look (dangling).
+        if (!rewritten) continue
         await writeMeta(handle, 'scrub', ({ imports, notices }) => {
           const nextImports = { ...imports, held: imports.held.filter((other) => other.inboxKey !== entry.inboxKey) }
           return { imports: nextImports, notices: withHeldNotice(notices, nextImports) }
@@ -1758,7 +1806,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         if (answer === 'add') {
           const value = await readClientKey(entry.inboxKey)
           if (value !== undefined) {
-            await importSnapshot(handle, { key: entry.inboxKey, source: isPreV4 ? 'pre-v4' : 'inbox', value }, true, totals)
+            await importSnapshot(handle, { key: entry.inboxKey, source: isPreV4 ? 'pre-v4' : 'inbox', value }, { clearedAt: gate.state.library?.clearedAt }, totals)
           }
           // The key goes first, then the entry: a crash between leaves an entry for a key that is gone, which is dropped.
           if (!isPreV4 && value !== undefined) await deleteInbox(entry.inboxKey)
@@ -1880,15 +1928,18 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     },
 
     async onCommitted() {
-      // Under the migration's lock: it must not take it again. A failure here is the migration's `retireError`.
-      await step(async (handle) => {
+      // Under the migration's lock: it must not take it again. A failure here is the migration's `retireError`, and so is a
+      // stop (the lease went to another run, a Delete all began): the result says so, and the retire is still owed.
+      return step<ImportsHookOutcome>(async (handle) => {
         const gate = await ready(handle)
-        if (typeof gate === 'string') return
+        if (typeof gate === 'string') return { result: 'skipped', reason: gate }
         try {
           await collectLive(handle)
         } catch (error) {
-          if (!(error instanceof ImportsStop)) throw error
+          if (error instanceof ImportsStop) return { result: 'skipped', reason: error.reason }
+          throw error
         }
+        return { result: 'done' }
       })
     },
 

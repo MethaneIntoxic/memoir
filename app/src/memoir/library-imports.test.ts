@@ -2116,6 +2116,155 @@ test('4c: a Delete all that finishes between a batch\'s plan and its write makes
   assert.equal(inboxKeys(browser.idb).length, 1, 'the snapshot waits for the person\'s answer')
 })
 
+/** What a Delete all of another tab leaves in memoir.client when its step 3 finishes: everything cleared, and a fresh sentinel. Written straight in. */
+function sentinelAtOf(fake: FakeIdb): string | undefined {
+  const live = clientView(fake).get(LIVE) as { v4?: { at?: string } } | undefined
+  return live?.v4?.at
+}
+
+function deleteAllLeavesClient(browser: Browser, at: string): void {
+  clientView(browser.idb).clear()
+  clientView(browser.idb).set(LIVE, buildSentinel({ at, migrationId: 'mig-1' }))
+}
+
+test('4c review: without Web Locks a scrub cannot put a held snapshot back after a Delete all took it: the write is refused in its own transaction, and nothing is left once the Delete all is done', async () => {
+  const browser = noLocksBrowser()
+  const one = await retired(browser, STANDARD())
+  await one.clear.deleteAll()
+  writeLive(browser, STANDARD())
+  done(await one.imports.run())
+  writeLive(browser, [...STANDARD(), memoir('d')])
+  done(await one.imports.run())
+  const held = importsOf(browser.idb).held.find((entry) => entry.inboxKey !== PRE_V4)
+  assert.ok(held, 'a snapshot is held, with the memoir that is to be scrubbed in it')
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: ['d'] })
+
+  let fired = 0
+  const tabA: Page = page(browser, {
+    imports: {
+      fence: async (tx, at) => {
+        await tabA.lease?.fence(tx, at)
+        // The scrub has committed its note that the new key is coming; the Delete all of tab B finishes before the key is written.
+        if (at === 'scrub' && (fired += 1) === 1) deleteAllLeavesClient(browser, '2026-06-03T00:00:00.000Z')
+      },
+    },
+  })
+  assert.deepEqual(await tabA.imports.scrub(), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(inboxKeys(browser.idb), [], 'the held snapshot did not come back under a new key')
+  assert.equal(sentinelAtOf(browser.idb), '2026-06-03T00:00:00.000Z', 'and the Delete all\'s sentinel is untouched')
+
+  // The Delete all finishes (its own replay is idempotent): nothing is left that asks about what the person deleted.
+  await one.clear.deleteAll()
+  done(await page(browser).imports.run())
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  assert.deepEqual(importsOf(browser.idb).held, [])
+  assert.equal(noticesOf(browser.idb).some((notice) => notice.kind === 'old-held' && notice.state === 'open'), false)
+  assert.deepEqual(libraryIds(browser.idb), [])
+})
+
+test('4c review: without Web Locks collect-local does not accept the fresh sentinel of a Delete all that came after the run looked: the fallback is not put in memoir.client, and not given a revision', async () => {
+  const browser = noLocksBrowser()
+  const one = await retired(browser, STANDARD())
+  browser.localStorage.data.set(LS_V2, fallback([memoir('ls1', { updatedAt: LATER })], 'r9'))
+  let fired = false
+  const real = browser.localStorage
+  const trap = new Proxy(real, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown
+      if (prop !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return (key: string) => {
+        const text = target.getItem(key)
+        // The run has read the key; the Delete all of another tab finishes (it removes the key too) before the run writes.
+        if (key === LS_V2 && text !== null && !fired) {
+          fired = true
+          deleteAllLeavesClient(browser, '2026-06-03T00:00:00.000Z')
+          target.removeItem(LS_V2)
+        }
+        return text
+      }
+    },
+  }) as unknown as Storage
+  const tabA = page(browser, { imports: { localStorage: trap } })
+  assert.deepEqual(await tabA.imports.run(), { result: 'skipped', reason: 'clear-pending' })
+  assert.equal(fired, true)
+  assert.deepEqual(inboxKeys(browser.idb), [], 'the old fallback did not come back as an inbox key')
+  assert.equal((clientView(browser.idb).get(LIVE) as { fallbackRevision?: string }).fallbackRevision, undefined, 'the fresh sentinel was not touched')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'c'])
+  void one
+})
+
+test('4c review: a write on the old layout is refused while a Delete all has marked itself in localStorage since the run looked', async () => {
+  const browser = noLocksBrowser()
+  await retired(browser, STANDARD())
+  browser.localStorage.data.set(LS_V2, fallback([memoir('ls1', { updatedAt: LATER })], 'r9'))
+  let fired = false
+  const real = browser.localStorage
+  const trap = new Proxy(real, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop) as unknown
+      if (prop !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return (key: string) => {
+        const text = target.getItem(key)
+        if (key === LS_V2 && text !== null && !fired) {
+          fired = true
+          target.setItem(LIBRARY_PENDING_CLEAR_KEY, 'v2:6f1c2a52-6f3e-4d0c-9b53-000000000099')
+        }
+        return text
+      }
+    },
+  }) as unknown as Storage
+  const tabA = page(browser, { imports: { localStorage: trap } })
+  assert.deepEqual(await tabA.imports.run(), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(inboxKeys(browser.idb), [])
+  assert.ok(browser.localStorage.data.has(LS_V2), 'the key stays where it was')
+})
+
+test('4c review: answering Add to held memoirs stops when a Delete all moved the watermark since the answer began: nothing the person deleted is added to the cleared library', async () => {
+  const browser = noLocksBrowser()
+  const one = await retired(browser, STANDARD())
+  await one.clear.deleteAll()
+  writeLive(browser, STANDARD())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.length, 1)
+  let writes = 0
+  const answering: Page = page(browser, {
+    imports: {
+      fence: async (tx, at) => {
+        await answering.lease?.fence(tx, at)
+        // Another tab's Delete all finished between the plan and the write of the first batch.
+        if (at === 'import' && (writes += 1) === 1) {
+          view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('library', { ...libraryOf(browser.idb), clearedAt: '2026-06-03T00:00:00.000Z' })
+        }
+      },
+    },
+  })
+  assert.deepEqual(await answering.imports.answerOldHeld('add'), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(libraryIds(browser.idb), [], 'the held memoirs were not added again')
+})
+
+test('4c review: onCommitted tells the migration when it was stopped: retired is false and retireError says why (a lease that went to another run is "superseded")', async () => {
+  const browser = noLocksBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(STANDARD()) }])
+  installWindow(browser)
+  // Another run takes the lease right after the migration commits (as a rival of a stalled run would), so the retire's first write is refused.
+  let seized = false
+  const stalled: Page = page(browser, {
+    migration: {
+      onCommitted: async () => {
+        if (!seized) {
+          seized = true
+          const lease = leaseOf(browser.idb)!
+          view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('lease', { holder: 'rival', token: lease.token + 1, until: leaseMs + LEASE_MS })
+        }
+        return stalled.imports.onCommitted()
+      },
+    },
+  })
+  const result = committed(await stalled.migration.migrate())
+  assert.equal(result.retired, false)
+  assert.equal(result.retireError, 'superseded')
+})
+
 test('4c: a migration and the imports of one page share the page\'s lease: the retire runs under the migration\'s, with one token for the whole run', async () => {
   const browser = noLocksBrowser()
   seedClient(browser.idb, [{ key: LIVE, value: oldRecord(STANDARD()) }])

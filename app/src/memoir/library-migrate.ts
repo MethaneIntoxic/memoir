@@ -206,10 +206,15 @@ export type LibraryMigrationOptions = {
    * The seam for 4b: runs under the same lock, right after the commit and the removal of the mirrors, so the retire
    * step can run without asking for the lock again. It must write the sentinel with `sentinelAt` (3.11, as built).
    * Like `onProgress` it runs under the lock and must not take it again. An error here is swallowed: the commit is
-   * durable and 4b's own run finishes the retire; the result says so (`retired: false`, `retireError`).
+   * durable and 4b's own run finishes the retire; the result says so (`retired: false`, `retireError`). A hook that stopped
+   * without an error (the imports' `onCommitted` does: the lease went to another run, a Delete all began) says so by
+   * returning `{ result: 'skipped', reason }`: that too is `retired: false`, with the reason as `retireError`.
    */
-  onCommitted?: (info: CommittedInfo) => Promise<void> | void
+  onCommitted?: (info: CommittedInfo) => Promise<CommittedHookResult | void> | CommittedHookResult | void
 }
+
+/** What a `onCommitted` hook may return: a stop that is not an error. Anything else (nothing, or `{ result: 'done' }`) is finished. */
+export type CommittedHookResult = { result: 'done' } | { result: 'skipped'; reason: string }
 
 export type LibraryMigration = {
   /**
@@ -770,11 +775,43 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     }
   }
 
-  function setBlockedFlag(reason: string): void {
+  /** The flag as stored (null when there is none or it cannot be read). */
+  function blockedFlagRaw(): string | null {
     try {
-      local()?.setItem(MIGRATION_BLOCKED_KEY, JSON.stringify({ v: 1, reason, at: now().toISOString() }))
+      return local()?.getItem(MIGRATION_BLOCKED_KEY) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** The migration that set the flag (`id`), or null for one that carries none (an older build's, or a bare mark). */
+  function blockedFlagId(raw: string | null): string | null {
+    if (raw === null) return null
+    try {
+      const value: unknown = JSON.parse(raw)
+      return isRecord(value) && typeof value.id === 'string' ? value.id : null
+    } catch {
+      return null
+    }
+  }
+
+  /** The flag carries the id of the migration that set it, so that only that run takes it back (4c review). */
+  function setBlockedFlag(reason: string, id: string): void {
+    try {
+      local()?.setItem(MIGRATION_BLOCKED_KEY, JSON.stringify({ v: 1, reason, at: now().toISOString(), id }))
     } catch {
       // The meta record says it too, when it can be written.
+    }
+  }
+
+  /** Takes back a flag this run set, and only that: one that another run has put since (a different id) is theirs. Puts back what it replaced. */
+  function dropBlockedFlag(id: string, before: string | null): void {
+    if (blockedFlagId(blockedFlagRaw()) !== id) return
+    try {
+      if (before !== null) local()?.setItem(MIGRATION_BLOCKED_KEY, before)
+      else local()?.removeItem(MIGRATION_BLOCKED_KEY)
+    } catch {
+      // A stale flag is dealt with by the next run.
     }
   }
 
@@ -872,6 +909,8 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
    * meanwhile become authoritative is never cleared. The localStorage flag is written first, in case the meta write
    * itself fails (a transaction that stores anything can hit the same quota).
    */
+  let blockSeq = 0
+
   async function block(
     reason: 'quota' | 'memory' | 'verify-failed' | 'error',
     attempts: number,
@@ -879,12 +918,15 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     /** The migration this block belongs to (`null`: none was running when the state was read). A stale run must not clear a live run's copy. */
     owner: string | null,
   ): Promise<'blocked' | 'authoritative' | 'superseded'> {
-    // A run that turns out not to be the owner must leave no flag behind: the next run would take it for its own and block.
-    const hadFlag = blockedFlag()
+    // A run that turns out not to be the owner must leave no flag behind: the next run would take it for its own and block. It
+    // takes back only the flag it set (tagged with its migration id), and puts back the one it replaced: a live run's flag,
+    // set after this one's, stays.
+    const flagId = owner ?? `unowned-${(blockSeq += 1)}`
+    const before = blockedFlagRaw()
     const dropFlag = () => {
-      if (reason === 'quota' && !hadFlag) removeMirrors({ attempts: false, blocked: true })
+      if (reason === 'quota') dropBlockedFlag(flagId, before)
     }
-    if (reason === 'quota') setBlockedFlag(reason)
+    if (reason === 'quota') setBlockedFlag(reason, flagId)
     let outcome: 'blocked' | 'authoritative' | 'superseded' = 'blocked'
     const refused = { is: false }
     try {
@@ -1498,8 +1540,9 @@ export function createLibraryMigration(options: LibraryMigrationOptions): Librar
     let retireError: string | undefined
     if (options.onCommitted) {
       try {
-        await options.onCommitted(info)
-        retired = true
+        const hook = await options.onCommitted(info)
+        if (hook && hook.result === 'skipped') retireError = hook.reason
+        else retired = true
       } catch (error) {
         // 4b's own run finishes the retire; the result says it is still owed.
         retireError = errorName(error) || 'Error'

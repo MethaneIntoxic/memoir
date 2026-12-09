@@ -656,6 +656,12 @@ export type LibraryStore = {
   open(): Promise<LibraryHandle>
   /** Closes the connection (also one that is still opening). The next `open()` opens a new one. */
   close(): void
+  /**
+   * What names the database this store opens: the IndexedDB factory it uses (null when there is none). Stores over one factory
+   * open one database, so the page's lease is kept per database, not per store object (`libraryLeaseFor`). A stand-in
+   * without it is told apart by its own identity.
+   */
+  database?(): object | null
 }
 
 /**
@@ -761,6 +767,9 @@ export function createLibraryStore(options: LibraryStoreOptions = {}): LibrarySt
       const mine = slot
       if (!mine) return
       retire(mine, mine.db)
+    },
+    database() {
+      return factory()
     },
   }
 }
