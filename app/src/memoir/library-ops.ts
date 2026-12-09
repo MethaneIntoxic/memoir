@@ -238,6 +238,10 @@ const UNREADABLE_SALVAGE: ReadonlySet<SalvageRecord['kind']> = new Set(['unreada
 /** A value to keep verbatim, and where it came from. */
 export type SalvageInput = Pick<SalvageRecord, 'kind' | 'source' | 'reason'> & { raw: unknown }
 
+export type SalvageOptions = {
+  inTransaction?: (tx: IDBTransaction) => Promise<void> | void
+}
+
 export type SalvageResult = {
   /** The key of each distinct input, in order (`<kind>:<sha-256 of the canonical raw JSON>`). */
   keys: string[]
@@ -369,9 +373,10 @@ export type Library = {
    * transaction. The summary of each record goes into `meta['salvage-index']` in the same transaction, which is
    * all `list` and `listSalvage` read, so a large `raw` is never read by them. A value that has no canonical JSON
    * form (a Blob, a cycle) gets a random key and is kept once per call. Callers pass modest batches: the whole
-   * call is one transaction.
+   * call is one transaction. `options.inTransaction` runs first inside that transaction, with it (4a: the migration
+   * checks that it is still the run that owns the copy and asks the lease there; a throw aborts the transaction).
    */
-  salvage(items: readonly SalvageInput[], signal?: AbortSignal): Promise<SalvageResult>
+  salvage(items: readonly SalvageInput[], signal?: AbortSignal, options?: SalvageOptions): Promise<SalvageResult>
   /** The salvage records without their `raw`, by key. Reads the index in `meta`, not the salvage store. */
   listSalvage(): Promise<SalvageSummary[]>
   /** One salvage record, `raw` included. */
@@ -446,8 +451,8 @@ function textLength(record: unknown): number {
   }
 }
 
-/** What a stored record adds to the library's statistics. */
-function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
+/** What a stored record adds to the library's statistics. Exported for the migration (4a), which must write the same totals. */
+export function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
   const seen = new Set<string>()
   let photoBytes = 0
   let audioBytes = 0
@@ -1311,7 +1316,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return run()
     },
 
-    async salvage(items, signal) {
+    async salvage(items, signal, options) {
       signal?.throwIfAborted()
       // The keys are SHA-256 of the canonical JSON: asynchronous, so computed before the transaction.
       const prepared = new Map<string, SalvageRecord>()
@@ -1326,6 +1331,7 @@ export function createLibrary(options: LibraryOptions): Library {
       }
       signal?.throwIfAborted()
       return locked((handle) => handle.write([STORE_SALVAGE], async (tx) => {
+        await options?.inTransaction?.(tx)
         const store = tx.objectStore(STORE_SALVAGE)
         const metas = tx.objectStore(STORE_META)
         const stored: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))

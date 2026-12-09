@@ -134,7 +134,11 @@ export type SourceFingerprint = { updatedAt: string; count: number; unreadable: 
 /** meta['migration'] */
 export type MigrationState =
   | { state: 'idle' }
-  | { state: 'copying'; id: string; startedAt: string; attempts: number; source: SourceFingerprint; copied: number; total: number }
+  | {
+      state: 'copying'; id: string; startedAt: string; attempts: number; source: SourceFingerprint; copied: number; total: number
+      /** When the last attempt began (4a): the back-off of 3.5 counts from it. Absent in a record an earlier build wrote. */
+      lastAttemptAt?: string
+    }
   | { state: 'blocked'; id: string; reason: 'quota' | 'memory' | 'verify-failed' | 'error'; at: string; attempts: number; retryAfter?: string; detail?: string }
   | { state: 'committed'; id: string; at: string; source: SourceFingerprint }
 
