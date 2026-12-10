@@ -32,6 +32,7 @@ import {
   STORE_ASSETS,
   STORE_META,
   STORE_MEMOIRS,
+  STORE_TOMBSTONES,
 } from './library-store.ts'
 import type { AssetRecord, LibraryMeta, MemoirRecord } from './library-store.ts'
 import { BUILD } from './stored-records.ts'
@@ -361,6 +362,15 @@ test('a backup is refused, and nothing is handed over or recorded, while a Delet
   assert.equal(refused.delivered.length + refused.recorded.length, 0)
   assert.equal(facade.state().clear?.kind, 'unfinished', 'and the app is told why')
 
+  // A Delete all that cleared everything and did not finish: an empty library is no reason to say "nothing to back up".
+  const emptied = createFakeBrowser()
+  await seedV4(emptied, [])
+  install(emptied)
+  const hollow = tab(emptied)
+  await hollow.start()
+  emptied.idb.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: '2026-06-01T00:00:00.000Z', mode: 'authoritative' })
+  assert.deepEqual((await backUp(hollow)).outcome, { ok: false, error: "Couldn't read your library. Try again." })
+
   const newer = createFakeBrowser()
   await seedV4(newer, [memoir('a')])
   const meta = newer.idb.view(LIBRARY_DB_NAME, STORE_META)
@@ -646,6 +656,25 @@ test('a restore with nothing of its own to write says so in its counts and write
   const outcome = okRestore(await restoreInto(facade, await fileOf([memoir('a'), memoir('b')])))
   assert.deepEqual([outcome.added, outcome.updated, outcome.unchanged, outcome.wrote], [0, 0, 2, false])
   assert.equal(JSON.stringify(browser.idb.snapshot()), before)
+})
+
+test('a restore brings back a memoir the person deleted, as the old restore did: a restore the person asked for ignores the tombstone', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a'), memoir('b')])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const file = await fileOf([memoir('a'), memoir('b')])
+  const { library, close } = libraryOf(browser)
+  const stored = recordOf(browser.idb, 'b')
+  assert.equal((await library.remove('b', stored.updatedAt, stored.rev)).removed, true)
+  assert.deepEqual(await idsOf(library), ['a'])
+  assert.equal(browser.idb.view(LIBRARY_DB_NAME, STORE_TOMBSTONES).values().length, 1, 'the delete left its tombstone')
+
+  const outcome = okRestore(await restoreInto(facade, file))
+  assert.deepEqual([outcome.added, outcome.updated, outcome.unchanged], [1, 0, 1])
+  assert.deepEqual(await idsOf(library), ['a', 'b'])
+  close()
 })
 
 // ---------------------------------------------------------------------------------------------------

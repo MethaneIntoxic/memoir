@@ -342,7 +342,16 @@ function genStory(rng: Rng): Action[] {
   }
 }
 
-export function genScenario(seed: number, options: { lockMode?: LockMode; actions?: number; stories?: boolean } = {}): Scenario {
+/**
+ * Restores the person asked for (5b, `newRestore`): one to three, put among the actions. Drawn from its own stream and off by default, so that
+ * `restore: false` gives the scenarios the plain generator gave (a seed that passed before means the same run now).
+ */
+function genRestores(rng: Rng): Action[] {
+  const count = 1 + rng.int(3)
+  return Array.from({ length: count }, () => decorate(rng, { op: 'newRestore', sel: Math.round(rng.next() * 1e4) / 1e4 }))
+}
+
+export function genScenario(seed: number, options: { lockMode?: LockMode; actions?: number; stories?: boolean; restore?: boolean } = {}): Scenario {
   const rng = createRng(seed * 2654435761 + 12345)
   const lockMode = options.lockMode ?? (seed % 2 === 0 ? 'locks' : 'lease')
   const phase = rng.weighted<SeedState['phase']>([['old', 62], ['migrated', 28], ['sentinel', 10]])
@@ -373,6 +382,10 @@ export function genScenario(seed: number, options: { lockMode?: LockMode; action
   const actions = Array.from({ length: count }, () => genAction(rng))
   const stories = createRng(seed * 40503 + 977)
   if (options.stories !== false && options.actions === undefined && stories.chance(0.6)) actions.splice(stories.int(actions.length + 1), 0, ...genStory(stories))
+  if (options.restore === true) {
+    const restores = createRng(seed * 69069 + 4243)
+    for (const action of genRestores(restores)) actions.splice(restores.int(actions.length + 1), 0, action)
+  }
   return {
     seed,
     lockMode,

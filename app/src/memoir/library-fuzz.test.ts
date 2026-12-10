@@ -22,10 +22,35 @@ for (const lockMode of ['locks', 'lease'] as const) {
   })
 }
 
+// 5b: the same fuzz with restores of a backup among the actions (library.merge, tombstones ignored). Off by default in the generator so that a
+// seed means the same run as before; on here for a smaller number of seeds.
+for (const lockMode of ['locks', 'lease'] as const) {
+  test(`migration fuzz with restores, ${lockMode === 'locks' ? 'with Web Locks' : 'without Web Locks (lease)'}: ${Math.min(SEEDS, 30)} seeds from ${START}`, { timeout: 240000 }, async () => {
+    const failures: string[] = []
+    let restores = 0
+    for (let seed = START; seed < START + Math.min(SEEDS, 30); seed += 1) {
+      const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, { restore: true }))
+      if (outcome.ok) restores += outcome.result.trace.filter((line) => /newRestore/.test(String(line))).length
+      else {
+        failures.push(formatFailure(outcome.failure))
+        if (failures.length >= 3) break
+      }
+    }
+    assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`)
+    assert.ok(restores > 0, 'the scenarios hold restores')
+  })
+}
+
 test('the generator is a pure function of the seed', () => {
   const one = JSON.stringify(genScenario(77))
   assert.equal(JSON.stringify(genScenario(77)), one)
   assert.notEqual(JSON.stringify(genScenario(78)), one)
+  // Restores are added from their own stream: without them a seed is the scenario it always was, with them it only has more actions.
+  const plain = genScenario(77)
+  const withRestores = genScenario(77, { restore: true })
+  assert.equal(JSON.stringify(genScenario(77, { restore: false })), one)
+  assert.deepEqual(withRestores.actions.filter((action) => action.op !== 'newRestore'), plain.actions)
+  assert.ok(withRestores.actions.some((action) => action.op === 'newRestore'))
   const rng = createRng(5)
   assert.ok(rng.next() >= 0)
 })

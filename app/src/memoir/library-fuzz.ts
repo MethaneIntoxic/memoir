@@ -325,6 +325,10 @@ class Ledger {
   /** Every version of every memoir any snapshot showed: `id@updatedAt` to the records seen for it (old tiers and saves). */
   readonly raws = new Map<string, Dict[]>()
   readonly seenKeys = new Set<string>()
+  /** The ids a restore wrote a newer copy of: a restore replaces a memoir as it is (P1a, 3.9), so those lose the fields only a later build knows. */
+  readonly restoreReplaced = new Set<string>()
+  /** The `updatedAt` of every copy a restore was given that must be in the library when it finishes: a newer one, or a new memoir. */
+  readonly restoreWritten = new Set<string>()
   /** Per id: the versions seen, and whether the library ever held that version (only those give a content that is dead when the id is removed). */
   readonly versions = new Map<string, Array<{ updatedAt: string; key: string; lib: boolean }>>()
   readonly deadPairs = new Set<string>()
@@ -912,6 +916,41 @@ async function doAction(world: World, action: Action): Promise<unknown> {
       await page.library.save({ draft: memoir, base: null })
       return 'added'
     }
+    case 'newRestore': {
+      // A restore the person asked for (5b): the library's own memoirs come back as a file would hold them, one of them newer, one older,
+      // and a memoir the library has not got. Only memoirs the library holds now are named: bringing back a deleted one is a
+      // choice a restore makes (tombstones 'ignore'), and the ledger's "no resurrection" would have to know it.
+      if (!world.last.authoritative || world.last.pending) return 'not-authoritative'
+      const held = world.last.facts.filter((fact) => fact.tier === 'L' && !fact.notice).sort((a, b) => (a.id < b.id ? -1 : 1))
+      const incoming: Memoir[] = []
+      const newer = pickBy(held, action.sel)
+      const older = pickBy(held, typeof action.sel === 'number' ? (action.sel + 0.5) % 1 : 0)
+      for (const [fact, how] of [[newer, 'newer'], [older, 'older']] as const) {
+        if (!fact || incoming.some((memoir) => memoir.id === fact.id)) continue
+        const base = await page.library.load(fact.id)
+        if (!base) continue
+        world.counter += 1
+        incoming.push(how === 'newer' ? { ...base, title: `${base.title} (restored ${world.counter})`, updatedAt: world.stamp() } : { ...base })
+        if (how === 'newer') {
+          world.ledger.restoreReplaced.add(fact.id)
+          world.ledger.restoreWritten.add(incoming[incoming.length - 1].updatedAt)
+        }
+      }
+      world.counter += 1
+      const stamp = world.stamp()
+      incoming.push({ ...parsed(world, `r-${world.counter}`), createdAt: stamp, updatedAt: stamp })
+      world.ledger.restoreWritten.add(stamp)
+      // The content is the person's whatever happens to the call (a crash can land part way).
+      for (const memoir of incoming) world.ledger.seenKeys.add(contentKeyOf(memoir))
+      const outcome = await page.library.merge(incoming, { tombstones: 'ignore' })
+      // What a restore that finished is for: every copy it was given that is newer than the library's, or new, is there now.
+      for (const memoir of incoming) {
+        if (!world.ledger.restoreWritten.has(memoir.updatedAt)) continue
+        const stored = await page.library.load(memoir.id)
+        if (!stored || stored.title !== memoir.title || stored.updatedAt !== memoir.updatedAt) violate('restore-effect', `${memoir.id}@${memoir.updatedAt} was in the restore, newer than the library's copy or new, and the library holds ${stored ? `${stored.title}@${stored.updatedAt}` : 'nothing'} after it finished`)
+      }
+      return `restored ${outcome.added}+${outcome.updated}`
+    }
     case 'newRemove': {
       const target = pickBy(world.last.facts.filter((fact) => fact.tier === 'L' && !fact.notice).sort((a, b) => (a.id < b.id ? -1 : 1)), action.sel)
       if (!target) return 'no-target'
@@ -1219,6 +1258,8 @@ function checkFields(world: World, before: Snapshot, after: Snapshot, step: Step
       const opened = key === 'sealedUntil' && typeof was.raw.sealedUntil === 'string' && was.raw.sealedUntil <= TODAY && 'capsuleOpenedOn' in fact.raw
       if (opened) continue
       if (step.action.op === 'newSave') violate('no-field-stripped', `${fact.id} lost ${key} in a save of the library`)
+      // A restore's replacement is the file's memoir as it is: the fields of the memoir it replaced are not carried over. Only the memoirs it replaced.
+      if (step.action.op === 'newRestore' && ledger.restoreReplaced.has(fact.id)) continue
       const writers = ledger.raws.get(ledger.pair(fact.id, fact.updatedAt)) ?? []
       const allowed = writers.some((raw) => {
         const stamp = raw._w

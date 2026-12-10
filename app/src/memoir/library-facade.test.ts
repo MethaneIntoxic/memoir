@@ -157,7 +157,7 @@ async function releaseARun(kind: 'plain' | 'facade') {
   const steps: unknown[] = []
   const snap = (memoirs: Memoir[], extra: unknown = null) => steps.push({ memoirs, extra, idb: browser.idb.snapshot(), local: [...browser.localStorage.data.entries()] })
   const edit = (current: Memoir[]) => current.map((one) => (one.id === 'a' ? { ...one, title: 'Edited', updatedAt: '2026-06-01T10:00:00.000Z' } : one))
-  const replace = (current: Memoir[]) => [...current.filter((one) => one.id !== 'b'), { ...packable('b'), title: 'Restored' }]
+  const replace = (current: Memoir[]) => [...current.filter((one) => one.id !== 'b'), { ...withUnknownFields('b'), title: 'Restored', updatedAt: '2001-01-01T00:00:00.000Z' }]
   const drop = (current: Memoir[]) => current.filter((one) => one.id !== 'ls')
   const delivered: string[] = []
   const deliver = async (name: string, content: Uint8Array) => {
@@ -180,6 +180,11 @@ async function releaseARun(kind: 'plain' | 'facade') {
       update: (transform) => storageUpdate(transform, undefined, { derivedFrom: 'replace' }).then((report) => report.memoirs),
     })
     snap([], restored)
+    // A backup is never made from the localStorage fallback when the old database cannot be read: it is the person's older copy.
+    const rule = browser.idb.failOn((info) => (info.db === CLIENT ? 'UnknownError' : null))
+    const refused = await runLibraryBackup({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
+    rule.remove()
+    snap([], { refused, delivered: [...delivered] })
     await storageClear()
     snap([])
   } else {
@@ -196,6 +201,10 @@ async function releaseARun(kind: 'plain' | 'facade') {
       restore: (incoming, legacy, signal) => facade.restore(incoming, legacy, signal),
     })
     snap([], restored)
+    const rule = browser.idb.failOn((info) => (info.db === CLIENT ? 'UnknownError' : null))
+    const refused = await runLibraryBackup(backupSteps)
+    rule.remove()
+    snap([], { refused, delivered: [...delivered] })
     await facade.deleteAll()
     snap([])
   }
@@ -235,13 +244,21 @@ test('switch off, no library: the old layout works exactly as storage.ts does (e
     assert.match(afterEdit, /Edited/)
     assert.match(JSON.stringify(plain.steps[3]), /Restored/)
     // Backup and restore are part of the run, and they did something: three memoirs in the file (the unknown fields of a stored memoir
-    // are not in a backup), and the restore of that file brought back the one that was dropped and changed nothing else.
+    // are not in a backup), and the restore of that file brought back the one that was dropped, replaced the one that was older, and left the rest.
     const backed = plain.steps[1] as { extra: { first: { ok: boolean; savedCount: number; recordedAt: string }; delivered: string[] } }
     assert.deepEqual([backed.extra.first.ok, backed.extra.first.savedCount], [true, 3])
     assert.equal(backed.extra.delivered.length, 1)
     assert.match(JSON.stringify(plain.steps[1]), /memoir\.last-backup\.v1/, 'the time of the backup was kept')
     const restored = plain.steps[5] as { extra: { ok: boolean; added: number; updated: number; unchanged: number; wrote: boolean } }
-    assert.deepEqual([restored.extra.ok, restored.extra.added, restored.extra.updated, restored.extra.unchanged, restored.extra.wrote], [true, 1, 0, 2, true])
+    assert.deepEqual([restored.extra.ok, restored.extra.added, restored.extra.updated, restored.extra.unchanged, restored.extra.wrote], [true, 1, 1, 1, true])
+    // The memoir the restore wrote over (b, which carried fields this build does not know) is the backup's copy as it is: the file has
+    // no unknown fields, and none are carried over from the memoir it replaced (the restore is a replace, P1a).
+    assert.match(JSON.stringify(plain.steps[4]), /"keep":"b"/, 'before the restore b had its unknown fields')
+    assert.doesNotMatch(JSON.stringify(plain.steps[5]), /"keep":"b"/, 'after it, the backup copy only')
+    // A database that cannot be read is no reason to back up the older localStorage copy: nothing is made, nothing recorded.
+    const refused = plain.steps[6] as { extra: { refused: { ok: boolean; error?: string }; delivered: string[] } }
+    assert.deepEqual(refused.extra.refused, { ok: false, error: "Couldn't read your library. Try again." })
+    assert.equal(refused.extra.delivered.length, 1, 'no second file')
   } finally {
     mock.timers.reset()
   }

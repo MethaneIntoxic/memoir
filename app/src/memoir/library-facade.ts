@@ -1011,8 +1011,6 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     }
     async function* stream(): AsyncGenerator<Memoir, void, undefined> {
       try {
-        // A library nobody has claimed yet is not the person's copy: nothing is read from it.
-        if (!report.gate.writable) return
         for await (const memoir of library.each({ onSkip })) yield memoir
       } catch (error) {
         noteRefusal(error)
