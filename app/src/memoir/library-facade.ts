@@ -8,7 +8,7 @@ import {
 } from './library-clear.ts'
 import { createLibraryImports, type ImportsOutcome, type LibraryImports } from './library-imports.ts'
 import { createLibraryMigration, type LibraryMigration, type MigrationOutcome } from './library-migrate.ts'
-import { createLibrary, type Library, type LibraryReport } from './library-ops.ts'
+import { createLibrary, mergeProgressOf, type Library, type LibraryReport, type MergeOutcome } from './library-ops.ts'
 import {
   CLEAR_INTENT_KEY,
   CLEAR_RECEIPT_KEY,
@@ -124,6 +124,31 @@ export type ArchiveView = ArchiveReport & {
   readOnly?: ReadOnlyState
 }
 
+/**
+ * What a backup reads (5b, docs/19 4.2). On `memoir.library` `memoirs` is a stream: one memoir at a time with its photos, so a
+ * library of any size is never held whole. On the old layout it is the list the old read gave, as before.
+ */
+export type BackupRead = {
+  memoirs: readonly Memoir[] | AsyncIterable<Memoir>
+  /** One stored memoir whole, or null (it is not there or cannot be read). For an unsaved edit that has to meet its stored copy. */
+  find(id: string): Promise<Memoir | null>
+  /**
+   * Read after `memoirs` has been given out. `unreadable`: stored records that are not in the backup (their titles when they may be
+   * shown). `incomplete`: memoirs that are in it without a photo or a recording whose data is not on this device. `editCopy`: the title
+   * of an unsaved edit that went into the file as a separate copy (`backupSourceWithUnsavedMemoir`).
+   */
+  finish(): { unreadable: UnreadableArchiveRecord[]; incomplete: number; editCopy?: string }
+}
+
+/**
+ * What a restore did (5b). `legacy`: the transform ran on the old layout, as it always did. `v4`: the copies were merged one
+ * memoir at a time into `memoir.library` (`Library.merge`, 3c); `view` is the library read again afterwards, or null when that
+ * read failed (the write is done and the app lists again: the revision went up).
+ */
+export type RestoreRun =
+  | { layout: 'legacy'; view: ArchiveView }
+  | { layout: 'v4'; outcome: MergeOutcome; view: ArchiveView | null }
+
 export type FacadeOptions = {
   /** Default `MIGRATE`. A test turns it on. */
   migrate?: boolean
@@ -162,6 +187,19 @@ export type LibraryFacade = {
   read(options?: { migrateLegacy?: boolean; strict?: boolean }): Promise<ArchiveView>
   /** `updateArchive`: the shim of 4.1. */
   update(transform: ArchiveTransform, signal?: AbortSignal, options?: { derivedFrom?: DerivedFrom }): Promise<ArchiveView>
+  /**
+   * What a library backup reads (5b). Strict: a pending Delete all or a library closed to this build rejects, never an empty file.
+   * On `memoir.library` the memoirs are a stream (`Library.each`), on the old layout the list.
+   */
+  backup(): Promise<BackupRead>
+  /**
+   * Restore (5b). On `memoir.library` each memoir of `incoming` is merged in its own transaction (`Library.merge`: never deletes,
+   * every write stays when a later one fails, a rerun finishes it). Before the migration has committed the library is not the person's
+   * copy, so the restore stays on the old layout: `legacy` is the transform of the old restore, run by `updateArchive` as before. A
+   * Delete all that is pending, or a library closed to this build, rejects with nothing written. A failure after some memoirs were
+   * written carries `mergeProgress` and lists the app again.
+   */
+  restore(incoming: readonly Memoir[], legacy: ArchiveTransform, signal?: AbortSignal): Promise<RestoreRun>
   /** Delete all. Resolves with the localStorage keys that could not be removed (empty when none). */
   deleteAll(): Promise<{ localKeysLeft: string[] }>
   /** "Try again" of "Delete all not finished". */
@@ -938,6 +976,110 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     return updateV4(transform, signal)
   }
 
+  // --- backup and restore (5b)
+
+  /** The stream of a backup of `memoir.library`: the ids at the start, then one memoir per step (`Library.each`). */
+  async function backupV4(): Promise<BackupRead> {
+    const { library } = parts()
+    // The list is the strict check (a pending Delete all, a closed library) and the titles of what cannot be backed up. It reads the
+    // text of every record and the keys of the assets, never a photo: the photos come one memoir at a time below.
+    const report: LibraryReport = await library.list()
+    if (report.clearPending) {
+      noteClear({ kind: 'unfinished' })
+      throw new LibraryClearPendingError()
+    }
+    if (report.readOnly) {
+      setState({ readOnly: report.readOnly })
+      if (!report.gate.writable) throw new LibraryReadOnlyError(report.gate)
+    }
+    noteClear(null)
+    const unreadable = [...report.unreadable]
+    const listed = new Set(unreadable.flatMap(({ id }) => (id === null ? [] : [id])))
+    // The list names a memoir that lost a photo as damaged, and the stream gives it without that photo: it is in the file, so it is
+    // "incomplete" and not "not included".
+    const partial = new Set<string>()
+    let incomplete = 0
+    // A record that went bad since the list was read is named by its id alone.
+    const onSkip = (id: string, reason: 'unreadable' | 'missing-assets' | 'missing-assets-partial'): void => {
+      if (reason === 'missing-assets-partial') {
+        incomplete += 1
+        partial.add(id)
+      } else if (!listed.has(id)) {
+        listed.add(id)
+        unreadable.push({ id, title: null })
+      }
+    }
+    async function* stream(): AsyncGenerator<Memoir, void, undefined> {
+      try {
+        // A library nobody has claimed yet is not the person's copy: nothing is read from it.
+        if (!report.gate.writable) return
+        for await (const memoir of library.each({ onSkip })) yield memoir
+      } catch (error) {
+        noteRefusal(error)
+        throw error
+      }
+    }
+    return {
+      memoirs: stream(),
+      find: (id) => library.load(id),
+      finish: () => ({ unreadable: unreadable.filter(({ id }) => id === null || !partial.has(id)), incomplete }),
+    }
+  }
+
+  async function backup(): Promise<BackupRead> {
+    await ready()
+    if ((await refreshMode()) === 'v4') return backupV4()
+    // What `read({ strict: true })` does on the old layout, step for step. The read can have moved to the library (another tab
+    // committed the migration while it waited for the lock): then the list is whole already.
+    const view = await readLegacy({ strict: true })
+    return {
+      memoirs: view.memoirs,
+      find: async (id) => view.memoirs.find((memoir) => memoir.id === id) ?? null,
+      finish: () => ({ unreadable: view.unreadable, incomplete: 0 }),
+    }
+  }
+
+  async function restoreV4(incoming: readonly Memoir[], signal: AbortSignal | undefined): Promise<RestoreRun> {
+    const { library } = parts()
+    // A Delete all that is pending (3.11) refuses every write, and the merge would find that out per memoir; looking first means the
+    // person is not made to wait, and a v2 marker whose library cannot be looked at counts too.
+    const pending = await pendingClear()
+    noteClear(pending)
+    if (pending) throw new LibraryClearPendingError()
+    let outcome: MergeOutcome
+    try {
+      outcome = await library.merge(incoming, { tombstones: 'ignore', ...(options.createId ? { createId: options.createId } : {}) }, signal)
+    } catch (error) {
+      noteRefusal(error)
+      // Some copies may be in the library already: the app lists it again.
+      const progress = mergeProgressOf(error)
+      if (progress && progress.added + progress.updated > 0) bump()
+      throw error
+    }
+    let view: ArchiveView | null = null
+    try {
+      view = await readV4(false)
+    } catch {
+      bump()
+    }
+    return { layout: 'v4', outcome, view }
+  }
+
+  async function restore(incoming: readonly Memoir[], legacy: ArchiveTransform, signal?: AbortSignal): Promise<RestoreRun> {
+    signal?.throwIfAborted()
+    await ready()
+    if (state.mode !== 'v4') {
+      const done = await updateLegacy(legacy, signal, 'replace')
+      if (done !== 'switch') {
+        learnTitles(done.memoirs)
+        return { layout: 'legacy', view: done }
+      }
+      // Another tab committed the migration while this one waited for the lock: the library is the person's copy now.
+      switchToV4()
+    }
+    return restoreV4(incoming, signal)
+  }
+
   // --- Delete all
 
   async function deleteAll(): Promise<{ localKeysLeft: string[] }> {
@@ -999,6 +1141,8 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     },
 
     update,
+    backup,
+    restore,
     deleteAll,
     retryClear,
 

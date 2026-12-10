@@ -4,9 +4,9 @@ import assert from 'node:assert/strict'
 import test, { afterEach, mock } from 'node:test'
 import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import { installFakeNavigator } from '../test-support/fake-navigator.ts'
-import { createLibraryFacade, GATE_DAYS, MIGRATE, type FacadeOptions, type LibraryFacade } from './library-facade.ts'
+import { createLibraryFacade, getLibraryFacade, GATE_DAYS, MIGRATE, type FacadeOptions, type LibraryFacade } from './library-facade.ts'
 import { buildSentinel, isSentinel } from './library-clear.ts'
-import { sealedClashKind } from './backup-flow.ts'
+import { runLibraryBackup, runLibraryRestore, sealedClashKind } from './backup-flow.ts'
 import { describeStorageRefusal } from './library-facade-copy.ts'
 import { createLibrary, LibraryNotAuthoritativeError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
 import {
@@ -20,6 +20,7 @@ import {
 } from './library-store.ts'
 import type { LibraryMeta } from './library-store.ts'
 import { clearArchiveStorage as storageClear, readArchiveWithReport as storageRead, updateArchive as storageUpdate } from './storage.ts'
+import { writeLastBackupAt } from './storage-health.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -107,9 +108,15 @@ async function seedV4(browser: Browser, held: Memoir[], options: { authoritative
   store.close()
 }
 
+/** A memoir whose photos are real base64, so that a backup can pack them. */
+function packable(id: string, extra: Partial<Memoir> = {}): Memoir {
+  const base = memoir(id, extra)
+  return { ...base, assets: base.assets.map((asset, index) => ({ ...asset, dataUrl: `data:image/jpeg;base64,${Buffer.from(`${id}-photo-${index}`).toString('base64')}` })) }
+}
+
 /** A memoir the way an older or newer build may have stored it: fields this build does not know, at every level. */
 function withUnknownFields(id: string): Memoir {
-  const base = memoir(id)
+  const base = packable(id)
   return {
     ...base,
     futureTop: { keep: id },
@@ -125,7 +132,7 @@ function withUnknownFields(id: string): Memoir {
  */
 async function releaseARun(kind: 'plain' | 'facade') {
   const browser = createFakeBrowser({
-    localStorage: { 'memoir.archive.v2': JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', memoirs: [memoir('ls'), withUnknownFields('a'), withUnknownFields('b')] }) },
+    localStorage: { 'memoir.archive.v2': JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', memoirs: [packable('ls'), withUnknownFields('a'), withUnknownFields('b')] }) },
   })
   browser.idb.defineDatabase({
     name: CLIENT,
@@ -148,21 +155,47 @@ async function releaseARun(kind: 'plain' | 'facade') {
   ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
   restores.push(installFakeNavigator(Object.create(browser.navigator, { locks: { value: recorder } })))
   const steps: unknown[] = []
-  const snap = (memoirs: Memoir[]) => steps.push({ memoirs, idb: browser.idb.snapshot(), local: [...browser.localStorage.data.entries()] })
+  const snap = (memoirs: Memoir[], extra: unknown = null) => steps.push({ memoirs, extra, idb: browser.idb.snapshot(), local: [...browser.localStorage.data.entries()] })
   const edit = (current: Memoir[]) => current.map((one) => (one.id === 'a' ? { ...one, title: 'Edited', updatedAt: '2026-06-01T10:00:00.000Z' } : one))
-  const replace = (current: Memoir[]) => [...current.filter((one) => one.id !== 'b'), { ...memoir('b'), title: 'Restored' }]
+  const replace = (current: Memoir[]) => [...current.filter((one) => one.id !== 'b'), { ...packable('b'), title: 'Restored' }]
+  const drop = (current: Memoir[]) => current.filter((one) => one.id !== 'ls')
+  const delivered: string[] = []
+  const deliver = async (name: string, content: Uint8Array) => {
+    delivered.push(`${name}:${Buffer.from(content).toString('base64')}`)
+    return 'download' as const
+  }
+  const backupSteps = { now: new Date('2026-06-01T10:00:00.000Z'), deliver, recordBackup: (at: Date) => writeLastBackupAt(at) }
+  const firstFile = () => new Blob([Buffer.from(delivered[0].slice(delivered[0].indexOf(':') + 1), 'base64')])
 
   if (kind === 'plain') {
+    // The code of the build before 5b: the old reads and writes, called directly, and the flows given them.
     snap((await storageRead({ migrateLegacy: true })).memoirs)
+    const first = await runLibraryBackup({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
+    snap([], { first, delivered: [...delivered] })
     snap((await storageUpdate(edit)).memoirs)
     snap((await storageUpdate(replace, undefined, { derivedFrom: 'replace' })).memoirs)
+    snap((await storageUpdate(drop)).memoirs)
+    const restored = await runLibraryRestore({
+      file: firstFile(),
+      update: (transform) => storageUpdate(transform, undefined, { derivedFrom: 'replace' }).then((report) => report.memoirs),
+    })
+    snap([], restored)
     await storageClear()
     snap([])
   } else {
-    const facade = tab(browser, { locks: recorder })
+    // The page's own facade, with nothing injected: what the app runs.
+    const facade = getLibraryFacade()
     snap((await facade.start()).memoirs)
+    const first = await runLibraryBackup(backupSteps)
+    snap([], { first, delivered: [...delivered] })
     snap((await facade.update(edit)).memoirs)
     snap((await facade.update(replace, undefined, { derivedFrom: 'replace' })).memoirs)
+    snap((await facade.update(drop)).memoirs)
+    const restored = await runLibraryRestore({
+      file: firstFile(),
+      restore: (incoming, legacy, signal) => facade.restore(incoming, legacy, signal),
+    })
+    snap([], restored)
     await facade.deleteAll()
     snap([])
   }
@@ -195,12 +228,20 @@ test('switch off, no library: the old layout works exactly as storage.ts does (e
     // replace wrote the memoir as it is.
     const afterRead = JSON.stringify(plain.steps[0])
     assert.match(afterRead, /Title of ls/, 'the newer localStorage copy was imported by the launch read')
-    const afterEdit = JSON.stringify(plain.steps[1])
+    const afterEdit = JSON.stringify(plain.steps[2])
     assert.match(afterEdit, /futureTop/, 'an edit keeps fields it does not know')
     assert.match(afterEdit, /futureSection/)
     assert.match(afterEdit, /futureAsset/)
     assert.match(afterEdit, /Edited/)
-    assert.match(JSON.stringify(plain.steps[2]), /Restored/)
+    assert.match(JSON.stringify(plain.steps[3]), /Restored/)
+    // Backup and restore are part of the run, and they did something: three memoirs in the file (the unknown fields of a stored memoir
+    // are not in a backup), and the restore of that file brought back the one that was dropped and changed nothing else.
+    const backed = plain.steps[1] as { extra: { first: { ok: boolean; savedCount: number; recordedAt: string }; delivered: string[] } }
+    assert.deepEqual([backed.extra.first.ok, backed.extra.first.savedCount], [true, 3])
+    assert.equal(backed.extra.delivered.length, 1)
+    assert.match(JSON.stringify(plain.steps[1]), /memoir\.last-backup\.v1/, 'the time of the backup was kept')
+    const restored = plain.steps[5] as { extra: { ok: boolean; added: number; updated: number; unchanged: number; wrote: boolean } }
+    assert.deepEqual([restored.extra.ok, restored.extra.added, restored.extra.updated, restored.extra.unchanged, restored.extra.wrote], [true, 1, 0, 2, true])
   } finally {
     mock.timers.reset()
   }
