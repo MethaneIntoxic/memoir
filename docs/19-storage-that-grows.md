@@ -1823,9 +1823,13 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   in `describeBackupOutcome`). `list()` also names such a memoir as damaged, so `finish()` takes it out of the unreadable ones. The file
   format is unchanged: version 1, version 2 only when it holds a sealed envelope (S), and unknown fields are dropped from the
   copies in the file, as `parseMemoir` has always done.
-- *The unsaved edit.* `backupSourceWithUnsavedMemoir` is `readArchiveWithUnsavedMemoir` for a stream: the edit goes into its stored
-  memoir's place, or first as a copy when a newer one is stored (the same `editCopyId`), or last when it is new; it looks the stored one up with
-  `library.load(id)` and does not read the library. For an array it calls the old function, unchanged.
+- *The unsaved edit.* `backupSourceWithUnsavedMemoir` is `readArchiveWithUnsavedMemoir` for a stream, and it decides **when the stream
+  gives the stored memoir**, against that copy (review round 1: a look with `library.load(id)` before the stream refuses a memoir that
+  lost a photo, so the edit replaced a possibly newer copy, and it misses a save another tab makes before the stream gets there). The
+  edit takes its stored memoir's place (merged by `mergeDraftForSave` when it has a base), or, when it cannot be merged and the stored
+  copy is newer, goes in as a separate copy (the same `editCopyId`) next to the stored one; a stored memoir that is not given (new, or
+  unreadable) means the edit goes in last. A stored memoir that already has the copy's id is held until it is known whether the copy
+  is made. The library is not read for it. For an array it calls the old function, unchanged.
 - *Restore is `merge()`.* `facade.restore(incoming, legacy, signal)`: on `v4` it calls `library.merge(incoming, { tombstones: 'ignore' }, signal)`,
   per memoir, and the flow's counts come from the `MergeOutcome` (added, updated, unchanged, renamed, `keptSealed`, `hiddenSealed`); the
   memoirs the app shows are read again afterwards. On the old layout it runs the old transform through `updateLegacy(..., 'replace')`,
@@ -1843,19 +1847,28 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   finish." when running it again can help (it does not for an unreadable stored record). The facade tells the app to list again when
   anything was written (`bump()`), and a read-back that fails after a merge that succeeded is still a success with the same bump.
   A rerun skips what is in already (counted `unchanged`) and finishes the rest: tested for a quota refusal and for a crash before
-  and after a commit on a restarted page.
+  and after a commit on a restarted page. **A Delete all that stops it says something else** (review round 1): from another tab, when
+  its intent appears between two memoirs (`LibraryClearPendingError` with `mergeProgress`), the words are the ones of the cleared case,
+  "Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.", with no
+  "saved" and no "run it again" (it is refused until the Delete all is done, and what was saved goes with the rest). From this tab,
+  `RestoreCancelled.describe` still says "Nothing was restored because the library was deleted." when the deletion succeeded, but when it
+  did not (or timed out) and the guard stopped the restore after memoirs were written it says "The restore stopped part way because Delete
+  all was started. N memoirs were saved." from the error's `mergeProgress`.
 - *Refusals.* A restore is refused while Delete all is pending (intent or a v2 marker with no receipt), before anything is written,
   and while the library is not authoritative it stays on the old layout (nothing is written to `memoir.library`; `library.merge` would
-  refuse too). **A guard beyond the text, a judgment call:** `library.merge` now reads `meta.clearedAt` in its first step and ends
-  the restore with `LibraryClearedDuringRestoreError` if a later step finds it moved, because a Delete all that finishes in
+  refuse too). **A guard beyond the text, a judgment call:** `library.merge` reads `meta.clearedAt` in every step and ends
+  the restore with `LibraryClearedDuringRestoreError` if it moved from the baseline, because a Delete all that finishes in
   another tab while a restore runs would otherwise be followed by the rest of the backup coming back into the cleared library. The
   words are "Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library."
-  A Delete all in the same tab still stops the restore through `createRestoreGuard` (unchanged).
+  A Delete all in the same tab still stops the restore through `createRestoreGuard` (unchanged). **The baseline is the facade's** (review
+  round 1): `lookClear()` reads the Delete all intent, the receipt and `meta['library']` in one look, and `restoreV4` passes that
+  `clearedAt` to `merge` as `expectedClearedAt`, so a Delete all that finishes between the pending check and the first step is caught
+  too (a baseline taken by the first step would have been the new value). Without the option the first step takes its own, as before.
 - *Two tabs.* The lock is taken per memoir, so a save in another tab can land between two memoirs of a restore: the restore decides
   each memoir against what is stored then, by `updatedAt`, as 3.9 says, and a save that lands between two memoirs or just before the
   restore writes a memoir is kept (an edit of a memoir the restore holds an older copy of, and a newer one, both tested in both
   orders).
-- *Tests.* 28 new (1269 before, 1297 after, in the app suite). `backup-restore-v4.test.ts` (22): the round trip with photos, audio, names, a
+- *Tests.* 33 new (1269 before, 1302 after, in the app suite). `backup-restore-v4.test.ts` (26): the round trip with photos, audio, names, a
   sealed memoir and an opened capsule, and the same bytes again; streaming; what is left out; refusals on pending Delete all and a
   newer format (also an empty library with Delete all pending); Delete all beginning mid-backup; the unsaved edit; replace as is and
   untouched memoirs byte for byte; unreadable stored records and the rerun; seals; quota part way and the rerun; a crash before and after
@@ -1864,7 +1877,12 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   a deleted memoir coming back. `library-backup.test.ts` (4): stream and list give the same bytes, a failing stream is closed, a
   skipped memoir, an empty stream. `library-facade.test.ts`: the Release A comparison now runs a backup, a restore of it that
   replaces a memoir with unknown fields, and a backup refused while the old database cannot be read, through `storage.ts` and
-  through the facade, and compares every byte and every lock. `library-fuzz.test.ts` (2).
+  through the facade, and compares every byte and every lock. **The plain side is the flows of the build before 5b**: `old-builds/pre5b/`
+  holds `backup-flow.ts` and `library-backup.ts` from 31685f4, vendored with only the import paths changed (as `old-builds/step1` and `step2`
+  are), so a change to the shared `createLibraryBackup` or to the flows shows as a difference (a test run confirmed it). `library-fuzz.test.ts` (3):
+  the two runs with restores, and the shrunk scenario of seed 27 (see the fuzz bullet). Review round 1 added to `backup-restore-v4.test.ts`:
+  a Delete all that lands between the restore's look and its first step, the two wordings above, and the unsaved edit against a memoir
+  that lost a photo and against a save in another tab.
 - *Mutation runs.* The behaviours above were broken on purpose, one change at a time, and the tests run: 29 changes to the code (a backup that
   reads the whole library first, `each()` without `onSkip`, tombstones respected, no pending Delete all check on restore or on backup,
   no `clearedAt` guard, no list-again after a partial restore, a partial memoir still named unreadable, `incomplete` not counted, the
@@ -1876,17 +1894,28 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   Delete all check in the backup's list (`each()` refuses a pending Delete all itself, so it is a second line of defence, kept; an empty
   library with Delete all pending is tested). Two more: the title cache of the old layout after a restore (`learnTitles`) is not observed
   by any test, and a guard in the backup stream for "a library that is not the person's copy" could not be reached (the facade only
-  reads the library once it is), so it was removed.
+  reads the library once it is), so it was removed. Review round 1: six more, all caught (no `expectedClearedAt`; the cancelled restore
+  without its count; the pending-intent wording; the edit placed with a look that refuses a memoir that lost a photo, and with a look taken
+  before the stream; a change to the shared `createLibraryBackup`, seen through the vendored side of the Release A test), and the oracle
+  fix of the fuzz undone (see below).
 - *The fuzz.* `newRestore` is a restore of a backup made from the library's own memoirs: one a version newer, one older, one new. After a
   run that finishes, the newer and the new one must be in the library (`restore-effect`; breaking the merge so that it never
   writes, or never adds, fails it), and a memoir the restore replaced may lose the fields only a later build knows (the one place
   `no-field-stripped` lets a replacement do so). It is drawn from its own stream and **off by default** (`genScenario(seed, { restore: true })`,
   `npm run fuzz -- --restore`), so every seed is the run it was; the unit test runs 30 seeds in each lock mode with it.
-  **An open finding, not 5b's:** when the action was first put in the main weighted list, seed 27 (`--no-stories`) failed
-  `no-memoir-lost` on a sequence without a restore (scrub, migrate, migrate with a crash, imports, `newSave`, `newRemove` of a memoir, open,
-  then the settle's scrub: a pre-v4 copy of the removed memoir that is newer than its removal is "held nowhere" though the scrub's
-  result says `salvage: 1`). The same sequence fails with the 5a `library-ops.ts`, so it is not caused by 5b. It looks like a gap in
-  the oracle (the exemption for ids the person removed, or salvage not counted as custody), not data loss, but 4d should look.
+  **Opt-in, and why:** putting `newRestore` in the main weighted list changes the action drawn at every position, so every seed would be a
+  different run (the 5.3 seed numbers quoted in 4d would mean something else); it is a separate stream instead, and the unit test runs it.
+  Run with `--restore`: 1500 seeds `--no-stories` and 1000 default, both lock modes, with restores on, 0 failing.
+  **Seed 27 was a gap in the 4d oracle, not a loss (fixed in review round 1):** with `newRestore` in the main list, seed 27 (`--no-stories`)
+  failed `no-memoir-lost` on a sequence without a restore. In it the live record held `m1` twice (03-18 and 05-07); the migration kept
+  the first and renamed the second to `37e0...`, `newSave` edited that copy, `newRemove` removed `m1`, and the scrub dropped the pre-v4 `m1`
+  and the duplicate-id salvage copy (the `salvage: 1`). The library still holds `37e0...` with every field. Two oracle fixes, each enough alone
+  and both right: `covered()` accepted a newer version of a renamed copy only for the notice memoir's id, and now accepts it for any
+  renamed copy; and the scrub exemption compared the facts of `pre-v4` with the key of the old record (`memoir.archive.pre-v4`) while
+  they are labelled `pre-v4`, so for them it never applied. **One part of the review's suggestion was not done:** limiting that exemption to
+  versions no newer than the removal. It contradicts the 4d decision quoted below (the scrub takes a removed id out of every old copy,
+  whatever the version), and with the limit seeds 101 and 119 (default generator, `--restore`) fail on a held snapshot's newer copy of a removed
+  memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts` and fails with both fixes undone.
 - *For 5c.* Nothing: quota, the reminder and `recordBackup` are as they were (a backup records its time as before, only when it
   delivered the file; the reminder still reads `memoir.last-backup.v1`).
 - *For 5d.* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
@@ -2116,7 +2145,16 @@ as the old side, and the migration, the imports, Delete all, the lease and the l
     snapshot's copy of a removed id that is *newer* than the tombstone (an edit the person never saw, waiting for an answer) goes
     with it. This is the "Privacy of deleted memoirs" rule of 3.6 as written (`imports.scrub` holds ids, and `pre-v4`, held snapshots and
     salvage are scrubbed by id, not by version); the alternative (compare versions, keep a later edit) would leave a removed memoir's
-    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots.
+    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots (the label
+    of the `pre-v4` facts was compared wrongly until 5b's review, which made that branch dead; fixed, and `covered()` now lets a newer
+    version of any renamed copy hold an older one, not only the notice memoir's).
+  - **The scrub also deletes the duplicate-id salvage copy of a surviving renamed memoir when the keeper's id is removed: on purpose.**
+    When a live record holds two versions of one id the migration keeps one under the id and the other under a fresh id, and keeps the
+    renamed one's original in salvage as a `duplicate-id` record. Removing the keeper's id puts the id in `imports.scrub`, and the scrub
+    takes every salvage record of that id (`library-imports.ts`, the salvage step: records matched by id, and by the store when the
+    index lists fewer than it holds). The renamed memoir is a different memoir, still in the library with every field, so nothing is
+    lost, and the salvage copy under the removed id would keep the removed memoir's id and text (3.6 "Privacy of deleted memoirs") for a
+    memoir that is only there under another id. Seed 27 of the 5b run is this case; the oracle now counts the successor as custody.
   - **A newer version's own nested unknown keys are lost in the imports' replace, and only there** (seeds 311, 751, 1134, 1235, 1336):
     the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track, and X's top-level ones, but not
     a key nested inside X's own photo, section or `diagnostics` that R lacks (the pass-through itself replaces `diagnostics` whole and
