@@ -13,7 +13,7 @@ import {
   type PosterInput,
 } from './day-layout.ts'
 import { posterFonts, posterMetaText, posterQuoteText, slideCardSpec } from './export.ts'
-import { layoutReelOutro, reelOutroSpec, REEL_HEIGHT } from './reel-export.ts'
+import { layoutReelOutro, reelOutroSeconds, reelOutroSpec, REEL_HEIGHT, REEL_OUTRO_MAX_SECONDS } from './reel-export.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -367,4 +367,19 @@ test('the video and the carousel say the same words in the same order', () => {
   assert.deepEqual(reel.detailLines, slide.detailLines)
   assert.deepEqual(reel.words.lines.join(' ').replace(/\s+/g, ' '), slide.words.lines.join(' ').replace(/\s+/g, ' '))
   assert.equal(reel.detailLines.join(' '), detailsLine(fields))
+})
+
+test('the video’s closing frame stays two seconds without words, longer with them, and never past six', () => {
+  assert.equal(reelOutroSeconds(''), 2)
+  // Two seconds and 15 ms for every character.
+  assert.ok(Math.abs(reelOutroSeconds('x'.repeat(100)) - 3.5) < 1e-9)
+  assert.ok(Math.abs(reelOutroSeconds('x'.repeat(136)) - 4.04) < 1e-9)
+  let last = 0
+  for (const length of [0, 1, 20, 80, 200, 266, 500, 5000]) {
+    const seconds = reelOutroSeconds('x'.repeat(length))
+    assert.ok(seconds >= last, `${length} is not shorter than the one before`)
+    assert.ok(seconds <= REEL_OUTRO_MAX_SECONDS, `${length} is capped`)
+    last = seconds
+  }
+  assert.equal(reelOutroSeconds('x'.repeat(5000)), 6)
 })

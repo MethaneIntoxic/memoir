@@ -34,6 +34,20 @@ const REEL_INSET = 48
 const REEL_OUTRO_MAX_HEIGHT = REEL_HEIGHT - 2 * 96
 const REEL_DATE_BLOCK = 106
 
+/** The closing frame is on screen this long when it has no own words. */
+export const REEL_OUTRO_SECONDS = 2
+/** With own words it stays longer, by this much for every character (about 65 characters a second), up to REEL_OUTRO_MAX_SECONDS. */
+export const REEL_OUTRO_SECONDS_PER_CHARACTER = 0.015
+export const REEL_OUTRO_MAX_SECONDS = 6
+/** The text fades in over this long, however long the frame stays. */
+const REEL_OUTRO_FADE_SECONDS = REEL_OUTRO_SECONDS / 3
+
+/** How long the closing frame stays: two seconds, and longer when it has own words to read. */
+export function reelOutroSeconds(ownWords: string): number {
+  const characters = Array.from(ownWords).length
+  return Math.min(REEL_OUTRO_MAX_SECONDS, REEL_OUTRO_SECONDS + characters * REEL_OUTRO_SECONDS_PER_CHARACTER)
+}
+
 /** How the video's closing frame sets the title, the own words and the line of feeling and names. */
 export function reelOutroSpec(): DayCardSpec {
   return {
@@ -225,7 +239,7 @@ export async function renderCinemaReelMedia(
   const fps = 24
   const msPerFrame = 1000 / fps
   const framesPerSlide = Math.round(fps * 2.5)
-  const outroFrames = Math.round(fps * 2.0)
+  const outroFrames = Math.round(fps * reelOutroSeconds(details.ownWords))
   const totalFrames = slides.length * framesPerSlide + outroFrames
   const totalDurationSec = totalFrames / fps
 
@@ -332,13 +346,13 @@ export async function renderCinemaReelMedia(
         })
         ctx.restore()
       } else {
-        const outroT = (frame - slides.length * framesPerSlide) / Math.max(1, outroFrames - 1)
+        const outroSeconds = (frame - slides.length * framesPerSlide) / fps
         ctx.fillStyle = style.day.fill
         ctx.fillRect(0, 0, width, height)
         drawDayColourStrip(ctx, style.day, 0, height - 8, width)
 
         ctx.save()
-        ctx.globalAlpha = Math.min(1, outroT * 3)
+        ctx.globalAlpha = Math.min(1, outroSeconds / REEL_OUTRO_FADE_SECONDS)
         ctx.fillStyle = style.day.onFill
         ctx.font = dateFont
         drawCanvasHeading(ctx, [date], inset, outro.dateTop, 0)
