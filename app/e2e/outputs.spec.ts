@@ -1,0 +1,209 @@
+import { readFileSync } from 'node:fs'
+import { decodeZip } from '../../packages/memoir-core/zip-store.mjs'
+import { expectNoViolations } from './support/axe.ts'
+import { expect, openApp, saveOpenMemoir, seedFullMemoir, test, writeMemoir } from './support/app.ts'
+import { POSTER_SIZE, VIDEO_SIZE, drawnOn, drawnTexts, forgetDrawn, recordCanvasText, saveElementShot, saveShot, saveVideoEnd } from './support/canvas.ts'
+import type { Page } from '@playwright/test'
+
+// The new fields (own words, feeling, people and places) in the slideshow, the carousel images, the poster and the video, and the Share
+// dialog once a file is made (docs/20-browser-tests.md). The poster, the images and the video are drawn on a canvas, so the page is told to
+// write down every line of text it draws (support/canvas.ts) and the tests read that.
+
+const WORDS = 'The smell of the market.'
+const LINE = 'Felt good · With Maya, Sam · In Lisbon'
+
+/** From the Reader: Share, then the option with this title, and wait for the finished state. */
+async function makeFile(page: Page, option: RegExp, ready: RegExp) {
+  await page.getByRole('button', { name: 'Share' }).click()
+  const dialog = page.getByRole('dialog', { name: /Share|ready/ })
+  await expect(dialog).toBeVisible()
+  await forgetDrawn(page)
+  await dialog.getByRole('button', { name: option }).click()
+  await expect(page.getByRole('heading', { name: ready })).toBeVisible({ timeout: 45_000 })
+}
+
+test('the carousel ends with a card of the own words, the feeling and the people', async ({ page }, testInfo) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  await seedFullMemoir(page)
+  await makeFile(page, /Carousel images/, /^4 images ready$/)
+
+  const drawn = await drawnTexts(page, POSTER_SIZE)
+  expect(drawn).toContain(WORDS)
+  expect(drawn).toContain(LINE)
+  // The photos' own images do not carry the line: it is on the card, once.
+  expect((await drawnOn(page, POSTER_SIZE)).filter((entry) => entry.text === LINE)).toHaveLength(1)
+  await expect(page.getByAltText('Carousel image 4')).toBeVisible()
+  await expect(page.getByAltText('Carousel image 5')).toHaveCount(0)
+  await saveShot(page, 'img[alt="Carousel image 4"]', `carousel-card-${testInfo.project.name}.png`)
+
+  await expectNoViolations(page, 'Share dialog, carousel images ready', { within: '[role=dialog]' })
+
+  // The zip holds the same four images, and its list says which one is the card.
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Download as .zip' }).click()
+  const download = await downloading
+  const entries = decodeZip(new Uint8Array(readFileSync(await download.path())))
+  expect([...entries.keys()].filter((name) => name.startsWith('slides/'))).toHaveLength(4)
+  const manifest = JSON.parse(new TextDecoder().decode(entries.get('manifest.json')))
+  expect(manifest.slideCount).toBe(4)
+  expect(manifest.slides[3]).toMatchObject({ index: 4, kind: 'day-card' })
+  expect(manifest.slides.slice(0, 3).some((slide: { kind?: string }) => slide.kind)).toBe(false)
+})
+
+test('the poster shows the own words, the feeling and the people, counts many people, and passes axe', async ({ page }, testInfo) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  await seedFullMemoir(page, { people: ['Maya', 'Sam', 'Jo', 'Al', 'Bo', 'Cy'] })
+  await makeFile(page, /Poster/, /^Poster ready$/)
+
+  const drawn = await drawnTexts(page, POSTER_SIZE)
+  expect(drawn).toContain(WORDS)
+  expect(drawn).toContain('Felt good · With Maya, Sam, Jo and 3 more · In Lisbon')
+  // Names that were counted are not also listed.
+  expect(drawn.join('\n')).not.toMatch(/\bAl\b|\bBo\b|\bCy\b/)
+  // The quote and the title are still there, once, and the words are drawn left to right from the left margin.
+  expect(drawn).toContain('A day by the water')
+  const words = (await drawnOn(page, POSTER_SIZE)).find((entry) => entry.text === WORDS)
+  expect(words).toMatchObject({ align: 'left', direction: 'ltr' })
+
+  const poster = page.getByAltText('Poster for A day by the water')
+  await expect(poster).toBeVisible()
+  expect(await poster.evaluate((image: HTMLImageElement) => [image.naturalWidth, image.naturalHeight])).toEqual([1080, 1350])
+  await saveShot(page, 'img[alt^="Poster for"]', `poster-${testInfo.project.name}.png`)
+  await expectNoViolations(page, 'Share dialog, poster ready', { within: '[role=dialog]' })
+})
+
+test('a long line of own words is shown whole on the poster, and a line in Hebrew is set from the right', async ({ page }, testInfo) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  const long = 'We walked the harbour in the last light and bought plums from the woman with the blue scarf. Mum laughed at the gulls, and the whole front smelled of salt, grilled fish and warm bread. Nobody wanted to go home yet, so we sat on the wall until the lamps came on.'
+  expect(long.length).toBeLessThanOrEqual(280)
+  await seedFullMemoir(page, { ownWords: long })
+  await makeFile(page, /Poster/, /^Poster ready$/)
+  const drawn = await drawnTexts(page, POSTER_SIZE)
+  // The lines are the whole text, in order, with no ellipsis: nothing was cut.
+  const words = drawn.filter((text) => long.includes(text.replace(/…$/, '')) && text.length > 8)
+  expect(drawn.some((text) => text.endsWith('…'))).toBe(false)
+  expect(words.join(' ').replace(/\s+/g, ' ')).toContain('We walked the harbour')
+  expect(words.join(' ').replace(/\s+/g, ' ')).toContain('until the lamps came on.')
+  await saveShot(page, 'img[alt^="Poster for"]', `poster-long-words-${testInfo.project.name}.png`)
+})
+
+test('own words in Hebrew are set from the right edge on the poster', async ({ page }) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  const hebrew = 'ריח השוק בבוקר, והים שמאחוריו'
+  await seedFullMemoir(page, { ownWords: hebrew })
+  await makeFile(page, /Poster/, /^Poster ready$/)
+  const entry = (await drawnOn(page, POSTER_SIZE)).find((drawn) => drawn.text === hebrew)
+  expect(entry, 'the Hebrew line was drawn').toBeDefined()
+  expect(entry).toMatchObject({ align: 'right', direction: 'rtl' })
+})
+
+test('a memoir with none of the three fields makes the same outputs as before: no card, no line, no words', async ({ page }) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  await writeMemoir(page)
+  await saveOpenMemoir(page)
+
+  await makeFile(page, /Poster/, /^Poster ready$/)
+  const poster = await drawnTexts(page, POSTER_SIZE)
+  expect(poster.join('\n')).not.toMatch(/Felt|With |In your/)
+  expect(poster).toContain('3 photos · Romantic')
+  await page.getByRole('button', { name: 'All options' }).click()
+  await forgetDrawn(page)
+  await page.getByRole('button', { name: /Carousel images/ }).click()
+  await expect(page.getByRole('heading', { name: '3 images ready' })).toBeVisible()
+  await expect(page.getByAltText('Carousel image 4')).toHaveCount(0)
+  expect((await drawnTexts(page, POSTER_SIZE)).join('\n')).not.toMatch(/Felt|With |In your/)
+  await page.keyboard.press('Escape')
+
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await expect(slideshow.getByText(/· 1 of 3/)).toBeVisible()
+  await expect(slideshow.getByRole('button', { name: /^Go to/ })).toHaveCount(3)
+  await expect(slideshow.locator('.cinema-card')).toHaveCount(0)
+})
+
+test('the slideshow ends with a card; its keys, steps and focus work as before, and axe passes', async ({ page }) => {
+  await openApp(page)
+  await seedFullMemoir(page)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await expect(slideshow.getByText(/· 1 of 4/)).toBeVisible()
+  await expect(slideshow.getByRole('button', { name: /^Go to/ })).toHaveCount(4)
+  await expect(slideshow.getByRole('button', { name: 'Close slideshow' })).toBeFocused()
+
+  // Hold it still, then step with the arrow keys: three photos, then the card, then round to the first photo.
+  await slideshow.getByRole('button', { name: 'Pause' }).click()
+  const position = async () => Number((await slideshow.getByText(/· \d of 4/).innerText()).match(/· (\d) of 4/)?.[1])
+  const start = await position()
+  const stepsToCard = 4 - start
+  for (let step = 0; step < stepsToCard; step += 1) await page.keyboard.press('ArrowRight')
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  const card = slideshow.locator('.cinema-card')
+  await expect(card).toBeVisible()
+  await expect(card.getByRole('heading', { name: 'In your words' })).toBeVisible()
+  await expect(card).toContainText(WORDS)
+  await expect(card).toContainText(LINE)
+  await expect(slideshow.locator('img.cinema-photo')).toHaveCount(0)
+  await saveElementShot(page, '.cinema-stage', 'slideshow-card.png')
+  await expectNoViolations(page, 'Slideshow, the card', { within: '.cinema-overlay' })
+
+  await page.keyboard.press('ArrowRight')
+  await expect(slideshow.getByText(/· 1 of 4/)).toBeVisible()
+  await expect(slideshow.locator('img.cinema-photo')).toHaveCount(1)
+  await page.keyboard.press('ArrowLeft')
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+
+  // The progress bar's extra step goes to the card, and the photos' steps still go to the photos.
+  await slideshow.getByRole('button', { name: 'Go to photo 2' }).click()
+  await expect(slideshow.getByText(/· 2 of 4/)).toBeVisible()
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+
+  // Focus still goes round inside, and Escape still closes it back to Play.
+  for (let step = 0; step < 16; step += 1) {
+    await page.keyboard.press('Tab')
+    expect(await slideshow.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+  }
+  await page.keyboard.press('Escape')
+  await expect(slideshow).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeFocused()
+})
+
+test('the video shows the own words, the feeling and the people, and its finished state passes axe', async ({ page }) => {
+  test.setTimeout(150_000)
+  await recordCanvasText(page)
+  await openApp(page)
+  await seedFullMemoir(page)
+  await makeFile(page, /Video/, /^Video ready$/)
+
+  const drawn = await drawnTexts(page, VIDEO_SIZE)
+  expect(drawn).toContain(WORDS)
+  expect(drawn).toContain(LINE)
+  expect(drawn).toContain('A day by the water')
+  // The same words as the carousel's card.
+  await expect(page.locator('.proof-single-preview video')).toBeVisible()
+  await saveVideoEnd(page, 'video-last-frame.png')
+  await expectNoViolations(page, 'Share dialog, video ready', { within: '[role=dialog]' })
+})
+
+test('a sealed memoir shows none of its words, feeling or names, and offers no output', async ({ page }) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  await seedFullMemoir(page, { ownWords: 'A secret about the market.', people: ['Maya Secretson'], places: ['Hidden Bay'] })
+  await page.getByRole('button', { name: 'Seal until a date' }).click()
+  const opens = await page.evaluate(() => new Date(Date.now() + 3 * 86_400_000).toISOString().slice(0, 10))
+  await page.getByLabel('Open on').fill(opens)
+  await page.getByRole('button', { name: 'Seal', exact: true }).click()
+  await expect(page.getByRole('heading', { level: 1, name: /^Sealed until/ })).toBeVisible()
+
+  // The Reader offers nothing to play, share or make, and not a word of the day is on the page.
+  for (const name of ['Play', 'Share', 'Edit']) await expect(page.getByRole('button', { name, exact: true })).toHaveCount(0)
+  const text = await page.locator('body').innerText()
+  expect(text).not.toMatch(/secret about|Secretson|Hidden Bay|Felt good|market/i)
+  expect(await drawnOn(page, POSTER_SIZE)).toEqual([])
+  expect(await drawnOn(page, VIDEO_SIZE)).toEqual([])
+})
