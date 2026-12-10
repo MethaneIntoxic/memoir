@@ -10,7 +10,18 @@ import type { Page } from '@playwright/test'
 // write down every line of text it draws (support/canvas.ts) and the tests read that.
 
 const WORDS = 'The smell of the market.'
-const LINE = 'Felt good · With Maya, Sam · In Lisbon'
+// The slideshow is watched on the device, so its line has the people. The files (images, poster, video) leave the people out.
+const SLIDESHOW_LINE = 'Felt good · With Maya, Sam · In Lisbon'
+const FILE_LINE = 'Felt good · In Lisbon'
+/** Any trace of a person: a name from the tests, "With", or a count ("and 3 more"). */
+const PEOPLE_TRACE = /\bMaya\b|\bSam\b|\bJo\b|\bAl\b|\bBo\b|\bCy\b|Secretson|With |\d more\b/
+
+/** Nothing drawn on a canvas of the poster's size or the video's carries a name. */
+async function expectNoPeople(page: Page): Promise<void> {
+  for (const size of [POSTER_SIZE, VIDEO_SIZE]) {
+    expect((await drawnTexts(page, size)).join('\n')).not.toMatch(PEOPLE_TRACE)
+  }
+}
 
 /**
  * The contrast ratio between the colour of some text and the colour behind it, as WCAG works it out. axe cannot do this for the slideshow's
@@ -43,7 +54,7 @@ async function makeFile(page: Page, option: RegExp, ready: RegExp) {
   await expect(page.getByRole('heading', { name: ready })).toBeVisible({ timeout: 45_000 })
 }
 
-test('the carousel ends with a card of the own words, the feeling and the people', async ({ page }, testInfo) => {
+test('the carousel ends with a card of the own words, the feeling and the places, without the people', async ({ page }, testInfo) => {
   await recordCanvasText(page)
   await openApp(page)
   await seedFullMemoir(page)
@@ -51,9 +62,10 @@ test('the carousel ends with a card of the own words, the feeling and the people
 
   const drawn = await drawnTexts(page, POSTER_SIZE)
   expect(drawn).toContain(WORDS)
-  expect(drawn).toContain(LINE)
-  // The photos' own images do not carry the line: it is on the card, once.
-  expect((await drawnOn(page, POSTER_SIZE)).filter((entry) => entry.text === LINE)).toHaveLength(1)
+  expect(drawn).toContain(FILE_LINE)
+  // The photos' own images do not carry the line: it is on the card, once. And the card has no person's name.
+  expect((await drawnOn(page, POSTER_SIZE)).filter((entry) => entry.text === FILE_LINE)).toHaveLength(1)
+  await expectNoPeople(page)
   await expect(page.getByAltText('Carousel image 4')).toBeVisible()
   await expect(page.getByAltText('Carousel image 5')).toHaveCount(0)
   await saveShot(page, 'img[alt="Carousel image 4"]', `carousel-card-${testInfo.project.name}.png`)
@@ -72,7 +84,7 @@ test('the carousel ends with a card of the own words, the feeling and the people
   expect(manifest.slides.slice(0, 3).some((slide: { kind?: string }) => slide.kind)).toBe(false)
 })
 
-test('the poster shows the own words, the feeling and the people, counts many people, and passes axe', async ({ page }, testInfo) => {
+test('the poster shows the own words, the feeling and the places, leaves out six people and the count, and passes axe', async ({ page }, testInfo) => {
   await recordCanvasText(page)
   await openApp(page)
   await seedFullMemoir(page, { people: ['Maya', 'Sam', 'Jo', 'Al', 'Bo', 'Cy'] })
@@ -80,9 +92,9 @@ test('the poster shows the own words, the feeling and the people, counts many pe
 
   const drawn = await drawnTexts(page, POSTER_SIZE)
   expect(drawn).toContain(WORDS)
-  expect(drawn).toContain('Felt good · With Maya, Sam, Jo and 3 more · In Lisbon')
-  // Names that were counted are not also listed.
-  expect(drawn.join('\n')).not.toMatch(/\bAl\b|\bBo\b|\bCy\b/)
+  expect(drawn).toContain(FILE_LINE)
+  // Six people were typed: none of them is on the poster, and neither is a count of them.
+  await expectNoPeople(page)
   // The quote and the title are still there, once, and the words are drawn left to right from the left margin.
   expect(drawn).toContain('A day by the water')
   const words = (await drawnOn(page, POSTER_SIZE)).find((entry) => entry.text === WORDS)
@@ -167,7 +179,8 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await expect(card).toBeVisible()
   await expect(card.getByRole('heading', { name: 'In your words' })).toBeVisible()
   await expect(card).toContainText(WORDS)
-  await expect(card).toContainText(LINE)
+  // The slideshow is on the device, so its card keeps the people.
+  await expect(card).toContainText(SLIDESHOW_LINE)
   await expect(slideshow.locator('img.cinema-photo')).toHaveCount(0)
   await saveElementShot(page, '.cinema-stage', 'slideshow-card.png')
   for (const part of ['.cinema-card-label', '.cinema-card-words', '.cinema-card-line']) {
@@ -197,7 +210,7 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeFocused()
 })
 
-test('the video shows the own words, the feeling and the people, and its finished state passes axe', async ({ page }) => {
+test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {
   test.setTimeout(150_000)
   await recordCanvasText(page)
   await openApp(page)
@@ -206,12 +219,45 @@ test('the video shows the own words, the feeling and the people, and its finishe
 
   const drawn = await drawnTexts(page, VIDEO_SIZE)
   expect(drawn).toContain(WORDS)
-  expect(drawn).toContain(LINE)
+  expect(drawn).toContain(FILE_LINE)
   expect(drawn).toContain('A day by the water')
+  await expectNoPeople(page)
   // The same words as the carousel's card.
   await expect(page.locator('.proof-single-preview video')).toBeVisible()
   await saveVideoEnd(page, 'video-last-frame.png')
   await expectNoViolations(page, 'Share dialog, video ready', { within: '[role=dialog]' })
+})
+
+test('a memoir whose only field is people makes no card and no line in the files, but the slideshow still shows them', async ({ page }) => {
+  await recordCanvasText(page)
+  await openApp(page)
+  await writeMemoir(page)
+  await saveOpenMemoir(page)
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await page.getByLabel('People', { exact: true }).fill('Maya')
+  await page.getByLabel('People', { exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByText('All changes saved')).toBeVisible()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await expect(page.getByRole('button', { name: 'Saved', exact: true })).toBeVisible()
+
+  await makeFile(page, /Poster/, /^Poster ready$/)
+  const poster = await drawnTexts(page, POSTER_SIZE)
+  expect(poster).toContain('3 photos · Romantic')
+  await expectNoPeople(page)
+  await page.getByRole('button', { name: 'All options' }).click()
+  await forgetDrawn(page)
+  await page.getByRole('button', { name: /Carousel images/ }).click()
+  // Nothing else to say, so no card.
+  await expect(page.getByRole('heading', { name: '3 images ready' })).toBeVisible()
+  await expectNoPeople(page)
+  await page.keyboard.press('Escape')
+
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await expect(slideshow.getByText(/· 1 of 4/)).toBeVisible()
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await expect(slideshow.locator('.cinema-card')).toContainText('With Maya')
 })
 
 test('a sealed memoir shows none of its words, feeling or names, and offers no output', async ({ page }) => {

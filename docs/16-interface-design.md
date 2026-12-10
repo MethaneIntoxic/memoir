@@ -146,7 +146,9 @@ chapters and the day colour strip. Canvas exports use Archivo (wait for `documen
 uses `'Archivo', 'Arial Narrow', 'Roboto Condensed', system-ui, sans-serif` (no network fonts). Optional
 one-line credit "Made with Memoir · memoir.memoir-press.workers.dev".
 
-A day's own words, how it felt, and who and where it was with show in every export, in the same words as the Reader ("Felt good", "With Maya, Sam", "In
-Lisbon"; more than three names are counted, "With Mum, Sam, Jo and 4 more"). The web page and print carry them in the cover and in an "In your words"
-note; the slideshow, the carousel and the video end with a card on the day's colour; the poster sets one line in the header and the own words in a ruled
-block under the photos. A field with nothing in it takes no room, and a sealed memoir shows none of it (details in docs/20).
+A day's own words, how it felt, and who and where it was with show in the Reader ("Felt good", "With Maya, Sam", "In Lisbon"). The web page and
+print carry them in the cover and in an "In your words" note, and list every name. **Shared files leave out people's
+names**: the poster, the carousel images (the day card too) and the video show the own words, the feeling and the places, but never a name and never a
+count ("With 3 people"). There is no setting for this. The slideshow is watched on the device, so it keeps the full line and counts names past three
+("With Mum, Sam, Jo and 4 more"). The slideshow, the carousel and the video end with a card on the day's colour; the poster sets one line in the header
+and the own words in a ruled block under the photos. A field with nothing in it takes no room, and a sealed memoir shows none of it (details in docs/20).

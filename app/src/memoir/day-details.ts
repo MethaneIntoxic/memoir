@@ -6,12 +6,14 @@ import type { Feeling, Memoir } from './types.ts'
 
 /**
  * What the slideshow, the carousel images, the poster and the video say about a day besides its photos: the
- * person's own words, how the day felt, and who and where it was with. One reader for all four, so they agree.
+ * person's own words, how the day felt, and who and where it was with. One reader for all four, so they agree,
+ * except for one rule: the three files (carousel images, poster, video) leave out the people (`sharedFileDetails`);
+ * the slideshow, which is watched on the device, keeps them (`dayDetails`).
  *
  * A sealed memoir has none of it: every field is read through the same sealed-aware readers the Library and the
  * Reader use, so a memoir that is still sealed gives back nothing, whatever it holds. (The single-memoir exports
- * also refuse a sealed memoir outright; this is the second lock.) Nothing here is sent anywhere: the words and the
- * names go into the file or the screen the person asked for, and never to the AI.
+ * also refuse a sealed memoir outright; this is the second lock.) Nothing here is sent anywhere: the words go into
+ * the file or the screen the person asked for, and never to the AI.
  */
 
 export type DayDetails = {
@@ -27,7 +29,7 @@ type Source = Pick<Memoir, 'ownWords' | 'feeling' | 'people' | 'places' | 'seale
 
 export const NO_DETAILS: Readonly<DayDetails> = Object.freeze({ ownWords: '', feeling: null, people: [], places: [] })
 
-/** The details of an open memoir. A sealed one (today before its seal day) has none. */
+/** The details of an open memoir, as the screen shows them. A sealed one (today before its seal day) has none. */
 export function dayDetails(memoir: Source, today: string = todayDay()): DayDetails {
   return {
     ownWords: ownWordsOf(memoir, today),
@@ -35,6 +37,15 @@ export function dayDetails(memoir: Source, today: string = todayDay()): DayDetai
     people: namesOf(memoir, 'people', today),
     places: namesOf(memoir, 'places', today),
   }
+}
+
+/**
+ * The details for a file the person shares (the carousel images, the poster, the video): the same, without the people.
+ * Names of people do not leave the device in a shared file, and neither does a count of them ("With 3 people"); the feeling,
+ * the places and the own words do. The slideshow is watched on the device and uses `dayDetails`, with the names.
+ */
+export function sharedFileDetails(memoir: Source, today: string = todayDay()): DayDetails {
+  return { ...dayDetails(memoir, today), people: [] }
 }
 
 /** True when there is anything to show. Without it an output makes no card, no line and no gap. */

@@ -7,6 +7,7 @@ import {
   hasDayDetails,
   namesText,
   ownWordsSize,
+  sharedFileDetails,
 } from './day-details.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -123,4 +124,35 @@ test('longer own words are set smaller, so the card does not have to scroll', ()
   assert.equal(ownWordsSize('x'.repeat(180)), 'is-medium')
   assert.equal(ownWordsSize('x'.repeat(181)), 'is-long')
   assert.equal(ownWordsSize('x'.repeat(280)), 'is-long')
+})
+
+/* ---------- the files leave out the people ---------- */
+
+test('the details for a shared file keep the words, feeling and places, and drop the people', () => {
+  const shared = sharedFileDetails(make(FULL), TODAY)
+  assert.deepEqual(shared, { ownWords: 'The smell of the market.', feeling: 'good', people: [], places: ['Lisbon'] })
+  assert.equal(detailsLine(shared), 'Felt good · In Lisbon')
+  // The screen's details still have them.
+  assert.deepEqual(dayDetails(make(FULL), TODAY).people, ['Maya', 'Sam'])
+  assert.equal(detailsLine(dayDetails(make(FULL), TODAY)), 'Felt good · With Maya, Sam · In Lisbon')
+})
+
+test('no name and no count of people is in a shared file\u2019s line, however many people there are', () => {
+  const people = Array.from({ length: 20 }, (_, index) => `Person${index + 1}`)
+  const shared = sharedFileDetails(make({ ...FULL, people }), TODAY)
+  const line = detailsLine(shared)
+  assert.equal(line, 'Felt good · In Lisbon')
+  assert.deepEqual(shared.people, [])
+  assert.doesNotMatch(JSON.stringify(shared) + line, /Person|With|more/)
+})
+
+test('a memoir whose only field is people has nothing to put in a shared file', () => {
+  const shared = sharedFileDetails(make({ people: ['Maya', 'Sam'] }), TODAY)
+  assert.equal(hasDayDetails(shared), false)
+  assert.equal(detailsLine(shared), '')
+  assert.equal(hasDayDetails(dayDetails(make({ people: ['Maya', 'Sam'] }), TODAY)), true)
+})
+
+test('a sealed memoir still has nothing in a shared file', () => {
+  assert.deepEqual(sharedFileDetails(make({ ...FULL, sealedUntil: SEALED }), TODAY), NO_DETAILS)
 })

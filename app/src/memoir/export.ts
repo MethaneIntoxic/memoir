@@ -29,7 +29,7 @@ import { isSealed } from './capsule.ts'
 import { CANVAS_HEADING_SCALE, drawTextLines, wrapCanvasText } from './canvas-text.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
-import { dayDetails, detailsLine, hasDayDetails, type DayDetails } from './day-details.ts'
+import { sharedFileDetails, detailsLine, hasDayDetails, type DayDetails } from './day-details.ts'
 import { POSTER_HEIGHT, POSTER_WIDTH, layoutDayCard, layoutPoster, type DayCardSpec, type PosterFonts } from './day-layout.ts'
 import { extractDayPalette } from './palette.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
@@ -371,7 +371,7 @@ async function renderDayCardPng(
  * Returns the `renderDayCard` option of the carousel builders.
  */
 function dayCardRenderer(memoir: Memoir, style: ExportPageStyle, date: string, includeStamp: boolean) {
-  const details = dayDetails(memoir)
+  const details = sharedFileDetails(memoir)
   if (!hasDayDetails(details)) return undefined
   return () => renderDayCardPng(memoir, details, style, date, includeStamp)
 }
@@ -436,7 +436,7 @@ export async function prepareContactSheetPosterFile(
 ): Promise<BinaryShareFile> {
   assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
-  const details = dayDetails(memoir)
+  const details = sharedFileDetails(memoir)
   const width = POSTER_WIDTH
   const height = POSTER_HEIGHT
   const canvas = document.createElement('canvas')

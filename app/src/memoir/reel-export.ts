@@ -13,7 +13,7 @@ import {
 } from './export.ts'
 import { drawTextLines } from './canvas-text.ts'
 import { memoirDay } from './day-date.ts'
-import { dayDetails, detailsLine, type DayDetails } from './day-details.ts'
+import { sharedFileDetails, detailsLine, type DayDetails } from './day-details.ts'
 import { layoutDayCard, type DayCardLayout, type DayCardSpec, type LayoutContext } from './day-layout.ts'
 import type { Memoir } from './types.ts'
 
@@ -194,7 +194,7 @@ export async function renderCinemaReelMedia(
   }
 
   const includeStamp = options.includeStamp === true
-  const details = dayDetails(memoir)
+  const details = sharedFileDetails(memoir)
   const slides = buildMemoirSlides(memoir)
   const date = formatExportDate(memoirDay(memoir))
   const dateFont = `900 94px ${CANVAS_STORY_FONT}`

@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import '../test-support/register-tsx.mjs'
 import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
 import { assertPlainCopy } from '../test-support/copy-rules.ts'
-import { dayDetails, detailsLine, type DayDetails } from './day-details.ts'
+import { dayDetails, detailsLine, sharedFileDetails, type DayDetails } from './day-details.ts'
 import {
   MEMOIR_SEALED,
   exportContactSheetPoster,
@@ -16,6 +16,9 @@ import {
   prepareContactSheetPosterFile,
   prepareInstagramSlideFiles,
 } from './export.ts'
+import { POSTER_HEIGHT, layoutDayCard, layoutPoster, type LayoutContext } from './day-layout.ts'
+import { layoutReelOutro, reelOutroSpec } from './reel-export.ts'
+import { posterFonts, posterMetaText, posterQuoteText, slideCardSpec } from './export.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -146,9 +149,9 @@ test('no output reads the stored fields itself: each goes through day-details, w
   for (const path of ['./export.ts', './reel-export.ts', './day-layout.ts', './ui/CinemaPlayer.tsx', '../../../packages/memoir-core/slides.mjs']) {
     assert.equal(stored.test(read(path)), false, path)
   }
-  // And each of the three that draw does ask day-details.
+  // And each of the three that draw does ask day-details (the files through sharedFileDetails, the slideshow through dayDetails).
   for (const path of ['./export.ts', './reel-export.ts', './ui/ReaderScreen.tsx']) {
-    assert.match(read(path), /dayDetails\(/, path)
+    assert.match(read(path), /(sharedFileDetails|dayDetails)\(/, path)
   }
 })
 
@@ -157,4 +160,64 @@ test('nothing in the outputs sends the words, the feeling or the names anywhere'
   for (const path of ['./day-details.ts', './day-layout.ts', './canvas-text.ts']) {
     assert.doesNotMatch(read(path), /\bfetch\(|XMLHttpRequest|sendBeacon|WebSocket|navigator\.share/, path)
   }
+})
+
+/* ---------- people's names stay out of the files, and stay in the slideshow ---------- */
+
+function ruler(): LayoutContext {
+  const context = {
+    font: '400 20px sans-serif',
+    measureText(text: string) {
+      const size = Number(/(\d+(?:\.\d+)?)px/.exec(this.font)?.[1] ?? 10)
+      return { width: [...text].length * size * 0.5 }
+    },
+  }
+  return context as unknown as LayoutContext
+}
+
+const PEOPLE = ['Maya Secretson', 'Samir Nameless', 'Jo', 'Al', 'Bo', 'Cy']
+const NAMES = /Secretson|Nameless|\bJo\b|\bAl\b|\bBo\b|\bCy\b|\bWith\b|\bmore\b|people/
+
+test('the poster, the carousel card and the video\u2019s closing frame are laid out without any person\u2019s name', () => {
+  const memoir = make({ ownWords: 'Dinner by the water.', feeling: 'good', places: ['Lisbon'], people: PEOPLE })
+  const details = sharedFileDetails(memoir, TODAY)
+  const poster = layoutPoster(ruler(), {
+    title: memoir.title, meta: posterMetaText(memoir), quote: posterQuoteText(memoir), photoCount: 3, details, includeStamp: true,
+  }, posterFonts())
+  const card = layoutDayCard(ruler(), memoir.title, details, slideCardSpec(952, 700))
+  const reel = layoutReelOutro(ruler(), memoir.title, details)
+  for (const [name, layout] of [['poster', poster], ['carousel card', card], ['video', reel]] as const) {
+    const text = JSON.stringify(layout)
+    assert.doesNotMatch(text, NAMES, name)
+    // The rest of the day is there.
+    assert.match(text, /Felt good · In Lisbon/, name)
+    assert.match(text, /Dinner by the water\./, name)
+  }
+  assert.ok(poster.footerTop < POSTER_HEIGHT && reelOutroSpec().width > 0)
+})
+
+test('the slideshow, which is watched on the device, still shows the names', () => {
+  const memoir = make({ ownWords: 'Dinner.', feeling: 'good', places: ['Lisbon'], people: ['Maya Secretson', 'Samir Nameless'] })
+  const markup = player(memoir, dayDetails(memoir, TODAY), 3)
+  assert.match(markup, /Felt good · With Maya Secretson, Samir Nameless · In Lisbon/)
+})
+
+test('a memoir with only people makes no card and no line in a file, and a card in the slideshow', () => {
+  const memoir = make({ people: ['Maya Secretson'] })
+  const layout = layoutDayCard(ruler(), memoir.title, sharedFileDetails(memoir, TODAY), slideCardSpec(952, 700))
+  assert.equal(layout.detailLines.length, 0)
+  assert.equal(layout.words.lines.length, 0)
+  assert.doesNotMatch(JSON.stringify(layout), /Secretson/)
+  assert.match(player(memoir, dayDetails(memoir, TODAY), 3), /With Maya Secretson/)
+})
+
+test('each file reads its details through sharedFileDetails, and only the slideshow reads them with the people', () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
+  for (const path of ['./export.ts', './reel-export.ts']) {
+    assert.match(read(path), /sharedFileDetails\(memoir\)/, path)
+    assert.doesNotMatch(read(path), /\bdayDetails\(/, path)
+    // Not even the list of people is asked for.
+    assert.doesNotMatch(read(path), /\.people\b|namesOf\(/, path)
+  }
+  assert.match(read('./ui/ReaderScreen.tsx'), /\bdayDetails\(draft, today\)/)
 })
