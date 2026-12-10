@@ -1955,12 +1955,18 @@ Release A pick up. Review round 1 changed several things below; they say so.
 - *Where the logic lives (review round 1).* Everything `App.tsx` does with storage for 5c is a plain function in `storage-effects.ts` with the
   browser's storage, the clock and the setters handed in: the read of `persisted()` at launch, the question to the browser after a save,
   keeping and forgetting the first-sight time, the attempt recorder, what the screen takes from a backup's outcome, the dismissals, the read of
-  the room left, the plan with the first-sight time read from the store, and the two focus moves. `App.tsx` only calls them.
+  the room left, the plan with the first-sight time read from the store, and the focus moves. `App.tsx` only calls them, **and hands over
+  the state whole (review round 2)**: the list, the facade's state and the load-failed ref go to `syncReminderSince` as they are; the times
+  and dismissals the reminder reads (`lastBackupAt`, `lastAttemptAt`, the two snoozes) are one value (`ReminderMarks`) that
+  `recordBackupOutcome` and `dismissBar` return the update for, and `dismissBar` takes the plan itself, so it always dismisses the bar the plan
+  chose. Nothing in a call in `App.tsx` is a value it made up, so there is no field to get wrong there.
 - *Early warning.* `judgeSpace` gives amber at 70% of quota used or less than 200 MiB free, red at 90% or less than 50 MiB free
   (`SPACE_AMBER_RATIO`, `SPACE_RED_RATIO`, `SPACE_AMBER_FREE_BYTES`, `SPACE_RED_FREE_BYTES`). `readSpaceStatus` never throws: a missing
   `navigator.storage`, a missing `estimate`, one that throws, one that does not answer within 2 s (`ESTIMATE_TIMEOUT_MS`), one without
-  numbers and a quota of 0 all give "unknown", and unknown shows nothing. This read feeds the bars and Settings only; nothing waits on it
-  except itself. **The two absolute thresholds only decide on small quotas** (below about 667 MB for the 200 MB line, about 500 MB for the
+  numbers and a quota of 0 all give "unknown", and unknown shows nothing. **The 2 s limit is on every read of the browser's storage
+  (review round 2):** `readStorageHealth` (and so `readSpaceStatus` and the read at launch) waits at most 2 s for each of `persisted()` and
+  `estimate()`, and asks both at once, so it never takes longer than 2 s; an answer that did not come in time is "cannot tell". This read
+  feeds the bars and Settings only; nothing waits on it except itself. **The two absolute thresholds only decide on small quotas** (below about 667 MB for the 200 MB line, about 500 MB for the
   50 MB line); above that the ratio comes first. That is the text's rule kept as written, and 5d's device numbers are what can say whether it
   is right.
 - *Where it shows.* Library: one bar at a time, from `pickLibraryBar`, in this order: red, amber, the 100 MiB large-library nudge (P1b), the
@@ -1969,8 +1975,9 @@ Release A pick up. Review round 1 changed several things below; they say so.
   `region`s, so a screen reader does not read them again at every launch. Buttons are "Back up" (disabled while a backup runs) and "Not
   now". The bar never takes the focus when it appears. **Focus when it goes (review round 1):** "Not now" moves the focus to the Library
   heading first if it was inside the bar, and "Back up" remembers that it was, and if the bar clears when the backup is done and the focus is
-  on nothing, the heading gets it (`moveFocusOutOfBar`, `restoreFocusAfterBarCleared`; the heading is `h1#library-heading`, `tabIndex={-1}`,
-  not a tab stop; focus that went anywhere else is never taken). Settings: the line "Storage is getting full." or "Storage is almost
+  on nothing, the heading gets it (`releaseFocusFromBar`, `returnFocusToLibrary`; the heading is `h1#library-heading`, `tabIndex={-1}`,
+  not a tab stop; focus that went anywhere else is never taken; **both move it with `focus({ preventScroll: true })`, review round 2**, so
+  the page does not jump). Settings: the line "Storage is getting full." or "Storage is almost
   full." with its body (a plain paragraph, no live region), the line "About 41 MB used. About 2.1 GB of space left.", and the reminder line,
   under "Last backed up ...". `planStorageUi` decides all of it from plain values: the view must be the library, the archive loaded, no
   save problem showing, and a library with at least one memoir (an empty library gets no low-storage bar and no reminder).
@@ -2001,7 +2008,10 @@ Release A pick up. Review round 1 changed several things below; they say so.
   (`ensureReminderSince`). **It is cleared whenever a loaded library is seen empty (review round 1, m1)**: Delete all in this tab, an
   older build's Delete all, a clear that finished at launch, or the last memoir removed one by one; but not while the empty list may be
   wrong (the library failed to load, its size is unknown, records are damaged, a Delete all is pending, the library is read-only). "Changed
-  since" is the latest memoir `updatedAt`, **and a time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
+  since" is the latest memoir `updatedAt`, **measured from the last saved backup, never from a share (review round 2)**: a share may have
+  been cancelled, so a library that was edited before the share and never saved as a backup is still reminded (14 days after the share),
+  whether or not it is edited again. With a share and no saved backup, it is measured from the first sight of the library; with neither,
+  there is nothing to measure from and any memoir counts, as before. **A time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
   on a device whose clock ran ahead does not stay "newer than every backup" for ever. Dismissing writes the 7-day snooze. The same line in
   Settings ignores the snooze: the snooze is for the bar. Wording: "Your last backup was 12 days ago." / "You last shared a backup 12 days
   ago." / "Your library hasn't been backed up yet.", then "A backup keeps your memoirs safe." (or, when not persisted, "This device may clear
@@ -2051,16 +2061,16 @@ Release A pick up. Review round 1 changed several things below; they say so.
     "... if it runs short of room" -> "... short of space".
   A copy test (`copy-review.test.ts`) checks every line of 5a, 5b and 5c against the docs 16 rules (no exclamation marks, the banned
   words, sentence case, no "archive", no "you deleted" for an older build's Delete all, no sealed memoir named, buttons are verbs).
-- *Tests.* 88 new (1305 before, 1393 after, in the app suite). `storage-health.test.ts` (8 -> 40): the thresholds at both edges on a small and
+- *Tests.* 93 new (1305 before, 1398 after, in the app suite). `storage-health.test.ts` (8 -> 43): the thresholds at both edges on a small and
   a large quota; `navigator.storage` missing, `estimate` throwing, hanging, lacking numbers, quota 0; the advisory room check (edges, zero
   bytes, no timeout hang) and that nothing in the module refuses a save; `persist()`; the reminder with a fake clock over weeks (30, 14,
   changed since, a share holding 14 days, a backup 30, first sight, snooze 7 days, a snooze with a future time, the low-storage snooze
   coming back at a worse level); `latestChange` and a future time; `pickLibraryBar` and `planStorageUi`; the status lines.
-  `storage-effects.test.ts` (15, new in review round 1): each effect of `App.tsx` against fakes: `persisted()` at launch and `persist()`
+  `storage-effects.test.ts` (17, new in review round 1, extended in round 2): each effect of `App.tsx` against fakes: `persisted()` at launch and `persist()`
   after a save (granted, denied, cannot say, an answer that came late), first sight (one memoir is enough, not moved by later looks), a
   library seen empty forgets it and each doubt that stops that (count unknown, damaged, load failed, Delete all pending, read-only),
   Delete all, the attempt recorder, what the screen takes from a backup outcome (a share, a download, a failure, a refusing store), the
-  dismissals per bar, the room read, the plan reading its first-sight time from the store, and both focus moves.
+  dismissals per bar, the room read, the plan reading its first-sight time from the store, and the focus moves (with `preventScroll`).
   `storage-health-copy.test.ts` (10), `copy-review.test.ts` (10), `ui/storage-health-ui.test.ts` (13: roles, no focus, buttons, both Settings
   lines, no live region on the low-storage line, the heading's id), `storage-health-wiring.test.ts` (1), `save-problem.test.ts` (+2),
   `backup-flow.test.ts` (+3: the share sheet records an attempt, a download a backup, the attempt only after delivery),
@@ -2080,6 +2090,13 @@ Release A pick up. Review round 1 changed several things below; they say so.
   moves and the persist question removed). **Two did not fail and are the same program:** the plan reading `readReminderSince() ?? lastBackupAt`
   (a backup already counts from its own time, so using it as the first-sight time changes nothing), and a no-op edit to `describeSharedStatus`.
   The plan can no longer be given a first-sight time by `App.tsx` at all (`planStorageUiFromStore` takes none).
+- *Review round 2 mutations.* Fourteen more, all caught (the four call-site changes of the review, as the closest equivalents now that the
+  call sites hold no made-up values: the load-failed flag fixed to true, the two outcome fields swapped, the dismissal fixed to the reminder bar,
+  and the list reduced above 1000 memoirs; a share hiding changes, the baseline with no first sight or none at all; focus without
+  `preventScroll` in both moves; the timeout missing on `estimate()`, on `persisted()`, not passed on by `readSpaceStatus`, and the two
+  questions asked one after the other). The call-site ones are caught by the one source-contract test, which now pins the exact argument text of
+  `syncReminderSince`, `dismissBar`, `onNotNow` and `recordBackupOutcome`; that is the weakest kind of test, kept to the four calls that
+  carry state.
 - *Not done, on purpose.* A switch in Settings to turn the reminder off (open question: 3.13 says "never blocks", the snooze is the
   only control); the privacy sentence in Settings (5a to 5c wrote no new sentence about what is stored, so there was nothing to review;
   `privacy.ts` is untouched); a toast or a second line when a save is refused (it is the browser's refusal and the existing notice words it);
@@ -2089,7 +2106,9 @@ Release A pick up. Review round 1 changed several things below; they say so.
   both WebViews): they settle whether 70% / 90% and 200 / 50 MB are right, in particular on iOS (where `estimate()` may be coarse or
   missing) and where a quota is a share of free disk (the absolute lines only matter on small quotas). Also print how long
   `estimate()` takes and whether it is right after a large write: both decide whether the refusal before a write (deferred above, library
-  layout only) can ever be turned on. The amber and red read waits on `estimate()` for at most 2 s, but no save waits on it.
+  layout only) can ever be turned on. **Neither `checkRoomForSave` nor `estimateNewAssetBytes` is used by anything in Release A** (no
+  save calls them, nothing in the UI shows them): they are written, fixed and tested, and wait for this decision, so 5d is where they
+  first run against a real browser. The amber and red read waits on `estimate()` for at most 2 s, but no save waits on it.
 - *For Release A (6).* In the rehearsal: simulate a small quota (devtools "Simulate custom storage quota") and see amber and red, and that a
   save is still attempted and the browser's own refusal gives the existing notice; set the three `localStorage` keys by hand to see the
   reminder at 30 days (14 after a share, 14 when not persisted); check on Android and iOS that the share sheet records an attempt, shows

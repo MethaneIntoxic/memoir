@@ -18,18 +18,25 @@ test('App.tsx calls the storage effects, and no save waits on a room check', () 
     'syncReminderSince',
     'forgetReminderSinceAfterDeleteAll',
     'makeAttemptRecorder',
-    'applyBackupOutcome',
+    'readReminderMarks',
+    'recordBackupOutcome',
     'dismissBar',
     'refreshSpaceStatus',
     'planStorageUiFromStore',
-    'moveFocusOutOfBar',
-    'restoreFocusAfterBarCleared',
+    'focusIsInBar',
+    'releaseFocusFromBar',
+    'returnFocusToLibrary',
   ]) {
     assert.match(app, new RegExp(`\\b${name}\\(`), `App.tsx calls ${name}`)
   }
   // The low-room bar is one component, and Settings gets its lines from the same plan.
   assert.equal((app.match(/<LibraryBackupBar\b/g) ?? []).length, 1)
   assert.match(app, /sharedBackupLine=\{describeSharedStatus\(/)
+  // What App hands over is the state itself, whole, so nothing in the call can be a made-up value: the functions decide what it means.
+  assert.match(app, /syncReminderSince\(\{ archiveReady, memoirs, archiveCountUnknown, damagedCount, loadFailedRef: archiveLoadFailedRef, libraryState \}\)/)
+  assert.match(app, /dismissBar\(storageUi\)/)
+  assert.match(app, /onNotNow=\{dismissLibraryBar\}/)
+  assert.match(app, /recordBackupOutcome\(outcome\)/)
   // The old hard refusal is gone: nothing here asks the room check, and nothing in the save path reads the estimate.
   for (const name of ['assertRoomForSave', 'checkRoomForSave', 'estimateNewAssetBytes', 'readSpaceStatus', 'requestPersistentStorage']) {
     assert.doesNotMatch(app, new RegExp(`\\b${name}\\b`), `App.tsx does not use ${name} itself`)

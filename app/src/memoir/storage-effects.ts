@@ -3,7 +3,11 @@ import {
   ensureReminderSince,
   isPersistenceDenied,
   planStorageUi,
+  readBackupSnoozedAt,
+  readLastBackupAt,
+  readLastBackupAttemptAt,
   readReminderSince,
+  readSpaceSnooze,
   readSpaceStatus,
   readStorageHealth,
   requestPersistentStorage,
@@ -11,6 +15,7 @@ import {
   writeLastBackupAttemptAt,
   writeSpaceSnooze,
   type KeyValueStorageLike,
+  type LibraryBar,
   type SpaceSnooze,
   type SpaceStatus,
   type StorageManagerLike,
@@ -52,32 +57,42 @@ export async function askBrowserToKeepLibrary(input: {
 
 export type ReminderSinceChange = 'started' | 'cleared' | 'kept' | 'none'
 
+/** What `App.tsx` knows about the library, handed over as it is: the functions here decide what it means. */
+export type LibrarySeen = {
+  archiveReady: boolean
+  /** The list on screen. */
+  memoirs: ReadonlyArray<unknown>
+  archiveCountUnknown: boolean
+  damagedCount: number
+  /** The ref that says the library failed to load (read here, so a caller cannot hand over a stale value). */
+  loadFailedRef: { current: boolean }
+  /** `libraryState.clear` and `libraryState.readOnly` of the facade: anything but null is a Delete all pending / a library this build cannot write. */
+  libraryState: { clear: unknown; readOnly: unknown }
+}
+
 /**
  * Keeps the time this device first saw a library with memoirs, which the reminder counts from when there is no backup. A library that is
  * loaded and has memoirs starts it (once). A library that is loaded and **empty** forgets it, whatever emptied it: an older build's
  * Delete all, a clear that finished at launch, or removing the memoirs one by one. While the empty list may not be the truth (the library
  * failed to load, its size is unknown, some records are damaged, a Delete all is pending or the library is read-only) nothing changes.
  */
-export function syncReminderSince(input: {
-  archiveReady: boolean
-  memoirCount: number
-  /** Why an empty list may not be the truth: any of these makes "empty" mean nothing. */
-  archiveCountUnknown: boolean
-  damagedCount: number
-  loadFailed: boolean
-  deleteAllPending: boolean
-  readOnly: boolean
-  storage?: Storage
-  now?: Date | string | number
-}): ReminderSinceChange {
-  if (!input.archiveReady) return 'none'
-  if (input.memoirCount > 0) {
-    const had = readReminderSince(input.storage, input.now)
-    return ensureReminderSince(input.now, input.storage) !== null && had === null ? 'started' : 'kept'
+export function syncReminderSince(
+  seen: LibrarySeen,
+  options: { storage?: Storage; now?: Date | string | number } = {},
+): ReminderSinceChange {
+  if (!seen.archiveReady) return 'none'
+  const { storage, now } = options
+  if (seen.memoirs.length > 0) {
+    const had = readReminderSince(storage, now)
+    return ensureReminderSince(now, storage) !== null && had === null ? 'started' : 'kept'
   }
-  const emptyIsTrue = !input.archiveCountUnknown && input.damagedCount === 0 && !input.loadFailed && !input.deleteAllPending && !input.readOnly
+  const emptyIsTrue = !seen.archiveCountUnknown
+    && seen.damagedCount === 0
+    && !seen.loadFailedRef.current
+    && seen.libraryState.clear === null
+    && seen.libraryState.readOnly === null
   if (!emptyIsTrue) return 'none'
-  clearReminderSince(input.storage)
+  clearReminderSince(storage)
   return 'cleared'
 }
 
@@ -91,47 +106,64 @@ export function makeAttemptRecorder(storage?: Storage): (at: Date) => string | n
   return (at) => writeLastBackupAttemptAt(at, storage)
 }
 
+/** The times and dismissals the screen shows the reminder and the bars from, kept as one value so each change is made, and tested, in one place. */
+export type ReminderMarks = {
+  lastBackupAt: string | null
+  lastAttemptAt: string | null
+  backupSnoozedAt: string | null
+  spaceSnooze: SpaceSnooze | null
+}
+
+export function readReminderMarks(storage?: Storage, now?: Date | string | number): ReminderMarks {
+  return {
+    lastBackupAt: readLastBackupAt(storage, now),
+    lastAttemptAt: readLastBackupAttemptAt(storage, now),
+    backupSnoozedAt: readBackupSnoozedAt(storage, now),
+    spaceSnooze: readSpaceSnooze(storage, now),
+  }
+}
+
 export type BackupOutcomeTimes = { ok: boolean; recordedAt?: string | null; attemptedAt?: string | null }
 
 /**
- * After a backup: the screen learns the time of a saved backup and of a share-sheet attempt, and a successful one (either kind) quiets the
- * backup bars for 7 days (a phone's share sheet cannot confirm a save, so it makes no backup time, but the bars still rest).
+ * After a backup: a successful one (either kind) quiets the backup bars for 7 days (kept in storage here), and the marks take the time of a saved
+ * backup and of a share-sheet attempt (a phone's share sheet cannot confirm a save, so it makes no backup time). Returns what to do to the marks,
+ * or null when the backup failed and nothing changes. The returned function is pure, so it is safe as a state update.
  */
-export function applyBackupOutcome(
+export function recordBackupOutcome(
   outcome: BackupOutcomeTimes,
-  set: {
-    setLastBackupAt: (at: string) => void
-    setLastAttemptAt: (at: string) => void
-    setBackupSnoozedAt: (at: string) => void
-  },
   options: { storage?: Storage; now?: Date } = {},
-): void {
-  if (!outcome.ok) return
-  if (outcome.recordedAt) set.setLastBackupAt(outcome.recordedAt)
-  if (outcome.attemptedAt) set.setLastAttemptAt(outcome.attemptedAt)
+): ((marks: ReminderMarks) => ReminderMarks) | null {
+  if (!outcome.ok) return null
   const now = options.now ?? new Date()
-  set.setBackupSnoozedAt(writeBackupSnoozedAt(now, options.storage) ?? now.toISOString())
+  const snoozedAt = writeBackupSnoozedAt(now, options.storage) ?? now.toISOString()
+  return (marks) => ({
+    ...marks,
+    lastBackupAt: outcome.recordedAt ? outcome.recordedAt : marks.lastBackupAt,
+    lastAttemptAt: outcome.attemptedAt ? outcome.attemptedAt : marks.lastAttemptAt,
+    backupSnoozedAt: snoozedAt,
+  })
 }
 
-export type DismissibleBar = 'space-amber' | 'space-red' | 'large' | 'reminder'
-
-/** "Not now" on the Library's backup bar: a low-room line is kept away for 7 days at its level, the others as the nudge always was. */
+/**
+ * "Not now" on the bar the Library shows (`plan.bar`, as the plan chose it, so the dismissal is always of the bar that was on screen): a
+ * low-storage line is kept away for 7 days at its level, the others as the nudge always was. Null when no bar is showing.
+ */
 export function dismissBar(
-  bar: DismissibleBar,
-  set: {
-    setSpaceSnooze: (snooze: SpaceSnooze) => void
-    setBackupSnoozedAt: (at: string) => void
-  },
+  plan: { bar: LibraryBar | null },
   options: { storage?: Storage; now?: Date } = {},
-): void {
+): ((marks: ReminderMarks) => ReminderMarks) | null {
+  const bar = plan.bar
+  if (bar === null) return null
   const now = options.now ?? new Date()
   if (bar === 'space-amber' || bar === 'space-red') {
     const level = bar === 'space-red' ? 'red' : 'amber'
     // If the time can't be kept, hide it for this visit only.
-    set.setSpaceSnooze(writeSpaceSnooze(level, now, options.storage) ?? { level, at: now.toISOString() })
-    return
+    const spaceSnooze = writeSpaceSnooze(level, now, options.storage) ?? { level, at: now.toISOString() }
+    return (marks) => ({ ...marks, spaceSnooze })
   }
-  set.setBackupSnoozedAt(writeBackupSnoozedAt(now, options.storage) ?? now.toISOString())
+  const backupSnoozedAt = writeBackupSnoozedAt(now, options.storage) ?? now.toISOString()
+  return (marks) => ({ ...marks, backupSnoozedAt })
 }
 
 /** Reads the room left and hands it to the screen, unless the screen has moved on (`isCancelled`). Never throws. */
@@ -161,7 +193,7 @@ export function planStorageUiFromStore(
 // Focus: a bar that goes away must not leave the keyboard on nothing.
 
 /** The bits of a DOM element these functions use. */
-export type FocusableLike = { focus: () => void }
+export type FocusableLike = { focus: (options?: { preventScroll?: boolean }) => void }
 export type ContainerLike = { contains(node: unknown): boolean }
 
 /** Whether the element with focus is inside `container`. */
@@ -179,7 +211,7 @@ export function moveFocusOutOfBar(input: {
   target: FocusableLike | null | undefined
 }): boolean {
   if (!input.target || !focusIsInside(input.container, input.active)) return false
-  input.target.focus()
+  input.target.focus({ preventScroll: true })
   return true
 }
 
@@ -195,6 +227,28 @@ export function restoreFocusAfterBarCleared(input: {
 }): boolean {
   if (!input.hadFocus || !input.target) return false
   if (input.active != null && input.active !== input.body) return false
-  input.target.focus()
+  input.target.focus({ preventScroll: true })
   return true
+}
+
+/** The page, as far as these functions look at it (`document` fits). */
+export type PageLike = {
+  activeElement: unknown
+  body: unknown
+  getElementById(id: string): FocusableLike | null
+}
+
+/** Whether the focus is in the bar right now (asked when a button in it is pressed). */
+export function focusIsInBar(container: ContainerLike | null | undefined, page: PageLike): boolean {
+  return focusIsInside(container, page.activeElement)
+}
+
+/** "Not now": the focus goes from the bar to the Library heading before the bar goes. */
+export function releaseFocusFromBar(container: ContainerLike | null | undefined, page: PageLike): boolean {
+  return moveFocusOutOfBar({ container, active: page.activeElement, target: page.getElementById(LIBRARY_HEADING_ID) })
+}
+
+/** A bar that cleared after a backup: the focus it held goes to the Library heading if it is on nothing now. */
+export function returnFocusToLibrary(hadFocus: boolean, page: PageLike): boolean {
+  return restoreFocusAfterBarCleared({ hadFocus, active: page.activeElement, body: page.body, target: page.getElementById(LIBRARY_HEADING_ID) })
 }

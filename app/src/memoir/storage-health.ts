@@ -105,8 +105,32 @@ export async function requestPersistentStorage(
   }
 }
 
+/**
+ * The answer of `ask`, or null if it throws (also when it throws before it returns a promise) or has not answered within `timeoutMs`. Whatever
+ * the browser does, the caller is not held longer than that.
+ */
+async function answerWithin<T>(ask: () => Promise<T> | T, timeoutMs: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      (async () => ask())(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs)
+      }),
+    ])
+  } catch {
+    return null
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
+/** What the browser says about keeping and sizing the library. Each question waits at most `timeoutMs` (2 s), and both are asked at once, so this never takes longer. */
 export async function readStorageHealth(
   storage?: StorageManagerLike | null,
+  timeoutMs: number = ESTIMATE_TIMEOUT_MS,
 ): Promise<StorageHealth> {
   const manager = storage !== undefined ? storage : getStorageManager()
   if (!manager) {
@@ -123,30 +147,13 @@ export async function readStorageHealth(
   const hasPersist = typeof manager.persist === 'function'
   const supported = hasPersisted || hasEstimate || hasPersist
 
-  let persisted: boolean | null = null
-  if (typeof manager.persisted === 'function') {
-    try {
-      const value = await manager.persisted()
-      if (typeof value === 'boolean') {
-        persisted = value
-      }
-    } catch {
-      persisted = null
-    }
-  }
-
-  let usageBytes: number | null = null
-  let quotaBytes: number | null = null
-  if (typeof manager.estimate === 'function') {
-    try {
-      const estimate = await manager.estimate()
-      usageBytes = readFiniteNonNegativeNumber(estimate?.usage)
-      quotaBytes = readFiniteNonNegativeNumber(estimate?.quota)
-    } catch {
-      usageBytes = null
-      quotaBytes = null
-    }
-  }
+  const [persistedAnswer, estimate] = await Promise.all([
+    typeof manager.persisted === 'function' ? answerWithin(() => manager.persisted!(), timeoutMs) : null,
+    typeof manager.estimate === 'function' ? answerWithin(() => manager.estimate!(), timeoutMs) : null,
+  ])
+  const persisted = typeof persistedAnswer === 'boolean' ? persistedAnswer : null
+  const usageBytes = readFiniteNonNegativeNumber(estimate?.usage)
+  const quotaBytes = readFiniteNonNegativeNumber(estimate?.quota)
 
   return {
     supported,
@@ -426,12 +433,13 @@ export function judgeSpace(input: {
   return { level, usedBytes, freeBytes, quotaBytes: quota }
 }
 
-/** Reads the estimate and judges it. `libraryBytes` is the library's own count. Never throws. */
+/** Reads the estimate and judges it. `libraryBytes` is the library's own count. Never throws, and waits at most `timeoutMs` (2 s). */
 export async function readSpaceStatus(
   libraryBytes: number | null,
   storage?: StorageManagerLike | null,
+  timeoutMs: number = ESTIMATE_TIMEOUT_MS,
 ): Promise<SpaceStatus> {
-  const health = await readStorageHealth(storage)
+  const health = await readStorageHealth(storage, timeoutMs)
   return judgeSpace({ usageBytes: health.usageBytes, quotaBytes: health.quotaBytes, libraryBytes })
 }
 
@@ -462,29 +470,16 @@ export async function checkRoomForSave(
     return { ok: true }
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    const estimate = await Promise.race([
-      manager.estimate(),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), timeoutMs)
-      }),
-    ])
-    const usage = readFiniteNonNegativeNumber(estimate?.usage)
-    const quota = readFiniteNonNegativeNumber(estimate?.quota)
-    if (usage === null || quota === null || quota === 0) {
-      return { ok: true }
-    }
-    const needBytes = Math.ceil(newAssetBytes * SAVE_COST_FACTOR)
-    const freeBytes = quota - usage
-    return freeBytes < needBytes ? { ok: false, needBytes, freeBytes } : { ok: true }
-  } catch {
+  const ask = manager.estimate
+  const estimate = await answerWithin(() => ask.call(manager), timeoutMs)
+  const usage = readFiniteNonNegativeNumber(estimate?.usage)
+  const quota = readFiniteNonNegativeNumber(estimate?.quota)
+  if (usage === null || quota === null || quota === 0) {
     return { ok: true }
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer)
-    }
   }
+  const needBytes = Math.ceil(newAssetBytes * SAVE_COST_FACTOR)
+  const freeBytes = quota - usage
+  return freeBytes < needBytes ? { ok: false, needBytes, freeBytes } : { ok: true }
 }
 
 /**
@@ -640,8 +635,11 @@ export function evaluateBackupReminder(input: BackupReminderInput): BackupRemind
     return { due: false }
   }
 
+  // "Changed since" is measured from the last real backup. A share-sheet attempt does not move it (it may have been cancelled, and a library
+  // that is not edited after it must still be reminded of): with a share and no backup it is measured from the first sight of the library.
   const changedMs = latestMs([input.changedAt])
-  if (changedMs === null || (doneMs !== null && changedMs <= doneMs)) {
+  const changedSinceMs = backedUpMs ?? (attemptMs !== null ? sinceMs : null)
+  if (changedMs === null || (changedSinceMs !== null && changedMs <= changedSinceMs)) {
     return { due: false }
   }
 

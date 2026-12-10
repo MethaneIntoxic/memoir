@@ -92,29 +92,23 @@ import {
   formatLastBackup,
   judgeSpace,
   latestChange,
-  readBackupSnoozedAt,
-  readLastBackupAt,
-  readLastBackupAttemptAt,
-  readSpaceSnooze,
   writeLastBackupAt,
-  type SpaceSnooze,
   type SpaceStatus,
 } from './memoir/storage-health.ts'
 import {
-  applyBackupOutcome,
   askBrowserToKeepLibrary,
   dismissBar,
-  focusIsInside,
+  focusIsInBar,
   forgetReminderSinceAfterDeleteAll,
-  LIBRARY_HEADING_ID,
   makeAttemptRecorder,
-  moveFocusOutOfBar,
   planStorageUiFromStore,
   readPersistenceOnLaunch,
+  readReminderMarks,
+  recordBackupOutcome,
   refreshSpaceStatus,
-  restoreFocusAfterBarCleared,
+  releaseFocusFromBar,
+  returnFocusToLibrary,
   syncReminderSince,
-  type DismissibleBar,
 } from './memoir/storage-effects.ts'
 import { describeBackupReminder, describeReminderLine, describeStorageUse } from './memoir/storage-health-copy.ts'
 import { LibraryBackupBar } from './memoir/ui/LibraryBackupBar.tsx'
@@ -314,7 +308,6 @@ function App() {
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
   const previousModalRef = useRef<typeof modal>(null)
-  const [lastBackupAt, setLastBackupAt] = useState<string | null>(() => readLastBackupAt())
   const [isBackingUp, setIsBackingUp] = useState(false)
   const [isRestoringBackup, setIsRestoringBackup] = useState(false)
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
@@ -325,11 +318,11 @@ function App() {
   const saveProblemTokenRef = useRef(0)
   const doneButtonRef = useRef<HTMLButtonElement | null>(null)
   const backingUpRef = useRef(false)
-  const [backupSnoozedAt, setBackupSnoozedAt] = useState<string | null>(() => readBackupSnoozedAt())
   const libraryBytes = useMemo(() => estimateArchiveBytes(memoirs), [memoirs])
   // Room on the device and the backup reminder (docs/19, 3.12, 3.13). Read from localStorage and `navigator.storage` only: nothing here opens a database.
-  const [lastAttemptAt, setLastAttemptAt] = useState<string | null>(() => readLastBackupAttemptAt())
-  const [spaceSnooze, setSpaceSnooze] = useState<SpaceSnooze | null>(() => readSpaceSnooze())
+  // The time of the last backup, of the last share-sheet attempt, and what was dismissed: one value, changed by the functions of `storage-effects.ts`.
+  const [marks, setMarks] = useState(() => readReminderMarks())
+  const { lastBackupAt, lastAttemptAt, backupSnoozedAt, spaceSnooze } = marks
   const [spaceStatus, setSpaceStatus] = useState<SpaceStatus>({ level: 'unknown', usedBytes: null, freeBytes: null, quotaBytes: null })
   // True when the browser does not keep the library for sure (`persisted()` is false, or it said no when asked), which brings the reminder forward.
   const [persistenceDenied, setPersistenceDenied] = useState(false)
@@ -390,20 +383,9 @@ function App() {
 
   // The first time this device sees a library with memoirs is where the reminder counts from when there is no backup. A library seen empty
   // forgets it (an older build's Delete all, a clear that finished at launch, the last memoir removed). Not while the empty list may be wrong.
-  const deleteAllPending = libraryState.clear !== null
-  const libraryReadOnly = libraryState.readOnly !== null
-  const memoirTotal = memoirs.length
   useEffect(() => {
-    syncReminderSince({
-      archiveReady,
-      memoirCount: memoirTotal,
-      archiveCountUnknown,
-      damagedCount,
-      loadFailed: archiveLoadFailedRef.current,
-      deleteAllPending,
-      readOnly: libraryReadOnly,
-    })
-  }, [archiveReady, memoirTotal, archiveCountUnknown, damagedCount, deleteAllPending, libraryReadOnly])
+    syncReminderSince({ archiveReady, memoirs, archiveCountUnknown, damagedCount, loadFailedRef: archiveLoadFailedRef, libraryState })
+  }, [archiveReady, memoirs, archiveCountUnknown, damagedCount, libraryState])
 
   // Room left, read when the Library or Settings is shown and again after the library changes. A read that is out of date is dropped.
   const showsStorage = view === 'archive' || view === 'settings'
@@ -1587,7 +1569,8 @@ function App() {
         recordAttempt: makeAttemptRecorder(),
       })
       // A phone's share sheet can't confirm a save, so it makes an attempt time and no backup time. Both quiet the bars for a while.
-      applyBackupOutcome(outcome, { setLastBackupAt, setLastAttemptAt, setBackupSnoozedAt })
+      const marked = recordBackupOutcome(outcome)
+      if (marked) setMarks(marked)
       if (outcome.ok && kept && failedSaveRef.current) {
         failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
       }
@@ -1639,14 +1622,15 @@ function App() {
   }
 
   /** "Not now" on the Library's backup bar. Focus inside the bar moves to the Library heading first, so it is not lost when the bar goes. */
-  function dismissLibraryBar(bar: DismissibleBar) {
-    moveFocusOutOfBar({ container: libraryBarRef.current, active: document.activeElement, target: document.getElementById(LIBRARY_HEADING_ID) })
-    dismissBar(bar, { setSpaceSnooze, setBackupSnoozedAt })
+  function dismissLibraryBar() {
+    releaseFocusFromBar(libraryBarRef.current, document)
+    const dismissed = dismissBar(storageUi)
+    if (dismissed) setMarks(dismissed)
   }
 
   /** "Back up" on the Library's bar. If the bar goes when the backup is done, the focus it held goes to the Library heading. */
   function backUpFromLibraryBar() {
-    barHadFocusRef.current = focusIsInside(libraryBarRef.current, document.activeElement)
+    barHadFocusRef.current = focusIsInBar(libraryBarRef.current, document)
     void backupFromNudge()
   }
 
@@ -1756,7 +1740,7 @@ function App() {
   }
 
   // The backup reminder and the low-room line (docs/19, 3.12, 3.13). One backup bar at a time on the Library, and the same facts in Settings.
-  const { bar: libraryBar, reminder: backupReminder, spaceLevel } = planStorageUiFromStore({
+  const storageUi = planStorageUiFromStore({
     view,
     archiveReady,
     saveProblem: saveProblem !== null,
@@ -1770,6 +1754,7 @@ function App() {
     backupSnoozedAt,
     largeLibrary: shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }),
   })
+  const { bar: libraryBar, reminder: backupReminder, spaceLevel } = storageUi
   const reminderText = backupReminder.due
     ? describeBackupReminder({ basis: backupReminder.basis, lastAt: backupReminder.lastAt, denied: persistenceDenied })
     : ''
@@ -1778,7 +1763,7 @@ function App() {
     if (isBackingUp || !barHadFocusRef.current) return
     barHadFocusRef.current = false
     if (libraryBar === null) {
-      restoreFocusAfterBarCleared({ hadFocus: true, active: document.activeElement, body: document.body, target: document.getElementById(LIBRARY_HEADING_ID) })
+      returnFocusToLibrary(true, document)
     }
   }, [isBackingUp, libraryBar])
   // With no estimate the library's own count stands in, so Settings can still say how big it is.
@@ -1862,7 +1847,7 @@ function App() {
               reminderText={reminderText}
               busy={isBackingUp || isRestoringBackup}
               onBackUp={backUpFromLibraryBar}
-              onNotNow={() => dismissLibraryBar(libraryBar)}
+              onNotNow={dismissLibraryBar}
             />
           </div>
         ) : null}

@@ -548,8 +548,28 @@ test("a backup handed to a phone's share sheet counts: it restarts the clock and
   assert.deepEqual(evaluateBackupReminder({ ...base, lastBackupAt: daysBefore(40), lastAttemptAt: daysBefore(31) }), { due: true, basis: 'share', lastAt: daysBefore(31) })
   // The other way round, the saved backup is the later one.
   assert.deepEqual(evaluateBackupReminder({ ...base, lastBackupAt: daysBefore(31), lastAttemptAt: daysBefore(40) }), { due: true, basis: 'backup', lastAt: daysBefore(31) })
-  // A share after the last change quiets it (nothing changed since).
-  assert.deepEqual(evaluateBackupReminder({ ...base, changedAt: daysBefore(50), lastBackupAt: null, lastAttemptAt: daysBefore(31) }), { due: false })
+  // A share is not a backup (the person may have cancelled it), so an edit that came before the share still counts as "changed since":
+  // with no saved backup the change is measured from the first sight of the library, and the share does not hide it.
+  assert.deepEqual(
+    evaluateBackupReminder({ ...base, changedAt: daysBefore(50), lastBackupAt: null, lastAttemptAt: daysBefore(31) }),
+    { due: true, basis: 'share', lastAt: daysBefore(31) },
+  )
+  // Nothing changed since the first sight: nothing to be reminded of.
+  assert.deepEqual(evaluateBackupReminder({ ...base, changedAt: daysBefore(500), lastBackupAt: null, lastAttemptAt: daysBefore(31) }), { due: false })
+  // With a saved backup, the change is measured from that backup, not from the later share: edited after the backup, shared, never edited again.
+  assert.deepEqual(
+    evaluateBackupReminder({ ...base, changedAt: daysBefore(35), lastBackupAt: daysBefore(40), lastAttemptAt: daysBefore(31) }),
+    { due: true, basis: 'share', lastAt: daysBefore(31) },
+  )
+  // Not edited since the saved backup: quiet, whatever the share.
+  assert.deepEqual(evaluateBackupReminder({ ...base, changedAt: daysBefore(45), lastBackupAt: daysBefore(40), lastAttemptAt: daysBefore(31) }), { due: false })
+})
+
+test('a share that was cancelled does not silence a library that has never been backed up and is not edited again', () => {
+  // First seen 60 days ago, last edited 50 days ago, shared 20 days ago (and the person cancelled it in the sheet). Nothing was saved.
+  const base = { memoirCount: 2, changedAt: daysBefore(50), sinceAt: daysBefore(60), lastBackupAt: null, lastAttemptAt: daysBefore(20), persistenceDenied: false }
+  assert.equal(evaluateBackupReminder({ ...base, now: NOW }).due, true, 'asks again 14 days after the share')
+  assert.equal(evaluateBackupReminder({ ...base, now: new Date(NOW.getTime() - 7 * DAY_MS) }).due, false, 'but not before those 14 days')
 })
 
 test('with no backup at all the clock starts when this device first saw a library with memoirs, never before', () => {
@@ -652,11 +672,10 @@ test('a fake clock moves the reminder from quiet to due to snoozed to due again,
   writeLastBackupAttemptAt(at(37), storage)
   snoozedAt = at(37).toISOString()
   assert.deepEqual(state(40), { due: false, shown: false })
-  assert.deepEqual(state(66), { due: false, shown: false }, 'nothing changed since, so it never asks again')
-  // An edit on day 50: the share holds the reminder off for 14 days (it may have been cancelled), so it is due on day 51, not day 67.
-  memoirs.push({ updatedAt: at(50).toISOString() })
+  // The share holds the reminder off for 14 days (it may have been cancelled in the sheet). Nothing was edited after it, but the library was
+  // never saved as a backup, so it asks again on day 51 rather than never.
   assert.equal(state(50).due, false)
-  assert.equal(state(51).due, true)
+  assert.deepEqual(state(51), { due: true, shown: true })
   // A saved backup on day 70 ends it again.
   writeLastBackupAt(at(70), storage)
   assert.deepEqual(state(71), { due: false, shown: false })
@@ -805,4 +824,53 @@ test('a memoir with a time in the future is a change of now, not of that day, an
   const due = (lastBackupAt: string | null) => evaluateBackupReminder({ now: later, memoirCount: 1, changedAt, lastBackupAt, lastAttemptAt: null, sinceAt: now.toISOString(), persistenceDenied: false }).due
   assert.equal(due(null), true)
   assert.equal(due(backupAt), false)
+})
+
+test('the read of persistence and room waits at most 2 s on each question, both asked at once, and never throws', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const never = () => new Promise<never>(() => {})
+  const hung: StorageManagerLike = { persisted: never, estimate: never }
+  let settled = false
+  const health = readStorageHealth(hung)
+  void health.then(() => { settled = true })
+  t.mock.timers.tick(ESTIMATE_TIMEOUT_MS - 1)
+  await Promise.resolve()
+  assert.equal(settled, false, 'still waiting just before the timeout')
+  t.mock.timers.tick(1)
+  assert.deepEqual(await health, { supported: true, persisted: null, usageBytes: null, quotaBytes: null }, 'one 2 s wait for both questions, not two')
+
+  // The room read on a browser that hangs says "unknown", after the same wait.
+  const status = readSpaceStatus(10 * MIB, hung)
+  t.mock.timers.tick(ESTIMATE_TIMEOUT_MS)
+  assert.equal((await status).level, 'unknown')
+
+  // Only one of the two hangs: the other answer is kept.
+  const half = readStorageHealth({ persisted: async () => false, estimate: never })
+  await new Promise((resolve) => setImmediate(resolve))
+  t.mock.timers.tick(ESTIMATE_TIMEOUT_MS)
+  assert.deepEqual(await half, { supported: true, persisted: false, usageBytes: null, quotaBytes: null })
+
+  // A different wait can be asked for.
+  const short = readStorageHealth(hung, 50)
+  t.mock.timers.tick(49)
+  await Promise.resolve()
+  t.mock.timers.tick(1)
+  assert.equal((await short).persisted, null)
+  const shortStatus = readSpaceStatus(10 * MIB, hung, 50)
+  t.mock.timers.tick(50)
+  assert.equal((await shortStatus).level, 'unknown', 'the room read passes its wait on')
+})
+
+test('a browser that answers at once is not waited for, and one that throws, even before it returns a promise, is "cannot tell"', async () => {
+  const quick = await readStorageHealth({ persisted: async () => true, estimate: async () => ({ usage: 5, quota: 10 }) })
+  assert.deepEqual(quick, { supported: true, persisted: true, usageBytes: 5, quotaBytes: 10 })
+  const throws = await readStorageHealth({
+    persisted: () => { throw new Error('sync boom') },
+    estimate: () => { throw new Error('sync boom') },
+  })
+  assert.deepEqual(throws, { supported: true, persisted: null, usageBytes: null, quotaBytes: null })
+  assert.equal((await readSpaceStatus(1, { estimate: () => { throw new Error('boom') } })).level, 'unknown')
+  assert.deepEqual(await readStorageHealth(null), { supported: false, persisted: null, usageBytes: null, quotaBytes: null })
+  // A value that is not a boolean is not an answer.
+  assert.equal((await readStorageHealth({ persisted: (async () => 'yes') as never })).persisted, null)
 })
