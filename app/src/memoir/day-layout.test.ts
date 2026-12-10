@@ -249,6 +249,35 @@ test('every photo count from 3 to 10 gets a grid that fits the page, with and wi
   }
 })
 
+test('with twenty photos the quote goes altogether, so the cells keep their minimum and the own words stay', () => {
+  const people = ['Maya', 'Sam']
+  const input = poster({
+    quote: '“We walked the harbour and ate by the market and then we talked until the last tram had gone and the lights were out along the whole front of the town.”',
+    photoCount: 20,
+    includeStamp: false,
+    details: details({ ownWords: LONG_WORDS, feeling: 'great', people, places: ['Lisbon'] }),
+  })
+  const layout = layoutPoster(ruler(), input, FONTS)
+  assert.equal(layout.quoteLines.length, 0, 'the quote is the last thing to give way, and it has')
+  assert.ok(layout.words.lines.length > 0, 'the own words are still there')
+  assert.ok(layout.cellHeight >= POSTER_MIN_CELL_HEIGHT, `cell ${layout.cellHeight}`)
+  assert.ok(layout.words.top + layout.words.lines.length * layout.words.lineHeight <= layout.footerTop - 24 + 0.5)
+  // With room for the quote, it is kept.
+  assert.ok(layoutPoster(ruler(), { ...input, photoCount: 6 }, FONTS).quoteLines.length > 0)
+})
+
+test('with far more photos than the poster can hold at its minimum, it still lays out inside the page, with smaller cells', () => {
+  const full = details({ ownWords: LONG_WORDS, feeling: 'good', people: ['Maya'], places: ['Lisbon'] })
+  for (const count of [25, 40, 200]) {
+    const layout = layoutPoster(ruler(), poster({ photoCount: count, includeStamp: true, details: full }), FONTS)
+    assert.ok(layout.cellHeight > 0, `${count} photos: cell ${layout.cellHeight}`)
+    assert.ok(layout.cellHeight < POSTER_MIN_CELL_HEIGHT, `${count} photos: the floor is the documented limit`)
+    assert.equal(layout.quoteLines.length, 0)
+    assert.ok(layout.words.lines.length > 0)
+    assert.ok(layout.gridTop + layout.gridHeight <= layout.footerTop, `${count}`)
+  }
+})
+
 test('the poster text comes from the memoir through the same readers as everything else, and a sealed memoir has no fields', () => {
   const sealed = make({ ownWords: 'Secret words', feeling: 'good', people: ['Maya'], places: ['Lisbon'], sealedUntil: '2999-01-01' })
   const layout = layoutPoster(ruler(), poster({ details: dayDetails(sealed, TODAY) }), FONTS)

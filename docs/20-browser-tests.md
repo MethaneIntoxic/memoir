@@ -162,7 +162,9 @@ Rules, held by the unit tests:
 - **Right to left**: text whose first letter is Hebrew, Arabic or another right to left script is set from the right edge on the canvas
   (`direction = "rtl"`), and is `dir="auto"` in the slideshow.
 - **The poster's photos keep a minimum height** (110 px). If the grid would get shorter, the quote loses lines first, then the line under the
-  title (to one line), then the own words (down to two lines).
+  title (to one line), then the own words (down to two lines), and last the quote goes altogether. That holds up to about 18 photos with the credit
+  and a long quote (about 21 without the credit, 24 with no fields at all). Past that the cells get smaller than 110 px rather than drop a photo: the poster
+  is every photo on one image. The app makes memoirs of a handful of photos, but an imported `.memoir` file has no cap (`day-layout.test.ts`, 20 and 200 photos).
 - **Sealed memoirs**: every output refuses a sealed memoir (`MEMOIR_SEALED`), and the readers (`dayDetails`) give nothing back for one that is
   still sealed. A test checks that no output module reads `memoir.ownWords`, `feeling`, `people` or `places` directly.
 - **Nothing leaves the device**: the fields go into the file or the screen the person asked for. They are not sent to the AI (docs/19, own words), and

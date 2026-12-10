@@ -98,6 +98,8 @@ const POSTER_SQUEEZE: readonly Choice[] = [
   { quoteLines: 1, detailLines: 1, wordsHeight: 144 },
   { quoteLines: 1, detailLines: 1, wordsHeight: 108 },
   { quoteLines: 1, detailLines: 1, wordsHeight: 72 },
+  // Last, the quote goes altogether: the own words are the person's, the quote is the app's.
+  { quoteLines: 0, detailLines: 1, wordsHeight: 72 },
 ]
 
 /**
@@ -126,7 +128,7 @@ function posterWith(ctx: LayoutContext, input: PosterInput, fonts: PosterFonts, 
   const headerHeight = metaTop + metaLines.length * POSTER_META_LINE_HEIGHT + 24
 
   ctx.font = fonts.quote
-  const quoteLines = input.quote ? wrapCanvasText(ctx, input.quote, contentWidth - 26, choice.quoteLines) : []
+  const quoteLines = input.quote && choice.quoteLines > 0 ? wrapCanvasText(ctx, input.quote, contentWidth - 26, choice.quoteLines) : []
   const quoteHeight = quoteLines.length * POSTER_QUOTE_LINE_HEIGHT
 
   const words = input.details.ownWords
@@ -190,7 +192,13 @@ function posterWith(ctx: LayoutContext, input: PosterInput, fonts: PosterFonts, 
 /**
  * The poster's geometry. The layout starts with everything at full size and, only if the photo grid would end up
  * with cells shorter than POSTER_MIN_CELL_HEIGHT, gives room back: the quote loses lines, then the line under the title
- * loses one, then the own words lose lines. A poster with none of the three fields comes out as it always did.
+ * loses one, then the own words lose lines, and last the quote goes altogether. A poster with none of the three fields
+ * and a photo count the grid can hold comes out as it always did.
+ *
+ * The limit: past about 18 photos (own words, a feeling and a long quote, with the credit on; about 21 without the credit,
+ * 24 for a poster with no fields) not even that leaves the cells their minimum, and they get smaller instead, because the
+ * poster is every photo on one image. A memoir made in the app has at most a handful of photos; a `.memoir` file from
+ * elsewhere has no cap.
  */
 export function layoutPoster(ctx: LayoutContext, input: PosterInput, fonts: PosterFonts): PosterLayout {
   let layout = posterWith(ctx, input, fonts, POSTER_SQUEEZE[0]!)
