@@ -60,6 +60,10 @@ test('accessibility: the screens of a saved memoir', async ({ page }) => {
 
   await toLibrary(page)
   await expect(page.getByRole('region', { name: 'Low storage' })).toBeVisible()
+  // A row is named by its date (with the year) and its title, so a person can say what they see; the summary is its description.
+  const row = openButtonFor(page, 'A day by the water')
+  await expect(row).toHaveAccessibleName(/\b2026 A day by the water$/)
+  await expect(row).toHaveAccessibleDescription(/Romantic.*We walked the harbour and ate by the market\./)
   await expectNoViolations(page, 'Library, with the low-storage bar')
 
   await page.getByRole('button', { name: 'Year', exact: true }).click()

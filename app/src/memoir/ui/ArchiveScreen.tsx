@@ -97,12 +97,23 @@ type DiaryRowProps = {
 function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
   const year = showYear ? yearOfDay(day) : ''
+  const ids = useId()
+  const dateId = `${ids}-date`
+  const titleId = `${ids}-title`
+  const voiceId = `${ids}-voice`
+  const summaryId = `${ids}-summary`
+  const description = [voice ? voiceId : '', summary ? summaryId : ''].filter(Boolean).join(' ')
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
-      {/* No aria-label: the name is what the row shows (WCAG 2.5.3), so a person who says "click" and the words they see gets it. */}
-      <button type="button" className="diary-open" onClick={onOpen}>
-        <span className="diary-date">
+      {/*
+        The button is named by the date and the title, which is what a person says to pick the row ("click the harbour one"); the voice and
+        the summary are its description. They stay on screen and are not read twice (aria-hidden), and they sit beside the button, not in
+        it, so that its name can be short and still hold all the text it shows (WCAG 2.5.3). The button's ::after covers the whole card,
+        so a click anywhere on the card opens the memoir (library.css).
+      */}
+      <div className="diary-card">
+        <span className="diary-date" id={dateId} aria-hidden="true">
           <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
           <span className="diary-date-meta">
             {year ? <span className="diary-year">{year}</span> : null}
@@ -112,9 +123,11 @@ function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false
           </span>
         </span>
         <span className="diary-text">
-          {voice ? <span className="diary-voice">{voice}</span> : null}
-          <span className="diary-title">{title}</span>
-          {summary ? <span className="diary-summary">{summary}</span> : null}
+          {voice ? <span className="diary-voice" id={voiceId} aria-hidden="true">{voice}</span> : null}
+          <button type="button" className="diary-open" onClick={onOpen} aria-labelledby={`${dateId} ${titleId}`} aria-describedby={description || undefined}>
+            <span className="diary-title" id={titleId}>{title}</span>
+          </button>
+          {summary ? <span className="diary-summary" id={summaryId} aria-hidden="true">{summary}</span> : null}
         </span>
         {thumbs.length > 0 ? (
           <span className="diary-photos" data-count={thumbs.length} aria-hidden="true">
@@ -123,7 +136,7 @@ function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false
             ))}
           </span>
         ) : null}
-      </button>
+      </div>
       {actions ? <div className="diary-actions">{actions}</div> : null}
     </article>
   )

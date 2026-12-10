@@ -56,8 +56,11 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
 **Found and fixed** (all were real, and each is now held by the checks):
 
 1. Library rows: the open button had an `aria-label` that did not contain the words it shows (date, voice, summary), which fails WCAG 2.5.3
-   (Label in Name) for people who control the page by speech. The label is gone; the button is named by what the row shows, and the year,
-   which the list does not show, is added for screen readers.
+   (Label in Name) for people who control the page by speech. A name made of everything the row shows was too long to listen to, and
+   axe wants every word the button holds to be in its name. So the button now holds only the title and is named by the date and the title
+   (with the year, which the list does not show, added for screen readers); the voice and the summary sit beside it as its description
+   (`aria-describedby`) and are not read twice. The button's `::after` covers the whole row, so a click anywhere on the row still opens it and
+   the focus ring is still drawn round the whole row (`library.css`, `.diary-card`).
 2. The slideshow's speed button said "Change speed" while showing "1×". It now says "Change speed, now 1×".
 3. The backup password question was a `<form role="dialog">` (a form cannot be a dialog) and its header counted as a second page banner. It
    is now a `<section role="dialog">` with the form inside, like the other dialogs.

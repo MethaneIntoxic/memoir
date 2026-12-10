@@ -29,6 +29,9 @@ async function stopsWithoutFocusRing(page: Page, stops: number): Promise<string[
       const outline = style.outlineStyle !== 'none' && parseFloat(style.outlineWidth) > 0
       const shadow = style.boxShadow !== 'none'
       if (outline || shadow) return null
+      // A Library row's button draws its ring on its ::after, which covers the whole row.
+      const after = getComputedStyle(element, '::after')
+      if (element.matches(':focus-visible') && after.outlineStyle !== 'none' && parseFloat(after.outlineWidth) > 0) return null
       // A hidden file input shows its focus on the label that wraps it.
       const wrapper = element.closest('label, [class*="file-btn"]')
       if (wrapper) {
