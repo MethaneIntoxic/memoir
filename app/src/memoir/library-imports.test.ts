@@ -1107,6 +1107,30 @@ test('scrub rewrites pre-v4 in place and removes salvage records with their inde
   assert.deepEqual((clientView(browser.idb).get(PRE_V4) as { memoirs: Array<{ id: string }> }).memoirs.map(({ id }) => id), ['a'])
 })
 
+test('a scrub before the first retire keeps the ids until the retire has copied the live record into pre-v4, and the next scrub takes them out (seed 30632 of the sweep after 5d)', async () => {
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(STANDARD()) }])
+  installWindow(browser)
+  // The migration committed and stopped before its retire: the live record is still the older build's, and it holds `b`.
+  const one = page(browser, { hook: false, migration: { onCommitted: () => { throw new TypeError('boom') } } })
+  assert.equal(committed(await one.migration.migrate()).retired, false)
+  const b = await summaryOf(one, 'b')
+  await one.library.remove('b', b.updatedAt, b.rev)
+
+  // Nothing to rewrite yet: `pre-v4` does not exist. The ids must not be dropped from the lists, or the retire below would copy `b` in for good.
+  const early = await one.imports.scrub()
+  assert.deepEqual(early, { result: 'done', ids: ['b'], preV4: false, held: 0, salvage: 0 })
+  assert.deepEqual([...importsOf(browser.idb).scrub, ...(metaValue<string[]>(browser.idb, 'scrub') ?? [])].includes('b'), true, 'b is still waiting to be scrubbed')
+
+  assert.equal(done(await one.imports.run()).retire, 'collected')
+  assert.deepEqual((clientView(browser.idb).get(PRE_V4) as { memoirs: Array<{ id: string }> }).memoirs.map(({ id }) => id), ['a', 'b', 'c'], 'the retire copied the whole old record')
+  const late = await one.imports.scrub()
+  assert.deepEqual(late, { result: 'done', ids: ['b'], preV4: true, held: 0, salvage: 0 })
+  assert.deepEqual((clientView(browser.idb).get(PRE_V4) as { memoirs: Array<{ id: string }> }).memoirs.map(({ id }) => id), ['a', 'c'], 'the removed memoir is not left in pre-v4')
+  assert.deepEqual(importsOf(browser.idb).scrub, [])
+  assert.equal(metaValue(browser.idb, 'scrub'), undefined)
+})
+
 test('scrub moves a held snapshot to a new key without the ids (never edited in place), and updates the notice\'s count', async () => {
   const browser = createFakeBrowser()
   const one = await retired(browser, STANDARD())

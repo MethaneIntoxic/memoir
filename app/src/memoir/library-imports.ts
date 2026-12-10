@@ -1785,7 +1785,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         return doomed.size
       })
 
+      // The first retire is still owed (the migration committed, then stopped before the retire, and nothing has run it since): the live
+      // record is an older build's write that holds these ids, and the retire is about to copy it whole into `pre-v4`, which this scrub
+      // has not seen. The ids stay on the lists, and the scrub that follows that retire takes them out of the copy. (The salvage and
+      // held snapshots above were scrubbed as usual; a repeat finds nothing more to do there.)
+      const view = await peekClient(true)
+      const preV4Owed = view.live !== undefined && !isSentinel(view.live) && !view.hasPreV4 && gate.imports.preV4 === 'none'
       // Done: these ids are off the lists (what stays is the tombstone, the long memory). An id added meanwhile stays.
+      if (preV4Owed) return { result: 'done', ...outcome }
       await handle.write([], async (tx) => {
         await fence?.(tx, 'scrub')
         const metas = tx.objectStore(STORE_META)
