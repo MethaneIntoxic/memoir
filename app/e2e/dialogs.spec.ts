@@ -1,5 +1,5 @@
 import { expect, openApp, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
-import type { Locator, Page } from '@playwright/test'
+import type { Locator, Page, TestInfo } from '@playwright/test'
 
 // Every modal dialog: focus goes in, Tab and Shift + Tab stay inside, Escape closes it where it can be closed, the page behind is
 // switched off while it is open, and focus goes back to the button that opened it (docs/20-browser-tests.md).
@@ -24,6 +24,25 @@ async function expectFocusStaysIn(page: Page, dialog: Locator): Promise<void> {
     await page.keyboard.press('Shift+Tab')
     expect(await focusIsIn(dialog), `after Shift+Tab ${step + 1}`).toBe(true)
   }
+}
+
+/** From the Reader: a memoir backed up to a file with a password ("correct horse"). Returns the file's path. */
+async function protectedBackupFile(page: Page, testInfo: TestInfo): Promise<string> {
+  await page.getByRole('button', { name: 'Settings' }).click()
+  await page.getByLabel('Protect backup with a password').check()
+  await page.getByLabel('Password', { exact: true }).fill('correct horse')
+  await page.getByLabel('Password again').fill('correct horse')
+  const downloading = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Back up library' }).click()
+  const download = await downloading
+  const file = testInfo.outputPath(download.suggestedFilename())
+  await download.saveAs(file)
+  return file
+}
+
+/** Waits two frames, so anything the page would do on its next frame (and a close that a key press started) has happened. */
+async function settle(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((done) => window.requestAnimationFrame(() => window.requestAnimationFrame(() => done()))))
 }
 
 async function seedAndOpenReader(page: Page) {
@@ -144,15 +163,7 @@ test('the year view dialogs keep focus inside and give it back', async ({ page }
 
 test('the password question for a protected backup keeps focus inside, and Escape cancels the restore', async ({ page, newProfile }, testInfo) => {
   await seedAndOpenReader(page)
-  await page.getByRole('button', { name: 'Settings' }).click()
-  await page.getByLabel('Protect backup with a password').check()
-  await page.getByLabel('Password', { exact: true }).fill('correct horse')
-  await page.getByLabel('Password again').fill('correct horse')
-  const downloading = page.waitForEvent('download')
-  await page.getByRole('button', { name: 'Back up library' }).click()
-  const download = await downloading
-  const file = testInfo.outputPath(download.suggestedFilename())
-  await download.saveAs(file)
+  const file = await protectedBackupFile(page, testInfo)
 
   const other = await newProfile()
   await openApp(other)
@@ -187,4 +198,75 @@ test('Escape during a text composition does not close a dialog', async ({ page }
   await expect(dialog).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
+})
+
+test('Share while a video is being made: Escape waits, and focus rests on the dialog, not on the page', async ({ page }) => {
+  // The video maker is a separate piece of the app that is loaded when first used; holding it keeps the work "in progress".
+  await page.route('**/assets/reel-export-*.js', () => new Promise<void>(() => undefined))
+  await seedAndOpenReader(page)
+  const share = page.getByRole('button', { name: 'Share' })
+  await share.focus()
+  await page.keyboard.press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'Share' })
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: /^Video/ }).click()
+  await expect(dialog.getByRole('button', { name: /^Making video/ })).toBeDisabled()
+  await expect(dialog.getByRole('button', { name: 'Close' })).toBeDisabled()
+
+  // Every control is off, so focus rests on the dialog itself (it was on the button just pressed, which switched itself off).
+  await expect(dialog).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(dialog).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(dialog).toBeFocused()
+
+  // Escape does nothing while the work runs: the dialog, and the page switched off behind it, stay.
+  await page.keyboard.press('Escape')
+  await settle(page)
+  await expect(dialog).toBeVisible()
+  await expect(page.locator('.app')).toHaveAttribute('inert', '')
+  await expect(dialog).toBeFocused()
+})
+
+test('a slow restore: when it ends, focus is back on the Restore backup button', async ({ page, newProfile }, testInfo) => {
+  await seedAndOpenReader(page)
+  const file = await protectedBackupFile(page, testInfo)
+
+  const other = await newProfile()
+  // Opening a protected backup works out its key first; this holds that step until the test lets it go, as a slow phone would take long.
+  await other.addInitScript(() => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((done) => {
+      release = done
+    })
+    const real = crypto.subtle.deriveKey.bind(crypto.subtle)
+    ;(window as unknown as { releaseRestore: () => void }).releaseRestore = () => release()
+    crypto.subtle.deriveKey = (async (...args: Parameters<typeof real>) => {
+      await gate
+      return real(...args)
+    }) as typeof real
+  })
+  await openApp(other)
+  await other.getByRole('button', { name: 'Settings' }).click()
+  // The label reads "Restoring…" while the restore runs, so the button is found by what it is, not by its label.
+  const restore = other.locator('.file-btn input[type="file"][accept*=".memoir-library"]')
+  await restore.focus()
+  await restore.setInputFiles(file)
+  const dialog = other.getByRole('dialog', { name: 'Open this backup' })
+  await dialog.getByLabel('Password').fill('correct horse')
+  await dialog.getByRole('button', { name: 'Open backup' }).click()
+
+  // The question is gone, the restore is working (the button is off and says so), and focus is on no control.
+  await expect(dialog).toHaveCount(0)
+  await expect(restore).toBeDisabled()
+  await expect(other.getByText('Restoring…')).toBeVisible()
+  await settle(other)
+  expect(await other.evaluate(() => document.activeElement === document.body)).toBe(true)
+
+  // Well past the second the dialog used to wait for, the restore ends and focus returns.
+  await other.waitForTimeout(1500)
+  await other.evaluate(() => (window as unknown as { releaseRestore: () => void }).releaseRestore())
+  await expect(other.getByText('1 memoir saved')).toBeVisible()
+  await expect(restore).toBeEnabled()
+  await expect(restore).toBeFocused()
 })

@@ -6,7 +6,12 @@ import { hasSystemModifier, isComposingKey, isDismissKey, isNamedKey } from '../
  *  - focus goes into the dialog when it opens, and Tab and Shift + Tab go round inside it and never out to the page behind;
  *  - Escape closes it (when closing is allowed);
  *  - the page behind is switched off for the keyboard and for screen readers (`inert`) while it is open;
- *  - when it closes, focus goes back to what had it before, if that is still on the page.
+ *  - when it closes, focus goes back to what had it when the dialog opened, if that is still on the page and the dialog saw it. Share and
+ *    Delete all are asked for through the shell, which switches the page off in the same step, so their button can already have lost focus
+ *    when their code loads: App.tsx remembers that button (`rememberModalOpener`) and returns focus to it, and is what those two tests check.
+ *    The password question is returned to by the Settings screen when the restore ends (the Restore button is off until then);
+ *  - if the control that has focus switches itself off or goes away while the dialog stays open (Share while a file is being made), focus
+ *    moves to the dialog itself instead of falling to the page, so Tab and a screen reader stay in the dialog.
  * The native <dialog> elements (Seal, Month book, a day with several memoirs) get most of this from the browser (the page behind, Escape,
  * the return of focus); they use `keepTabInside` for the Tab loop, which the browser leaves open to its own controls. The slideshow has
  * its own version of all of it because it also reads the arrow keys.
@@ -69,25 +74,6 @@ type ModalFocusOptions = {
   canDismiss?: boolean
   /** What takes focus when the dialog opens. Default: the first thing Tab reaches. */
   initialFocus?: RefObject<HTMLElement | null>
-  /**
-   * Where focus goes on close when what had it before is gone or was the page itself (a control that switched itself off the moment
-   * it was used, such as the Restore backup button while it works). Tried for about a second, until the control can take focus.
-   */
-  returnFocusTo?: () => HTMLElement | null
-}
-
-const GIVE_BACK_FRAMES = 60
-
-/** Puts focus on what `find` returns once it can take it, unless something else has taken focus meanwhile. */
-function giveFocusBack(find: () => HTMLElement | null, framesLeft = GIVE_BACK_FRAMES): void {
-  const moved = document.activeElement !== null && document.activeElement !== document.body
-  if (moved || framesLeft <= 0) return
-  const target = find()
-  if (target && !target.closest('[inert]') && !(target as HTMLButtonElement).disabled) {
-    target.focus()
-    return
-  }
-  window.requestAnimationFrame(() => giveFocusBack(find, framesLeft - 1))
 }
 
 /** Makes `dialog` (the element with role="dialog" or "alertdialog") behave as a modal. See the note at the top of this file. */
@@ -107,9 +93,27 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>, options: Mo
     const addedInert = app !== null && !app.hasAttribute('inert')
     if (addedInert) app.setAttribute('inert', '')
 
+    // The dialog can take focus itself (not by Tab), as the place for focus to rest when nothing inside can have it.
+    if (!root.hasAttribute('tabindex')) root.setAttribute('tabindex', '-1')
     const start = latest.current.initialFocus?.current ?? tabbableIn(root)[0] ?? root
-    if (start === root && !root.hasAttribute('tabindex')) root.setAttribute('tabindex', '-1')
     start.focus()
+
+    // Focus that sat on a control which has since switched itself off, or been taken out, is on nothing: move it to the dialog.
+    const keepFocusInside = () => {
+      const active = document.activeElement
+      const lost = active === null || active === document.body || (root.contains(active) && (!active.isConnected || (active as HTMLButtonElement).disabled === true))
+      if (lost) root.focus()
+    }
+    const watcher = new MutationObserver(keepFocusInside)
+    watcher.observe(root, { subtree: true, childList: true, attributes: true, attributeFilter: ['disabled'] })
+    // A browser may move focus off a disabled control only on its next frame, after the observer has looked.
+    let frame = 0
+    const onFocusOut = (event: FocusEvent) => {
+      if (event.relatedTarget !== null) return
+      window.cancelAnimationFrame(frame)
+      frame = window.requestAnimationFrame(keepFocusInside)
+    }
+    root.addEventListener('focusout', onFocusOut)
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (isDismissKey(event)) {
@@ -124,9 +128,26 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>, options: Mo
 
     return () => {
       document.removeEventListener('keydown', onKeyDown)
+      watcher.disconnect()
+      window.cancelAnimationFrame(frame)
+      root.removeEventListener('focusout', onFocusOut)
       if (addedInert) app.removeAttribute('inert')
       if (opener?.isConnected) opener.focus()
-      else if (latest.current.returnFocusTo) giveFocusBack(latest.current.returnFocusTo)
     }
   }, [dialog])
+}
+
+/**
+ * For a control that switches itself off while its work runs (Restore backup): when `busy` ends, focus goes back to it, but only if
+ * focus is on nothing (the page itself). Someone who has moved on to another control meanwhile keeps their place.
+ */
+export function useFocusBackWhenDone(control: RefObject<HTMLElement | null>, busy: boolean): void {
+  const wasBusy = useRef(false)
+  useEffect(() => {
+    if (wasBusy.current && !busy) {
+      const active = document.activeElement
+      if (active === null || active === document.body) control.current?.focus()
+    }
+    wasBusy.current = busy
+  }, [control, busy])
 }

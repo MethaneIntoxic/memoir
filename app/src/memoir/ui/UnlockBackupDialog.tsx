@@ -16,8 +16,8 @@ export function UnlockBackupDialog({ retry, onSubmit, onCancel }: UnlockBackupDi
   const dialog = useRef<HTMLElement>(null)
   const field = useRef<HTMLInputElement>(null)
 
-  // The Restore backup button switches itself off while the restore runs, so focus is handed back to it once it is on again.
-  useModalFocus(dialog, { onDismiss: onCancel, initialFocus: field, returnFocusTo: () => document.getElementById('restore-backup-input') })
+  // The Restore backup button switches itself off while the restore runs; the Settings screen takes focus back to it when the restore ends.
+  useModalFocus(dialog, { onDismiss: onCancel, initialFocus: field })
 
   function submit(event: FormEvent) {
     event.preventDefault()

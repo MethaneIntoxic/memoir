@@ -84,9 +84,19 @@ that opened it.
 
 | Dialog | How |
 | --- | --- |
-| Share, Delete all, the backup password question | `useModalFocus` (`ui/modal-focus.ts`): focus goes in (to Close, Cancel, or the password field), Tab and Shift + Tab loop, Escape closes (Share waits while a file is being made, as its Close button does), `.app` is made `inert`, focus returns to the opener. The password question hands focus back to the Restore backup button, which switches itself off while a restore runs, once it is on again. |
+| Share, Delete all, the backup password question | `useModalFocus` (`ui/modal-focus.ts`): focus goes in (to Close, Cancel, or the password field), Tab and Shift + Tab loop, Escape closes (Share waits while a file is being made, as its Close button does), `.app` is made `inert`. The dialog can also take focus itself (`tabindex="-1"`): when the control that has focus switches itself off, as every Share button does while a file is made, focus moves to the dialog instead of falling to the page. |
 | Seal, Month book, a day with several memoirs | Native `<dialog>` with `showModal()`: the browser makes the page inert, handles Escape and returns focus. The browser lets Tab go on to its own controls, so they also call `keepTabInside`, which loops it. |
 | Slideshow | Its own version (it also reads the arrow keys, Space and M): inert page, Tab loop, Escape, focus returns to Play. |
+
+Who gives focus back, and why it is not always the dialog:
+
+- **Share and Delete all:** `App.tsx`. The shell switches the page off in the same step that asks for the dialog, which takes focus off the
+  button before the dialog's code has loaded, so the dialog never sees it. `rememberModalOpener` keeps the button and returns focus to it
+  (with a fallback to the toolbar or the Settings link if the button is gone). The Share and Delete all tests check the result.
+- **The password question:** the Settings screen. The Restore backup button is switched off for the whole restore, including while the
+  question is asked, so it cannot take focus then. When the restore ends, whether it worked, was cancelled or failed, `useFocusBackWhenDone`
+  puts focus back on the button, unless a person has moved it elsewhere. The slow-restore test holds the restore for over a second.
+- **Seal, Month book, day chooser:** the browser.
 
 ## Keyboard shortcuts
 
