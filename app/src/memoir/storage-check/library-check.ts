@@ -20,12 +20,17 @@ import { createArchiveStore, OLD_LAYOUT } from '../storage.ts'
 import type { Memoir } from '../types.ts'
 import { buildMemoirRows } from './memoirs.ts'
 import { deleteDatabases, describeError, makeJpegDataUrl, mb, MeasureStopped, openDatabase, roundMs, transaction } from './measure-core.mjs'
-import { createMemoryStorage, createRenamingFactory, createTimedLocks, type LockManagerLike } from './scratch-env.ts'
+import { createMemoryStorage, createRenamingFactory, createTimedLocks, shadowGlobals, type GlobalScope, type LockManagerLike } from './scratch-env.ts'
 import { SCRATCH_CLIENT, SCRATCH_LIBRARY, type ScratchFactory } from './scratch.ts'
 
 export type LibraryCheckEnv = {
   /** The guarded factory: scratch names only. */
   indexedDB: ScratchFactory
+  /**
+   * The page's `window` and `navigator`. While the check runs, `window.indexedDB`, `window.localStorage` and `navigator.locks` are
+   * replaced on them by the scratch stand-ins (see `shadowGlobals`), so no code path of the library can reach the person's own.
+   */
+  scope: GlobalScope
   document: Document
   /** The page's `IDBKeyRange` (the library code reads a range of keys). */
   IDBKeyRange?: typeof IDBKeyRange
@@ -68,6 +73,9 @@ export type RunStats = {
   firstFenceMs: number | null
   /** The longest time the main thread did not get a turn (a 50 ms timer that came late). */
   longestStallMs: number
+  /** `usedJSHeapSize` before the run (after a collection) and the highest sample during it; null where the browser has no figure. */
+  heapBeforeBytes: number | null
+  heapPeakBytes: number | null
 }
 
 export type LockStats = {
@@ -85,10 +93,15 @@ export type BackupStats = {
   backupMs: number | null
   restoreMs: number | null
   restoreOutcome?: string
+  /** The same file restored into a library that Delete all had just emptied (every memoir is added, not merely found unchanged). */
+  restoreEmptiedMs: number | null
+  restoreEmptiedOutcome?: string
+  restoreEmptiedError?: string
   /** `usedJSHeapSize` after the app-like launch and a collection, the highest sample during the backup, and during the restore. */
   heapLoadedBytes: number | null
   heapBackupPeakBytes: number | null
   heapRestorePeakBytes: number | null
+  heapRestoreEmptiedPeakBytes: number | null
   /** Whether a heap figure could be read at all. */
   heapAvailable: boolean
 }
@@ -187,7 +200,9 @@ async function runMigration(env: LibraryCheckEnv, kind: RunKind, label: string):
       env.onProgress?.(`${label}: ${phase} ${copied}/${total}`)
     },
   })
-  const sampler = startSampler(env, false)
+  for (let i = 0; i < 2 && env.gc; i += 1) { env.gc(); await new Promise((resolve) => setTimeout(resolve, 20)) }
+  const heapBeforeBytes = env.heap?.() ?? null
+  const sampler = startSampler(env, true)
   // A save of the old layout in this tab queues on the same lock: ask for it a moment into the run and see how long it waits.
   let waiter: Promise<unknown> | null = null
   const waiterTimer = timed ? setTimeout(() => { waiter = timed.locks.request(LIBRARY_LOCK_NAME, {}, () => 'a save') }, 150) : null
@@ -217,6 +232,8 @@ async function runMigration(env: LibraryCheckEnv, kind: RunKind, label: string):
     longestGapMs: gaps.length > 0 ? roundMs(Math.max(...gaps)) : 0,
     firstFenceMs: fenceTimes.length > 0 ? roundMs(fenceTimes[0] - startedAt) : null,
     longestStallMs: stall.longestStall,
+    heapBeforeBytes,
+    heapPeakBytes: stall.peak,
   }
   let lock: LockStats | null = null
   if (timed) {
@@ -231,30 +248,44 @@ async function runMigration(env: LibraryCheckEnv, kind: RunKind, label: string):
   return { run, lock, store, timed }
 }
 
-/** Backup and restore through the facade, over the scratch library the migration just made. */
-async function runBackup(env: LibraryCheckEnv, store: ReturnType<typeof createLibraryStore>, timed: ReturnType<typeof createTimedLocks>): Promise<BackupStats> {
-  const clock = now(env)
-  const heapAvailable = (env.heap?.() ?? null) !== null
-  const stats: BackupStats = { ok: false, fileBytes: null, backupMs: null, restoreMs: null, heapLoadedBytes: null, heapBackupPeakBytes: null, heapRestorePeakBytes: null, heapAvailable }
-  const mapped = createRenamingFactory(env.indexedDB)
-  const facade = createLibraryFacade({
+/** The facade over the scratch library, as the app builds it after a launch. Every global it could fall back to is shadowed (see runLibraryCheck). */
+function makeFacade(env: LibraryCheckEnv, store: ReturnType<typeof createLibraryStore>, timed: ReturnType<typeof createTimedLocks>) {
+  return createLibraryFacade({
     migrate: false,
     store,
-    indexedDB: mapped,
+    indexedDB: createRenamingFactory(env.indexedDB),
     ...(env.IDBKeyRange ? { IDBKeyRange: env.IDBKeyRange } : {}),
     localStorage: createMemoryStorage(),
     locks: timed ? timed.locks : null,
     estimate: null,
   })
+}
+
+/** Backup and restore through the facade, over the scratch library the migration just made. */
+async function runBackup(env: LibraryCheckEnv, store: ReturnType<typeof createLibraryStore>, timed: ReturnType<typeof createTimedLocks>): Promise<BackupStats> {
+  const clock = now(env)
+  const heapAvailable = (env.heap?.() ?? null) !== null
+  const stats: BackupStats = {
+    ok: false, fileBytes: null, backupMs: null, restoreMs: null, restoreEmptiedMs: null,
+    heapLoadedBytes: null, heapBackupPeakBytes: null, heapRestorePeakBytes: null, heapRestoreEmptiedPeakBytes: null, heapAvailable,
+  }
+  const facade = makeFacade(env, store, timed)
+  let content: Uint8Array | null = null
   try {
     env.onProgress?.('backup: opening the library as the app does')
     // What the app holds after its launch: the library read whole (until phase 8a). It stays referenced for the whole check.
     const launched = await facade.start()
+    // The check is about the new layout. If the facade did not take the scratch library as `memoir.library` (its look at it failed or
+    // timed out), it is on the old layout, and a backup or a restore there would be a measurement of something else. Stop here.
+    const mode = facade.state().mode
+    if (mode !== 'v4') {
+      stats.error = `the facade did not open the scratch library as the new layout (mode ${mode}); the backup and restore were not run`
+      return stats
+    }
     // A baseline that is not a figure that a collection has not yet cleaned up: collect twice, with a turn between.
     for (let i = 0; i < 2 && env.gc; i += 1) { env.gc(); await new Promise((resolve) => setTimeout(resolve, 20)) }
     stats.heapLoadedBytes = env.heap?.() ?? null
     env.onProgress?.('backup: building the file')
-    let content: Uint8Array | null = null
     const backupSampler = startSampler(env, true)
     const t0 = clock()
     const outcome = await runLibraryBackup({
@@ -270,19 +301,46 @@ async function runBackup(env: LibraryCheckEnv, store: ReturnType<typeof createLi
     }
     const file = content as Uint8Array
     stats.fileBytes = file.length
-    env.onProgress?.('restore: reading the file back')
+    // Each restore starts from a collected heap, so the second is not measured on top of the garbage of the first.
+    const collect = async () => { for (let i = 0; i < 2 && env.gc; i += 1) { env.gc(); await new Promise((resolve) => setTimeout(resolve, 20)) } }
+    const restoreOnce = (): Promise<Awaited<ReturnType<typeof runLibraryRestore>>> =>
+      runLibraryRestore({ file: new Blob([file as BlobPart]), restore: (incoming, legacy, signal) => facade.restore(incoming, legacy, signal) })
+    // First into the library that holds every memoir already: the merge finds each one unchanged and writes nothing.
+    env.onProgress?.('restore: reading the file back into the library that has it')
+    await collect()
     const restoreSampler = startSampler(env, true)
     const t1 = clock()
-    const restored = await runLibraryRestore({ file: new Blob([file as BlobPart]), restore: (incoming, legacy, signal) => facade.restore(incoming, legacy, signal) })
+    const restored = await restoreOnce()
     stats.restoreMs = roundMs(clock() - t1)
     stats.heapRestorePeakBytes = restoreSampler.stop().peak
     stats.restoreOutcome = restored.ok ? `ok: ${restored.added} added, ${restored.updated} updated, ${restored.unchanged} unchanged` : `not ok: ${restored.error}`
     stats.ok = restored.ok
+    // Then into an emptied library (Delete all, then the file): every memoir is written, which is what a person restoring a backup after
+    // a lost library does, and what costs the most.
+    if (restored.ok) {
+      try {
+        env.onProgress?.('restore: emptying the scratch library (Delete all)')
+        await facade.deleteAll()
+        env.onProgress?.('restore: reading the file back into the emptied library')
+        await collect()
+        const emptiedSampler = startSampler(env, true)
+        const t2 = clock()
+        const again = await restoreOnce()
+        stats.restoreEmptiedMs = roundMs(clock() - t2)
+        stats.heapRestoreEmptiedPeakBytes = emptiedSampler.stop().peak
+        stats.restoreEmptiedOutcome = again.ok ? `ok: ${again.added} added, ${again.updated} updated, ${again.unchanged} unchanged` : `not ok: ${again.error}`
+      } catch (caught) {
+        stats.restoreEmptiedError = describeError(caught)
+      }
+    }
     void launched
     return stats
   } catch (caught) {
     stats.error = describeError(caught)
     return stats
+  } finally {
+    // The launch started background work (imports, the scrub); let it end before the scratch databases are deleted.
+    try { await Promise.race([facade.whenIdle(), new Promise((resolve) => setTimeout(resolve, 5000))]) } catch { /* nothing to wait for */ }
   }
 }
 
@@ -291,6 +349,23 @@ async function runBackup(env: LibraryCheckEnv, store: ReturnType<typeof createLi
  * for the caller to delete. Never throws except `MeasureStopped`.
  */
 export async function runLibraryCheck(env: LibraryCheckEnv, options: LibraryCheckOptions): Promise<LibraryCheckResult> {
+  // The old layout's code (`storage.ts`) and the library's defaults read `window.indexedDB`, `window.localStorage` and `navigator.locks`
+  // by themselves, and the facade goes there whenever it cannot see the library. For the whole check those three answer with scratch
+  // stand-ins, so there is no path to the person's own. They are put back, whatever happens, when the check ends.
+  const timed = createTimedLocks(env.locks, now(env))
+  const restore = shadowGlobals(env.scope, {
+    indexedDB: createRenamingFactory(env.indexedDB),
+    localStorage: createMemoryStorage(),
+    locks: timed ? timed.locks : undefined,
+  })
+  try {
+    return await runLibraryCheckShadowed(env, options)
+  } finally {
+    restore()
+  }
+}
+
+async function runLibraryCheckShadowed(env: LibraryCheckEnv, options: LibraryCheckOptions): Promise<LibraryCheckResult> {
   const check = () => { if (env.shouldStop?.()) throw new MeasureStopped() }
   const result: LibraryCheckResult = {
     memoirs: options.memoirs, photos: options.photos, oldRecordBytes: null,
@@ -356,6 +431,9 @@ function formatRun(run: RunStats, copiedOf: number): string[] {
   if (phases.length > 0) lines.push(`  phases: ${phases.map(([phase, ms]) => `${phase} ${sec(ms)}`).join(', ')}`)
   lines.push(`  ${run.fences} transactions with a fence; first after ${sec(run.firstFenceMs)}; longest gap between two ${sec(run.longestGapMs)}`)
   lines.push(`  longest stall of the main thread: ${sec(run.longestStallMs)}`)
+  if (run.heapBeforeBytes !== null && run.heapPeakBytes !== null) {
+    lines.push(`  JS heap before the run, after a collection: ${mb(run.heapBeforeBytes)}; highest sample during it: ${mb(run.heapPeakBytes)} (${run.heapPeakBytes >= run.heapBeforeBytes ? '+' : '-'}${mb(Math.abs(run.heapPeakBytes - run.heapBeforeBytes))}; sampled every 50 ms)`)
+  }
   return lines
 }
 
@@ -382,15 +460,19 @@ export function formatLibraryCheck(r: LibraryCheckResult): string[] {
     const b = r.backup
     if (!b.ok && b.error) lines.push(`backup through facade.backup(): FAILED (${b.error})`)
     else {
-      lines.push(`backup through facade.backup(): file ${mb(b.fileBytes)} in ${sec(b.backupMs)}; restore of that file in ${sec(b.restoreMs)} (${b.restoreOutcome ?? 'n/a'})`)
+      lines.push(`backup through facade.backup(): file ${mb(b.fileBytes)} in ${sec(b.backupMs)}`)
+      lines.push(`restore of that file into the library that already has it: ${sec(b.restoreMs)} (${b.restoreOutcome ?? 'n/a'}; nothing is written, so this is the cost of reading the file and finding each memoir unchanged)`)
+      if (b.restoreEmptiedError) lines.push(`restore of that file into a library emptied by Delete all: FAILED (${b.restoreEmptiedError})`)
+      else if (b.restoreEmptiedMs !== null) lines.push(`restore of that file into a library emptied by Delete all: ${sec(b.restoreEmptiedMs)} (${b.restoreEmptiedOutcome ?? 'n/a'}; every memoir is written)`)
       if (!b.heapAvailable) lines.push('  JS heap: this browser does not give a figure (look in its memory profiler: Web Inspector, Android Studio)')
       else {
         const base = b.heapLoadedBytes
-        const rise = (peak: number | null) => (peak === null || base === null ? 'n/a' : `${mb(peak)} (${peak - base >= 0 ? '+' : '-'}${mb(Math.abs(peak - base))} over that)`)
-        lines.push(`  JS heap before the backup, after the library was read as the app does at launch and a collection: ${mb(base)}`)
-        lines.push(`  highest JS heap while the backup was built: ${rise(b.heapBackupPeakBytes)}`)
-        lines.push(`  highest JS heap while the file was read back and merged: ${rise(b.heapRestorePeakBytes)}`)
-        lines.push('  (the JS heap only: photo strings read from the database and the file itself, a Blob and a byte array, can sit outside it, so the process uses more)')
+        const rise = (peak: number | null) => (peak === null || base === null ? 'n/a' : `${mb(peak)} (${peak - base >= 0 ? '+' : '-'}${mb(Math.abs(peak - base))} over the figure before)`)
+        lines.push(`  JS heap figure before the backup, after the library was read as the app does at launch and a collection: ${mb(base)} (photo strings can sit outside this figure, so it is the baseline for the rises below, not the size of the library)`)
+        lines.push(`  highest JS heap sampled while the backup was built: ${rise(b.heapBackupPeakBytes)}`)
+        lines.push(`  highest JS heap sampled during the restore into the library that has it: ${rise(b.heapRestorePeakBytes)}`)
+        if (b.restoreEmptiedMs !== null) lines.push(`  highest JS heap sampled during the restore into the emptied library: ${rise(b.heapRestoreEmptiedPeakBytes)}`)
+        lines.push('  (the JS heap only: photo strings read from the database, the file and its Blob and byte array can sit outside it, so the process uses more. The samples come every 50 ms, so a peak inside one long synchronous stretch can be missed: read each peak as at least that high)')
       }
     }
   }

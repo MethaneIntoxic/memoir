@@ -125,14 +125,21 @@ test('the storage-check source names the real databases only in the guard, and r
   assert.ok(SOURCES.includes('StorageCheckPage.tsx') && SOURCES.includes('measure-core.mjs') && SOURCES.includes('run.ts'))
   for (const file of SOURCES) {
     const code = codeLines(file).join('\n')
-    if (file !== 'scratch.ts') assert.doesNotMatch(code, /memoir\.client|memoir\.library/, `${file} names a real database`)
+    if (file !== 'scratch-names.ts') assert.doesNotMatch(code, /memoir\.client|memoir\.library/, `${file} names a real database`)
     assert.doesNotMatch(code, /from ['"]\.\.\/\.\.\/App/, `${file} imports the app`)
     if (!MAY_IMPORT_APP.includes(file)) assert.doesNotMatch(code, /from ['"]\.\.\//, `${file} imports app code`)
     // The entry points that work on the person's own library through the page's globals: none of them, anywhere.
-    assert.doesNotMatch(code, /getLibraryFacade|readArchiveWithReport|\bupdateArchive\b|clearArchiveStorage|updateArchiveLockHeld|\bdeleteAll\b|createLibraryClear|retryClear/, `${file} reaches for the real library`)
+    // The one exception: the library check empties its own scratch library, through the facade it built over the renaming factory
+    // (`makeFacade`), with the page's globals shadowed (run.test.ts proves that no real database is reached).
+    const checked = file === 'library-check.ts' ? code.replace('await facade.deleteAll()', '') : code
+    if (file === 'library-check.ts') assert.equal(code.split('facade.deleteAll()').length - 1, 1, 'one Delete all, on the scratch facade')
+    assert.doesNotMatch(checked, /getLibraryFacade|readArchiveWithReport|\bupdateArchive\b|clearArchiveStorage|updateArchiveLockHeld|\bdeleteAll\b|createLibraryClear|retryClear/, `${file} reaches for the real library`)
     // localStorage: only ever the in-memory one, handed in as an option.
     for (const line of code.split('\n')) {
-      if (/localStorage/.test(line)) assert.match(line, /localStorage: createMemoryStorage\(\)/, `${file}: ${line.trim()}`)
+      if (!/localStorage/.test(line)) continue
+      // scratch-env.ts is where the globals are shadowed: it names `localStorage` as a property to replace, and never reads one.
+      if (file === 'scratch-env.ts') assert.doesNotMatch(line, /window\.localStorage|\blocalStorage\.(getItem|setItem|removeItem|clear|key)\b/, `${file}: ${line.trim()}`)
+      else assert.match(line, /localStorage: createMemoryStorage\(\)/, `${file}: ${line.trim()}`)
     }
   }
   // The page draws; it holds no IndexedDB at all. The one reader of the page's globals is browserEnv in run.ts.
@@ -145,6 +152,7 @@ test('the storage-check source names the real databases only in the guard, and r
     'screen: window.screen,',
     'devicePixelRatio: window.devicePixelRatio,',
     'gc: (window as unknown as { gc?: () => void }).gc,',
+    'scope: { window, navigator },',
   ])
   // Everything that opens a database in run.ts goes through the guard, except the one read-only look.
   const run = codeLines('run.ts').join('\n')
@@ -240,7 +248,15 @@ test('the page clears leftovers on mount and keeps every button but Stop and Cop
 test('main.tsx pulls in only the tiny route module, so the measurement code stays out of the main bundle', () => {
   const main = readFileSync(path.join(here, '..', '..', 'main.tsx'), 'utf8')
   const imports = [...main.matchAll(/^import .* from '(.+storage-check.+)'$/gm)].map((m) => m[1])
-  assert.deepEqual(imports.sort(), ['./memoir/storage-check/StorageCheckEntry.tsx', './memoir/storage-check/route.ts'])
+  assert.deepEqual(imports.sort(), ['./memoir/storage-check/StorageCheckEntry.tsx', './memoir/storage-check/leftovers.ts', './memoir/storage-check/route.ts'])
+  // The cleanup the app does after a launch is tiny: it imports only the names and the guard, and those import nothing at run time.
+  const importsOf = (file: string) => [...readFileSync(path.join(here, file), 'utf8').matchAll(/^import (?!type )(.*) from '(.+)'$/gm)].map((m) => m[2])
+  // ... and it is called once, after the app has been rendered, in the branch that starts the app (never in the storage-check branch).
+  const elseBranch = main.slice(main.indexOf('} else {'))
+  assert.equal([...main.matchAll(/scheduleScratchLeftovers\(window, navigator\)/g)].length, 1)
+  assert.ok(elseBranch.includes('scheduleScratchLeftovers(window, navigator)'), 'scheduled in the app branch')
+  assert.deepEqual(importsOf('leftovers.ts'), ['./scratch-names.ts'])
+  assert.deepEqual(importsOf('scratch-names.ts'), [])
   assert.doesNotMatch(readFileSync(path.join(here, 'route.ts'), 'utf8'), /^import /m)
   assert.doesNotMatch(readFileSync(path.join(here, 'StorageCheckEntry.tsx'), 'utf8'), /measure-core|scratch/)
 })

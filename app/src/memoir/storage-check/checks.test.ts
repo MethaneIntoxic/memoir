@@ -4,8 +4,8 @@ import { createFakeBrowser } from '../../test-support/fake-idb.ts'
 import { readStoredRecord } from '../stored-records.ts'
 import { formatEstimateResult, formatScratchListing, judgeEstimate, runEstimateCheck, runScratchListing, type EstimateResult } from './checks.ts'
 import { buildMemoirRows } from './memoirs.ts'
-import { formatRealLook, plainOpen, type RealLook } from './real-look.ts'
-import { createMemoryStorage, createRenamingFactory, createTimedLocks } from './scratch-env.ts'
+import { formatRealLook, lookAtRealDatabases, plainOpen, type RealLook } from './real-look.ts'
+import { createMemoryStorage, createRenamingFactory, createTimedLocks, shadowGlobals } from './scratch-env.ts'
 import { guardScratchIndexedDB, ScratchGuardError } from './scratch.ts'
 
 const MB = 1024 * 1024
@@ -168,4 +168,87 @@ test('on a small quota the estimate check says the absolute lines decide, and wh
   browser.idb.quotaBytes = 10000 * MB
   const large = await runEstimateCheck({ indexedDB: guardScratchIndexedDB(browser.idb.indexedDB), storage: browser.navigator.storage as never, performance, sleep: async () => {}, writeBytes: MB })
   assert.match(formatEstimateResult(large).join('\n'), /above both, so only the percentages matter/)
+})
+
+/** A browser with the databases named, and a record of every call made to its IndexedDB. */
+function spiedBrowser(options: { listed: boolean; present: string[] }) {
+  const browser = createFakeBrowser()
+  for (const name of options.present) browser.idb.defineDatabase({ name, version: 1, stores: [{ name: 'meta' }] })
+  const calls: string[] = []
+  const real = browser.idb.indexedDB
+  const factory = {
+    open: (n: string, v?: number) => { calls.push(`open ${n}`); return v === undefined ? real.open(n) : real.open(n, v) },
+    deleteDatabase: (n: string) => { calls.push(`delete ${n}`); return real.deleteDatabase(n) },
+    cmp: real.cmp.bind(real),
+    ...(options.listed ? { databases: () => { calls.push('databases'); return real.databases() } } : {}),
+  } as unknown as IDBFactory
+  return { browser, factory, calls }
+}
+
+test('the real look never opens memoir.client unless it is listed, so an aborted open cannot leave an empty one that breaks the old layout', async () => {
+  // A fresh device: the listing is empty, nothing is opened, and the report says there was nothing to compare.
+  const fresh = spiedBrowser({ listed: true, present: [] })
+  const look = await lookAtRealDatabases(fresh.factory)
+  assert.deepEqual(fresh.calls.filter((c) => c.startsWith('open')), [])
+  assert.deepEqual(look?.opens.map((o) => o.open.state), ['skipped', 'skipped'])
+  const text = formatRealLook(look).join('\n')
+  assert.match(text, /plain open of memoir\.client: not opened \(not listed/)
+  assert.match(text, /listing check: nothing to compare/)
+  assert.deepEqual(fresh.browser.idb.snapshot().databases, [])
+  // memoir.library listed, memoir.client not: the library is looked at, the client is not.
+  const libraryOnly = spiedBrowser({ listed: true, present: ['memoir.library'] })
+  await lookAtRealDatabases(libraryOnly.factory)
+  assert.ok(libraryOnly.calls.includes('open memoir.library'))
+  assert.ok(!libraryOnly.calls.includes('open memoir.client'))
+  // memoir.client listed, memoir.library not: the library is opened (the incomplete listing is what this is for), and is absent.
+  const clientOnly = spiedBrowser({ listed: true, present: ['memoir.client'] })
+  const found = await lookAtRealDatabases(clientOnly.factory)
+  assert.deepEqual(found?.opens.map((o) => [o.name, o.open.state]), [['memoir.client', 'present'], ['memoir.library', 'absent']])
+  assert.deepEqual(clientOnly.browser.idb.snapshot().databases.map((d) => d.name), ['memoir.client'])
+})
+
+test('where there is no databases() the real look does only what the facade does: the aborted open of memoir.library, never memoir.client', async () => {
+  const none = spiedBrowser({ listed: false, present: [] })
+  const look = await lookAtRealDatabases(none.factory)
+  assert.deepEqual(none.calls, ['open memoir.library'])
+  assert.deepEqual(look?.opens.map((o) => [o.name, o.open.state]), [['memoir.client', 'skipped'], ['memoir.library', 'absent']])
+  assert.match(formatRealLook(look).join('\n'), /plain open of memoir\.client: not opened \(there is no usable listing/)
+  assert.deepEqual(none.browser.idb.snapshot().databases, [])
+  // With both present and no listing, the client is still left alone.
+  const both = spiedBrowser({ listed: false, present: ['memoir.client', 'memoir.library'] })
+  await lookAtRealDatabases(both.factory)
+  assert.ok(!both.calls.includes('open memoir.client'))
+})
+
+test('shadowGlobals replaces the three globals and puts each back exactly as it was, whether it was an own property or inherited', () => {
+  const ownIndexed = { value: 'real indexedDB', writable: true, configurable: true, enumerable: true }
+  const win: Record<string, unknown> = {}
+  Object.defineProperty(win, 'indexedDB', ownIndexed)
+  Object.defineProperty(win, 'localStorage', { get: () => 'real localStorage', configurable: true, enumerable: true })
+  const proto = { locks: 'real locks' }
+  const nav = Object.create(proto) as Record<string, unknown>
+  const restore = shadowGlobals({ window: win, navigator: nav }, { indexedDB: 'fake idb', localStorage: 'fake storage', locks: 'fake locks' })
+  assert.deepEqual([win.indexedDB, win.localStorage, nav.locks], ['fake idb', 'fake storage', 'fake locks'])
+  assert.throws(() => { 'use strict'; win.indexedDB = 'overwritten' }, TypeError, 'a stray assignment does not replace the stand-in')
+  restore()
+  assert.deepEqual([win.indexedDB, win.localStorage, nav.locks], ['real indexedDB', 'real localStorage', 'real locks'])
+  assert.deepEqual(Object.getOwnPropertyDescriptor(win, 'indexedDB'), ownIndexed)
+  assert.equal(Object.prototype.hasOwnProperty.call(nav, 'locks'), false, 'the shadow on the navigator is removed, not left as an own property')
+  restore()
+  assert.equal(win.indexedDB, 'real indexedDB', 'a second restore changes nothing')
+  // With no Web Locks to offer the page sees none.
+  const nolocks = shadowGlobals({ window: {}, navigator: nav }, { indexedDB: 1, localStorage: 2, locks: undefined })
+  assert.equal(nav.locks, undefined)
+  nolocks()
+  assert.equal(nav.locks, 'real locks')
+})
+
+test('the timed locks take both forms of request, with and without options', async () => {
+  const browser = createFakeBrowser()
+  const seen: string[] = []
+  const manager = { request: (name: string, ...rest: unknown[]) => { seen.push(name); return (browser.navigator.locks as never as { request: (...a: unknown[]) => Promise<unknown> }).request(name, ...rest) } }
+  const timed = createTimedLocks(manager, () => 0)!
+  assert.equal(await timed.locks.request('memoir.archive', () => 'two arguments'), 'two arguments')
+  assert.equal(await timed.locks.request('memoir.archive', {}, () => 'three arguments'), 'three arguments')
+  assert.deepEqual(seen, ['memoir.storage-check.memoir.archive', 'memoir.storage-check.memoir.archive'])
 })

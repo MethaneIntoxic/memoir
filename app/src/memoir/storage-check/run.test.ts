@@ -8,7 +8,7 @@ import { createFakeBrowser } from '../../test-support/fake-idb.ts'
 import { LIBRARY_DB_NAME, LIBRARY_META_KEY, STORE_META } from '../library-store.ts'
 import { OLD_LAYOUT } from '../storage.ts'
 import { buildReport, createRunner, readHeader, SECTION_TITLES, type CheckEnv, type Sections } from './run.ts'
-import { isScratchDatabaseName } from './scratch.ts'
+import { isScratchDatabaseName, SCRATCH_LIBRARY } from './scratch.ts'
 import { LOOKED_AT } from './real-look.ts'
 
 const REAL = [OLD_LAYOUT.databaseName, LIBRARY_DB_NAME]
@@ -31,7 +31,7 @@ type Call = { op: 'open' | 'deleteDatabase' | 'databases'; name?: string; versio
  * A page with the person's real databases in it, every call to its IndexedDB, Web Locks and localStorage recorded, and the globals
  * of a page (`window`, `navigator`) pointing at the same recording objects, so code that reaches for a global is caught too.
  */
-function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: boolean; leftovers?: string[] } = {}) {
+function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: boolean; leftovers?: string[]; storage?: CheckEnv['navigator']['storage'] } = {}) {
   const browser = createFakeBrowser({ locks: options.locks !== false })
   if (options.seedReal !== false) {
     browser.idb.defineDatabase({ name: OLD_LAYOUT.databaseName, version: 1, stores: [{ name: OLD_LAYOUT.storeName, records: [{ key: OLD_LAYOUT.recordKey, value: OLD_RECORD }] }] })
@@ -42,8 +42,14 @@ function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: bo
   const before = realSnapshot()
   const calls: Call[] = []
   const real = browser.idb.indexedDB
+  // For a test that makes the look at the scratch library fail (an open error, as a blocked or timed-out look would be).
+  const peekFailure = { on: false }
   const factory = {
-    open: (name: string, version?: number) => { calls.push({ op: 'open', name, ...(version !== undefined ? { version } : {}) }); return version === undefined ? real.open(name) : real.open(name, version) },
+    open: (name: string, version?: number) => {
+      calls.push({ op: 'open', name, ...(version !== undefined ? { version } : {}) })
+      if (peekFailure.on && version === undefined && name === SCRATCH_LIBRARY) throw new Error('the look at the library failed (injected by the test)')
+      return version === undefined ? real.open(name) : real.open(name, version)
+    },
     deleteDatabase: (name: string) => { calls.push({ op: 'deleteDatabase', name }); return real.deleteDatabase(name) },
     cmp: real.cmp.bind(real),
     ...(options.databases === false ? {} : { databases: () => { calls.push({ op: 'databases' }); return real.databases() } }),
@@ -58,7 +64,7 @@ function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: bo
   browser.localStorage.getItem = (key: string) => { localReads += 1; return getItem(key) }
   const env: CheckEnv = {
     indexedDB: factory,
-    navigator: { userAgent: 'fake-browser/1.0', ...(locks ? { locks } : {}), storage: browser.navigator.storage as CheckEnv['navigator']['storage'] },
+    navigator: { userAgent: 'fake-browser/1.0', ...(locks ? { locks } : {}), storage: options.storage ?? (browser.navigator.storage as CheckEnv['navigator']['storage']) },
     document: fakeDocument(),
     IDBKeyRange: browser.idb.IDBKeyRange,
     performance,
@@ -71,7 +77,9 @@ function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: bo
   const g = globalThis as unknown as Record<string, unknown>
   const savedWindow = g.window
   const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-  g.window = { indexedDB: factory, localStorage: browser.localStorage }
+  const pageWindow = { indexedDB: factory, localStorage: browser.localStorage }
+  g.window = pageWindow
+  env.scope = { window: pageWindow, navigator: env.navigator }
   Object.defineProperty(globalThis, 'navigator', { configurable: true, get: () => env.navigator })
   const restore = () => {
     if (savedWindow === undefined) delete g.window
@@ -79,7 +87,7 @@ function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: bo
     if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator)
     else delete g.navigator
   }
-  return { browser, env, calls, lockNames, realSnapshot, before, localReads: () => localReads, restore }
+  return { browser, env, calls, lockNames, realSnapshot, before, localReads: () => localReads, restore, peekFailure, pageWindow, factory }
 }
 
 function recorder() {
@@ -262,5 +270,183 @@ test('Stop before a step ends the run, and a stopped migration says so and leave
     page.restore()
   }
   assert.match(sections.migration.join(), /stopped/)
+  assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name).sort(), [...REAL].sort())
+})
+
+test('if the look at the scratch library fails after the migration, nothing opens, creates or reads the real databases or localStorage', async () => {
+  // The facade goes to the old layout whenever it cannot see the library as authoritative (an open error, a late look). That path
+  // reads window.indexedDB, window.localStorage and navigator.locks by itself: the check shadows them for as long as it runs.
+  const page = makePage({ seedReal: false })
+  const { reporter, sections } = recorder()
+  const progress = reporter.progress
+  reporter.progress = (text: string) => { progress(text); if (text.startsWith('backup: opening')) page.peekFailure.on = true; return 0 }
+  const locksBefore = page.env.navigator.locks
+  try {
+    await createRunner(page.env, reporter, SMALL).migration(3)
+  } finally {
+    page.restore()
+  }
+  assert.equal(page.peekFailure.on, true, 'the failure was switched on')
+  // Nothing named a real database: not a read, not an open that could create one, not a delete.
+  assert.deepEqual(page.calls.filter((c) => c.op !== 'databases' && !isScratchDatabaseName(c.name)), [])
+  assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name), [], 'no database was created, scratch or real')
+  assert.deepEqual(page.browser.localStorage.writes, [])
+  assert.equal(page.localReads(), 0)
+  for (const name of page.lockNames) assert.match(name, /^memoir\.storage-check\./, name)
+  // The check says what happened and does not report a backup of something else.
+  const text = sections.migration.join('\n')
+  assert.match(text, /committed, 3 of 3 memoirs copied/)
+  assert.match(text, /the facade did not open the scratch library as the new layout \(mode legacy\); the backup and restore were not run/)
+  // The page's own properties are back, and are the very objects they were.
+  assert.equal(page.pageWindow.indexedDB, page.factory)
+  assert.equal(page.pageWindow.localStorage, page.browser.localStorage)
+  assert.equal(page.env.navigator.locks, locksBefore)
+})
+
+test('the page globals are shadowed while the library check runs and are put back when it stops or fails', async () => {
+  const page = makePage()
+  const { reporter, stop } = recorder()
+  const seen: unknown[] = []
+  const progress = reporter.progress
+  reporter.progress = (text: string) => { progress(text); seen.push(page.pageWindow.indexedDB, page.pageWindow.localStorage, page.env.navigator.locks); if (text.startsWith('migration')) stop(); return 0 }
+  try {
+    await createRunner(page.env, reporter, SMALL).migration(3)
+  } finally {
+    page.restore()
+  }
+  assert.ok(seen.length > 0)
+  for (let i = 0; i < seen.length; i += 3) {
+    assert.notEqual(seen[i], page.factory, 'window.indexedDB is not the page\'s own while the check runs')
+    assert.notEqual(seen[i + 1], page.browser.localStorage, 'window.localStorage is not the page\'s own while the check runs')
+    assert.notEqual(seen[i + 2], page.browser.navigator.locks, 'navigator.locks is not the page\'s own while the check runs')
+  }
+  assert.equal(page.pageWindow.indexedDB, page.factory)
+  assert.equal(page.pageWindow.localStorage, page.browser.localStorage)
+})
+
+test('the library check does not run without a global scope to guard', async () => {
+  const page = makePage()
+  const { reporter, sections } = recorder()
+  try {
+    await createRunner({ ...page.env, scope: undefined }, reporter, SMALL).migration(3)
+  } finally {
+    page.restore()
+  }
+  assert.match(sections.migration.join(), /NOT RUN: the page gave no global scope to guard/)
+  assert.deepEqual(page.calls, [])
+})
+
+const quota = (bytes: number, usage = 0) => ({ estimate: async () => ({ usage, quota: bytes }) }) as CheckEnv['navigator']['storage']
+
+test('a check that would not fit three times over is not run, and before it runs nothing is opened or written', async () => {
+  const page = makePage({ storage: quota(20e6) })
+  const { reporter, sections } = recorder()
+  try {
+    const runner = createRunner(page.env, reporter, SMALL)
+    await runner.migration(6)
+    await runner.library(6)
+  } finally {
+    page.restore()
+  }
+  assert.match(sections.migration.join('\n'), /plans to write at most .* MB to scratch databases \(6 memoirs x 10 photos\)/)
+  assert.match(sections.migration.join('\n'), /NOT RUN: even the smallest plan \(5 memoirs x 10 photos/)
+  assert.match(sections.library.join('\n'), /NOT RUN/)
+  assert.deepEqual(page.calls, [], 'no database was opened, listed or deleted')
+  assert.equal(page.realSnapshot(), page.before)
+})
+
+test('the estimate check and the size probe are not run either where the room is too small', async () => {
+  const page = makePage({ storage: quota(2.5e6) })
+  const { reporter, sections } = recorder()
+  try {
+    const runner = createRunner(page.env, reporter, SMALL)
+    await runner.estimate()
+    await runner.wall(false)
+  } finally {
+    page.restore()
+  }
+  assert.match(sections.estimate.join('\n'), /NOT RUN: even the smallest plan \(one random value, at most 1\.0 MB\) needs 3\.0 MB left and there is 2\.4 MB/)
+  assert.match(sections.wall.join('\n'), /NOT RUN: even the smallest plan \(steps up to 1 MiB/)
+  assert.deepEqual(page.calls, [])
+})
+
+test('a library check that does not fit is made smaller and says so', async () => {
+  const page = makePage({ storage: quota(80e6) })
+  const { reporter, sections } = recorder()
+  try {
+    await createRunner(page.env, reporter, SMALL).migration(120)
+  } finally {
+    page.restore()
+  }
+  const text = sections.migration.join('\n')
+  assert.match(text, /too little room for the first plan .*made smaller, 10 memoirs x 10 photos/)
+  assert.match(text, /committed, 10 of 10 memoirs copied/)
+})
+
+test('the size probe drops the steps that would not fit and still runs the ones that do', async () => {
+  const page = makePage({ storage: quota(7e6) })
+  const { reporter, sections } = recorder()
+  try {
+    await createRunner(page.env, reporter, { ...SMALL, wallStepsMib: [1, 2, 3] }).wall(false)
+  } finally {
+    page.restore()
+  }
+  const text = sections.wall.join('\n')
+  assert.match(text, /made smaller, steps up to 2 MiB/)
+  assert.match(text, /\b2 MiB {2}saved/)
+  assert.doesNotMatch(text, /\n\s+3 MiB/)
+})
+
+test('where estimate() gives no room figure the person is asked, and no answer is a no', async () => {
+  const noAnswer = makePage({ storage: {} })
+  const asked: string[] = []
+  const refused = recorder()
+  try {
+    await createRunner(noAnswer.env, refused.reporter, SMALL).migration(3)
+    assert.match(refused.sections.migration.join('\n'), /room: unknown \(this browser has no storage\.estimate\(\)\)/)
+    assert.match(refused.sections.migration.join('\n'), /NOT RUN: there is no room figure and no yes/)
+    assert.deepEqual(noAnswer.calls, [])
+    const said = recorder()
+    const no = { ...said.reporter, confirm: async (message: string) => { asked.push(message); return false } }
+    await createRunner(noAnswer.env, no, SMALL).migration(3)
+    assert.match(said.sections.migration.join('\n'), /NOT RUN/)
+    assert.deepEqual(noAnswer.calls, [])
+    const yes = recorder()
+    await createRunner(noAnswer.env, { ...yes.reporter, confirm: async (message: string) => { asked.push(message); return true } }, SMALL).migration(3)
+    assert.match(yes.sections.migration.join('\n'), /you said yes/)
+    assert.match(yes.sections.migration.join('\n'), /committed, 3 of 3 memoirs copied/)
+  } finally {
+    noAnswer.restore()
+  }
+  assert.equal(asked.length, 2)
+  assert.match(asked[0], /writes up to \d+ MB of scratch data .* cannot say how much room is left/)
+})
+
+test('leaving the page asks for every scratch database to be deleted, through the guard, and touches nothing else', async () => {
+  const page = makePage({ leftovers: ['memoir.storage-check.wall', 'memoir.storage-check.client'] })
+  const { reporter } = recorder()
+  try {
+    createRunner(page.env, reporter, SMALL).leaving()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  } finally {
+    page.restore()
+  }
+  assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name).sort(), [...REAL].sort())
+  assert.deepEqual(page.calls.filter((c) => c.op !== 'deleteDatabase'), [])
+  for (const call of page.calls) assert.equal(isScratchDatabaseName(call.name), true, String(call.name))
+  assert.equal(page.realSnapshot(), page.before)
+})
+
+test('a check that stops or fails deletes its scratch databases, and says how many it asked to delete', async () => {
+  const page = makePage()
+  const { reporter, sections, stop } = recorder()
+  const progress = reporter.progress
+  reporter.progress = (text: string) => { progress(text); if (text.startsWith('migration')) stop(); return 0 }
+  try {
+    await createRunner(page.env, reporter, SMALL).migration(3)
+  } finally {
+    page.restore()
+  }
+  assert.match(sections.migration.join('\n'), /scratch databases removed after this check: \d+ of \d+ delete requests/)
   assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name).sort(), [...REAL].sort())
 })

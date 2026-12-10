@@ -7,7 +7,8 @@
 
 import { formatEstimateResult, formatScratchListing, runEstimateCheck, runScratchListing } from './checks.ts'
 import { formatLibraryCheck, runLibraryCheck } from './library-check.ts'
-import type { LockManagerLike } from './scratch-env.ts'
+import type { GlobalScope, LockManagerLike } from './scratch-env.ts'
+import { chooseWithinRoom, memoirCandidates, readRoom, wallCandidates, type Candidate } from './plan.ts'
 import { formatRealLook, lookAtRealDatabases } from './real-look.ts'
 import {
   createValueAttempt,
@@ -22,6 +23,7 @@ import {
   wallSteps,
 } from './measure-core.mjs'
 import { cleanScratchDatabases, guardScratchIndexedDB, SCRATCH_PREFIX, type ScratchFactory } from './scratch.ts'
+import { scratchDatabaseNames } from './measure-core.mjs'
 
 export type CheckEnv = {
   /** The page's IndexedDB, or null where there is none. Only this file and real-look.ts ever see it unguarded. */
@@ -47,6 +49,11 @@ export type CheckEnv = {
   gc?: () => void
   /** The page's own time of day, for the header. */
   now?: () => Date
+  /**
+   * The page's `window` and `navigator`, which the library check shadows while it runs (scratch-env.ts `shadowGlobals`). Without it the
+   * library check does not run: it would have no way to keep the old layout's code off the person's own databases.
+   */
+  scope?: GlobalScope
 }
 
 /** The page's globals, read once. The only place in this folder that reads `window`. */
@@ -61,6 +68,7 @@ export function browserEnv(): CheckEnv {
     screen: window.screen,
     devicePixelRatio: window.devicePixelRatio,
     gc: (window as unknown as { gc?: () => void }).gc,
+    scope: { window, navigator },
   }
 }
 
@@ -101,6 +109,8 @@ export type Reporter = {
   /** The line shown while something runs. */
   progress?: (text: string) => void
   shouldStop?: () => boolean
+  /** Asks the person a yes or no question (the page uses `window.confirm`). Without it, a question is answered no. */
+  confirm?: (message: string) => Promise<boolean>
 }
 
 export type Runner = ReturnType<typeof createRunner>
@@ -119,6 +129,21 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
   const append = (id: string, line: string) => set(id, [...(said[id] ?? []), line])
   const noIndexedDb = (id: string) => set(id, ['IndexedDB is not available in this page'])
   const stopped = () => reporter.shouldStop?.() === true
+
+  /**
+   * Before a check writes: the most it plans to write, the room `estimate()` says is left, and what was decided (plan.ts). Returns the
+   * candidate to run, or null with the lines that say why not. Where there is no room figure the person is asked, and no answer is no.
+   */
+  async function admit<T>(candidates: Array<Candidate<T>>, title: string): Promise<{ value: T | null; lines: string[] }> {
+    const choice = chooseWithinRoom(await readRoom(env.navigator.storage), candidates, title)
+    const lines = [...choice.lines]
+    if (choice.chosen && choice.needsConfirm) {
+      const asked = reporter.confirm ? await reporter.confirm(`${title} writes up to ${Math.round(choice.chosen.plannedBytes / 1e6)} MB of scratch data to this browser's storage and this browser cannot say how much room is left. Run it? The scratch data is deleted when it ends.`) : false
+      lines.push(asked ? '  you said yes' : '  NOT RUN: there is no room figure and no yes')
+      if (!asked) return { value: null, lines }
+    }
+    return { value: choice.chosen ? choice.chosen.value : null, lines }
+  }
 
   /** Removes every scratch database, whoever left it, and says so in `id` (appended). */
   async function cleanup(id?: string): Promise<void> {
@@ -164,7 +189,10 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
 
   async function estimate(): Promise<void> {
     if (!scratch) { noIndexedDb('estimate'); return }
-    set('estimate', ['checking (writes one 32 MB value to a scratch database)...'])
+    const bytes = runnerOptions.estimateBytes ?? 32 * 1024 * 1024
+    const admitted = await admit([{ value: bytes, plannedBytes: bytes, what: 'one random value' }], 'the estimate check')
+    if (admitted.value === null) { set('estimate', admitted.lines); return }
+    set('estimate', [...admitted.lines, 'checking (writes one 32 MB value to a scratch database)...'])
     try {
       const result = await runEstimateCheck({
         indexedDB: scratch,
@@ -173,9 +201,9 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
         shouldStop: stopped,
         ...(runnerOptions.estimateBytes !== undefined ? { writeBytes: runnerOptions.estimateBytes } : {}),
       })
-      set('estimate', formatEstimateResult(result))
+      set('estimate', [...admitted.lines, ...formatEstimateResult(result)])
     } catch (error) {
-      set('estimate', [`FAILED: ${describeError(error)}`])
+      set('estimate', [...admitted.lines, `FAILED: ${describeError(error)}`])
     } finally {
       await cleanup()
     }
@@ -184,10 +212,16 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
   async function migration(memoirs: number, leasePath = true): Promise<void> {
     if (!scratch) { noIndexedDb('migration'); return }
     set('migration', ['starting...'])
+    if (!env.scope) { set('migration', ['NOT RUN: the page gave no global scope to guard, and the library check does not run without one']); return }
+    const scope = env.scope
+    const admitted = await admit(memoirCandidates(memoirs, PHOTOS_PER_MEMOIR), `the migration check (${memoirs} memoirs)`)
+    if (admitted.value === null) { set('migration', admitted.lines); return }
+    const count = admitted.value
     try {
       const result = await runLibraryCheck(
         {
           indexedDB: scratch,
+          scope,
           document: env.document,
           ...(env.IDBKeyRange ? { IDBKeyRange: env.IDBKeyRange } : {}),
           locks: env.navigator.locks ?? null,
@@ -196,13 +230,13 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
           heap,
           ...(env.gc ? { gc: env.gc } : {}),
           shouldStop: stopped,
-          onProgress: (text) => { reporter.progress?.(text); set('migration', [`${memoirs} memoirs x ${PHOTOS_PER_MEMOIR} photos: ${text}...`]) },
+          onProgress: (text) => { reporter.progress?.(text); set('migration', [...admitted.lines, `${count} memoirs x ${PHOTOS_PER_MEMOIR} photos: ${text}...`]) },
         },
-        { memoirs, photos: PHOTOS_PER_MEMOIR, leasePath },
+        { memoirs: count, photos: PHOTOS_PER_MEMOIR, leasePath },
       )
-      set('migration', formatLibraryCheck(result))
+      set('migration', [...admitted.lines, ...formatLibraryCheck(result)])
     } catch (error) {
-      set('migration', [error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
+      set('migration', [...admitted.lines, error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
     } finally {
       await cleanup('migration')
     }
@@ -211,6 +245,9 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
   async function library(memoirs: number): Promise<void> {
     if (!scratch) { noIndexedDb('library'); return }
     set('library', ['starting...'])
+    const admitted = await admit(memoirCandidates(memoirs, PHOTOS_PER_MEMOIR), `the library measurement (${memoirs} memoirs)`)
+    if (admitted.value === null) { set('library', admitted.lines); return }
+    const count = admitted.value
     try {
       const result = await measureLibrary(
         {
@@ -222,13 +259,13 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
           userAgent: env.navigator.userAgent,
           heap,
           shouldStop: stopped,
-          onProgress: (text) => { reporter.progress?.(text); set('library', [`${memoirs} memoirs x ${PHOTOS_PER_MEMOIR} photos: ${text}...`]) },
+          onProgress: (text) => { reporter.progress?.(text); set('library', [...admitted.lines, `${count} memoirs x ${PHOTOS_PER_MEMOIR} photos: ${text}...`]) },
         },
-        { n: memoirs, photos: PHOTOS_PER_MEMOIR, noise: 20 },
+        { n: count, photos: PHOTOS_PER_MEMOIR, noise: 20 },
       )
-      set('library', formatLibraryResult(result, PHOTOS_PER_MEMOIR))
+      set('library', [...admitted.lines, ...formatLibraryResult(result, PHOTOS_PER_MEMOIR)])
     } catch (error) {
-      set('library', [error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
+      set('library', [...admitted.lines, error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
     } finally {
       await cleanup('library')
     }
@@ -238,18 +275,21 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
     if (!scratch) { noIndexedDb('wall'); return }
     // A string first (what the app's record is made of: the wall of docs/19 2.1 is for this shape), then a typed array of the same size.
     const kinds: Array<['string' | 'bytes', string]> = [['string', "one string, one byte a character (the shape of the app's record)"], ['bytes', 'one typed array (for comparison)']]
-    const finished: string[] = []
     const probes: Array<{ finish: () => Promise<unknown> }> = []
+    const admitted = await admit(wallCandidates(runnerOptions.wallStepsMib ?? wallSteps(heavy)), 'the size probe')
+    if (admitted.value === null) { set('wall', admitted.lines); return }
+    const steps = admitted.value
+    const finished: string[] = [...admitted.lines]
     try {
       await cleanup()
-      set('wall', ['starting...'])
+      set('wall', [...finished, 'starting...'])
       for (const [kind, label] of kinds) {
         if (stopped()) break
         const probe = createValueAttempt(scratch, `${SCRATCH_PREFIX}.wall`, kind)
         probes.push(probe)
         const done: string[] = [`${label}:`]
         const result = await runValueSizeProbe({
-          stepsMib: runnerOptions.wallStepsMib ?? wallSteps(heavy),
+          stepsMib: steps,
           attempt: probe.attempt,
           shouldStop: stopped,
           // The sizes the person sees are written before the work starts, so the last line survives a killed tab.
@@ -278,8 +318,10 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
       quick,
       listing,
       estimate,
-      () => migration(options.memoirs),
+      // Before the migration check: after a check that writes hundreds of MB and deletes them, Chrome's usage can stay high for a while
+      // (seen once: 189 MB for 17 s), and this one reads usage before and after its writes.
       () => library(options.memoirs),
+      () => migration(options.memoirs),
       () => wall(options.heavy),
     ]
     for (const step of steps) {
@@ -292,5 +334,17 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
     }
   }
 
-  return { open, quick, listing, estimate, migration, library, wall, everything, scratch }
+  /**
+   * The page is going away (a reload, a closed tab): ask for every scratch database to be deleted, without waiting for the answer. A
+   * best effort: the browser may or may not finish it, and the cleanup on the next open of the page or the app's idle cleanup
+   * (leftovers.ts) catch what is left. Goes through the guard, like everything else.
+   */
+  function leaving(): void {
+    if (!scratch) return
+    for (const name of scratchDatabaseNames(SCRATCH_PREFIX)) {
+      try { scratch.deleteDatabase(name) } catch { /* the guard or the browser refused; nothing else to do */ }
+    }
+  }
+
+  return { open, quick, listing, estimate, migration, library, wall, everything, leaving, scratch }
 }

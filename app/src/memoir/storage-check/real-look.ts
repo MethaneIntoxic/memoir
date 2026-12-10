@@ -4,6 +4,13 @@
 // It only reads. It never deletes, never starts a transaction of its own and never writes: a plain `open(name)` with no version, and
 // where that would create the database (`upgradeneeded`) the open is aborted, which is what the library facade does at every launch
 // (`peekLibraryMeta`). It reads nothing of the person's memoirs: names, versions, store names and the layout flag of `meta['library']`.
+//
+// An aborted open of a database that does not exist can still leave an empty version-1 database behind on some engines. For
+// `memoir.library` that is what the facade itself does at every launch, so the look may do it. For `memoir.client` it would be harmful:
+// `openArchiveDatabase` then opens at v1 with no `upgradeneeded`, the archive store never gets made, and every save of the old layout
+// fails. So `memoir.client` is opened only when `databases()` lists it, and an unlisted `memoir.library` only when `memoir.client` is
+// listed (a library that exists beside a client that exists is the incomplete listing the check is looking for). Where there is no
+// `databases()` the look does only what the facade does: the aborted open of `memoir.library`, and never `memoir.client`.
 
 import { LIBRARY_DB_NAME, LIBRARY_META_KEY, peekLibraryMeta, type LibraryPeek } from '../library-store.ts'
 import { OLD_LAYOUT } from '../storage.ts'
@@ -15,6 +22,8 @@ export const LOOKED_AT: readonly string[] = [OLD_LAYOUT.databaseName, LIBRARY_DB
 export type PlainOpen =
   | { state: 'present'; version: number; stores: string[] }
   | { state: 'absent' }
+  /** Not opened, and why (the open itself could have created the database). */
+  | { state: 'skipped'; why: string }
   | { state: 'error'; error: string }
   | { state: 'timeout' }
 
@@ -87,19 +96,39 @@ async function readListing(factory: IDBFactory): Promise<Listing> {
   }
 }
 
-/** Reads the listing, then does a plain open of each real name, then the facade's own look at `meta['library']`. */
+/** Whether the look may open `name` at all, from what the listing says. See the note at the top of this file. */
+export function mayOpen(name: string, listing: Listing, clientListed: boolean): { open: true } | { open: false; why: string } {
+  const usable = listing.available && !('error' in listing)
+  const listed = usable && listing.entries.some((entry) => entry.name === name)
+  if (name === OLD_LAYOUT.databaseName) {
+    return listed ? { open: true } : { open: false, why: usable ? 'not listed, and an aborted open could leave an empty one behind that breaks the old layout' : 'there is no usable listing, and an aborted open could leave an empty one behind that breaks the old layout' }
+  }
+  if (listed) return { open: true }
+  if (!usable) return { open: true }
+  return clientListed ? { open: true } : { open: false, why: 'not listed, and the old layout\'s database is not listed either, so there is nothing to compare it with' }
+}
+
+/** Reads the listing, then does a plain open of each real name that is safe to ask for, then the facade's own look at `meta['library']`. */
 export async function lookAtRealDatabases(factory: IDBFactory | null | undefined): Promise<RealLook | null> {
   if (!factory) return null
   const listing = await readListing(factory)
+  const clientListed = listing.available && !('error' in listing) && listing.entries.some((entry) => entry.name === OLD_LAYOUT.databaseName)
   const opens: RealLook['opens'] = []
-  for (const name of LOOKED_AT) opens.push({ name, open: await plainOpen(factory, name) })
-  const library: LibraryPeek = await peekLibraryMeta(factory, [LIBRARY_META_KEY], { trustListing: false }).catch((): LibraryPeek => ({ state: 'unreadable' }))
+  for (const name of LOOKED_AT) {
+    const may = mayOpen(name, listing, clientListed)
+    opens.push({ name, open: may.open ? await plainOpen(factory, name) : { state: 'skipped', why: may.why } })
+  }
+  // The facade's own look reads `meta['library']`: only where the library is there, or where the facade would have looked anyway.
+  const libraryOpen = opens.find((entry) => entry.name === LIBRARY_DB_NAME)?.open
+  const library: LibraryPeek | null = libraryOpen?.state === 'present'
+    ? await peekLibraryMeta(factory, [LIBRARY_META_KEY], { trustListing: false }).catch((): LibraryPeek => ({ state: 'unreadable' }))
+    : libraryOpen?.state === 'absent' ? { state: 'absent' } : null
   return { listing, listingAfter: await readListing(factory), opens, library }
 }
 
 /** What the real library's meta record says about the layout, or why it cannot. */
 function describeLibrary(peek: LibraryPeek | null): string {
-  if (peek === null) return 'not looked at'
+  if (peek === null) return 'not looked at (the library was not opened)'
   if (peek.state !== 'present') return peek.state
   const meta = peek.values[LIBRARY_META_KEY]
   if (typeof meta !== 'object' || meta === null) return 'present, with no meta record'
@@ -125,7 +154,7 @@ export function formatRealLook(look: RealLook | null): string[] {
     const inListing = listing.available && !('error' in listing) ? listed.has(name) : null
     const opened = open.state === 'present'
       ? `exists (v${open.version}, stores: ${open.stores.join(', ') || 'none'})`
-      : open.state === 'absent' ? 'does not exist' : open.state === 'timeout' ? 'did not answer in 5 s' : `could not be opened (${open.error})`
+      : open.state === 'absent' ? 'does not exist' : open.state === 'skipped' ? `not opened (${open.why})` : open.state === 'timeout' ? 'did not answer in 5 s' : `could not be opened (${open.error})`
     lines.push(`plain open of ${name}: ${opened}; listing: ${inListing === null ? 'n/a' : inListing ? 'lists it' : 'does not list it'}`)
     if (inListing === false && open.state === 'present') incomplete += 1
     if (inListing === true && open.state === 'absent') stale += 1
@@ -136,6 +165,7 @@ export function formatRealLook(look: RealLook | null): string[] {
   if (!listing.available || 'error' in listing) lines.push('listing check: cannot say (no usable listing)')
   else if (incomplete > 0) lines.push(`listing check: INCOMPLETE (${incomplete} database${incomplete === 1 ? '' : 's'} exist but are not listed)`)
   else if (stale > 0) lines.push(`listing check: STALE (${stale} listed database${stale === 1 ? '' : 's'} could not be opened)`)
-  else lines.push('listing check: complete for the real databases (every one found by a plain open is listed, and none is listed that is missing)')
+  else if (look.opens.every((entry) => entry.open.state === 'skipped')) lines.push('listing check: nothing to compare (neither real database is listed, and none was opened: a plain open of a database that is missing can leave an empty one behind)')
+  else lines.push('listing check: complete for the real databases looked at (every one found by a plain open is listed, and none is listed that is missing)')
   return lines
 }

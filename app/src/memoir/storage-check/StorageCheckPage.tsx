@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { WALL_DEFAULT_STEPS_MIB, WALL_HEAVY_STEP_MIB, describeError } from './measure-core.mjs'
 import { COPIED_MESSAGE, copyReport, SELECTED_MESSAGE } from './report-copy.ts'
 import { browserEnv, buildReport, createRunner, readHeader, type Runner, type Sections } from './run.ts'
+import { holdPageLock } from './scratch-env.ts'
 import { SCRATCH_PREFIX } from './scratch.ts'
 import './storage-check.css'
 
@@ -69,13 +70,24 @@ export default function StorageCheckPage() {
       section: (id, lines) => { if (!cancelled) setSection(id, lines) },
       progress: (text) => setProgress(text),
       shouldStop: () => stopRef.current,
+      confirm: async (message) => window.confirm(message),
     })
+    // The app's own cleanup of scratch leftovers (leftovers.ts) leaves everything alone while this page is open.
+    const letGo = holdPageLock(env.navigator.locks)
+    // Leaving the page (a reload, a closed tab): ask for the scratch databases to be deleted. A page that goes into the back/forward
+    // cache comes back as it was, so it keeps them.
+    const onPageHide = (event: PageTransitionEvent) => { if (!event.persisted) made.leaving() }
+    window.addEventListener('pagehide', onPageHide)
     void made.open().then(() => {
       if (cancelled) return
       setRunner(made)
       setReady(true)
     })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      window.removeEventListener('pagehide', onPageHide)
+      letGo()
+    }
   }, [env, setSection])
 
   const run = async (kind: Exclude<Busy, null>, work: (runner: Runner) => Promise<void>) => {

@@ -13,8 +13,10 @@
 //   node scripts/storage-check.mjs --dist ../somewhere   # another build (default: app/dist)
 //
 // Chromium is started as a plain `chrome --headless=new --user-data-dir=...` and driven over the DevTools protocol, not launched by
-// Playwright: a Chromium that Playwright launches did not show the 127 MiB value wall (a 160 MiB string was saved), while the same
-// binary started by hand does, as tools/storage-measure/measure.mjs found. Use --playwright-launch to compare.
+// Playwright. The reason is only empirical: in these runs a Chromium that Playwright launched saved a 160 MiB string, and the same
+// binary started by hand refused 128 MiB (as tools/storage-measure/measure.mjs found). It is not known which of the two is the
+// setting of a person's own Chrome profile, so this script does not say; the error text of a refused value (`max=...`) is the limit the
+// browser itself names. Use --playwright-launch to compare.
 //
 // Playwright is not a dependency of the app: it is found the way `require('playwright')` finds it (a global install or NODE_PATH).
 // Nothing is installed by this script. It serves the build on 127.0.0.1, opens `#storage-check` in a fresh profile (a persistent one,
@@ -99,25 +101,43 @@ function quotaNote(text, wantMiB) {
     : `# WARNING: the forced quota did NOT take effect: the page read ${gotMiB} MB, not ${wantMiB} MiB (Storage.overrideQuotaForOrigin was accepted but ignored; use a headed Chrome and DevTools "Simulate custom storage quota")`
 }
 
-/** Linux only: the resident memory of every process started with this profile, summed, and its highest value while the check ran. */
+/**
+ * Linux only: the resident memory of the processes started with this profile, sampled every 200 ms. `renderer` is the largest renderer
+ * process (the one that holds the page, since it is the only tab with a page that does work), `total` is every process of the browser
+ * summed (the browser process, the GPU and network helpers and any other renderer count in it, so it is the larger and the less specific
+ * figure). Each is given as the value now, the value when the sampler started and the highest seen.
+ */
 function startRssSampler(profileDir) {
-  let peak = 0
-  const take = () => {
+  const peak = { renderer: 0, total: 0 }
+  const now = () => {
     let total = 0
+    let renderer = 0
     try {
       for (const entry of readdirSync('/proc')) {
         if (!/^\d+$/.test(entry)) continue
         try {
-          if (!readFileSync(`/proc/${entry}/cmdline`, 'utf8').includes(`--user-data-dir=${profileDir}`)) continue
+          const cmdline = readFileSync(`/proc/${entry}/cmdline`, 'utf8')
+          if (!cmdline.includes(`--user-data-dir=${profileDir}`)) continue
           const rss = /VmRSS:\s+(\d+) kB/.exec(readFileSync(`/proc/${entry}/status`, 'utf8'))
-          if (rss) total += Number(rss[1]) * 1024
+          if (!rss) continue
+          const bytes = Number(rss[1]) * 1024
+          total += bytes
+          if (cmdline.includes('--type=renderer')) renderer = Math.max(renderer, bytes)
         } catch { /* the process ended */ }
       }
     } catch { /* no /proc here */ }
-    peak = Math.max(peak, total)
+    return { renderer, total }
+  }
+  const before = now()
+  peak.renderer = before.renderer
+  peak.total = before.total
+  const take = () => {
+    const sample = now()
+    peak.renderer = Math.max(peak.renderer, sample.renderer)
+    peak.total = Math.max(peak.total, sample.total)
   }
   const timer = setInterval(take, 200)
-  return { stop() { clearInterval(timer); take(); return peak } }
+  return { stop() { clearInterval(timer); take(); return { before, peak } } }
 }
 
 const freePort = () => new Promise((resolve) => {
@@ -180,14 +200,15 @@ try {
   await page.getByRole('button', { name: only ? BUTTONS[only] : 'Run everything' }).click()
   await page.waitForSelector('main.storage-check[data-state="busy"]', { timeout: 10_000 })
   await page.waitForSelector('main.storage-check[data-state="ready"]', { timeout: timeoutMs })
-  const peakRss = sampler.stop()
+  const rss = sampler.stop()
   const text = await page.locator('textarea[aria-label="Results"]').inputValue()
   const header = [
     `# storage-check run, ${new Date().toISOString()}`,
     `# browser ${browserName} ${(cdpBrowser ?? context.browser())?.version() ?? ''}, ${memoirs} memoirs${heavy ? ', 160 MiB step on' : ''}${quotaMiB ? `, quota forced to ${quotaMiB} MiB` : ''}`,
     `# took ${Math.round((Date.now() - started) / 1000)} s${only ? `, only the ${only} check` : ''}`,
     ...(quotaMiB !== null ? [quotaNote(text, Number(quotaMiB))] : []),
-    ...(peakRss ? [`# highest memory of all the browser's processes together (resident set, sampled every 200 ms, Linux): ${(peakRss / 1048576).toFixed(0)} MB`] : []),
+    ...(rss.peak.renderer ? [`# the page's renderer process (resident set, sampled every 200 ms, Linux): ${(rss.before.renderer / 1048576).toFixed(0)} MB before the run, highest ${(rss.peak.renderer / 1048576).toFixed(0)} MB`] : []),
+    ...(rss.peak.total ? [`# all the browser's processes together (resident set, same samples): ${(rss.before.total / 1048576).toFixed(0)} MB before the run, highest ${(rss.peak.total / 1048576).toFixed(0)} MB`] : []),
     '',
   ]
   writeFileSync(out, `${header.join('\n')}${text}\n`)
