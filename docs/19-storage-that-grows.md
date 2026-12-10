@@ -2212,14 +2212,38 @@ shadowing of the page's globals, the room rule, the cleanup in the app, the look
   page's session; the browser session answers "Internal error"); the script prints a WARNING line when the quota did not show. A low quota has to be
   simulated in headed devtools ("Simulate custom storage quota"), which is Release A's rehearsal; the room rule above was tested in node with small quotas
   instead.
+- *Round 2 (final review, no MAJOR left; five changes).*
+  (1) **The shadow is verified and all-or-nothing.** After `shadowGlobals` has set the three properties it reads them back through `window`, `globalThis` and `self`
+  (`indexedDB`), `window` (`localStorage`) and `navigator` (`locks`); the page hands over those aliases as `scope.aliases`. If any of them is not the stand-in (a
+  property that cannot be replaced, a setter that ignores it, a proxy), or a later `defineProperty` throws, the ones already set are put back and the check
+  **refuses to run** ("NOT RUN: ... still answer(s) with the page's own ..., so the library check was not run"), before anything is opened. Each restore step is in
+  its own try/catch so one that cannot be undone does not stop the others. **Delete all** (the emptied restore) is called only after a fresh look at the scratch
+  library (`peekLibraryMeta`, not trusting the listing) says it is authoritative and `facade.state().mode` is `v4`; otherwise that step says "not run" and why.
+  (2) **The look at the real databases opens an unlisted `memoir.library` only when `memoir.client` holds the sentinel**, which is what the facade's `lookLibrary`
+  does (its `isSentinel` and `peekOldRecord`, now exported and used by `real-look.ts`). So the page reads one thing it did not before: the old record in
+  `memoir.client`, only when that database is listed and the library is not, to ask whether it is the small marker the migration leaves; it keeps nothing, and the
+  intro text of the page says so. Otherwise an unlisted library is not opened at all (an aborted open still creates nothing, but there is no reason to try).
+  **A stuck state recorded, not fixed:** an engine that keeps an empty version-1 `memoir.library` after an aborted open leaves `peekLibraryMeta` saying "absent" while
+  `createLibraryStore.connect` opens it at v1 (no upgrade runs) and fails on the `meta` store. `connect` is not changed: reopening at a higher version would put the
+  database above `LIBRARY_DB_VERSION`, and every later open at that constant would then fail with a VersionError; that cannot be tested well against the fake, so it is a
+  Release B item (the risks table in section 6, and a comment above `connect` in `library-store.ts`).
+  (3) **A known quota with no usage is "room unknown"** (`known: false`, "storage.estimate() gave no usage"), so the person is asked; before it counted usage as 0.
+  (4) **Waits between the heavy steps.** After the library measurement, the migration check and each wall probe the page (and the script) read `estimate()` until the
+  usage is back near what it was before the step, every 500 ms for at most 30 s, and print the wait ("usage after the migration check: back to X at once", or
+  "still N MB above the M MB it was before, after 30000 ms"). The waiting is `waitForUsageBackTo` in `plan.ts` (sleep injectable; the Stop button is honored).
+  (5) **A caveat on the cleanup of leftovers.** Where an engine has `indexedDB.databases()` but no Web Locks (Safari 14 to 15.3), the app's cleanup cannot see that a
+  storage-check page is open, so it can delete the scratch databases of a check that is running. And where Web Locks exist, the `ifAvailable` test is not atomic with the
+  delete: a page opened in between can lose its scratch databases the same way. Both cost only scratch data (the guard still refuses the real two); the check
+  then reports errors and is run again.
 - *Main bundle (round 1, minor 5).* The main chunk grew from 507.26 kB to 509.60 kB (+2.34 kB; gzip 159.82 to 160.69, +0.87 kB). About 0.7 kB of that is
   code that the app does not call but that the page imports from modules the main chunk already holds, so the bundler keeps those exports instead of dropping them:
   `checkRoomForSave` and `SAVE_COST_FACTOR` and the four `SPACE_*` thresholds (`storage-health.ts`; `judgeSpace` uses the thresholds anyway), `createArchiveStore` and
   `toStorableMemoirs` (`storage.ts`), `LEASE_MS` (`library-lease.ts`). They cannot be moved out without moving the modules, so they stay and are listed here. About 1.6 kB is
   the cleanup of leftovers (`leftovers.ts`, `scratch-names.ts` and the guard in it), which has to be in the main chunk. No measurement code is in it (the build output was
   searched for `measureLibrary`, `runValueSizeProbe` and `chooseWithinRoom`: none), and at launch the only work is registering one timer.
+  **After round 2:** the main chunk is 509.62 kB (gzip 160.70, +0.02 kB on round 1: the exported `peekOldRecord` is the only thing in it), the lazy chunk of the page 54.94 kB (gzip 19.48).
 
-**Results (Chrome headless)** (Chrome 158.0.8127.88 on Linux, 4 cores, 16 GB, a fresh profile, plain `chrome --headless=new` over CDP, after round 1;
+**Results (Chrome headless)** (Chrome 158.0.8127.88 on Linux, 4 cores, 16 GB, a fresh profile, plain `chrome --headless=new` over CDP, after round 2;
 the outputs are `r1-120-heavy.txt` and `r1-migr-25|50|100|120.txt` of the runs, not kept in the repo). Desktop numbers: a phone is 3 to 10 times
 slower and has less memory.
 
@@ -2228,7 +2252,7 @@ slower and has less memory.
 | `navigator.locks` | present and all six behaviours work (exclusive, `ifAvailable` refused while held, shared refused while exclusive, granted after release, queue in order, abort by signal) |
 | `estimate()` | 0.3 to 0.6 ms a call (median 0.3 ms); quota 10240 MB, usage 0.0 MB on a fresh profile; `usageDetails` empty; `persisted()` false (1.7 ms) |
 | `estimate()` after a large write | a 32 MB random value showed as +32.1 MB (100%) at 0, 250, 1000 and 3000 ms, and +0.0 MB at once after deleting it |
-| `estimate()` after deleting a large library | **once it did not follow**: after a migration check had written and deleted about 250 MB, `estimate()` still read 180 MB in use, 17 s later (until the next check created a database); a run of the same check alone read 0 at once. Not explained. |
+| `estimate()` after deleting a large library | **once it did not follow**: after a migration check had written and deleted about 250 MB, `estimate()` still read 180 MB in use, 17 s later (until the next check created a database); a run of the same check alone read 0 at once. Not explained. **Round 2 (waits, 120 memoirs, heavy):** after the library measurement usage was back at 0.0 MB at once; after the migration check it was still 94.3 MB above the 0.0 MB it was before, after the whole 30 s; the two wall probes then took that stale 94.3 MB as their baseline ("back at once"); the library measurement of that run read "on disk" 123.3 MB (86 MB it wrote, 37 MB more: the figure of the deleted old database still counted); at the end of the run, and 5 s later, usage read 0 MB (the script's new header line). So Chrome kept counting deleted data for well over 30 s and then let go; the cause is still not known (a collection through CDP, a `deleteDatabase` of a missing name and `databases()` did not clear it; a guess that the backup file's Blob is held was not confirmed and is not claimed). |
 | `checkRoomForSave` against the live numbers | 1 MiB fits, just under free/1.3 fits, exactly free is refused; 0.6 to 3.2 ms |
 | 5c thresholds on this quota | 70% and 90% decide; the two absolute lines (200 and 50 MiB free) decide only below a quota of 666.7 MB and 500 MB |
 | `indexedDB.databases()` | on a fresh profile empty, so nothing was opened (see the look above); a scratch database is listed at v1 when created, still at v1 closed, at v2 after an upgrade, not listed after delete |
@@ -2243,7 +2267,7 @@ slower and has less memory.
 | All the browser's processes together | 1.0 GB before, highest 1319 / 1725 / 2197 / 2490 MB (migration check alone), 2.6 to 2.7 GB in a full run |
 | Value-size wall | 120 MiB saved, 128 MiB failed with `UnknownError: The serialized keys and/or value are too large (size=134217776 bytes, max=133169152 bytes)`; string and typed array alike; 160 MiB is not reached; none under a Playwright launch (see above) |
 | Forced quota (CDP) | no effect in headless 158 (see above) |
-| Time of the whole run, 120 memoirs, heavy | 45 s |
+| Time of the whole run, 120 memoirs, heavy | 45 s before the waits; 84 s with them (the 30 s wait after the migration check, and the two wall probes) |
 | Launch with 30 MB of scratch leftovers | removed 8 to 11 s after launch by the app; no request for the page's chunk; no long task near it |
 
 - *What the numbers say.* (1) **Lease renewal:** no stretch without a fenced transaction came near a lease, even at 120 memoirs (the longest
@@ -2296,7 +2320,12 @@ slower and has less memory.
   contract); the migration check, and the size probe, ignoring the room rule; no room figure counting as a yes (2 tests); the room factor 1 instead of 3 (6 tests); leaving the page
   deleting nothing; and three on the look: `memoir.client` opened when not listed, an unlisted library opened with no client listed, and `memoir.client` opened where there is no
   listing. (One of the sixteen first survived because the mutation was a no-op I wrote by mistake; rewritten, it is caught.)
-- *Open questions.* (1) Why `estimate()` stayed high after a large delete once (above): the page prints the usage in the room lines so that a run shows it; the library measurement was moved
+  **Round 2, twelve more, all caught:** the shadow not read back (2 tests); the aliases not checked (2); no roll-back when a `defineProperty` throws (1); no roll-back when the
+  read-back fails (2); a refusal not reported (1); Delete all without the fresh look (1); the page not giving the aliases (source contract, 1); an unlisted library opened
+  whenever the client is listed (1); the sentinel read when the library is listed too (survived until an assertion on the number of opens of `memoir.client` was added; then caught);
+  a quota without usage counted as 0 (1); no wait after a check (2); a wait with no cap (the test then never ends: it was stopped by a timeout, so this one is "caught" only
+  as a hang).
+- *Open questions.* (1) Why `estimate()` stays high for 30 s or more after a large delete, sometimes (above; round 2 saw it after the migration check, 94.3 MB, and not after the library measurement), and why a first diagnostic run read 0 at once: the page prints the usage in the room lines so that a run shows it; the library measurement was moved
   before the migration check in "Run everything" because it reads usage before and after its writes and got a negative "on disk" figure from the stale reading. (2) Whether a person's
   Chrome profile has the 127 MiB wall (above). (3) The script cannot answer the page's yes/no question: where `estimate()` is missing, a script run skips the checks that ask ("NOT RUN").
 - *Not done, on purpose.* Streaming the wall probe to find the exact byte limit (the page says "between 120 and 128 MiB"; `measure.mjs --sizes` takes other sizes); a run of the whole facade
@@ -2618,6 +2647,7 @@ WebViews (docs 15 acceptance), each with their own origin.
 | An old desktop exe on the same profile | A portable or installed exe from before P1a, started against the same `file://` profile, runs old code on new data. A web rollback script cannot stop it. | It behaves like a stale tab: it sees the library it can read, writes what it saves, and the imports collect it. Note it in the release notes of release 3 and B. |
 | Electron packaged app uses `file://` | Chromium may treat `file://` as an opaque origin: `navigator.locks` can be unavailable and `estimate()` can differ. The library itself is per `file://` origin and does not depend on the server port; only the dev mode (`http://`) has another origin, which is a separate library. | Check `navigator.locks`, `estimate()` and IndexedDB on the packaged build in phase 5d. If locks are missing, the lease path is the normal path there. |
 | iOS WKWebView memory and quota | Not measured; no 127 MiB wall known, so a very large old record may be loadable only once. Safari drops connections in the background and may have no Web Locks (iOS 15.0 to 15.3) or `estimate()`. | The hidden debug page measures on devices before B. Per-batch verify and release, the attempt back-off, connection `close` handling, the lease and a quota path that relies on `QuotaExceededError`. |
+| Empty version-1 `memoir.library` left by an aborted open (found in 5d review) | An engine that keeps the empty database after an aborted open makes `peekLibraryMeta` say "absent" while `createLibraryStore.connect` opens it at v1, runs no upgrade and fails on the `meta` store: the library is stuck until the database is deleted. Not seen in Chrome; unknown elsewhere. | Not handled in 5d: reopening at a higher version would put the database above `LIBRARY_DB_VERSION`, and later opens at the constant would fail with a VersionError. Release B decides: either `connect` deletes and recreates an empty v1 library (only when the old record is still live), or the look treats a missing `meta` as absent. Needs a test against a real engine, not the fake. |
 | Backup file held in memory | `runLibraryBackup` holds the whole ZIP as one `Uint8Array`; the ZIP32 limit is 4 GiB. Large libraries may not back up on phones. | Not part of the layout change; stream to disk in a later task. |
 | `estimate()` is approximate or missing | Early warnings may be wrong. | Own `stats` as the second source; warnings use the larger of the two ratios. |
 | Two databases cannot share a transaction | The one place a crash can leave them disagreeing. | The commit is one transaction in the new database; collecting the old record is one transaction in the old database; pending work is defined by what is present; both orders are covered by the crash sweep. |
