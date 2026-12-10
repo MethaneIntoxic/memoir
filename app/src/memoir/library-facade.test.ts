@@ -7,6 +7,7 @@ import { installFakeNavigator } from '../test-support/fake-navigator.ts'
 import { createLibraryFacade, getLibraryFacade, GATE_DAYS, MIGRATE, type FacadeOptions, type LibraryFacade } from './library-facade.ts'
 import { buildSentinel, isSentinel } from './library-clear.ts'
 import { runLibraryBackup, runLibraryRestore, sealedClashKind } from './backup-flow.ts'
+import { runLibraryBackup as runLibraryBackupBefore5b, runLibraryRestore as runLibraryRestoreBefore5b } from './old-builds/pre5b/backup-flow.ts'
 import { describeStorageRefusal } from './library-facade-copy.ts'
 import { createLibrary, LibraryNotAuthoritativeError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
 import {
@@ -168,21 +169,22 @@ async function releaseARun(kind: 'plain' | 'facade') {
   const firstFile = () => new Blob([Buffer.from(delivered[0].slice(delivered[0].indexOf(':') + 1), 'base64')])
 
   if (kind === 'plain') {
-    // The code of the build before 5b: the old reads and writes, called directly, and the flows given them.
+    // The build before 5b: the old reads and writes, called directly, and the flows of that build (`old-builds/pre5b`, vendored from 31685f4)
+    // given them, so that a change to the flows or to `createLibraryBackup` the facade side shares shows as a difference.
     snap((await storageRead({ migrateLegacy: true })).memoirs)
-    const first = await runLibraryBackup({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
+    const first = await runLibraryBackupBefore5b({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
     snap([], { first, delivered: [...delivered] })
     snap((await storageUpdate(edit)).memoirs)
     snap((await storageUpdate(replace, undefined, { derivedFrom: 'replace' })).memoirs)
     snap((await storageUpdate(drop)).memoirs)
-    const restored = await runLibraryRestore({
+    const restored = await runLibraryRestoreBefore5b({
       file: firstFile(),
       update: (transform) => storageUpdate(transform, undefined, { derivedFrom: 'replace' }).then((report) => report.memoirs),
     })
     snap([], restored)
     // A backup is never made from the localStorage fallback when the old database cannot be read: it is the person's older copy.
     const rule = browser.idb.failOn((info) => (info.db === CLIENT ? 'UnknownError' : null))
-    const refused = await runLibraryBackup({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
+    const refused = await runLibraryBackupBefore5b({ ...backupSteps, readArchive: () => storageRead({ strict: true }) })
     rule.remove()
     snap([], { refused, delivered: [...delivered] })
     await storageClear()
