@@ -13,6 +13,16 @@ import {
 /** A ruler: every character is 10 wide, whatever the font. A flag or a family is one character to a person but several to the code. */
 const ruler = { measureText: (text: string) => ({ width: splitGraphemes(text).length * 10 }) } as unknown as CanvasRenderingContext2D
 
+/**
+ * A ruler that adds up code points, as a font does that has no single glyph for a sequence: an emoji or a letter is 10 wide, a joiner
+ * nothing, an accent 5. A cut that lands inside a sequence then shows up as a different line.
+ */
+const shaped = {
+  measureText: (text: string) => ({
+    width: [...text].reduce((sum, character) => sum + (character === '\u200D' ? 0 : character === '\u0301' ? 5 : 10), 0),
+  }),
+} as unknown as CanvasRenderingContext2D
+
 /** A ruler for fitText: the font's pixel size sets the width, half a size per character. */
 function sizedRuler() {
   const context = {
@@ -54,21 +64,23 @@ test('a word wider than the line is broken between characters, never inside one'
   const flag = '\u{1F1F5}\u{1F1F9}'
   const accented = 'e\u0301'
   const word = `${family}${flag}${accented}`.repeat(6)
-  const broken = wrapCanvasText(ruler, word, 40, 10)
+  const broken = wrapCanvasText(shaped, word, 40, 30)
   assert.equal(broken.join(''), word)
   for (const line of broken) {
     for (const part of splitGraphemes(line)) assert.ok([family, flag, accented].includes(part), JSON.stringify(part))
   }
-  assert.ok(widest(broken) <= 40)
+  assert.ok(Math.max(...broken.map((line) => shaped.measureText(line).width)) <= 40)
 })
 
 test('the ellipsis never cuts a character in two either', () => {
   const family = '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}'
-  const cut = withEllipsis(ruler, family.repeat(5), 30)
-  assert.equal(cut, `${family.repeat(2)}…`)
-  // An accented letter written as a base and a mark stays whole.
-  const accent = withEllipsis(ruler, 'e\u0301'.repeat(5), 30)
-  assert.equal(accent, `${'e\u0301'.repeat(2)}…`)
+  // Each family is 30 wide here (three emoji, two joiners): two of them and the ellipsis make 70.
+  assert.equal(withEllipsis(shaped, family.repeat(5), 70), `${family.repeat(2)}…`)
+  // Room for two families, the ellipsis and half of the next one is still not a cut inside it.
+  assert.equal(withEllipsis(shaped, family.repeat(5), 85), `${family.repeat(2)}…`)
+  // An accented letter written as a base and a mark stays whole: with room for two of them, the ellipsis and the next base letter,
+  // the cut still keeps the whole accented letters and not a bare "e".
+  assert.equal(withEllipsis(shaped, 'e\u0301'.repeat(5), 50), `${'e\u0301'.repeat(2)}…`)
   // An ellipsis that is wider than the room is still just the ellipsis.
   assert.equal(withEllipsis(ruler, 'word', 5), '…')
 })

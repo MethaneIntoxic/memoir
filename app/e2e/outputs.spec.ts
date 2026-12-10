@@ -12,6 +12,27 @@ import type { Page } from '@playwright/test'
 const WORDS = 'The smell of the market.'
 const LINE = 'Felt good · With Maya, Sam · In Lisbon'
 
+/**
+ * The contrast ratio between the colour of some text and the colour behind it, as WCAG works it out. axe cannot do this for the slideshow's
+ * card: the buttons that make the photo tappable lie over it, so axe marks its contrast "could not decide". The card is on a day colour,
+ * which is held to AA by construction (day-colour.test.ts), so what this guards is the CSS that picks which two colours meet.
+ */
+async function contrastOf(page: Page, selector: string, backdrop: string): Promise<number> {
+  return page.evaluate(([textSelector, backSelector]) => {
+    const channels = (value: string) => (value.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number)
+    const luminance = ([r, g, b]: number[]) => {
+      const [lr, lg, lb] = [r, g, b].map((channel) => {
+        const unit = channel! / 255
+        return unit <= 0.03928 ? unit / 12.92 : ((unit + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * lr! + 0.7152 * lg! + 0.0722 * lb!
+    }
+    const text = luminance(channels(getComputedStyle(document.querySelector(textSelector!)!).color))
+    const back = luminance(channels(getComputedStyle(document.querySelector(backSelector!)!).backgroundColor))
+    return (Math.max(text, back) + 0.05) / (Math.min(text, back) + 0.05)
+  }, [selector, backdrop] as const)
+}
+
 /** From the Reader: Share, then the option with this title, and wait for the finished state. */
 async function makeFile(page: Page, option: RegExp, ready: RegExp) {
   await page.getByRole('button', { name: 'Share' }).click()
@@ -149,6 +170,9 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await expect(card).toContainText(LINE)
   await expect(slideshow.locator('img.cinema-photo')).toHaveCount(0)
   await saveElementShot(page, '.cinema-stage', 'slideshow-card.png')
+  for (const part of ['.cinema-card-label', '.cinema-card-words', '.cinema-card-line']) {
+    expect(await contrastOf(page, part, '.cinema-card'), `contrast of ${part} on the card`).toBeGreaterThanOrEqual(4.5)
+  }
   await expectNoViolations(page, 'Slideshow, the card', { within: '.cinema-overlay' })
 
   await page.keyboard.press('ArrowRight')
