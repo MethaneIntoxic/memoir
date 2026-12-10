@@ -27,6 +27,10 @@ From the repository root, `npm run e2e` does the same.
   the `newProfile` fixture; it is set up and watched exactly like the first.
 - The browser clock stands still at one day (`FIXED_NOW`, 14 May 2026, noon UTC), so a run that crosses midnight cannot change what
   "today" means. The sealed-memoir test moves it forward itself.
+  - Limit: `setFixedTime` freezes `Date` for the whole test, and timers still run. A test that needs time to pass for the app (a
+    reminder that appears after a delay, an expiry) must not rely on it: install the clock with `context.clock.install({ time: FIXED_NOW })`
+    and move it with `page.clock.runFor(ms)` (or `fastForward`). `install` also controls timers and `requestAnimationFrame` timing, so the
+    slideshow and the animations stand still until the test runs the clock.
 - The writing service is answered by the tests (`e2e/support/app.ts`): healthy, one story for any three photos. No model and no network
   are used:
   - a request to any host but 127.0.0.1 is refused and fails the test;
@@ -58,8 +62,8 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
 1. Library rows: the open button had an `aria-label` that did not contain the words it shows (date, voice, summary), which fails WCAG 2.5.3
    (Label in Name) for people who control the page by speech. A name made of everything the row shows was too long to listen to, and
    axe wants every word the button holds to be in its name. So the button now holds only the title and is named by the date and the title
-   (with the year, which the list does not show, added for screen readers); the voice and the summary sit beside it as its description
-   (`aria-describedby`) and are not read twice. The button's `::after` covers the whole row, so a click anywhere on the row still opens it and
+   (with the year, which the list does not show, added for screen readers); the voice and the summary sit beside it as
+   ordinary text, read when a person swipes on (not as a description: VoiceOver skips those when "Speak hints" is off). The button's `::after` covers the whole row, so a click anywhere on the row still opens it and
    the focus ring is still drawn round the whole row (`library.css`, `.diary-card`).
 2. The slideshow's speed button said "Change speed" while showing "1×". It now says "Change speed, now 1×".
 3. The backup password question was a `<form role="dialog">` (a form cannot be a dialog) and its header counted as a second page banner. It

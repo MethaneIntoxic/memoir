@@ -454,10 +454,10 @@ test('a sealed Library row keeps its date and colour block and shows only the se
   assert.match(markup, /<span class="diary-day">14<\/span>/)
   assert.match(markup, /Sealed until/)
   // The open button is named by what it shows (the date, with its year, and the seal line): its name points at those two spans.
-  const sealedButton = /<button type="button" class="diary-open" aria-labelledby="([^"]+) ([^"]+)">/.exec(markup)
+  const sealedButton = /<button type="button" class="diary-open" aria-labelledby="([^"]+) ([^"]+)"><span class="diary-title" id="\2">Sealed until/.exec(markup)
   assert.match(markup, /<div class="diary-card">/)
   assert.ok(sealedButton, 'the open button is named by two pieces of what it shows')
-  assert.match(markup, new RegExp(`id="${sealedButton[1]}" aria-hidden="true"><span class="diary-day">14</span><span class="diary-date-meta"><span class="diary-month-day">[^<]*</span><span class="sr-only"> 2026</span>`))
+  assert.match(markup, new RegExp(`id="${sealedButton[1]}" aria-hidden="true"><span class="diary-day">\\d+</span><span class="diary-date-meta"><span class="diary-month-day">[^<]*</span><span class="sr-only"> 2026</span>`))
   assert.match(markup, new RegExp(`id="${sealedButton[2]}">Sealed until`))
   assert.match(markup, /<span class="sr-only"> 2026<\/span>/)
   assert.match(markup, /aria-label="Delete sealed memoir, /)

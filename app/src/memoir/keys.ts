@@ -73,7 +73,8 @@ export function letterOf(event: KeyEventLike): string | null {
   if (/^[a-zA-Z]$/.test(event.key)) return event.key.toLowerCase()
   // The physical key stands in only where the key types no Latin letter: one letter of another script, or no usable key at all. A
   // punctuation key that happens to sit where QWERTY has a letter (Dvorak ";" at KeyZ, AZERTY "," at KeyM) is that punctuation, not the letter.
-  const noLatinLetter = /^\p{L}$/u.test(event.key) || event.key === 'Unidentified' || event.key === ''
+  // An accented Latin letter (Bépo's "à" sits where QWERTY has A) is a Latin letter too, and is not turned into the key under it.
+  const noLatinLetter = /^(?!\p{Script=Latin})\p{L}$/u.test(event.key) || event.key === 'Unidentified' || event.key === ''
   if (!noLatinLetter) return null
   const physical = /^Key([A-Z])$/.exec(event.code ?? '')
   return physical ? physical[1].toLowerCase() : null
