@@ -56,6 +56,8 @@ type Browser = ReturnType<typeof createFakeBrowser>
 type Dict = Record<string, unknown>
 
 const CLIENT = 'memoir.client'
+/** Real time an action may take before the run says it is stuck (an action takes a few milliseconds). */
+const STUCK_MS = 20_000
 const ARCHIVE = 'archive'
 const LIVE = OLD_LAYOUT.recordKey
 const PRE_V4 = OLD_LAYOUT.preV4Key
@@ -505,7 +507,7 @@ function reconcileOf(fake: FakeIdb, installWindow: () => void): () => Promise<un
   }
 }
 
-type PageEnv = { browser: Browser; noLocks: boolean; now: () => Date; leaseNow: () => number; batch: number; installWindow: () => void }
+type PageEnv = { browser: Browser; noLocks: boolean; now: () => Date; leaseNow: () => number; batch: number; installWindow: () => void; onReplace: (id: string, updatedAt: string) => void }
 
 function makePage(env: PageEnv) {
   const { browser, noLocks } = env
@@ -535,6 +537,7 @@ function makePage(env: PageEnv) {
     today: () => TODAY,
     build: 'fuzz',
     batchMemoirs: env.batch,
+    onReplace: env.onReplace,
   })
   const migration = createLibraryMigration({
     store,
@@ -584,6 +587,10 @@ class World {
   committedOutcome: Extract<MigrationOutcome, { result: 'committed' }> | null = null
 
   /** Timers of the code under test, which fire when the world's clock passes them and never by themselves. */
+  /** The versions (`id@time`) the imports replaced with since the step began (the product's own `onReplace`): the evidence that a record was written by the replace path. */
+  readonly replacedIds = new Set<string>()
+  /** The real timers, for the watchdog of `guard` only: nothing under test sees them. */
+  private realTimers: { set: typeof setTimeout; clear: typeof clearTimeout } | null = null
   private readonly timers: Array<{ id: number; at: number; fire: () => void }> = []
   private timerIds = 0
   private reads = 0
@@ -621,6 +628,7 @@ class World {
     }
     const target = globalThis as unknown as Record<string, unknown>
     const realSetTimeout = target.setTimeout
+    this.realTimers = { set: realSetTimeout as typeof setTimeout, clear: target.clearTimeout as typeof clearTimeout }
     const realClearTimeout = target.clearTimeout
     const cryptoApi = globalThis.crypto as unknown as { randomUUID?: () => string }
     const hadOwnUuid = Object.hasOwn(cryptoApi, 'randomUUID')
@@ -650,6 +658,30 @@ class World {
     }
   }
 
+  /**
+   * The fake `setTimeout` fires only when a step moves the world's clock, so an action that waits for time to pass (a future
+   * `await sleep(n)` in the code under test, a retry with a back-off) would never finish and the run would sit until the test timeout.
+   * An action that is still not done after `STUCK_MS` of real time fails at once and says so (an action takes a few milliseconds).
+   */
+  async guard<T>(what: string, work: Promise<T>): Promise<T> {
+    const timers = this.realTimers
+    if (!timers) return work
+    let handle: ReturnType<typeof setTimeout> | undefined
+    const stuck = new Promise<never>((_resolve, reject) => {
+      handle = timers.set(() => {
+        const pending = this.timers.map((timer) => timer.at - this.clockMs).sort((a, b) => a - b)
+        reject(new FuzzViolation('action-stuck', pending.length > 0
+          ? `${what} was still running after ${STUCK_MS / 1000} s of real time with ${pending.length} fake timer(s) pending (the next in ${pending[0]} ms of world time). The fake setTimeout fires only when a step moves the world clock, so an action that waits for time to pass never finishes: make the wait a step of the scenario, or let the world advance its clock.`
+          : `${what} was still running after ${STUCK_MS / 1000} s of real time and no fake timer is pending: it waits for something that never happens.`))
+      }, STUCK_MS)
+    })
+    try {
+      return await Promise.race([work, stuck])
+    } finally {
+      timers.clear(handle)
+    }
+  }
+
   advance(ms: number): void {
     this.clockMs += ms
     this.leaseMs += ms
@@ -671,7 +703,7 @@ class World {
   }
 
   newPage(): void {
-    this.page = makePage({ browser: this.browser, noLocks: this.noLocks, now: this.now, leaseNow: () => this.leaseMs, batch: this.scenario.batch, installWindow: this.installWindow })
+    this.page = makePage({ browser: this.browser, noLocks: this.noLocks, now: this.now, leaseNow: () => this.leaseMs, batch: this.scenario.batch, installWindow: this.installWindow, onReplace: (id, updatedAt) => this.replacedIds.add(`${id}@${atMs(updatedAt)}`) })
   }
 
   dispose(): void {
@@ -932,10 +964,11 @@ async function perform(world: World, action: Action): Promise<StepInfo> {
   let crashed = false
   try {
     world.installWindow()
-    const result = await fake.runUntilCrash(pageContext.run({ epoch: fake.epoch }, () => doAction(world, action)))
+    const result = await world.guard(action.op, fake.runUntilCrash(pageContext.run({ epoch: fake.epoch }, () => doAction(world, action))))
     if (result.crashed) crashed = true
     else outcome = result.value
   } catch (error) {
+    if (error instanceof FuzzViolation) throw error
     threw = describeError(error)
     world.stats.threw[threw] = (world.stats.threw[threw] ?? 0) + 1
     if (!expectedError(threw, error)) {
@@ -1114,15 +1147,6 @@ function normalised(seen: unknown, like: unknown): unknown {
   return seen
 }
 
-/**
- * `sameValue` for one top-level field. The one exception on every path: `ownWords` is compared trimmed (parseMemoir trims it and the library
- * stores the parsed value, so a trailing space of the old record is not there; every old loader shows it trimmed too). Listed in 19 as built (4d).
- */
-function sameField(key: string, stored: unknown, written: unknown): boolean {
-  if (key === 'ownWords' && typeof stored === 'string' && typeof written === 'string') return stored.trim() === written.trim()
-  return sameValue(stored, written)
-}
-
 /** Strings trimmed and orphan `assetId`s left out (parseMemoir's repairs), nothing else. */
 function plain(value: unknown): unknown {
   if (typeof value === 'string') return value.trim()
@@ -1165,7 +1189,7 @@ function checkPhantoms(world: World, after: Snapshot): void {
     for (const [field, value] of Object.entries(fact.raw)) {
       if (field === '_w') continue
       const versions = sameId.filter((raw) => field in raw).map((raw) => raw[field])
-      const fine = mix ? madeOf(value, versions) : versions.some((version) => (field === 'ownWords' ? sameField(field, value, version) : canon(version) === canon(value)))
+      const fine = mix ? madeOf(value, versions) : versions.some((version) => canon(version) === canon(value))
       if (!fine) violate('nothing-from-nowhere', `${describeFact(fact)} has the field ${field} (${JSON.stringify(value)?.slice(0, 200)}), which no old build wrote and the person did not save${mix ? ' (not as a mix of versions either)' : ''}; the versions seen had ${JSON.stringify(versions)?.slice(0, 600)}`)
     }
   }
@@ -1179,7 +1203,7 @@ function checkFields(world: World, before: Snapshot, after: Snapshot, step: Step
     if (!candidates?.length) continue
     // Exactly, but for a record the imports replaced (what 3.6's replace does to a newer version's nested keys and strings).
     const lenient = ledger.isReplaced(fact)
-    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameField(key, fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key])) === canon(normalised(fact.raw[key], value)))))
+    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameValue(fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key])) === canon(normalised(fact.raw[key], value)))))
     if (!complete) violate('no-field-stripped', `${describeFact(fact)} lacks something of what was written: ${candidates.map((raw) => Object.keys(raw).filter((key) => key !== '_w' && !sameValue(fact.raw[key], raw[key])).join(',')).join(' | ')}`)
   }
   // A key that goes away between two library versions of one memoir did so by a writer's stamp or the step 1 field set.
@@ -1324,23 +1348,17 @@ function register(world: World, snap: Snapshot): void {
 /**
  * Notes the library records this step wrote by the imports' replace path (3.6: a newer version of an id the library has, merged with
  * the library's record). Only those may differ from what was written in the accepted ways (see `normalised`); a record that was added,
- * migrated or saved is compared exactly. A replace shows as a library record whose id the library already had and whose stored value
- * changed in a step that is not a save of the library; an id the library did not have before the step (the migration commits and
- * the imports run in one step, or one run adds a version and replaces it with a newer one) counts when the old layout held two
- * different versions of it.
+ * migrated or saved is compared exactly. The evidence is the product's own: `onReplace` (a test-only hook of `createLibraryImports`) names
+ * the versions the imports replaced with in the step, and a record counts when it holds one of those and the step changed it (a replace whose
+ * commit was cut leaves the older record, which does not).
  */
-function markReplaced(world: World, before: Snapshot, after: Snapshot, op: Action['op'], outcome: unknown): void {
-  if (op === 'newSave' || op === 'newAdd' || op === 'newDeleteAll' || op === 'oldSave' || op === 'oldLoad' || op === 'oldDeleteAll') return
+function markReplaced(world: World, before: Snapshot, after: Snapshot): void {
+  if (world.replacedIds.size === 0) return
   const was = new Map(before.facts.filter((fact) => fact.tier === 'L').map((fact) => [fact.id, fact]))
-  // An id the library did not have is replaced in the same step only when the old layout held two versions of it, and (for a run of the imports) the run says it replaced something.
-  const totals = isRecord(outcome) && isRecord(outcome.totals) ? outcome.totals : null
-  const possible = op !== 'imports' || (totals !== null && Number(totals.updated) > 0)
-  const versions = new Map<string, Set<string>>()
-  for (const fact of before.seen) if (fact.tier === 'O') versions.set(fact.id, (versions.get(fact.id) ?? new Set()).add(canon(fact.raw)))
   for (const fact of after.facts) {
-    if (fact.tier !== 'L') continue
+    if (fact.tier !== 'L' || !world.replacedIds.has(`${fact.id}@${atMs(fact.updatedAt)}`)) continue
     const earlier = was.get(fact.id)
-    if (earlier ? canon(earlier.raw) !== canon(fact.raw) : possible && (versions.get(fact.id)?.size ?? 0) > 1) world.ledger.replaced.add(canon(fact.raw))
+    if (!earlier || canon(earlier.raw) !== canon(fact.raw)) world.ledger.replaced.add(canon(fact.raw))
   }
 }
 
@@ -1364,7 +1382,7 @@ async function stepChecks(world: World, action: Action, info: StepInfo, before: 
   // Old builds are not the library's writers.
   if (oldOp && libraryBytes(world) !== extra.libraryBefore) violate('library-untouched-by-old-builds', `${op} changed memoir.library: ${libraryDifference(extra.libraryBefore, libraryBytes(world))}`)
   const ctx: Context = { world, before, after, step: info, heldRemoved, deleteAllStarted }
-  markReplaced(world, before, after, op, info.outcome)
+  markReplaced(world, before, after)
   register(world, after)
   // A write that lands while a Delete all is pending is swept by the replay (3.11: writes wait for the replay; an old build cannot wait).
   if (oldOp && (before.pending || after.pending)) ledger.killAll()
@@ -1423,6 +1441,7 @@ async function runStep(world: World, action: Action, label: string): Promise<Ste
   world.last = before
   const hadExtras = before.facts.some((fact) => fact.where === 'pre-v4' || fact.where.startsWith(INBOX)) || before.localKeys.length > 0 || !!before.imports
   const libraryBefore = libraryBytes(world)
+  world.replacedIds.clear()
   const info = await perform(world, action)
   world.stats.steps += 1
   const after = await snapshotOf(world.browser)

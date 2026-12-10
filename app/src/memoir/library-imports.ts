@@ -189,6 +189,12 @@ export type LibraryImportsOptions = {
    * error ends the call as `skipped: 'superseded'`.
    */
   fence?: (tx: IDBTransaction, step: 'retire' | 'import' | 'scrub' | 'answer') => Promise<void> | void
+  /**
+   * For tests only (the migration fuzz): called with the id and the new `updatedAt` of a memoir for every replace the imports write (a
+   * newer version that merges into the library's record, 3.6), inside the write transaction, just before it commits (a commit that is
+   * then cut leaves the old record, which has another `updatedAt`). Nothing else calls it.
+   */
+  onReplace?: (id: string, updatedAt: string) => void
 }
 
 export type LibraryImports = {
@@ -1384,6 +1390,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         memoirs.put(op.built.record)
         for (const asset of op.built.write) assets.put(asset)
         if (op.kind === 'replace') {
+          options.onReplace?.(op.id, op.built.record.updatedAt)
           for (const key of op.built.release) assets.delete([op.id, key])
           stats = nextStats(stats, footprint(op.before), footprint(op.built.record))
           seen[op.id] = op.fields
