@@ -133,6 +133,12 @@ export type BackupRead = {
   /** One stored memoir whole, or null (it is not there or cannot be read). For an unsaved edit that has to meet its stored copy. */
   find(id: string): Promise<Memoir | null>
   /**
+   * Whether the stream gave this memoir without a photo or recording whose data is not on this device (`each()`'s
+   * `missing-assets-partial`, said just before the memoir is given). An unsaved edit is not merged into such a copy: the edit may hold
+   * the data the copy lacks.
+   */
+  isPartial?(id: string): boolean
+  /**
    * Read after `memoirs` has been given out. `unreadable`: stored records that are not in the backup (their titles when they may be
    * shown). `incomplete`: memoirs that are in it without a photo or a recording whose data is not on this device. `editCopy`: the title
    * of an unsaved edit that went into the file as a separate copy (`backupSourceWithUnsavedMemoir`).
@@ -562,19 +568,21 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
    * `clearedAt` is the watermark `meta['library']` held in the same look (one transaction, so the two agree): a restore passes it to
    * `merge` so that a Delete all that finishes after this look ends the restore.
    */
-  async function lookClear(): Promise<{ pending: ClearState | null; clearedAt: string | null }> {
+  async function lookClear(): Promise<{ pending: ClearState | null; clearedAt: string | null | undefined }> {
     const idb = factory()
     const hasMarker = marker() !== null
-    if (!idb) return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: null }
+    // `clearedAt: undefined` is "not seen": a look that did not get the library's record (no database, an open error, a timeout) is not a
+    // library that was never cleared, and the first merge step then takes its own baseline.
+    if (!idb) return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: undefined }
     const peek = await lookLibrary(idb, [CLEAR_INTENT_KEY, CLEAR_RECEIPT_KEY, LIBRARY_META_KEY])
     if (peek.state === 'present') {
       const intent = peek.values[CLEAR_INTENT_KEY] !== undefined
       const receipt = peek.values[CLEAR_RECEIPT_KEY] !== undefined
       const meta = peek.values[LIBRARY_META_KEY]
-      const cleared = typeof meta === 'object' && meta !== null && 'clearedAt' in meta ? (meta as { clearedAt?: unknown }).clearedAt : undefined
-      return { pending: intent || (hasMarker && !receipt) ? { kind: 'unfinished' } : null, clearedAt: typeof cleared === 'string' ? cleared : null }
+      const record = typeof meta === 'object' && meta !== null ? (meta as { clearedAt?: unknown }) : null
+      return { pending: intent || (hasMarker && !receipt) ? { kind: 'unfinished' } : null, clearedAt: record === null ? undefined : typeof record.clearedAt === 'string' ? record.clearedAt : null }
     }
-    return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: null }
+    return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: undefined }
   }
 
   async function pendingClear(): Promise<ClearState | null> {
@@ -1030,6 +1038,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     return {
       memoirs: stream(),
       find: (id) => library.load(id),
+      isPartial: (id) => partial.has(id),
       finish: () => ({ unreadable: unreadable.filter(({ id }) => id === null || !partial.has(id)), incomplete }),
     }
   }
@@ -1057,7 +1066,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     let outcome: MergeOutcome
     try {
       // `expectedClearedAt`: the watermark of the same look, so a Delete all that finishes between it and the first step stops the restore.
-      outcome = await library.merge(incoming, { tombstones: 'ignore', expectedClearedAt: clearedAt, ...(options.createId ? { createId: options.createId } : {}) }, signal)
+      outcome = await library.merge(incoming, { tombstones: 'ignore', ...(clearedAt !== undefined ? { expectedClearedAt: clearedAt } : {}), ...(options.createId ? { createId: options.createId } : {}) }, signal)
     } catch (error) {
       noteRefusal(error)
       // Some copies may be in the library already: the app lists it again.

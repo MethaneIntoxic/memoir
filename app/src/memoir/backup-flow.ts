@@ -153,6 +153,8 @@ export function backupSourceWithUnsavedMemoir(
     const copyId = editCopyId(memoir)
     const stream = source.memoirs
     let editCopy = false
+    // The stored memoir was given without a photo it lacks here and the edit replaced it: the file holds it whole, so it is not "incomplete".
+    let replacedPartial = false
     // The decision is made when the stream gives the stored memoir, against the copy that goes into the file: not against a look taken
     // before the stream began (another tab may have saved since, and a memoir that lost a photo is given by the stream but refused by
     // `load`).
@@ -165,7 +167,10 @@ export function backupSourceWithUnsavedMemoir(
           decided = true
           let merged = memoir
           let mergeDone = false
-          if (base) {
+          // A copy that lost a photo or recording on this device is not merged into: the edit may be the only holder of that data, and a merge
+          // against the trimmed copy would drop it from the file. The edit stands whole, or beside the copy when the copy is newer.
+          const trimmed = source.isPartial?.(one.id) === true
+          if (base && !trimmed) {
             try {
               merged = mergeDraftForSave(memoir, base, one)
               mergeDone = true
@@ -178,6 +183,7 @@ export function backupSourceWithUnsavedMemoir(
             yield { ...memoir, id: copyId }
             yield one
           } else {
+            if (trimmed) replacedPartial = true
             yield mergeDone ? { ...merged, updatedAt: one.updatedAt > merged.updatedAt ? one.updatedAt : merged.updatedAt } : memoir
           }
           continue
@@ -196,7 +202,10 @@ export function backupSourceWithUnsavedMemoir(
     return {
       memoirs: placed(),
       find: source.find,
-      finish: () => ({ ...source.finish(), ...(editCopy ? { editCopy: memoir.title } : {}) }),
+      finish: () => {
+        const done = source.finish()
+        return { ...done, incomplete: done.incomplete - (replacedPartial ? 1 : 0), ...(editCopy ? { editCopy: memoir.title } : {}) }
+      },
     }
   }
 }

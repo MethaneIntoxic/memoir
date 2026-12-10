@@ -498,6 +498,103 @@ test('an unsaved edit is placed against the copy the stream gives: a memoir that
   assert.equal(inFile?.summary, 'Summary from the other tab', 'and so is what the other tab saved since')
 })
 
+test('an unsaved edit is not merged into a stored copy that lost a photo: the photo only the edit holds stays in the file', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a', { updatedAt: '2026-05-01T00:00:00.000Z' })])
+  browser.idb.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['a', 'asset-2'])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const whole = memoir('a', { updatedAt: '2026-05-01T00:00:00.000Z' })
+  const assetsInFile = async (made: Awaited<ReturnType<typeof backUp>>, id: string) => {
+    const read = await readLibraryBackup(new Blob([made.delivered[0].bytes as BlobPart]))
+    assert.ok(read.ok)
+    return read.memoirs.filter((one) => one.id === id || id === '*').map((one) => ({ id: one.id, title: one.title, assets: one.assets.map(({ id: assetId }) => assetId) }))
+  }
+
+  // The edit is newer and holds all three photos: it stands whole, and the file has the photo the stored copy lost.
+  const edit = { ...whole, title: 'Edited a', updatedAt: '2026-05-20T00:00:00.000Z' }
+  const made = await backUp(facade, { source: backupSourceWithUnsavedMemoir({ memoir: edit, base: whole }) })
+  const outcome = okBackup(made.outcome)
+  assert.deepEqual(await assetsInFile(made, 'a'), [{ id: 'a', title: 'Edited a', assets: ['asset-1', 'asset-2', 'asset-3'] }])
+  assert.equal(outcome.incomplete ?? 0, 0, 'what is in the file is whole')
+  assert.equal(outcome.editCopy, undefined)
+
+  // The stored copy is newer: it stays as it is (without the photo) and the edit goes in beside it, with its photo.
+  const older = { ...whole, title: 'Older edit of a', updatedAt: '2026-04-20T00:00:00.000Z' }
+  const second = await backUp(facade, { source: backupSourceWithUnsavedMemoir({ memoir: older, base: whole }) })
+  const outcome2 = okBackup(second.outcome)
+  const files = await assetsInFile(second, '*')
+  assert.equal(files.length, 2)
+  assert.deepEqual(files.find(({ id }) => id === 'a'), { id: 'a', title: 'Title of a', assets: ['asset-1', 'asset-3'] })
+  assert.deepEqual(files.find(({ id }) => id !== 'a')?.assets, ['asset-1', 'asset-2', 'asset-3'])
+  assert.equal(outcome2.editCopy, 'Older edit of a')
+  assert.equal(outcome2.incomplete, 1, 'the stored copy is in the file without its photo')
+})
+
+test('a stored memoir that has the id the edit\'s copy would take: replaced when the copy is made, kept when it is not, and kept when the edit is new', async () => {
+  const copyIdOf = (edit: Memoir) => `${edit.id}-edit-${edit.updatedAt.replace(/[^0-9A-Za-z]/g, '')}`
+  const stale = { ...memoir('m'), title: 'Stale edit of m', updatedAt: '2026-05-02T00:00:00.000Z' }
+  const copyId = copyIdOf(stale)
+  const run = async (held: Memoir[], unsaved: { memoir: Memoir; base: Memoir | null }) => {
+    const browser = createFakeBrowser()
+    await seedV4(browser, held)
+    install(browser)
+    const facade = tab(browser)
+    await facade.start()
+    const made = await backUp(facade, { source: backupSourceWithUnsavedMemoir(unsaved) })
+    const outcome = okBackup(made.outcome)
+    const read = await readLibraryBackup(new Blob([made.delivered[0].bytes as BlobPart]))
+    assert.ok(read.ok)
+    return { titles: new Map(read.memoirs.map((one) => [one.id, one.title])), count: read.memoirs.length, outcome }
+  }
+
+  // The copy is made (m is stored and newer, no base): the stored memoir with the copy's id is replaced by it, not kept beside it.
+  const made = await run([memoir('m', { updatedAt: '2026-05-10T00:00:00.000Z' }), memoir(copyId, { title: 'An older copy' })], { memoir: stale, base: null })
+  assert.equal(made.count, 2)
+  assert.equal(made.titles.get(copyId), 'Stale edit of m')
+  assert.equal(made.outcome.editCopy, 'Stale edit of m')
+
+  // No copy is made (the edit is newer than m): the memoir that has the copy's id is a memoir like any other, and is kept.
+  const newer = { ...stale, updatedAt: '2026-05-20T00:00:00.000Z' }
+  const kept = await run([memoir('m', { updatedAt: '2026-05-10T00:00:00.000Z' }), memoir(copyIdOf(newer), { title: 'A memoir with that id' })], { memoir: newer, base: null })
+  assert.equal(kept.count, 2)
+  assert.equal(kept.titles.get('m'), 'Stale edit of m')
+  assert.equal(kept.titles.get(copyIdOf(newer)), 'A memoir with that id')
+  assert.equal(kept.outcome.editCopy, undefined)
+
+  // The edit is new (m is not stored): the memoir with the copy's id is met first, held, and still given.
+  const fresh = await run([memoir(copyId, { title: 'A memoir with that id' })], { memoir: stale, base: null })
+  assert.equal(fresh.count, 2)
+  assert.equal(fresh.titles.get('m'), 'Stale edit of m')
+  assert.equal(fresh.titles.get(copyId), 'A memoir with that id')
+})
+
+test('a restore whose look for a Delete all could not read the library takes its baseline from the first step: no false "Delete all finished"', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('mine')])
+  // The library was cleared once, long ago.
+  const meta = browser.idb.view(LIBRARY_DB_NAME, STORE_META)
+  meta.set('library', { ...(meta.get('library') as LibraryMeta), clearedAt: '2026-05-01T00:00:00.000Z' })
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const file = await fileOf([memoir('a'), memoir('b')])
+  // The one read-only transaction before the first memoir fails.
+  let failed = 0
+  browser.idb.failOn((info) => {
+    if (info.db === LIBRARY_DB_NAME && info.mode === 'readonly' && failed === 0) {
+      failed += 1
+      return 'UnknownError'
+    }
+    return null
+  })
+  const outcome = okRestore(await restoreInto(facade, file))
+  assert.equal(failed, 1, 'the look failed')
+  assert.deepEqual([outcome.added, outcome.updated], [2, 0])
+  assert.deepEqual(records(browser.idb).map(({ id }) => id).sort(), ['a', 'b', 'mine'])
+})
+
 /** The stored memoirs by id, as the library gives them. */
 async function createLibraryFor(browser: Browser): Promise<{ stored(id: string): Memoir }> {
   const { library, close } = libraryOf(browser)
