@@ -1,5 +1,5 @@
 import { expectNoViolations } from './support/axe.ts'
-import { expect, freshProfile, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
+import { expect, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
 import { samplePhotos } from './support/png.ts'
 import type { Page } from '@playwright/test'
 
@@ -104,7 +104,7 @@ test('accessibility: the reminder bar and a sealed memoir', async ({ page }) => 
   await expectNoViolations(page, 'Library, with a sealed memoir')
 })
 
-test('accessibility: every dialog', async ({ page, browser, baseURL }, testInfo) => {
+test('accessibility: every dialog', async ({ page, newProfile }, testInfo) => {
   await openApp(page)
   await seedMemoir(page)
 
@@ -167,20 +167,16 @@ test('accessibility: every dialog', async ({ page, browser, baseURL }, testInfo)
   const download = await downloading
   const file = testInfo.outputPath(download.suggestedFilename())
   await download.saveAs(file)
-  const other = await freshProfile(browser, baseURL)
-  try {
-    await openApp(other)
-    await other.getByRole('button', { name: 'Settings' }).click()
-    await other.getByLabel('Restore backup').setInputFiles(file)
-    await expect(other.getByRole('dialog', { name: 'Open this backup' })).toBeVisible()
-    await expectNoViolations(other, 'Unlock backup dialog', { within: '[role=dialog]' })
-    await other.getByRole('dialog').getByLabel('Password').fill('wrong')
-    await other.getByRole('button', { name: 'Open backup' }).click()
-    await expect(other.getByRole('dialog', { name: 'Open this backup' }).getByRole('alert')).toBeVisible()
-    await expectNoViolations(other, 'Unlock backup dialog, wrong password', { within: '[role=dialog]' })
-  } finally {
-    await other.context().close()
-  }
+  const other = await newProfile()
+  await openApp(other)
+  await other.getByRole('button', { name: 'Settings' }).click()
+  await other.getByLabel('Restore backup').setInputFiles(file)
+  await expect(other.getByRole('dialog', { name: 'Open this backup' })).toBeVisible()
+  await expectNoViolations(other, 'Unlock backup dialog', { within: '[role=dialog]' })
+  await other.getByRole('dialog').getByLabel('Password').fill('wrong')
+  await other.getByRole('button', { name: 'Open backup' }).click()
+  await expect(other.getByRole('dialog', { name: 'Open this backup' }).getByRole('alert')).toBeVisible()
+  await expectNoViolations(other, 'Unlock backup dialog, wrong password', { within: '[role=dialog]' })
 })
 
 test.describe('dark colours', () => {

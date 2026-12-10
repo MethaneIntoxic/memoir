@@ -1,4 +1,4 @@
-import { expect, freshProfile, openApp, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
+import { expect, openApp, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
 import type { Locator, Page } from '@playwright/test'
 
 // Every modal dialog: focus goes in, Tab and Shift + Tab stay inside, Escape closes it where it can be closed, the page behind is
@@ -142,7 +142,7 @@ test('the year view dialogs keep focus inside and give it back', async ({ page }
   await expect(bookOpener).toBeFocused()
 })
 
-test('the password question for a protected backup keeps focus inside, and Escape cancels the restore', async ({ page, browser, baseURL }, testInfo) => {
+test('the password question for a protected backup keeps focus inside, and Escape cancels the restore', async ({ page, newProfile }, testInfo) => {
   await seedAndOpenReader(page)
   await page.getByRole('button', { name: 'Settings' }).click()
   await page.getByLabel('Protect backup with a password').check()
@@ -154,27 +154,23 @@ test('the password question for a protected backup keeps focus inside, and Escap
   const file = testInfo.outputPath(download.suggestedFilename())
   await download.saveAs(file)
 
-  const other = await freshProfile(browser, baseURL)
-  try {
-    await openApp(other)
-    await other.getByRole('button', { name: 'Settings' }).click()
-    // A person chooses the file with the input in focus, and it stays so while the question is asked.
-    const restore = other.getByLabel('Restore backup')
-    await restore.focus()
-    await restore.setInputFiles(file)
-    const dialog = other.getByRole('dialog', { name: 'Open this backup' })
-    await expect(dialog.getByLabel('Password')).toBeFocused()
-    await expect(other.locator('.app')).toHaveAttribute('inert', '')
-    await expectFocusStaysIn(other, dialog)
+  const other = await newProfile()
+  await openApp(other)
+  await other.getByRole('button', { name: 'Settings' }).click()
+  // A person chooses the file with the input in focus, and it stays so while the question is asked.
+  const restore = other.getByLabel('Restore backup')
+  await restore.focus()
+  await restore.setInputFiles(file)
+  const dialog = other.getByRole('dialog', { name: 'Open this backup' })
+  await expect(dialog.getByLabel('Password')).toBeFocused()
+  await expect(other.locator('.app')).toHaveAttribute('inert', '')
+  await expectFocusStaysIn(other, dialog)
 
-    await other.keyboard.press('Escape')
-    await expect(dialog).toHaveCount(0)
-    await expect(other.locator('.app')).not.toHaveAttribute('inert', '')
-    await expect(restore).toBeFocused()
-    await expect(other.getByText('0 memoirs saved')).toBeVisible()
-  } finally {
-    await other.context().close()
-  }
+  await other.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(other.locator('.app')).not.toHaveAttribute('inert', '')
+  await expect(restore).toBeFocused()
+  await expect(other.getByText('0 memoirs saved')).toBeVisible()
 })
 
 test('Escape during a text composition does not close a dialog', async ({ page }) => {

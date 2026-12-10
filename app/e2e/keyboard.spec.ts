@@ -212,24 +212,31 @@ test('the slideshow keys follow the same rules', async ({ page }) => {
   const dialog = page.getByRole('dialog', { name: /^Slideshow for/ })
   await expect(dialog.getByText(/· 1 of 3/)).toBeVisible()
 
-  // Space toggles play and pause when no control has focus (the stage is not a control).
-  await dialog.locator('.cinema-stage').click({ position: { x: 5, y: 5 } }).catch(() => undefined)
+  // Space toggles play and pause when no control has focus (the stage is not a control). Pause first, and keep it paused, so the
+  // slideshow cannot move on by itself while the keys are checked.
   await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur())
   await expect(dialog.getByRole('button', { name: 'Pause' })).toBeVisible()
   await page.keyboard.press('Space')
   await expect(dialog.getByRole('button', { name: 'Play' })).toBeVisible()
   await page.keyboard.press('Space')
   await expect(dialog.getByRole('button', { name: 'Pause' })).toBeVisible()
-  // Paused from here on, so the slideshow cannot move on by itself while the keys are checked.
   await page.keyboard.press('Space')
   await expect(dialog.getByRole('button', { name: 'Play' })).toBeVisible()
 
-  // Arrow keys by physical key. Shift or a layout does not matter for them.
+  // Arrow keys by physical key, counted from wherever the paused slideshow stands. Shift or a layout does not matter for them.
+  const position = async () => Number((await dialog.getByText(/· \d of 3/).innerText()).match(/· (\d) of 3/)?.[1])
+  const start = await position()
+  const after = (steps: number) => (((start - 1 + steps) % 3) + 3) % 3 + 1
   await page.keyboard.press('ArrowRight')
-  await expect(dialog.getByText(/· 2 of 3/)).toBeVisible()
+  await expect(dialog.getByText(new RegExp(`· ${after(1)} of 3`))).toBeVisible()
   await page.keyboard.press('ArrowRight')
   await page.keyboard.press('ArrowRight')
-  await expect(dialog.getByText(/· 1 of 3/)).toBeVisible()
+  await expect(dialog.getByText(new RegExp(`· ${after(3)} of 3`))).toBeVisible()
+  await page.keyboard.press('ArrowLeft')
+  await expect(dialog.getByText(new RegExp(`· ${after(2)} of 3`))).toBeVisible()
+  // Alt + Left is the browser's Back, not the slideshow's.
+  await page.keyboard.press('Alt+ArrowLeft')
+  await expect(dialog.getByText(new RegExp(`· ${after(2)} of 3`))).toBeVisible()
 
   // M switches the sound, by the printed letter or, on a Russian keyboard, by the physical key.
   const sound = dialog.locator('.cinema-controls button, footer button').filter({ hasText: /Sound|song/i }).first()
@@ -244,8 +251,9 @@ test('the slideshow keys follow the same rules', async ({ page }) => {
   await page.evaluate(() => {
     document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ',', code: 'KeyM' }))
   })
-  await expect(sound).toContainText('Sound off')
   // Ctrl+M is the browser's, not the slideshow's.
   await page.keyboard.press('Control+m')
-  await expect(sound).toContainText('Sound off')
+  // Neither the comma nor Ctrl+M switched the sound: one more M turns it on, which it could not if one of them had.
+  await page.keyboard.press('m')
+  await expect(sound).toContainText('Sound on')
 })

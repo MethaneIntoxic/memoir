@@ -23,9 +23,17 @@ From the repository root, `npm run e2e` does the same.
   (`npx playwright install chromium` on a new machine; CI installs it with `--with-deps`). On a machine that has a Chromium binary but not
   Playwright's own browser folder, set `MEMOIR_E2E_CHROMIUM` to the binary's path.
 - Traces, screenshots and video are off. A failed test leaves its page snapshot in `app/node_modules/.tmp/e2e-results/`.
-- Every test gets a fresh browser profile, so tests can run side by side. A test that restores a backup opens a second, empty profile.
-- The writing service is answered by the tests (`mockWritingApi` in `e2e/support/app.ts`): healthy, one story for any three photos.
-  No model and no network are used. A test fails if the page logs a console error, throws, or gets a failed request that is not `/api/`.
+- Every test gets a fresh browser profile, so tests can run side by side. A test that restores a backup opens a second, empty profile with
+  the `newProfile` fixture; it is set up and watched exactly like the first.
+- The browser clock stands still at one day (`FIXED_NOW`, 14 May 2026, noon UTC), so a run that crosses midnight cannot change what
+  "today" means. The sealed-memoir test moves it forward itself.
+- The writing service is answered by the tests (`e2e/support/app.ts`): healthy, one story for any three photos. No model and no network
+  are used:
+  - a request to any host but 127.0.0.1 is refused and fails the test;
+  - a call to an `/api/` address the mock does not know is answered 404 and fails the test;
+  - a test also fails if a page throws, logs a console error, gets any 4xx or 5xx answer, or has a request fail. The only exceptions are
+    the mock's own missing job route (the app then uses the one-shot route) and failures a test lists for itself with
+    `test.use({ expectedFailures: [{ path, status }] })`.
 - Not in `npm test`: the unit tests stay fast and need no browser. CI runs the browser tests as a separate job, "App browser tests
   (Chromium)", in `.github/workflows/web-checks.yml`.
 

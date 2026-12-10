@@ -1,4 +1,4 @@
-import { expect, freshProfile, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
+import { expect, FIXED_NOW, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
 
 test('first launch shows an empty library with a way to start', async ({ page }) => {
   await openApp(page)
@@ -99,7 +99,7 @@ test('a sealed memoir shows nothing of itself until its day, then opens', async 
   await expect(page.getByRole('heading', { level: 1, name: /^Sealed until/ })).toBeVisible()
 
   // Four days on, the memoir opens by itself.
-  await page.clock.setFixedTime(new Date(Date.now() + 4 * 86_400_000))
+  await page.clock.setFixedTime(new Date(FIXED_NOW.getTime() + 4 * 86_400_000))
   await page.reload()
   await expect(page.getByRole('heading', { level: 1, name: 'A day by the water' })).toBeVisible()
   await expect(page.getByText('A secret for later.')).toBeVisible()
@@ -149,7 +149,7 @@ test('one memoir can be deleted, then everything with Delete all', async ({ page
   await expect(page.getByRole('heading', { level: 1, name: 'Your days, written down.' })).toBeVisible()
 })
 
-test('a backup to a file restores into a fresh browser profile', async ({ page, browser, baseURL }, testInfo) => {
+test('a backup to a file restores into a fresh browser profile', async ({ page, newProfile }, testInfo) => {
   await openApp(page)
   await writeMemoir(page, { notes: 'Backed up note.', ownWords: 'Own words in the backup.' })
   await page.getByRole('button', { name: 'Good', exact: true }).click()
@@ -170,27 +170,23 @@ test('a backup to a file restores into a fresh browser profile', async ({ page, 
   await expect(page.getByText('Last backed up just now')).toBeVisible()
 
   // A different profile has nothing, restores the file, and then has the memoir with its details.
-  const other = await freshProfile(browser, baseURL)
-  try {
-    await openApp(other)
-    await other.getByRole('button', { name: 'Settings' }).click()
-    await expect(other.getByText('0 memoirs saved')).toBeVisible()
-    await other.getByLabel('Restore backup').setInputFiles(file)
-    await expect(other.getByText('1 memoir saved')).toBeVisible()
-    await other.reload()
-    await other.getByRole('button', { name: 'Library', exact: true }).first().click()
-    await openButtonFor(other, 'A day by the water').click()
-    await expect(other.getByText('Own words in the backup.')).toBeVisible()
-    await expect(other.getByText('Backed up note.')).toBeVisible()
-    await expect(other.getByText('With Maya')).toBeVisible()
-    await expect(other.getByRole('button', { name: 'Good', exact: true })).toHaveAttribute('aria-pressed', 'true')
-    await expect(other.getByRole('img', { name: 'Photo 1: the harbour' })).toBeVisible()
-  } finally {
-    await other.context().close()
-  }
+  const other = await newProfile()
+  await openApp(other)
+  await other.getByRole('button', { name: 'Settings' }).click()
+  await expect(other.getByText('0 memoirs saved')).toBeVisible()
+  await other.getByLabel('Restore backup').setInputFiles(file)
+  await expect(other.getByText('1 memoir saved')).toBeVisible()
+  await other.reload()
+  await other.getByRole('button', { name: 'Library', exact: true }).first().click()
+  await openButtonFor(other, 'A day by the water').click()
+  await expect(other.getByText('Own words in the backup.')).toBeVisible()
+  await expect(other.getByText('Backed up note.')).toBeVisible()
+  await expect(other.getByText('With Maya')).toBeVisible()
+  await expect(other.getByRole('button', { name: 'Good', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(other.getByRole('img', { name: 'Photo 1: the harbour' })).toBeVisible()
 })
 
-test('a password-protected backup asks for the password and refuses a wrong one', async ({ page, browser, baseURL }, testInfo) => {
+test('a password-protected backup asks for the password and refuses a wrong one', async ({ page, newProfile }, testInfo) => {
   await openApp(page)
   await writeMemoir(page)
   await saveOpenMemoir(page)
@@ -204,21 +200,17 @@ test('a password-protected backup asks for the password and refuses a wrong one'
   const file = testInfo.outputPath(download.suggestedFilename())
   await download.saveAs(file)
 
-  const other = await freshProfile(browser, baseURL)
-  try {
-    await openApp(other)
-    await other.getByRole('button', { name: 'Settings' }).click()
-    await other.getByLabel('Restore backup').setInputFiles(file)
-    const dialog = other.getByRole('dialog', { name: 'Open this backup' })
-    await dialog.getByLabel('Password').fill('wrong')
-    await dialog.getByRole('button', { name: 'Open backup' }).click()
-    await expect(dialog.getByRole('alert')).toBeVisible()
-    await dialog.getByLabel('Password').fill('correct horse')
-    await dialog.getByRole('button', { name: 'Open backup' }).click()
-    await expect(other.getByText('1 memoir saved')).toBeVisible()
-  } finally {
-    await other.context().close()
-  }
+  const other = await newProfile()
+  await openApp(other)
+  await other.getByRole('button', { name: 'Settings' }).click()
+  await other.getByLabel('Restore backup').setInputFiles(file)
+  const dialog = other.getByRole('dialog', { name: 'Open this backup' })
+  await dialog.getByLabel('Password').fill('wrong')
+  await dialog.getByRole('button', { name: 'Open backup' }).click()
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await dialog.getByLabel('Password').fill('correct horse')
+  await dialog.getByRole('button', { name: 'Open backup' }).click()
+  await expect(other.getByText('1 memoir saved')).toBeVisible()
 })
 
 test('Settings shows the library, the backup state and the storage lines', async ({ page }) => {
