@@ -70,6 +70,7 @@ function RestoreBackupButton({
     >
       <span>{isRestoring ? 'Restoring…' : 'Restore backup'}</span>
       <input
+        id="restore-backup-input"
         type="file"
         accept=".zip,.memoir-library,.memoir-locked,application/zip,application/vnd.memoir-library+zip,application/vnd.memoir+zip"
         onChange={onRestoreBackup}

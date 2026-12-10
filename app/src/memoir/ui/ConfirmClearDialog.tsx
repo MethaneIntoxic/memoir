@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useRef } from 'react'
 import { describeClearArchive } from '../backup-flow.ts'
 import { XIcon } from './icons.tsx'
+import { useModalFocus } from './modal-focus.ts'
 
 type ConfirmClearDialogProps = {
   memoirCount: number
@@ -12,20 +13,15 @@ type ConfirmClearDialogProps = {
 }
 
 export function ConfirmClearDialog({ memoirCount, damagedCount, archiveCountUnknown, isDeleting, onCancel, onConfirm }: ConfirmClearDialogProps) {
+  const dialog = useRef<HTMLElement>(null)
   const cancelButton = useRef<HTMLButtonElement>(null)
 
-  useEffect(() => {
-    cancelButton.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onCancel()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onCancel])
+  // Focus starts on Cancel, the safe choice for a question that cannot be undone.
+  useModalFocus(dialog, { onDismiss: onCancel, initialFocus: cancelButton })
 
   return (
     <div className="dialog-backdrop">
-      <section className="dialog confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description">
+      <section ref={dialog} className="dialog confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="clear-dialog-title" aria-describedby="clear-dialog-description">
         <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">
           <XIcon aria-hidden="true" />
         </button>
