@@ -557,18 +557,28 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     bump()
   }
 
-  /** Delete all pending (3.11): an intent, or a v2 marker with no receipt. A marker and a library that cannot be looked at is pending as well. */
-  async function pendingClear(): Promise<ClearState | null> {
+  /**
+   * Delete all pending (3.11): an intent, or a v2 marker with no receipt. A marker and a library that cannot be looked at is pending as well.
+   * `clearedAt` is the watermark `meta['library']` held in the same look (one transaction, so the two agree): a restore passes it to
+   * `merge` so that a Delete all that finishes after this look ends the restore.
+   */
+  async function lookClear(): Promise<{ pending: ClearState | null; clearedAt: string | null }> {
     const idb = factory()
     const hasMarker = marker() !== null
-    if (!idb) return hasMarker ? { kind: 'cannot-open' } : null
-    const peek = await lookLibrary(idb, [CLEAR_INTENT_KEY, CLEAR_RECEIPT_KEY])
+    if (!idb) return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: null }
+    const peek = await lookLibrary(idb, [CLEAR_INTENT_KEY, CLEAR_RECEIPT_KEY, LIBRARY_META_KEY])
     if (peek.state === 'present') {
       const intent = peek.values[CLEAR_INTENT_KEY] !== undefined
       const receipt = peek.values[CLEAR_RECEIPT_KEY] !== undefined
-      return intent || (hasMarker && !receipt) ? { kind: 'unfinished' } : null
+      const meta = peek.values[LIBRARY_META_KEY]
+      const cleared = typeof meta === 'object' && meta !== null && 'clearedAt' in meta ? (meta as { clearedAt?: unknown }).clearedAt : undefined
+      return { pending: intent || (hasMarker && !receipt) ? { kind: 'unfinished' } : null, clearedAt: typeof cleared === 'string' ? cleared : null }
     }
-    return hasMarker ? { kind: 'cannot-open' } : null
+    return { pending: hasMarker ? { kind: 'cannot-open' } : null, clearedAt: null }
+  }
+
+  async function pendingClear(): Promise<ClearState | null> {
+    return (await lookClear()).pending
   }
 
   function noteClear(clear: ClearState | null): void {
@@ -1041,12 +1051,13 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     const { library } = parts()
     // A Delete all that is pending (3.11) refuses every write, and the merge would find that out per memoir; looking first means the
     // person is not made to wait, and a v2 marker whose library cannot be looked at counts too.
-    const pending = await pendingClear()
+    const { pending, clearedAt } = await lookClear()
     noteClear(pending)
     if (pending) throw new LibraryClearPendingError()
     let outcome: MergeOutcome
     try {
-      outcome = await library.merge(incoming, { tombstones: 'ignore', ...(options.createId ? { createId: options.createId } : {}) }, signal)
+      // `expectedClearedAt`: the watermark of the same look, so a Delete all that finishes between it and the first step stops the restore.
+      outcome = await library.merge(incoming, { tombstones: 'ignore', expectedClearedAt: clearedAt, ...(options.createId ? { createId: options.createId } : {}) }, signal)
     } catch (error) {
       noteRefusal(error)
       // Some copies may be in the library already: the app lists it again.

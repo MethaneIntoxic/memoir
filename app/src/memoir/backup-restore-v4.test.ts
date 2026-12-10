@@ -459,6 +459,45 @@ test('an unsaved edit goes into the file of a library that is read as a stream: 
   assert.equal(list.editCopy, 'Stale edit of b')
 })
 
+test('an unsaved edit is placed against the copy the stream gives: a memoir that lost a photo is not "not stored", and a save in another tab since the backup began counts', async () => {
+  // (a) `load` refuses a memoir that lost a photo, so a look before the stream would find nothing and the edit would replace a newer copy.
+  const lost = createFakeBrowser()
+  await seedV4(lost, [memoir('a', { updatedAt: '2026-05-10T00:00:00.000Z' })])
+  lost.idb.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['a', 'asset-2'])
+  install(lost)
+  const facade = tab(lost)
+  await facade.start()
+  const stale = { ...memoir('a'), title: 'Stale edit of a', updatedAt: '2026-05-02T00:00:00.000Z' }
+  const made = await backUp(facade, { source: backupSourceWithUnsavedMemoir({ memoir: stale, base: null }) })
+  const outcome = okBackup(made.outcome)
+  assert.equal(outcome.editCopy, 'Stale edit of a', 'the newer stored copy was seen')
+  const read = await readLibraryBackup(new Blob([made.delivered[0].bytes as BlobPart]))
+  assert.ok(read.ok)
+  assert.equal(read.memoirs.find(({ id }) => id === 'a')?.title, 'Title of a', 'and it is in the file, not replaced')
+  assert.equal(read.memoirs.length, 2)
+
+  // (b) Another tab saves after the backup has begun and before the stream reaches that memoir.
+  const raced = createFakeBrowser()
+  await seedV4(raced, [memoir('a', { updatedAt: '2026-05-01T00:00:00.000Z' }), memoir('b', { updatedAt: '2026-05-01T00:00:00.000Z' })])
+  install(raced)
+  const second = tab(raced)
+  await second.start()
+  const base = (await createLibraryFor(raced)).stored('a')
+  const edit = { ...base, title: 'Edited a', updatedAt: '2026-05-20T00:00:00.000Z' }
+  const source = await backupSourceWithUnsavedMemoir({ memoir: edit, base })()
+  const other = libraryOf(raced)
+  const saved = await other.library.save({ draft: { ...base, summary: 'Summary from the other tab', updatedAt: '2026-05-25T00:00:00.000Z' }, base })
+  assert.ok(saved, 'the other tab saved')
+  other.close()
+  const made2 = await backUp(second, { source: async () => source })
+  okBackup(made2.outcome)
+  const read2 = await readLibraryBackup(new Blob([made2.delivered[0].bytes as BlobPart]))
+  assert.ok(read2.ok)
+  const inFile = read2.memoirs.find(({ id }) => id === 'a')
+  assert.equal(inFile?.title, 'Edited a', 'the edit is in')
+  assert.equal(inFile?.summary, 'Summary from the other tab', 'and so is what the other tab saved since')
+})
+
 /** The stored memoirs by id, as the library gives them. */
 async function createLibraryFor(browser: Browser): Promise<{ stored(id: string): Memoir }> {
   const { library, close } = libraryOf(browser)
@@ -727,6 +766,29 @@ test('a Delete all that finishes in another tab while a restore is running stops
   assert.deepEqual(assetsOf(browser.idb), [])
 })
 
+test('a Delete all that finishes after the restore looked for one and before its first memoir is written stops it, too', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('mine')])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const file = await fileOf(['a', 'b', 'c'].map((id) => memoir(id)))
+  const meta = browser.idb.view(LIBRARY_DB_NAME, STORE_META)
+  // The first request of the first merge step is the read of the library's record: the other tab's Delete all has finished by then.
+  let fired = false
+  browser.idb.failOn((info) => {
+    if (!fired && info.db === LIBRARY_DB_NAME && info.store === STORE_META && info.mode === 'readwrite' && info.op === 'get') {
+      fired = true
+      meta.set('library', { ...(meta.get('library') as LibraryMeta), clearedAt: '2026-06-01T09:59:00.000Z' })
+    }
+    return null
+  })
+  const outcome = await restoreInto(facade, file)
+  assert.ok(fired, 'the other tab\'s Delete all landed in the gap')
+  assert.deepEqual(outcome, { ok: false, error: 'Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library.' })
+  assert.deepEqual(records(browser.idb).map(({ id }) => id), ['mine'], 'none of the backup was written')
+})
+
 test('a restore that waited behind another tab\'s migration goes to the library, and one on a library that is not the person\'s copy yet stays on the old layout', async () => {
   // Not authoritative: the old record is the library. The restore runs there, as it always did; the library is not written.
   const old = createFakeBrowser()
@@ -868,6 +930,42 @@ test('a restore cancelled by a Delete all in this tab stops between two memoirs 
   const outcome = await restoreInto(facade, await fileOf([memoir('a'), memoir('b'), memoir('c')]), { signal })
   assert.deepEqual(outcome, { ok: false, error: 'Nothing was restored because the library was deleted.' })
   assert.deepEqual(records(browser.idb).map(({ id }) => id), ['a'], 'it stopped before the second memoir')
+})
+
+test('a restore stopped by a Delete all in this tab that did not go through says how many memoirs it had saved, not "nothing"', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const guard = createRestoreGuard()
+  const signal = guard.start()
+  let puts = 0
+  browser.idb.failOn((info) => {
+    if (info.db === LIBRARY_DB_NAME && info.store === STORE_MEMOIRS && info.op === 'put' && (puts += 1) === 1) guard.invalidate(Promise.resolve(false))
+    return null
+  })
+  const outcome = await restoreInto(facade, await fileOf([memoir('a'), memoir('b'), memoir('c')]), { signal })
+  assert.deepEqual(outcome, { ok: false, error: 'The restore stopped part way because Delete all was started. 1 memoir was saved.' })
+  assert.deepEqual(records(browser.idb).map(({ id }) => id), ['a'], 'and it is there')
+})
+
+test('a Delete all that begins in another tab while a restore runs stops it without saying "run it again": what was saved is cleared with the rest', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  let puts = 0
+  browser.idb.failOn((info) => {
+    if (info.db === LIBRARY_DB_NAME && info.store === STORE_MEMOIRS && info.op === 'put' && (puts += 1) === 1) {
+      browser.idb.view(LIBRARY_DB_NAME, STORE_META).set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: '2026-06-01T00:00:00.000Z', mode: 'authoritative' })
+    }
+    return null
+  })
+  const outcome = await restoreInto(facade, await fileOf([memoir('a'), memoir('b'), memoir('c')]))
+  assert.deepEqual(outcome, { ok: false, error: 'Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.' })
+  assert.doesNotMatch(JSON.stringify(outcome), /saved|run it again/i)
 })
 
 test('mergeProgress is on the error a restore stops with, for the flow and for whoever reads it next', async () => {

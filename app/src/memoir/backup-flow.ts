@@ -18,6 +18,7 @@ import type { FileDelivery } from '../platform/export-adapter.ts'
 import { getLibraryFacade, readArchiveWithReport, type BackupRead, type RestoreRun } from './library-facade.ts'
 import { describeStorageRefusal } from './library-facade-copy.ts'
 import { LibraryClearedDuringRestoreError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
+import { LibraryClearPendingError } from './library-store.ts'
 import type { ArchiveReport, ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import type { Memoir } from './types.ts'
@@ -149,38 +150,53 @@ export function backupSourceWithUnsavedMemoir(
       return sourceOfArchive(placed)
     }
     const { memoir, base } = unsaved
-    const stored = await source.find(memoir.id)
-    let merged = memoir
-    let mergeDone = false
-    if (stored && base) {
-      try {
-        merged = mergeDraftForSave(memoir, base, stored)
-        mergeDone = true
-      } catch {
-        // A merge that makes an invalid memoir is treated like no merge at all.
-      }
-    }
-    const copy = !mergeDone && stored && stored.updatedAt > memoir.updatedAt ? { ...memoir, id: editCopyId(memoir) } : null
-    const put = mergeDone && stored ? { ...merged, updatedAt: stored.updatedAt > merged.updatedAt ? stored.updatedAt : merged.updatedAt } : memoir
+    const copyId = editCopyId(memoir)
     const stream = source.memoirs
+    let editCopy = false
+    // The decision is made when the stream gives the stored memoir, against the copy that goes into the file: not against a look taken
+    // before the stream began (another tab may have saved since, and a memoir that lost a photo is given by the stream but refused by
+    // `load`).
     async function* placed(): AsyncGenerator<Memoir, void, undefined> {
-      if (copy) yield copy
-      let used = false
+      let decided = false
+      // A memoir that already has the id of the edit's copy is replaced by the copy if one is made, and that is not known until the stored one is met.
+      let held: Memoir | null = null
       for await (const one of stream) {
-        if (copy && one.id === copy.id) continue
-        if (!copy && !used && one.id === memoir.id) {
-          used = true
-          yield put
+        if (!decided && one.id === memoir.id) {
+          decided = true
+          let merged = memoir
+          let mergeDone = false
+          if (base) {
+            try {
+              merged = mergeDraftForSave(memoir, base, one)
+              mergeDone = true
+            } catch {
+              // A merge that makes an invalid memoir is treated like no merge at all.
+            }
+          }
+          if (!mergeDone && one.updatedAt > memoir.updatedAt) {
+            editCopy = true
+            yield { ...memoir, id: copyId }
+            yield one
+          } else {
+            yield mergeDone ? { ...merged, updatedAt: one.updatedAt > merged.updatedAt ? one.updatedAt : merged.updatedAt } : memoir
+          }
+          continue
+        }
+        if (one.id === copyId && copyId !== memoir.id) {
+          if (!decided) held = one
+          else if (!editCopy) yield one
           continue
         }
         yield one
       }
-      if (!copy && !used) yield put
+      // The stored memoir was not given (the edit is new, or what is stored cannot be read): the edit goes in as it is.
+      if (!decided) yield memoir
+      if (held && !editCopy) yield held
     }
     return {
       memoirs: placed(),
       find: source.find,
-      finish: () => ({ ...source.finish(), ...(copy ? { editCopy: memoir.title } : {}) }),
+      finish: () => ({ ...source.finish(), ...(editCopy ? { editCopy: memoir.title } : {}) }),
     }
   }
 }
@@ -484,13 +500,21 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     }
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
-    if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
+    if (failure instanceof RestoreCancelled) {
+      const done = mergeProgressOf(error) ?? mergeProgressOf(failure)
+      return { ok: false, error: await failure.describe('restored', done ? done.added + done.updated : 0) }
+    }
     // A restore into the new layout writes one memoir at a time, so it may stop part way (docs/19 4.2).
     const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
     const refusal = describeStorageRefusal(error)
     const progress = mergeProgressOf(error)
     // What a Delete all cleared since is not "saved": the words of the refusal say so.
     if (error instanceof LibraryClearedDuringRestoreError && refusal) return { ok: false, error: refusal }
+    // A Delete all that began in another window while the restore ran: what was saved is going to be cleared with the rest, and running
+    // it again is refused until the Delete all is done, so neither "saved" nor "run it again" is said.
+    if (error instanceof LibraryClearPendingError && progress && progress.added + progress.updated > 0) {
+      return { ok: false, error: 'Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.' }
+    }
     if (progress && progress.added + progress.updated > 0) {
       const count = progress.added + progress.updated
       const saved = `The restore stopped part way. ${count} ${count === 1 ? 'memoir was' : 'memoirs were'} saved.`
@@ -566,8 +590,16 @@ export class RestoreCancelled extends Error {
     })
   }
 
-  async describe(action: 'restored' | 'imported'): Promise<string> {
-    const reason = await this.deleted ? 'the library was deleted' : 'Delete all was started'
+  /**
+   * What the person is told. `written` is how many memoirs a restore had saved when it was stopped (`mergeProgress`): if the library was
+   * deleted none of them are there, but if the Delete all did not go through they are, and "Nothing was restored" would be false.
+   */
+  async describe(action: 'restored' | 'imported', written = 0): Promise<string> {
+    const deleted = await this.deleted
+    if (!deleted && written > 0) {
+      return `The ${action === 'restored' ? 'restore' : 'import'} stopped part way because Delete all was started. ${written} ${written === 1 ? 'memoir was' : 'memoirs were'} saved.`
+    }
+    const reason = deleted ? 'the library was deleted' : 'Delete all was started'
     return 'Nothing was ' + action + ' because ' + reason + '.'
   }
 }

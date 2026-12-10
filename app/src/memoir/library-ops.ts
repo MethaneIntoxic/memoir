@@ -174,6 +174,12 @@ export type LibraryMergeOptions = MergeOptions & {
    *   memoirs they deleted since to be there again; refusing would turn a restore into a recovery that loses data.
    */
   tombstones?: 'respect' | 'ignore'
+  /**
+   * `meta['library'].clearedAt` as the caller saw it when it checked that no Delete all was pending (`null`: never cleared). Every
+   * step compares it with what is stored, so a Delete all that finished after that look and before the first step ends the restore
+   * too (`LibraryClearedDuringRestoreError`). Without it the first step takes its own baseline.
+   */
+  expectedClearedAt?: string | null
 }
 
 /**
@@ -1283,7 +1289,7 @@ export function createLibrary(options: LibraryOptions): Library {
         origin: new Map(),
         makeId: mergeOptions?.createId ?? createId,
         tombstones: mergeOptions?.tombstones ?? 'respect',
-        clearedAt: undefined,
+        clearedAt: mergeOptions?.expectedClearedAt,
       }
       const outcome: MergeProgress = { added: 0, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
       try {
