@@ -1041,7 +1041,7 @@ function describeFact(fact: Fact): string {
 
 /**
  * Whether some other record holds `fact`: the same id in the same or a newer version, or a copy the imports renamed from that id (a
- * duplicate id's other version; the edited notice memoir, 3.6) with the same content, or, for an id the imports matched to a memoir the
+ * duplicate id's other version; the edited notice memoir, 3.6) with the same content or edited since (a newer version of the copy), or, for an id the imports matched to a memoir the
  * library had by its content (`newId: null`), that memoir. The same content under any other id is not it: losing one of two
  * identical twins must be seen.
  */
@@ -1052,8 +1052,8 @@ function covered(fact: Fact, tiers: Fact[], ledger: Pick<Ledger, 'renamed' | 'tw
     // A twin of a memoir the library had is held by that memoir.
     if (ledger.twins.has(fact.id) && other.key === fact.key) return true
     if (renamed.get(other.id) !== fact.id) return false
-    // An edited notice memoir lives on as a copy under its own id; a copy that is newer than the edit covers it.
-    return other.key === fact.key || (fact.id === NOTICE_MEMOIR_ID && newerOrSame(other.updatedAt, fact.updatedAt))
+    // A copy that lives on under its own id may have been edited since (a save of the copy): a newer version of it holds the older one.
+    return other.key === fact.key || newerOrSame(other.updatedAt, fact.updatedAt)
   })
 }
 
@@ -1135,7 +1135,8 @@ function checkCustody(ctx: Context): void {
     if (exemptAll || ledger.isDead(fact) || tombstoned(fact)) continue
     if (heldRemoved.has(`${fact.id}@${fact.updatedAt}`)) continue
     // The scrub removes an id the person removed from every old copy, held snapshots included, whatever the version (3.6 privacy; judgment call in 19 as built 4d).
-    if (op === 'scrub' && fact.tier === 'O' && (before.held.has(fact.where) || fact.where === PRE_V4) && ledger.removedIds.has(fact.id)) continue
+    // (The facts of `pre-v4` are labelled 'pre-v4', not by the key: comparing with the key made this branch dead for it.)
+    if (op === 'scrub' && fact.tier === 'O' && (before.held.has(fact.where) || fact.where === 'pre-v4') && ledger.removedIds.has(fact.id)) continue
     if (oldOp) {
       // An old build changes what it owns (the old record, the localStorage keys). The library is not its to change.
       if (fact.tier !== 'L') continue
