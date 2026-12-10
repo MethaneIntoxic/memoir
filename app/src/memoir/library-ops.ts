@@ -58,9 +58,9 @@ import type { Asset, Memoir } from './types.ts'
  * library store of 3a (4.1, 4.2, 4.3), with the statistics and `lastWrite` of 3.2 and 3.12. Phase 3c adds `merge`
  * (restore, 4.2), `each` (backup, 4.2 and 4.3) and the salvage store (3.2, 3.4).
  *
- * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is off;
+ * The app reaches it only through the facade (`library-facade.ts`, 5a), and the migration switch is off;
  * Delete all (`library-clear.ts`, phase D) is a separate module; while its intent is pending every write here is
- * refused (`LibraryClearPendingError`, from `handle.write`). 5a puts a facade in front.
+ * refused (`LibraryClearPendingError`, from `handle.write`). The facade is in front.
  *
  * Every operation takes the Web Lock `memoir.archive` (not reentrant: an operation never calls another locked
  * one) and, for a write, one `readwrite` transaction through `handle.write`, which reads `meta['library']` first

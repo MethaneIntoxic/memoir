@@ -18,8 +18,7 @@ import type { Memoir } from './types.ts'
  * codec between a stored memoir body and the app's `Memoir`, the `format` gate and the connection
  * handling (3.1, 3.2, 3.7, 3.9, 3.10).
  *
- * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is
- * off; later phases (3b list, load, save, remove; 3c merge and each; 4a migration; 5a facade) build on it.
+ * The app reaches it only through the facade (`library-facade.ts`, 5a), and the migration switch is off.
  */
 
 // ---------------------------------------------------------------------------------------------------
@@ -646,6 +645,78 @@ export async function peekClearState(factory: IDBFactory | null): Promise<{ inte
     return { intent: intent !== undefined, receipt: receipt !== undefined }
   } catch {
     return null
+  } finally {
+    db.close()
+  }
+}
+
+/**
+ * What a read-only look at `memoir.library` found: it does not exist, it cannot be read, or these `meta` keys (each
+ * `undefined` when missing). Never creates the database: the open that would create it is aborted.
+ */
+export type LibraryPeek =
+  | { state: 'absent' }
+  | { state: 'unreadable' }
+  | { state: 'present'; values: Record<string, unknown> }
+
+/**
+ * For the facade (5a): which layout is the library in, without waking `memoir.library` up. Release A must not create the
+ * database on a device that has never migrated (5.4 step 4: "no new database"), so the first question of every launch is
+ * answered here, by looking. Reads the given `meta` keys in one read-only transaction.
+ */
+export async function peekLibraryMeta(
+  factory: IDBFactory | null,
+  keys: readonly string[],
+  { trustListing = true }: { trustListing?: boolean } = {},
+): Promise<LibraryPeek> {
+  if (!factory) return { state: 'absent' }
+  // Where the engine can list its databases, a library that is not listed is absent without opening anything: the cheap look.
+  // A listing that fails, or an engine without `databases()`, falls through to the open that is aborted when it would create.
+  // `trustListing: false` skips it (the caller has another sign that a library should exist: an engine may list incompletely).
+  if (trustListing && typeof factory.databases === 'function') {
+    try {
+      const listed = await factory.databases()
+      if (Array.isArray(listed) && !listed.some((entry) => entry?.name === LIBRARY_DB_NAME)) return { state: 'absent' }
+    } catch {
+      // Look by opening.
+    }
+  }
+  let absent = false
+  let db: IDBDatabase
+  try {
+    db = await new Promise<IDBDatabase>((resolve, reject) => {
+      let request: IDBOpenDBRequest
+      try {
+        request = factory.open(LIBRARY_DB_NAME)
+      } catch (error) {
+        reject(error)
+        return
+      }
+      request.onupgradeneeded = () => {
+        // It did not exist. Looking must not create it.
+        absent = true
+        try {
+          request.transaction?.abort()
+        } catch {
+          // Already finished.
+        }
+      }
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error ?? new Error('open failed'))
+      request.onblocked = () => reject(new Error('open blocked'))
+    })
+  } catch {
+    return absent ? { state: 'absent' } : { state: 'unreadable' }
+  }
+  try {
+    // No meta store: an upgrade that never finished (an engine that keeps the empty database after an aborted first open). The
+    // real library creates its stores in one upgrade, so this is no library, and the Release A skip must not read it as one.
+    if (!db.objectStoreNames.contains(STORE_META)) return { state: 'absent' }
+    const metas = db.transaction(STORE_META, 'readonly').objectStore(STORE_META)
+    const found = await Promise.all(keys.map((key) => idbRequest(metas.get(key))))
+    return { state: 'present', values: Object.fromEntries(keys.map((key, index) => [key, found[index]])) }
+  } catch {
+    return { state: 'unreadable' }
   } finally {
     db.close()
   }

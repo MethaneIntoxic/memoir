@@ -14,7 +14,10 @@ import { mergeDraftForSave, upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
 import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
-import { readArchiveWithReport, type ArchiveReport, type ArchiveTransform, type UnreadableArchiveRecord } from './storage.ts'
+import { readArchiveWithReport } from './library-facade.ts'
+import { describeStorageRefusal } from './library-facade-copy.ts'
+import { LibraryRecordError, mergeProgressOf } from './library-ops.ts'
+import type { ArchiveReport, ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import type { Memoir } from './types.ts'
 
@@ -327,7 +330,19 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
     if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
+    // A restore into the new layout writes one memoir at a time, so it may stop part way (docs/19 4.2).
     const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
+    const refusal = describeStorageRefusal(error)
+    const progress = mergeProgressOf(error)
+    if (progress && progress.added + progress.updated > 0) {
+      const count = progress.added + progress.updated
+      const saved = `The restore stopped part way. ${count} ${count === 1 ? 'memoir was' : 'memoirs were'} saved.`
+      // What stopped it, and whether doing it again can help: a memoir that cannot be read stays that way.
+      const cause = refusal ?? (kind === 'too-large' ? 'Your library is too large to save here.' : kind === 'quota' ? "There isn't enough room on this device." : "Memoir couldn't save the rest.")
+      const again = error instanceof LibraryRecordError ? '' : kind === 'quota' || kind === 'too-large' ? ' Free some space, then run it again.' : ' Run it again to finish.'
+      return { ok: false, error: `${saved} ${cause}${again}` }
+    }
+    if (refusal) return { ok: false, error: refusal }
     if (kind === 'too-large') return { ok: false, error: 'Your library is too large to save here, so nothing was restored.' }
     if (kind === 'quota') return { ok: false, error: "There isn't enough room on this device to restore this. Nothing was changed." }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
