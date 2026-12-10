@@ -1838,7 +1838,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           // to give (the notice speaks of memoirs): it goes to salvage before the key goes, the same call the import and the scrub make.
           const value = await readClientKey(entry.inboxKey)
           if (value !== undefined) {
-            const unreadable = splitSnapshot(value, 'inbox').salvage
+            const split = splitSnapshot(value, 'inbox')
+            // A broken copy of a memoir that is being removed goes with it, as in the scrub (`withoutIds`): its title would sit in the
+            // salvage index, unscrubbed, for a memoir the person said Remove to.
+            const removing = new Set(split.items.map((item) => item.memoir.id))
+            const unreadable = split.salvage.filter((input) => {
+              const id = input.kind === 'unreadable-memoir' && isRecord(input.raw) ? describeUnreadableRecord(input.raw).id : null
+              return !(id && removing.has(id))
+            })
             if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'answer') })
           }
           await deleteInbox(entry.inboxKey)
