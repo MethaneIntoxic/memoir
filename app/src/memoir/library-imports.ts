@@ -189,6 +189,12 @@ export type LibraryImportsOptions = {
    * error ends the call as `skipped: 'superseded'`.
    */
   fence?: (tx: IDBTransaction, step: 'retire' | 'import' | 'scrub' | 'answer') => Promise<void> | void
+  /**
+   * For tests only (the migration fuzz): called with the id and the new `updatedAt` of a memoir for every replace the imports write (a
+   * newer version that merges into the library's record, 3.6), inside the write transaction, just before it commits (a commit that is
+   * then cut leaves the old record, which has another `updatedAt`). Nothing else calls it.
+   */
+  onReplace?: (id: string, updatedAt: string) => void
 }
 
 export type LibraryImports = {
@@ -1180,11 +1186,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     return edited as unknown as Memoir
   }
 
-  /** Top-level keys X has that no field of this build covers and the new body lacks: kept (an older build that carried them knew them). */
+  /**
+   * Top-level keys X has that no field of this build covers: kept, and X's value is the one kept. X is the newer version, so a key
+   * the older record R also has (the pass-through put R's value there) takes X's value, not R's (an older build that carried them knew them).
+   */
   function carryUnknown(built: BuiltRecord, item: ParsedItem): void {
     const body = built.record.body
     for (const [key, value] of Object.entries(item.body)) {
-      if (key === '_w' || KNOWN_MEMOIR_FIELDS.includes(key) || Object.hasOwn(body, key)) continue
+      if (key === '_w' || KNOWN_MEMOIR_FIELDS.includes(key)) continue
       body[key] = value
     }
   }
@@ -1381,6 +1390,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         memoirs.put(op.built.record)
         for (const asset of op.built.write) assets.put(asset)
         if (op.kind === 'replace') {
+          options.onReplace?.(op.id, op.built.record.updatedAt)
           for (const key of op.built.release) assets.delete([op.id, key])
           stats = nextStats(stats, footprint(op.before), footprint(op.built.record))
           seen[op.id] = op.fields
@@ -1712,6 +1722,16 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         const next = await withoutIds(value, ids, scope)
         if (next === value) continue
         const count = await stillWaiting(handle, next, entry.reason, lib, gate.imports)
+        if (count === 0) {
+          // Nothing readable waits in it any more, so the key goes; what could not be read must not go with it (a held snapshot
+          // keeps its unreadable records in place, they were never salvaged). The same records, the same salvage keys: a repeat adds nothing.
+          // This is written before `writeClient` checks that the key is still `value` (`sameRaw`), on purpose and safely: salvage is keyed by
+          // content, so a pass that then finds the key gone or changed (and redoes it next run) adds the same records again as nothing, and
+          // nothing is lost if the next lines never run (the key then still holds them). A Delete all cannot slip in between: it holds the
+          // library lock, or with no Web Locks the lease, which `fence` reads in this very transaction (a lost lease ends the run before the write).
+          const unreadable = splitSnapshot(next, 'inbox').salvage
+          if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'scrub') })
+        }
         const target = (await inboxCandidates('scrub', `${entry.inboxKey}\n${[...ids].sort().join(',')}`))[0]
         // The new key is held before it exists and the old entry is dropped after the old key is gone: a crash anywhere
         // leaves every key that holds something either held or absent.
@@ -1821,6 +1841,20 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           // The key goes first, then the entry: a crash between leaves an entry for a key that is gone, which is dropped.
           if (!isPreV4 && value !== undefined) await deleteInbox(entry.inboxKey)
         } else if (!isPreV4) {
+          // Removing the held memoirs removes what was readable in the snapshot. What could not be read was never the person's answer
+          // to give (the notice speaks of memoirs): it goes to salvage before the key goes, the same call the import and the scrub make.
+          const value = await readClientKey(entry.inboxKey)
+          if (value !== undefined) {
+            const split = splitSnapshot(value, 'inbox')
+            // A broken copy of a memoir that is being removed goes with it, as in the scrub (`withoutIds`): its title would sit in the
+            // salvage index, unscrubbed, for a memoir the person said Remove to.
+            const removing = new Set(split.items.map((item) => item.memoir.id))
+            const unreadable = split.salvage.filter((input) => {
+              const id = input.kind === 'unreadable-memoir' && isRecord(input.raw) ? describeUnreadableRecord(input.raw).id : null
+              return !(id && removing.has(id))
+            })
+            if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'answer') })
+          }
           await deleteInbox(entry.inboxKey)
         } else {
           // `pre-v4` stays (it is the archive until C), but what the person removed must not stay in it: the held memoirs

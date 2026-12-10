@@ -1800,6 +1800,141 @@ corrupt spare copy. For each:
 
 Run a few hundred seeds in CI and a few thousand on demand (`MEMOIR_FUZZ_SEEDS=5000`).
 
+**As built (4d)** (`library-fuzz-gen.ts`, `library-fuzz.ts`, `library-fuzz-cli.ts`, `library-fuzz.test.ts`, `scripts/fuzz.mjs`). The
+fuzz runs the real code on the in-house fake browser: the current `storage.ts` (P1a) and the vendored step 2 and step 1 builds
+as the old side, and the migration, the imports, Delete all, the lease and the library as the new side.
+
+- *Running it.* `npm test` runs 50 seeds in each lock mode (about 15 s; Web Locks present, and `navigator.locks` missing, which
+  puts the lease in charge). `MEMOIR_FUZZ_SEEDS=N` and `MEMOIR_FUZZ_START=S` change that. A long run is
+  `npm run fuzz -- --seeds 5000 --start 1`, with `--lock locks|lease`, `--actions N` (a fixed length), `--stop N` (stop after N
+  failing seeds, default 5), `--no-shrink`, `--no-stories` and `--verbose`. It prints a line per hundred seeds, then the totals and
+  what the run covered (import totals, migration origins, answers, crashes by action). A failing seed prints the seed, the lock
+  mode, the invariant that broke, a command that replays it (`npm run fuzz -- --seeds 1 --start <seed> --lock <mode>`, with
+  `--no-stories` and `--actions N` when the run had them) and the **minimal action trace**: the scenario is shrunk by dropping actions, trailing ones first, one at a time, keeping every drop that
+  still fails with the same invariant, and each line of the trace shows the action, what it returned and the state after it.
+- *A seed replays exactly.* The world owns the clock: a fake global `Date` (`Date.now()` and `new Date()`, which the old builds stamp
+  archives with), `setTimeout` and `crypto.randomUUID` are driven by the run's own clock, and a timeout fires only when a step moves
+  that clock. A page that crashed is not drained for a number of event-loop turns: whatever it still has queued keeps the browser epoch
+  it started in and cannot reach the browser that comes back. A test (`library-fuzz.test.ts`) runs five seeds, one with crashes, twice
+  in both lock modes and compares the whole trace and the counts. Before this, a real `new Date()` in the old builds and real
+  timeouts made a few seeds in a hundred end differently between runs. Because a fake timer fires only when a step moves the clock, an
+  action that waits for time to pass (a future `await sleep(n)` in the code under test) would never finish: an action that is still
+  running after 20 s of real time fails as `action-stuck`, naming the fake timers pending and what to do, instead of sitting until the
+  test timeout.
+- *The generator* is a pure function of the seed (mulberry32; a test pins that). A scenario is data: a starting state and a
+  list of actions that name their target by a fraction in 0..1, so dropping an action never invalidates the next. The starting
+  state is one of three phases: an old layout with no library (62%), a library the clean migration has just built (28%) or a
+  library that holds a sentinel (10%). Old records come in the shapes of 5.3: v3, v2, bare arrays, text, numbers and missing; 0 to 60
+  memoirs with every optional field on or off; unknown fields at the top level and inside photos, sections and diagnostics; a `_w`
+  stamp or none; sealed memoirs (a seal ahead, a day that has passed, a plain `sealedUntil`) and envelopes, each with a secret
+  token in its text; audio; unreadable junk of fourteen kinds (no id, wrong types, `null`, huge strings, a bad asset); duplicate ids with the same and with
+  different content; a localStorage v2 (marked or not, newer or older) and v1, a corrupt spare copy in both stores, `pre-v4` and inbox
+  keys. The actions: an old build (P1a, step 2 or step 1) loads, saves (an edit, an add, a delete, a touch, a sealed add; as an
+  update or as a stale tab that saves the list it read earlier; through IndexedDB, through localStorage, or with IndexedDB
+  failing) or runs its Delete all; the new build's `migrate`, `imports.run`, `scrub`, `clear.open`, `deleteAll`, `save`, `add`, `remove`
+  and the four answers; quota pressure; the clock; a relaunch (a new page over the same storage). Any write can be cut at a
+  random commit (before, after, or after a localStorage write) or made to fail. About 60% of the seeds also get one of four scripted
+  sequences (a stale tab saving an edit after the migration, a stale tab saving after Delete all, an old build deleting a memoir
+  the library holds, an unreadable record in a snapshot), drawn from a second random stream so that `--no-stories` gives the
+  plain generator's scenarios: random order alone reached the replace and held paths in under 1% of the seeds. After the last
+  action the run is **settled** as the next launches would settle it (quota lifted, a cut Delete all replayed, the migration
+  retried until it commits, the imports run three times, each notice answered by a plan the scenario carries, a scrub, the
+  imports again), and every one of those steps is checked like any other.
+- *What is checked* (after every action, then at the end):
+  - **No memoir lost.** Every readable memoir held anywhere (the library, the old live record, a localStorage fallback,
+    `pre-v4`, an inbox key, a held snapshot) is still held after each action of the new build, in the same or a newer version or
+    under a copy the imports made of that id (a renamed duplicate, a notice copy, or the memoir an id was matched to by its content),
+    unless the person removed it (a tombstone, Delete all, Remove on a held snapshot). The same content under any other id does not
+    cover it: losing one of two identical twins is seen. While the old layout is the library, what the person has is what the **old loader shows**
+    (P1a's `readArchiveWithReport`, which prefers a newer fallback), not every container.
+  - **Every unreadable value is in salvage or in the old key** that held it, byte for byte, and the salvage index equals the salvage
+    store (no title outlives its record, no record lacks an entry).
+  - **No resurrection.** What a tombstone, Delete all or an answer removed is never back in the library, by id or by content,
+    unless the person answered Add.
+  - **Nothing from nowhere.** Every field of a memoir in the library is, byte for byte, the field of some version an old build wrote or
+    the person saved. Only a record that the imports' *replace* wrote (a stale tab's newer version merged with the library's) may be a
+    mix: there every list entry (matched by id) and every key of an object must come from some version, and an empty list or object
+    needs a version that had one.
+  - **No field stripped.** Every key and value of the record an old build wrote is in the library's body (the library may hold more:
+    it keeps what a stripping build dropped), and a key that goes away between two library versions did so by the writer's
+    `_w` stamp or the step 1 field set, never in a save of the library. The comparison is exact on every path (the migration, the
+    imports' add, held snapshots, answers); only for a record the imports' replace wrote does it accept the three repairs of that path
+    (strings trimmed, an orphan `assetId` repaired, nested keys that only one of the two versions had). The evidence that a record
+    is one of those comes from the product, not from the shape of the run: `createLibraryImports` has a test-only `onReplace(id,
+    updatedAt)` that its write calls for every replace, and the harness marks a library record only when it holds one of the versions
+    replaced in that step and the step changed it (a replace whose commit was cut leaves the older record and marks nothing). An
+    add, a migration, a held snapshot, a scrub, an answer or a relaunch never earns the lenient comparison.
+  - **Sealed is never exposed.** No secret token of a sealed memoir is in `list()`, the salvage index, the notices or the salvage
+    listing, and `loadAsset` of a sealed memoir is null. A token that an unsealed version of the memoir also carried (a stripping
+    old build opens a seal) is not secret any more.
+  - **The library is whole.** No record that cannot be read back, no orphan asset, `stats.memoirs` equal to the records.
+  - **Errors.** An action may end with the errors of the list in the harness (storage refusing, a Delete all waiting, a lease lost,
+    a timeout); a plain `Error` only with the message "Archive storage unavailable" (an old build with no storage at all). Anything
+    else fails the run.
+  - **Old builds never write the library** (`memoir.library` is byte for byte as it was after every old-build action), and once the sentinel is in
+    all three old builds read exactly the notice memoir.
+  - **The oracle of 5.3.** After a migration from a live source, the readable memoirs of the old loader and the library are the same
+    set by id, raw against raw, apart from the recorded renames, and the migration's own counts (copied, renamed, statistics)
+    match.
+  - **Delete all leaves nothing**: the stores are empty, the statistics are reset, no import state, held snapshot or inbox key remains
+    (a write that lands while a Delete all is pending is swept by its replay: writes wait for the replay, an old build cannot).
+  - **Convergence and rest.** Settling ends authoritative with no Delete all pending, after the scrub no old copy of a removed
+    memoir is left outside a held snapshot, the lease is released, a further run of `open`, `migrate`, `imports` and `scrub` changes
+    nothing, and the content check of Release C finds `pre-v4` covered.
+- *Seeds run.* With the fixes in and the harness reproducible and exact (review rounds 1 and 2 of 4d): the plain generator (`--no-stories`) over seeds 1 to 7500 in both lock modes (15,000 runs, 364,484 actions, 6,734 crashes at random commits, 453,087 commits, 447 migrations stopped by the quota, about 17 min) and the default generator over seeds 1 to 5300 (10,600 runs, 295,758 actions, 6,697 crashes, 393,779 commits, 344 migrations stopped, about 13 min) all pass. A run covers the replace path of the imports (113 `updated` per 15,000 plain runs and 630 per 10,600 default runs), held snapshots, notice copies, renamed duplicates, salvage, the scrub of `pre-v4` and of held snapshots, every answer, and a crash in every kind of action; the totals are printed at the end of each run. All of these runs are on the final harness. Plain seeds 3989 and 5480 are the ones that exercise the replace path's repairs (an orphan photo id repaired inside a merged section, a trimmed `ownWords`; both listed below). Seeds from the first passes of this phase (before the clock was the run's own) are not all quoted below: the generator is unchanged, so the scenarios are the same, but a few seeds that ended differently from run to run could not be tied to a case again.
+- *Bugs found, and fixed (three, each with a regression test in `library-imports.test.ts` and its own commit):*
+  1. **Seed 1235, `no-field-stripped`.** When a stale tab's newer version X replaced the library's record R, a top-level key neither
+     build knows that both had took R's older value, because the P1a pass-through had already put R's value in the body and
+     `carryUnknown` skipped keys that were there. X is the newer version, so its value now wins.
+  2. **Seed 1599, `unreadable-kept`.** A held snapshot keeps its unreadable records where they are (they are salvaged only when it
+     is imported). When the scrub took the last readable memoir out of one, it deleted the key and the unreadable records went with it,
+     in no salvage and no old key. The scrub now salvages them (the keys an import would use) first.
+  3. **Seed 105, `unreadable-kept`** (found once the harness stopped excusing it, review round 1). The same loss through the other
+     door: answering Remove to a held snapshot deleted the key whole, and its unreadable records with it. The answer now salvages
+     them first, with the same call. The memoirs the person removed are still removed, and a broken copy of one of them (an unreadable
+     record that describes the same id) goes with it, as in the scrub: its title would otherwise sit in the salvage index for a
+     memoir the person said Remove to.
+- *Product decisions and findings not fixed* (none needs a change before 5a; the seeds quoted here are those of the plain
+  generator, `--no-stories`, and were re-checked on the final harness):
+  - **The scrub takes a removed id out of every old copy, whatever the version: a product decision, not an open question.** A held
+    snapshot's copy of a removed id that is *newer* than the tombstone (an edit the person never saw, waiting for an answer) goes
+    with it. This is the "Privacy of deleted memoirs" rule of 3.6 as written (`imports.scrub` holds ids, and `pre-v4`, held snapshots and
+    salvage are scrubbed by id, not by version); the alternative (compare versions, keep a later edit) would leave a removed memoir's
+    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots.
+  - **A newer version's own nested unknown keys are lost in the imports' replace, and only there** (seeds 311, 751, 1134, 1235, 1336):
+    the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track, and X's top-level ones, but not
+    a key nested inside X's own photo, section or `diagnostics` that R lacks (the pass-through itself replaces `diagnostics` whole and
+    does not merge lists with repeated ids). Only a version that a P1a build wrote after a later build added such a key can have one.
+    This is open question 2 and it is **replace-only**: the migration, the imports' add, held snapshots and the answers keep every
+    nested key (the fuzz compares those exactly, and with the add path made to strip them it fails on seed 56, with and without
+    stories). Only a record the harness knows the replace wrote is compared on the keys both versions have.
+  - **Two repairs are accepted on the replace path, and only there**: orphan `assetId`s are repaired by position and strings
+    (`ownWords` included) are trimmed when the replace stores the parsed form (seeds 3989 and 5480). Every other path is compared
+    exactly, `ownWords` too.
+  - Behaviour of shipped code that the fuzz found and accepts: the old reconcile drops `memoir.archive.v1` when a readable v2
+    exists; a localStorage copy whose revision the live record already carries is dropped by the imports as `applied`, also when a
+    later old-build delete has taken the memoir out of the record; a stale tab's write that lands during a pending Delete all is swept
+    by the replay; the attempts counter of the migration (`memoir.migration.attempts.v1`) that a crash after the commit leaves is
+    removed by the next launch's `migrate`, so convergence takes one more launch. (The seed numbers these had in the first passes are not
+    quoted: they came from the harness before the clock was the run's own.)
+  - The harness had about twenty false alarms in its first runs (the old-layout view of a custody that the old loader decides, a
+    page that outlives a crash, held keys named differently for `pre-v4`, and so on) and four more once seeds became reproducible,
+    all of one kind: code of a page that died reaching the browser that came back (a timer that fires in a later step, a
+    `localStorage` write after the restart, the harness's own read putting a plain `window` in place). Each is a line of the harness now,
+    and none hides an invariant. The checks were then made exact where review round 1 found them too wide: the lenient comparison
+    only for a record the imports' replace wrote, a mix of versions checked entry by entry, a copy found by content only under the ids
+    the imports renamed or matched, the scrub's exemption only for `pre-v4` and held facts of an id removed one at a time (Delete
+    all has its own rule), a plain `Error` only with the message "Archive storage unavailable". Mutation checks on the final
+    harness, each a one-line change of the imports, first fail at (plain generator / default generator, locks): a newer version never
+    replaces the library's record, seeds 214 / 3; the scrub's salvage switched off, 1599 / 101; the Remove answer's salvage switched
+    off, 105 / 105; `carryUnknown` keeping the older value, 1235 / 1235; the add path stripping nested keys, 56 / 56. That last one
+    over seeds 1 to 600 (both lock modes): 8 default and 7 plain seeds fail (56, 104, 214, 351, 394, 501, 535, 540 and 56, 104, 186, 351,
+    501, 535, 540); every other seed in which the mutation stripped a key also fails except 311 (both generators) and 214 (plain only), and
+    each is right to pass: in 311 the stripped version of `v1` is later replaced by a newer one (`onReplace` fired), so the record is a
+    replace result and the replace's known limit applies; in the plain 214 the stripped copy of `v1` came from `memoir.archive.v1`, which
+    the old reconcile ignores when a readable v2 exists, and the library holds the v2 copy of the same id and time, which has no nested
+    keys to lose.
+
 ### 5.4 Browser rehearsal
 
 Like the step-1 rehearsal, with real browsers (Chrome headless is already available, as the measurement

@@ -670,6 +670,19 @@ test('a newer copy replaces the memoir with the P1a recursion: unknown keys, nes
   assert.deepEqual(record(browser.idb, 'a'), snapshot)
 })
 
+test('a newer copy that carries an unknown top-level key keeps its own value of it, not the older version\'s', async () => {
+  // Fuzz seed 1235 (locks and lease), invariant no-field-stripped: the library kept the older version's futureField.
+  const browser = createFakeBrowser()
+  const one = await retired(browser, seedWithUnknowns())
+  // A stale tab of a P1a build edited a and, as P1a does, wrote the key back with the value it holds now.
+  const x = { ...edited(memoir('a', { accentColor: '#aabbcc', dayDate: '2026-04-25' })), mystery: { deep: ['newer'] }, onlyNewer: 3 }
+  writeLive(browser, [x, memoir('b')])
+  done(await one.imports.run())
+  const stored = body(browser.idb, 'a')
+  assert.deepEqual(stored.mystery, { deep: ['newer'] }, 'the value of the newer version wins')
+  assert.equal(stored.onlyNewer, 3, 'and a key only it has is kept')
+})
+
 test('N2: a stamped record deletes a field that is in its writer stamp, and keeps one the writer did not know', async () => {
   const stamped = (fields: readonly string[]) => ({ build: 'p1a', fields: [...fields] })
   const browser = createFakeBrowser()
@@ -1125,6 +1138,71 @@ test('scrub moves a held snapshot to a new key without the ids (never edited in 
   assert.deepEqual(importsOf(browser.idb).held, [])
   assert.equal(noticesOf(browser.idb).some((notice) => notice.kind === 'old-held' && notice.state === 'open'), false)
   assert.deepEqual(inboxKeys(browser.idb), [])
+})
+
+test('a scrub that takes the last readable memoir out of a held snapshot keeps the unreadable records of it in salvage', async () => {
+  // Fuzz seed 1599 (locks and lease), invariant unreadable-kept: the rewritten snapshot was dropped with its junk, which had never been salvaged.
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER }), { id: 'junk-1', title: 'words only the snapshot holds' }, 42]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey === `${INBOX}x1`), true, 'the snapshot is held for the person')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('words only the snapshot holds'), false, 'a held snapshot keeps its unreadable records where they are')
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: ['inboxed'] })
+  await one.imports.scrub()
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey !== PRE_V4), false, 'nothing readable waits in it any more')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'so the key is gone')
+  const kept = JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values())
+  assert.equal(kept.includes('words only the snapshot holds'), true, 'and what could not be read is in salvage')
+  assert.equal(kept.includes('inboxed'), false, 'the memoir the person removed is not')
+})
+
+test('answering Remove to a held snapshot takes its memoirs out but keeps the unreadable records of it in salvage', async () => {
+  // Review of 4d: the answer deleted the whole key, and the records that could not be read went with it.
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER }), { id: 'junk-1', title: 'words only the snapshot holds' }, 42]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey === `${INBOX}x1`), true, 'the snapshot is held for the person')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()).includes('words only the snapshot holds'), false, 'a held snapshot keeps its unreadable records where they are')
+  const answer = await one.imports.answerOldHeld('remove')
+  assert.equal(answer.result, 'done')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'the held snapshot is gone')
+  const kept = JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values())
+  assert.equal(kept.includes('words only the snapshot holds'), true, 'and what could not be read is in salvage')
+  assert.equal(kept.includes('inboxed'), false, 'the memoir the person removed is not')
+  // Answering again changes nothing.
+  await one.imports.answerOldHeld('remove')
+  assert.equal(JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()), kept)
+})
+
+test('answering Remove leaves out a broken copy of a memoir it removes: its title is not in salvage or the salvage index', async () => {
+  // Review round 2 of 4d: only records that are not a copy of a removed memoir are salvaged, as the scrub does.
+  const browser = createFakeBrowser()
+  seedClient(browser.idb, [
+    { key: PRE_V4, value: oldRecord([memoir('old-a')]) },
+    { key: `${INBOX}x1`, value: oldRecord([memoir('inboxed', { updatedAt: LATER }), { id: 'inboxed', title: 'a broken copy of inboxed', updatedAt: 12 }, { id: 'junk-1', title: 'words only the snapshot holds' }, 42]) },
+  ])
+  installWindow(browser)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.some((entry) => entry.inboxKey === `${INBOX}x1`), true, 'the snapshot is held for the person')
+  assert.equal((await one.imports.answerOldHeld('remove')).result, 'done')
+  assert.deepEqual(inboxKeys(browser.idb), [], 'the held snapshot is gone')
+  const kept = JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_SALVAGE).values()) + JSON.stringify(view(browser.idb, LIBRARY_DB_NAME, STORE_META).get('salvage-index') ?? null)
+  assert.equal(kept.includes('a broken copy of inboxed'), false, 'a broken copy of the removed memoir is not kept, in salvage or in its index')
+  assert.equal(kept.includes('words only the snapshot holds'), true, 'an unreadable record of no removed memoir still is')
 })
 
 test('scrub leaves an inbox key that is waiting for its import alone (the import keeps a tombstone\'d memoir out)', async () => {
