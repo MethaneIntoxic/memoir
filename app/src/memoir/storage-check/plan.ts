@@ -26,8 +26,9 @@ export async function readRoom(storage: { estimate?: () => Promise<{ usage?: num
     const usage = answer?.usage
     const quota = answer?.quota
     if (typeof quota !== 'number' || !Number.isFinite(quota) || quota <= 0) return { known: false, why: 'storage.estimate() gave no quota' }
-    const used = typeof usage === 'number' && Number.isFinite(usage) && usage >= 0 ? usage : 0
-    return { known: true, usage: used, quota, free: Math.max(0, quota - used) }
+    // A quota with no usage is not "nothing used": the room is not known, so the person is asked.
+    if (typeof usage !== 'number' || !Number.isFinite(usage) || usage < 0) return { known: false, why: 'storage.estimate() gave no usage' }
+    return { known: true, usage, quota, free: Math.max(0, quota - usage) }
   } catch (error) {
     return { known: false, why: `storage.estimate() failed (${error instanceof Error ? error.message : String(error)})` }
   }
@@ -95,4 +96,42 @@ export function wallCandidates(stepsMib: readonly number[]): Array<Candidate<num
     out.push({ value: steps, plannedBytes: plannedWallBytes(steps), what: `steps up to ${steps[steps.length - 1]} MiB` })
   }
   return out
+}
+
+/** What `waitForUsageBackTo` found: how long it waited, whether usage came back, and where it stood at the end. */
+export type UsageWait = { waitedMs: number; backTo: boolean; usage: number | null; baseline: number }
+
+/**
+ * After a check has written and deleted its scratch data: polls `estimate()` until usage is back within 1 MB of what it was before the
+ * check (`baseline`), for at most `maxMs`. Chrome has been seen to keep counting about 190 MB for 17 s after a large delete, so the wait is
+ * itself a measurement: it says how long the browser took to let go. Stops early when `shouldStop` says so. Never throws.
+ */
+export async function waitForUsageBackTo(
+  storage: { estimate?: () => Promise<{ usage?: number; quota?: number }> } | null | undefined,
+  baseline: number,
+  options: { sleep?: (ms: number) => Promise<void>; maxMs?: number; intervalMs?: number; shouldStop?: () => boolean } = {},
+): Promise<UsageWait> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)))
+  const maxMs = options.maxMs ?? 30_000
+  const interval = options.intervalMs ?? 500
+  let waited = 0
+  for (;;) {
+    const room = await readRoom(storage)
+    const usage = room.known ? room.usage : null
+    if (usage === null || usage <= baseline + 1_000_000) return { waitedMs: waited, backTo: true, usage, baseline }
+    if (waited >= maxMs || options.shouldStop?.()) return { waitedMs: waited, backTo: false, usage, baseline }
+    await sleep(interval)
+    waited += interval
+  }
+}
+
+/** The line the report gets for a wait. */
+export function describeUsageWait(label: string, wait: UsageWait): string {
+  const mbOf = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  if (wait.backTo) {
+    return wait.waitedMs === 0
+      ? `usage after ${label}: back to ${mbOf(wait.baseline)} at once`
+      : `usage after ${label}: ${mbOf(wait.usage ?? wait.baseline)}, back to the ${mbOf(wait.baseline)} it was before after ${wait.waitedMs} ms (the browser kept counting the deleted data until then)`
+  }
+  return `usage after ${label}: still ${mbOf((wait.usage ?? wait.baseline) - wait.baseline)} above the ${mbOf(wait.baseline)} it was before, after ${wait.waitedMs} ms (the browser has not let go of the deleted data)`
 }

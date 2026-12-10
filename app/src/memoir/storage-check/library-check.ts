@@ -15,12 +15,12 @@ import { createLibraryFacade } from '../library-facade.ts'
 import { createLibraryLease, LEASE_MS } from '../library-lease.ts'
 import { createLibraryMigration } from '../library-migrate.ts'
 import type { MigrationOutcome } from '../library-migrate.ts'
-import { createLibraryStore, LIBRARY_LOCK_NAME } from '../library-store.ts'
+import { createLibraryStore, LIBRARY_LOCK_NAME, LIBRARY_META_KEY, peekLibraryMeta } from '../library-store.ts'
 import { createArchiveStore, OLD_LAYOUT } from '../storage.ts'
 import type { Memoir } from '../types.ts'
 import { buildMemoirRows } from './memoirs.ts'
 import { deleteDatabases, describeError, makeJpegDataUrl, mb, MeasureStopped, openDatabase, roundMs, transaction } from './measure-core.mjs'
-import { createMemoryStorage, createRenamingFactory, createTimedLocks, shadowGlobals, type GlobalScope, type LockManagerLike } from './scratch-env.ts'
+import { createMemoryStorage, createRenamingFactory, createTimedLocks, shadowGlobals, ShadowError, type GlobalScope, type LockManagerLike } from './scratch-env.ts'
 import { SCRATCH_CLIENT, SCRATCH_LIBRARY, type ScratchFactory } from './scratch.ts'
 
 export type LibraryCheckEnv = {
@@ -111,6 +111,8 @@ export type LibraryCheckResult = {
   photos: number
   oldRecordBytes: number | null
   seedError?: string
+  /** Why the check was not run at all (the page's globals could not be shadowed). Nothing was written. */
+  refused?: string
   locks: { present: boolean; run: RunStats | null; lock: LockStats | null }
   lease: { ran: boolean; run: RunStats | null; leaseMs: number }
   backup: BackupStats | null
@@ -319,6 +321,17 @@ async function runBackup(env: LibraryCheckEnv, store: ReturnType<typeof createLi
     // a lost library does, and what costs the most.
     if (restored.ok) {
       try {
+        // Delete all is the one write of this check that is not on a library the check just built: do it only after a fresh look says the
+        // scratch library is the new layout, authoritative, and the facade is on it.
+        env.onProgress?.('restore: looking at the scratch library again before it is emptied')
+        const look = await peekLibraryMeta(createRenamingFactory(env.indexedDB), [LIBRARY_META_KEY], { trustListing: false })
+        const meta = look.state === 'present' ? look.values[LIBRARY_META_KEY] : null
+        const authoritative = typeof meta === 'object' && meta !== null && (meta as { authoritative?: unknown }).authoritative === true
+        if (!authoritative || facade.state().mode !== 'v4') {
+          stats.restoreEmptiedError = `not run: a fresh look at the scratch library found it ${authoritative ? 'authoritative' : `not authoritative (${look.state})`} and the facade in mode ${facade.state().mode}, and Delete all is only done on the new layout`
+          void launched
+          return stats
+        }
         env.onProgress?.('restore: emptying the scratch library (Delete all)')
         await facade.deleteAll()
         env.onProgress?.('restore: reading the file back into the emptied library')
@@ -353,11 +366,22 @@ export async function runLibraryCheck(env: LibraryCheckEnv, options: LibraryChec
   // by themselves, and the facade goes there whenever it cannot see the library. For the whole check those three answer with scratch
   // stand-ins, so there is no path to the person's own. They are put back, whatever happens, when the check ends.
   const timed = createTimedLocks(env.locks, now(env))
-  const restore = shadowGlobals(env.scope, {
-    indexedDB: createRenamingFactory(env.indexedDB),
-    localStorage: createMemoryStorage(),
-    locks: timed ? timed.locks : undefined,
-  })
+  let restore: () => void
+  try {
+    restore = shadowGlobals(env.scope, {
+      indexedDB: createRenamingFactory(env.indexedDB),
+      localStorage: createMemoryStorage(),
+      locks: timed ? timed.locks : undefined,
+    })
+  } catch (error) {
+    if (!(error instanceof ShadowError)) throw error
+    return {
+      memoirs: options.memoirs, photos: options.photos, oldRecordBytes: null, refused: error.message,
+      locks: { present: !!env.locks, run: null, lock: null },
+      lease: { ran: false, run: null, leaseMs: LEASE_MS },
+      backup: null,
+    }
+  }
   try {
     return await runLibraryCheckShadowed(env, options)
   } finally {
@@ -443,6 +467,10 @@ export function formatLibraryCheck(r: LibraryCheckResult): string[] {
     lines.push(`could not write the old layout (one record of this size): ${r.seedError}`)
     return lines
   }
+  if (r.refused) {
+    lines.push(`NOT RUN: ${r.refused}`)
+    return lines
+  }
   if (!r.locks.present) lines.push('migration with a Web Lock: navigator.locks is absent here, so the lease below is the path every run takes')
   else if (r.locks.run) {
     lines.push('migration with the Web Lock (what runs when navigator.locks exists):', ...formatRun(r.locks.run, r.memoirs))
@@ -462,7 +490,7 @@ export function formatLibraryCheck(r: LibraryCheckResult): string[] {
     else {
       lines.push(`backup through facade.backup(): file ${mb(b.fileBytes)} in ${sec(b.backupMs)}`)
       lines.push(`restore of that file into the library that already has it: ${sec(b.restoreMs)} (${b.restoreOutcome ?? 'n/a'}; nothing is written, so this is the cost of reading the file and finding each memoir unchanged)`)
-      if (b.restoreEmptiedError) lines.push(`restore of that file into a library emptied by Delete all: FAILED (${b.restoreEmptiedError})`)
+      if (b.restoreEmptiedError) lines.push(`restore of that file into a library emptied by Delete all: ${b.restoreEmptiedError.startsWith('not run') ? '' : 'FAILED '}(${b.restoreEmptiedError})`)
       else if (b.restoreEmptiedMs !== null) lines.push(`restore of that file into a library emptied by Delete all: ${sec(b.restoreEmptiedMs)} (${b.restoreEmptiedOutcome ?? 'n/a'}; every memoir is written)`)
       if (!b.heapAvailable) lines.push('  JS heap: this browser does not give a figure (look in its memory profiler: Web Inspector, Android Studio)')
       else {

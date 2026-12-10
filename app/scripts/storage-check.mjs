@@ -201,6 +201,11 @@ try {
   await page.waitForSelector('main.storage-check[data-state="busy"]', { timeout: 10_000 })
   await page.waitForSelector('main.storage-check[data-state="ready"]', { timeout: timeoutMs })
   const rss = sampler.stop()
+  // What the origin's usage reads when the page says it is done and 5 s later: scratch data is deleted by then, so it should be near 0.
+  const usageNow = () => page.evaluate(async () => Math.round(((await navigator.storage.estimate()).usage ?? 0) / 1048576 * 10) / 10).catch(() => null)
+  const usageAtEnd = await usageNow()
+  await page.waitForTimeout(5000)
+  const usageLater = await usageNow()
   const text = await page.locator('textarea[aria-label="Results"]').inputValue()
   const header = [
     `# storage-check run, ${new Date().toISOString()}`,
@@ -209,6 +214,7 @@ try {
     ...(quotaMiB !== null ? [quotaNote(text, Number(quotaMiB))] : []),
     ...(rss.peak.renderer ? [`# the page's renderer process (resident set, sampled every 200 ms, Linux): ${(rss.before.renderer / 1048576).toFixed(0)} MB before the run, highest ${(rss.peak.renderer / 1048576).toFixed(0)} MB`] : []),
     ...(rss.peak.total ? [`# all the browser's processes together (resident set, same samples): ${(rss.before.total / 1048576).toFixed(0)} MB before the run, highest ${(rss.peak.total / 1048576).toFixed(0)} MB`] : []),
+    ...(usageAtEnd !== null ? [`# storage usage when the run ended: ${usageAtEnd} MB, 5 s later: ${usageLater} MB (all scratch databases were deleted)`] : []),
     '',
   ]
   writeFileSync(out, `${header.join('\n')}${text}\n`)

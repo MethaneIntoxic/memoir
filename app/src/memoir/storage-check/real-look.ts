@@ -6,12 +6,20 @@
 // (`peekLibraryMeta`). It reads nothing of the person's memoirs: names, versions, store names and the layout flag of `meta['library']`.
 //
 // An aborted open of a database that does not exist can still leave an empty version-1 database behind on some engines. For
-// `memoir.library` that is what the facade itself does at every launch, so the look may do it. For `memoir.client` it would be harmful:
-// `openArchiveDatabase` then opens at v1 with no `upgradeneeded`, the archive store never gets made, and every save of the old layout
-// fails. So `memoir.client` is opened only when `databases()` lists it, and an unlisted `memoir.library` only when `memoir.client` is
-// listed (a library that exists beside a client that exists is the incomplete listing the check is looking for). Where there is no
-// `databases()` the look does only what the facade does: the aborted open of `memoir.library`, and never `memoir.client`.
+// `memoir.library` that is what the facade itself does when it has a reason to, so the look may do it under the same reason. For
+// `memoir.client` it would be harmful: `openArchiveDatabase` then opens at v1 with no `upgradeneeded`, the archive store never gets made,
+// and every save of the old layout fails. So `memoir.client` is opened only when `databases()` lists it. An unlisted `memoir.library` is
+// opened only when `memoir.client` holds the sentinel (a library should exist then, and a listing that leaves it out is the incomplete
+// listing the check is looking for): that is the facade's own `lookLibrary`, which opens the unlisted library only when the old live
+// record is the sentinel. To tell, the look reads that one record, as the facade does, looks only at whether it is the sentinel and keeps
+// nothing of it. Where there is no `databases()` the look does only what the facade does: the aborted open of `memoir.library`, and never
+// `memoir.client`.
+//
+// Known gap of the engines this guards against: an aborted open of an absent `memoir.library` can leave an empty v1 database, and
+// `createLibraryStore.connect` then opens it at v1 with no upgrade and fails on the missing `meta` store (docs/19, Release B risks).
 
+import { isSentinel } from '../library-clear.ts'
+import { peekOldRecord } from '../library-facade.ts'
 import { LIBRARY_DB_NAME, LIBRARY_META_KEY, peekLibraryMeta, type LibraryPeek } from '../library-store.ts'
 import { OLD_LAYOUT } from '../storage.ts'
 import { describeError } from './measure-core.mjs'
@@ -97,7 +105,7 @@ async function readListing(factory: IDBFactory): Promise<Listing> {
 }
 
 /** Whether the look may open `name` at all, from what the listing says. See the note at the top of this file. */
-export function mayOpen(name: string, listing: Listing, clientListed: boolean): { open: true } | { open: false; why: string } {
+export function mayOpen(name: string, listing: Listing, clientHoldsSentinel: boolean): { open: true } | { open: false; why: string } {
   const usable = listing.available && !('error' in listing)
   const listed = usable && listing.entries.some((entry) => entry.name === name)
   if (name === OLD_LAYOUT.databaseName) {
@@ -105,17 +113,28 @@ export function mayOpen(name: string, listing: Listing, clientListed: boolean): 
   }
   if (listed) return { open: true }
   if (!usable) return { open: true }
-  return clientListed ? { open: true } : { open: false, why: 'not listed, and the old layout\'s database is not listed either, so there is nothing to compare it with' }
+  return clientHoldsSentinel ? { open: true } : { open: false, why: 'not listed, and the old layout\'s database does not hold the sentinel, so no library is expected (the facade looks the same way)' }
 }
 
 /** Reads the listing, then does a plain open of each real name that is safe to ask for, then the facade's own look at `meta['library']`. */
 export async function lookAtRealDatabases(factory: IDBFactory | null | undefined): Promise<RealLook | null> {
   if (!factory) return null
   const listing = await readListing(factory)
-  const clientListed = listing.available && !('error' in listing) && listing.entries.some((entry) => entry.name === OLD_LAYOUT.databaseName)
+  const usable = listing.available && !('error' in listing)
+  const clientListed = usable && listing.entries.some((entry) => entry.name === OLD_LAYOUT.databaseName)
+  const libraryListed = usable && listing.entries.some((entry) => entry.name === LIBRARY_DB_NAME)
+  // Only the one case needs the old record: the library is not listed and the client is. Everything else is decided by the listing.
+  let clientHoldsSentinel = false
+  if (clientListed && !libraryListed) {
+    try {
+      clientHoldsSentinel = isSentinel(await peekOldRecord(factory))
+    } catch {
+      clientHoldsSentinel = false
+    }
+  }
   const opens: RealLook['opens'] = []
   for (const name of LOOKED_AT) {
-    const may = mayOpen(name, listing, clientListed)
+    const may = mayOpen(name, listing, clientHoldsSentinel)
     opens.push({ name, open: may.open ? await plainOpen(factory, name) : { state: 'skipped', why: may.why } })
   }
   // The facade's own look reads `meta['library']`: only where the library is there, or where the facade would have looked anyway.

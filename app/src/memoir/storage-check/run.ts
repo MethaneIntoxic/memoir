@@ -8,7 +8,7 @@
 import { formatEstimateResult, formatScratchListing, runEstimateCheck, runScratchListing } from './checks.ts'
 import { formatLibraryCheck, runLibraryCheck } from './library-check.ts'
 import type { GlobalScope, LockManagerLike } from './scratch-env.ts'
-import { chooseWithinRoom, memoirCandidates, readRoom, wallCandidates, type Candidate } from './plan.ts'
+import { chooseWithinRoom, describeUsageWait, memoirCandidates, readRoom, wallCandidates, waitForUsageBackTo, type Candidate } from './plan.ts'
 import { formatRealLook, lookAtRealDatabases } from './real-look.ts'
 import {
   createValueAttempt,
@@ -68,7 +68,7 @@ export function browserEnv(): CheckEnv {
     screen: window.screen,
     devicePixelRatio: window.devicePixelRatio,
     gc: (window as unknown as { gc?: () => void }).gc,
-    scope: { window, navigator },
+    scope: { window, navigator, aliases: [globalThis, self] },
   }
 }
 
@@ -116,7 +116,7 @@ export type Reporter = {
 export type Runner = ReturnType<typeof createRunner>
 
 /** Knobs for a test: smaller probes than a device would run. */
-export type RunnerOptions = { wallStepsMib?: number[]; estimateBytes?: number }
+export type RunnerOptions = { wallStepsMib?: number[]; estimateBytes?: number; sleep?: (ms: number) => Promise<void> }
 
 export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: RunnerOptions = {}) {
   const scratch: ScratchFactory | null = env.indexedDB ? guardScratchIndexedDB(env.indexedDB) : null
@@ -129,6 +129,19 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
   const append = (id: string, line: string) => set(id, [...(said[id] ?? []), line])
   const noIndexedDb = (id: string) => set(id, ['IndexedDB is not available in this page'])
   const stopped = () => reporter.shouldStop?.() === true
+
+  /** The usage `estimate()` gives now, or null where there is none. Read before a heavy check, to see whether it comes back after it. */
+  async function usageNow(): Promise<number | null> {
+    const room = await readRoom(env.navigator.storage)
+    return room.known ? room.usage : null
+  }
+
+  /** After a heavy check has deleted its data: waits (at most 30 s) for usage to come back to `before`, and returns the line that says how long it took. */
+  async function usageWait(label: string, before: number | null): Promise<string | null> {
+    if (before === null) return null
+    const wait = await waitForUsageBackTo(env.navigator.storage, before, { ...(runnerOptions.sleep ? { sleep: runnerOptions.sleep } : {}), shouldStop: stopped })
+    return describeUsageWait(label, wait)
+  }
 
   /**
    * Before a check writes: the most it plans to write, the room `estimate()` says is left, and what was decided (plan.ts). Returns the
@@ -217,6 +230,7 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
     const admitted = await admit(memoirCandidates(memoirs, PHOTOS_PER_MEMOIR), `the migration check (${memoirs} memoirs)`)
     if (admitted.value === null) { set('migration', admitted.lines); return }
     const count = admitted.value
+    const before = await usageNow()
     try {
       const result = await runLibraryCheck(
         {
@@ -239,6 +253,8 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
       set('migration', [...admitted.lines, error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
     } finally {
       await cleanup('migration')
+      const line = await usageWait('the migration check', before)
+      if (line) append('migration', line)
     }
   }
 
@@ -248,6 +264,7 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
     const admitted = await admit(memoirCandidates(memoirs, PHOTOS_PER_MEMOIR), `the library measurement (${memoirs} memoirs)`)
     if (admitted.value === null) { set('library', admitted.lines); return }
     const count = admitted.value
+    const before = await usageNow()
     try {
       const result = await measureLibrary(
         {
@@ -268,6 +285,8 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
       set('library', [...admitted.lines, error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
     } finally {
       await cleanup('library')
+      const line = await usageWait('the library measurement', before)
+      if (line) append('library', line)
     }
   }
 
@@ -280,6 +299,7 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
     if (admitted.value === null) { set('wall', admitted.lines); return }
     const steps = admitted.value
     const finished: string[] = [...admitted.lines]
+    const before = await usageNow()
     try {
       await cleanup()
       set('wall', [...finished, 'starting...'])
@@ -302,6 +322,9 @@ export function createRunner(env: CheckEnv, reporter: Reporter, runnerOptions: R
         await probe.finish()
         finished.push(done[0], ...formatWallResult(result))
         set('wall', finished)
+        // The next probe writes as much again: let the browser let go of this one first, and say how long it took.
+        const waitLine = await usageWait(`the ${kind === 'string' ? 'string' : 'typed array'} probe`, before)
+        if (waitLine) { finished.push(waitLine); set('wall', finished) }
       }
     } finally {
       for (const probe of probes) await probe.finish()

@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { mb } from './measure-core.mjs'
-import { chooseWithinRoom, memoirCandidates, PHOTO_BYTES, plannedLibraryBytes, plannedWallBytes, readRoom, ROOM_FACTOR, wallCandidates, type Room } from './plan.ts'
+import { chooseWithinRoom, memoirCandidates, PHOTO_BYTES, plannedLibraryBytes, plannedWallBytes, readRoom, ROOM_FACTOR, wallCandidates, describeUsageWait, waitForUsageBackTo, type Room } from './plan.ts'
 
 const MB = 1000 * 1000
 const known = (freeMb: number, usedMb = 10): Room => ({ known: true, usage: usedMb * MB, quota: (freeMb + usedMb) * MB, free: freeMb * MB })
@@ -70,7 +70,10 @@ test('where the room is not known there is nothing to compare: the person has to
 test('readRoom turns estimate() into a room, or says why there is none', async () => {
   assert.deepEqual(await readRoom({ estimate: async () => ({ usage: 100, quota: 1000 }) }), { known: true, usage: 100, quota: 1000, free: 900 })
   assert.deepEqual(await readRoom({ estimate: async () => ({ usage: 5000, quota: 1000 }) }), { known: true, usage: 5000, quota: 1000, free: 0 })
-  assert.deepEqual(await readRoom({ estimate: async () => ({ quota: 1000 }) }), { known: true, usage: 0, quota: 1000, free: 1000 })
+  // A quota with no usage is not "nothing used": the room is not known and the person is asked.
+  assert.deepEqual(await readRoom({ estimate: async () => ({ quota: 1000 }) }), { known: false, why: 'storage.estimate() gave no usage' })
+  assert.equal((await readRoom({ estimate: async () => ({ usage: -1, quota: 1000 }) })).known, false)
+  assert.equal((await readRoom({ estimate: async () => ({ usage: NaN, quota: 1000 }) })).known, false)
   for (const storage of [undefined, null, {}, { estimate: async () => ({}) }, { estimate: async () => ({ usage: 1, quota: 0 }) }, { estimate: async () => ({ usage: 1, quota: NaN }) }]) {
     assert.equal((await readRoom(storage as never)).known, false, JSON.stringify(storage))
   }
@@ -79,4 +82,26 @@ test('readRoom turns estimate() into a room, or says why there is none', async (
   assert.match((failed as { why: string }).why, /failed \(boom\)/)
   const slow = await readRoom({ estimate: () => new Promise(() => {}) }, 20)
   assert.match((slow as { why: string }).why, /no answer in 20 ms/)
+})
+
+test('waitForUsageBackTo waits for usage to fall to what it was, says how long, and gives up after the cap', async () => {
+  let reading = 0
+  const usages = [190e6, 190e6, 190e6, 0.5e6]
+  const slow = { estimate: async () => ({ usage: usages[Math.min(reading++, usages.length - 1)], quota: 1e10 }) }
+  const slept: number[] = []
+  const back = await waitForUsageBackTo(slow, 0, { sleep: async (ms) => { slept.push(ms) } })
+  assert.deepEqual(back, { waitedMs: 1500, backTo: true, usage: 0.5e6, baseline: 0 })
+  assert.deepEqual(slept, [500, 500, 500])
+  assert.match(describeUsageWait('the check', back), /usage after the check: 0\.5 MB, back to the 0\.0 MB it was before after 1500 ms \(the browser kept counting/)
+  // Already there: no wait, no sleep.
+  const now = await waitForUsageBackTo({ estimate: async () => ({ usage: 1e6, quota: 1e10 }) }, 0.5e6, { sleep: async () => { throw new Error('slept') } })
+  assert.deepEqual([now.waitedMs, now.backTo], [0, true])
+  assert.match(describeUsageWait('the check', now), /back to .* at once/)
+  // Never comes back: stops at the cap (30 s by default) and says so.
+  const stuck = await waitForUsageBackTo({ estimate: async () => ({ usage: 190e6, quota: 1e10 }) }, 0, { sleep: async () => {} })
+  assert.deepEqual([stuck.waitedMs, stuck.backTo], [30_000, false])
+  assert.match(describeUsageWait('the check', stuck), /still 181\.2 MB above the 0\.0 MB it was before, after 30000 ms/)
+  // Stop ends it at once; no estimate is nothing to wait for.
+  assert.equal((await waitForUsageBackTo({ estimate: async () => ({ usage: 190e6, quota: 1e10 }) }, 0, { sleep: async () => {}, shouldStop: () => true })).waitedMs, 0)
+  assert.equal((await waitForUsageBackTo(undefined, 0, { sleep: async () => { throw new Error('slept') } })).backTo, true)
 })

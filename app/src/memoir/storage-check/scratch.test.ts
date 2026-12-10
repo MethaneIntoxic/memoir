@@ -152,7 +152,7 @@ test('the storage-check source names the real databases only in the guard, and r
     'screen: window.screen,',
     'devicePixelRatio: window.devicePixelRatio,',
     'gc: (window as unknown as { gc?: () => void }).gc,',
-    'scope: { window, navigator },',
+    'scope: { window, navigator, aliases: [globalThis, self] },',
   ])
   // Everything that opens a database in run.ts goes through the guard, except the one read-only look.
   const run = codeLines('run.ts').join('\n')

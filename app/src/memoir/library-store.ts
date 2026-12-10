@@ -761,6 +761,10 @@ export function createLibraryStore(options: LibraryStoreOptions = {}): LibrarySt
     }
   }
 
+  // Known gap (docs/19, Release B risks): on an engine where an aborted open of an absent `memoir.library` leaves an empty v1 database,
+  // `peekLibraryMeta` says "absent" (there is no `meta` record) but this open finds version 1, runs no upgrade, and the read of
+  // `meta` below fails with a missing store. Not handled here: opening such a database again at a higher version would put it above
+  // `LIBRARY_DB_VERSION`, and every later open at the constant version would fail with a VersionError.
   async function connect(mine: Slot): Promise<LibraryHandle> {
     const idb = factory()
     if (!idb) throw new LibraryOpenError('unavailable')

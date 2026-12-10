@@ -116,11 +116,22 @@ export function createTimedLocks(manager: LockManagerLike | null | undefined, no
   return { events, locks: { request: request as TimedLocks['locks']['request'] } }
 }
 
-/** The page globals the old layout reaches for by itself. In a browser: `window` and `navigator`. */
-export type GlobalScope = { window: object; navigator: object }
+/**
+ * The page globals the old layout reaches for by itself. In a browser: `window` and `navigator`. `aliases` are the other names the
+ * same globals answer to (`globalThis`, `self`): the shadow is set on `window` and then read back through each of them.
+ */
+export type GlobalScope = { window: object; navigator: object; aliases?: readonly object[] }
 
 /** What the page's globals are made to answer while the library check runs. `locks: undefined` leaves the page with no Web Locks. */
 export type ShadowValues = { indexedDB: unknown; localStorage: unknown; locks: unknown }
+
+/** The shadow could not be set, or was set and not seen. Nothing is left changed when this is thrown. */
+export class ShadowError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'ShadowError'
+  }
+}
 
 /**
  * For as long as the library check runs, `window.indexedDB`, `window.localStorage` and `navigator.locks` answer with the scratch
@@ -128,6 +139,10 @@ export type ShadowValues = { indexedDB: unknown; localStorage: unknown; locks: u
  * library, and `storage.ts` reads those three globals itself: without this, a failed look at the scratch library would send the
  * facade to the person's real `memoir.client`. With it, even that path lands in scratch, and a name that is not the app's two
  * is refused by the renaming factory. Returns the function that puts the page's own properties back (call it in a `finally`).
+ *
+ * All or nothing, and verified: if any property cannot be set, the ones already set are put back and a `ShadowError` is thrown; and
+ * when all are set they are read back, through `window` and through each alias (`globalThis.indexedDB`, `self.indexedDB`), and
+ * if any of them is not the stand-in everything is put back and a `ShadowError` is thrown. A page that cannot be shadowed gets no check.
  */
 export function shadowGlobals(scope: GlobalScope, values: ShadowValues): () => void {
   const targets: Array<[object, string, unknown]> = [
@@ -136,19 +151,42 @@ export function shadowGlobals(scope: GlobalScope, values: ShadowValues): () => v
     [scope.navigator, 'locks', values.locks],
   ]
   const saved: Array<{ target: object; key: string; own: PropertyDescriptor | undefined }> = []
-  for (const [target, key, value] of targets) {
-    saved.push({ target, key, own: Object.getOwnPropertyDescriptor(target, key) })
-    Object.defineProperty(target, key, { configurable: true, enumerable: true, get: () => value })
-  }
   let restored = false
-  return () => {
+  const restore = () => {
     if (restored) return
     restored = true
+    // Each one on its own: one that cannot be put back must not keep the others from it.
     for (const { target, key, own } of saved.reverse()) {
-      if (own) Object.defineProperty(target, key, own)
-      else delete (target as Record<string, unknown>)[key]
+      try {
+        if (own) Object.defineProperty(target, key, own)
+        else delete (target as Record<string, unknown>)[key]
+      } catch {
+        // Nothing more can be done for this one; the others are still put back.
+      }
     }
   }
+  try {
+    for (const [target, key, value] of targets) {
+      const own = Object.getOwnPropertyDescriptor(target, key)
+      Object.defineProperty(target, key, { configurable: true, enumerable: true, get: () => value })
+      saved.push({ target, key, own })
+    }
+  } catch (error) {
+    restore()
+    throw new ShadowError(`the page's globals cannot be replaced (${error instanceof Error ? error.message : String(error)}), so the library check was not run`, { cause: error })
+  }
+  const seen: Array<[string, unknown, unknown]> = [
+    ['the window\'s indexedDB', (scope.window as Record<string, unknown>).indexedDB, values.indexedDB],
+    ['the window\'s localStorage', (scope.window as Record<string, unknown>).localStorage, values.localStorage],
+    ['the navigator\'s locks', (scope.navigator as Record<string, unknown>).locks, values.locks],
+    ...(scope.aliases ?? []).map((alias, index): [string, unknown, unknown] => [`alias ${index + 1}.indexedDB`, (alias as Record<string, unknown>).indexedDB, values.indexedDB]),
+  ]
+  const wrong = seen.filter(([, got, want]) => got !== want).map(([name]) => name)
+  if (wrong.length > 0) {
+    restore()
+    throw new ShadowError(`${wrong.join(', ')} still answer${wrong.length === 1 ? 's' : ''} with the page's own after the shadow was set, so the library check was not run`)
+  }
+  return restore
 }
 
 /**

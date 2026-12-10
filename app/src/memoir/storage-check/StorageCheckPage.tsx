@@ -118,8 +118,9 @@ export default function StorageCheckPage() {
       <h1>Storage check</h1>
       <p>
         Measures what this device can store. It uses only its own scratch databases ({SCRATCH_PREFIX}.*), which it deletes
-        when each check finishes. It never writes to your memoirs and never reads them; it only looks at which databases
-        exist and at the library's layout flag. Close other apps first. The size probe goes up to{' '}
+        when each check finishes. It never writes to your memoirs and does not read them; it looks at which databases
+        exist and at the library's layout flag and, only if the library is missing from the list while the old database is
+        listed, at whether the old record is the small marker the migration leaves (it reads that record and keeps nothing of it). Close other apps first. The size probe goes up to{' '}
         {WALL_DEFAULT_STEPS_MIB[WALL_DEFAULT_STEPS_MIB.length - 1]} MiB, one step at a time, and can make a phone reload the page;
         if that happens, the last line it reached is kept below.
       </p>

@@ -7,6 +7,7 @@ import test from 'node:test'
 import { createFakeBrowser } from '../../test-support/fake-idb.ts'
 import { LIBRARY_DB_NAME, LIBRARY_META_KEY, STORE_META } from '../library-store.ts'
 import { OLD_LAYOUT } from '../storage.ts'
+import { NOTICE_MEMOIR_ID } from '../stored-records.ts'
 import { buildReport, createRunner, readHeader, SECTION_TITLES, type CheckEnv, type Sections } from './run.ts'
 import { isScratchDatabaseName, SCRATCH_LIBRARY } from './scratch.ts'
 import { LOOKED_AT } from './real-look.ts'
@@ -31,10 +32,10 @@ type Call = { op: 'open' | 'deleteDatabase' | 'databases'; name?: string; versio
  * A page with the person's real databases in it, every call to its IndexedDB, Web Locks and localStorage recorded, and the globals
  * of a page (`window`, `navigator`) pointing at the same recording objects, so code that reaches for a global is caught too.
  */
-function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: boolean; leftovers?: string[]; storage?: CheckEnv['navigator']['storage'] } = {}) {
+function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: boolean; leftovers?: string[]; storage?: CheckEnv['navigator']['storage']; clientRecord?: unknown } = {}) {
   const browser = createFakeBrowser({ locks: options.locks !== false })
   if (options.seedReal !== false) {
-    browser.idb.defineDatabase({ name: OLD_LAYOUT.databaseName, version: 1, stores: [{ name: OLD_LAYOUT.storeName, records: [{ key: OLD_LAYOUT.recordKey, value: OLD_RECORD }] }] })
+    browser.idb.defineDatabase({ name: OLD_LAYOUT.databaseName, version: 1, stores: [{ name: OLD_LAYOUT.storeName, records: [{ key: OLD_LAYOUT.recordKey, value: options.clientRecord ?? OLD_RECORD }] }] })
     browser.idb.defineDatabase({ name: LIBRARY_DB_NAME, version: 1, stores: [{ name: STORE_META, records: [{ key: LIBRARY_META_KEY, value: META }] }] })
   }
   for (const name of options.leftovers ?? []) browser.idb.defineDatabase({ name, version: 1, stores: [{ name: 'x' }] })
@@ -79,7 +80,7 @@ function makePage(options: { locks?: boolean; databases?: boolean; seedReal?: bo
   const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
   const pageWindow = { indexedDB: factory, localStorage: browser.localStorage }
   g.window = pageWindow
-  env.scope = { window: pageWindow, navigator: env.navigator }
+  env.scope = { window: pageWindow, navigator: env.navigator, aliases: [pageWindow] }
   Object.defineProperty(globalThis, 'navigator', { configurable: true, get: () => env.navigator })
   const restore = () => {
     if (savedWindow === undefined) delete g.window
@@ -210,7 +211,8 @@ test('the report has the header and every section, in order, as plain text', asy
 })
 
 test('a listing that leaves out a database a plain open finds is reported as incomplete', async () => {
-  const page = makePage()
+  // The old database holds the sentinel, so a library should exist: the look opens it although the listing leaves it out.
+  const page = makePage({ clientRecord: { version: 3, v4: { migrationId: 'm1' }, memoirs: [{ id: NOTICE_MEMOIR_ID }] } })
   const { reporter, sections } = recorder()
   const base = page.env.indexedDB as IDBFactory
   const lying = { open: base.open.bind(base), deleteDatabase: base.deleteDatabase.bind(base), databases: async () => [{ name: OLD_LAYOUT.databaseName, version: 1 }] } as unknown as IDBFactory
@@ -449,4 +451,89 @@ test('a check that stops or fails deletes its scratch databases, and says how ma
   }
   assert.match(sections.migration.join('\n'), /scratch databases removed after this check: \d+ of \d+ delete requests/)
   assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name).sort(), [...REAL].sort())
+})
+
+test('a page whose globals cannot be shadowed gets no library check, and nothing is written or changed', async () => {
+  const page = makePage()
+  const { reporter, sections } = recorder()
+  const window = page.pageWindow
+  try {
+    // navigator.locks cannot be redefined here: the shadow is refused after the first two were set, and they are put back.
+    const frozen = Object.freeze({ locks: page.env.navigator.locks })
+    await createRunner({ ...page.env, scope: { window, navigator: frozen, aliases: [window] } }, reporter, SMALL).migration(3)
+    assert.match(sections.migration.join('\n'), /NOT RUN: the page's globals cannot be replaced .*so the library check was not run/)
+    assert.equal(window.indexedDB, page.factory)
+    assert.equal(window.localStorage, page.browser.localStorage)
+    // A global the shadow does not reach (an alias that answers with the page's own): refused, with everything put back.
+    const stubborn = { get indexedDB() { return page.factory } }
+    await createRunner({ ...page.env, scope: { window, navigator: page.env.navigator, aliases: [stubborn] } }, reporter, SMALL).migration(3)
+    assert.match(sections.migration.join('\n'), /NOT RUN: alias 1\.indexedDB still answers with the page's own after the shadow was set/)
+    assert.equal(window.indexedDB, page.factory)
+  } finally {
+    page.restore()
+  }
+  assert.deepEqual(page.calls.filter((c) => c.op !== 'databases' && !isScratchDatabaseName(c.name)), [])
+  assert.equal(page.calls.filter((c) => c.op === 'open').length, 0, 'no database was opened')
+  assert.equal(page.realSnapshot(), page.before)
+})
+
+test('Delete all on the scratch library is done only after a fresh look finds it authoritative, and not otherwise', async () => {
+  const page = makePage({ seedReal: false })
+  const { reporter, sections, progress } = recorder()
+  const hook = reporter.progress
+  reporter.progress = (text: string) => { hook(text); if (text.startsWith('restore: looking at the scratch library again')) page.peekFailure.on = true; return 0 }
+  try {
+    await createRunner(page.env, reporter, SMALL).migration(3)
+  } finally {
+    page.restore()
+  }
+  const text = sections.migration.join('\n')
+  assert.match(text, /restore of that file into the library that already has it: .* \(ok: 0 added, 0 updated, 3 unchanged/)
+  assert.match(text, /restore of that file into a library emptied by Delete all: \(not run: a fresh look at the scratch library found it not authoritative \(unreadable\)/)
+  assert.ok(!progress.some((line) => line.startsWith('restore: emptying the scratch library')), 'Delete all was not started')
+  assert.doesNotMatch(text, /FAILED/)
+})
+
+test('after the check the report says how long the browser took to let go of the deleted data, and gives up after 30 s', async () => {
+  const run = async (keepStale: boolean) => {
+    let stale = false
+    let reads = 0
+    const storage = { estimate: async () => { reads += 1; return { usage: stale && (keepStale || reads < 30) ? 200e6 : 0, quota: 10e9 } } } as CheckEnv['navigator']['storage']
+    const page = makePage({ storage })
+    const { reporter, sections } = recorder()
+    const hook = reporter.progress
+    const slept: number[] = []
+    reporter.progress = (text: string) => { hook(text); if (text.startsWith('restore: reading the file back into the emptied')) stale = true; return 0 }
+    try {
+      await createRunner(page.env, reporter, { ...SMALL, sleep: async (ms) => { slept.push(ms); reads += 1 } }).migration(3)
+    } finally {
+      page.restore()
+    }
+    return { text: sections.migration.join('\n'), slept }
+  }
+  const comes = await run(false)
+  assert.match(comes.text, /usage after the migration check: .* MB, back to the 0\.0 MB it was before after \d+ ms/)
+  assert.ok(comes.slept.length > 0 && comes.slept.every((ms) => ms === 500))
+  const stuck = await run(true)
+  assert.match(stuck.text, /usage after the migration check: still \d+\.\d MB above the 0\.0 MB it was before, after 30000 ms/)
+  assert.equal(stuck.slept.length, 60)
+})
+
+test('between the two size probes the check waits for usage to come back, so one probe does not sit on top of the last', async () => {
+  let written = false
+  let polls = 0
+  const storage = { estimate: async () => { polls += 1; return { usage: written && polls < 12 ? 50e6 : 0, quota: 10e9 } } } as CheckEnv['navigator']['storage']
+  const page = makePage({ storage })
+  const { reporter, sections } = recorder()
+  try {
+    const runner = createRunner(page.env, reporter, { ...SMALL, sleep: async () => { written = true } })
+    written = true
+    polls = 0
+    await runner.wall(false)
+  } finally {
+    page.restore()
+  }
+  const text = sections.wall.join('\n')
+  assert.match(text, /usage after the string probe: /)
+  assert.match(text, /usage after the typed array probe: /)
 })
