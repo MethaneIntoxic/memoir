@@ -1828,8 +1828,14 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   lost a photo, so the edit replaced a possibly newer copy, and it misses a save another tab makes before the stream gets there). The
   edit takes its stored memoir's place (merged by `mergeDraftForSave` when it has a base), or, when it cannot be merged and the stored
   copy is newer, goes in as a separate copy (the same `editCopyId`) next to the stored one; a stored memoir that is not given (new, or
-  unreadable) means the edit goes in last. A stored memoir that already has the copy's id is held until it is known whether the copy
-  is made. The library is not read for it. For an array it calls the old function, unchanged.
+  unreadable) means the edit goes in last. A stored memoir that already has the copy's id is replaced by the copy when one is made, and
+  kept otherwise; the stream gives ids in key order, so it is met after the memoir it is a copy of, except when that memoir is not stored
+  (a new edit): then it is held until the end and given. The library is not read for it. For an array it calls the old function, unchanged.
+  **A stored copy that lost a photo is not merged into (review round 2).** `each()` says `missing-assets-partial` just before it gives
+  such a memoir, and the facade's `BackupRead.isPartial(id)` passes that on. A merge against the trimmed copy would drop a photo only the
+  edit still holds (the edit is the escape path after a failed save, so the file could have held the only copy). The edit stands whole
+  in its place instead (and the file's memoir is then not counted "incomplete"), or, when the trimmed copy is newer, goes in beside it as
+  the separate copy.
 - *Restore is `merge()`.* `facade.restore(incoming, legacy, signal)`: on `v4` it calls `library.merge(incoming, { tombstones: 'ignore' }, signal)`,
   per memoir, and the flow's counts come from the `MergeOutcome` (added, updated, unchanged, renamed, `keptSealed`, `hiddenSealed`); the
   memoirs the app shows are read again afterwards. On the old layout it runs the old transform through `updateLegacy(..., 'replace')`,
@@ -1863,12 +1869,15 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   A Delete all in the same tab still stops the restore through `createRestoreGuard` (unchanged). **The baseline is the facade's** (review
   round 1): `lookClear()` reads the Delete all intent, the receipt and `meta['library']` in one look, and `restoreV4` passes that
   `clearedAt` to `merge` as `expectedClearedAt`, so a Delete all that finishes between the pending check and the first step is caught
-  too (a baseline taken by the first step would have been the new value). Without the option the first step takes its own, as before.
+  too (a baseline taken by the first step would have been the new value). Without the option the first step takes its own, as before, and
+  that is also what happens when the look did not get the library's record (no database, an open error, a timeout, a record that is
+  not there): `clearedAt` is then `undefined`, not `null` (review round 2; `null` means "never cleared" and, on a library that had been
+  cleared, would have made the first step end the restore with a false "Delete all finished").
 - *Two tabs.* The lock is taken per memoir, so a save in another tab can land between two memoirs of a restore: the restore decides
   each memoir against what is stored then, by `updatedAt`, as 3.9 says, and a save that lands between two memoirs or just before the
   restore writes a memoir is kept (an edit of a memoir the restore holds an older copy of, and a newer one, both tested in both
   orders).
-- *Tests.* 33 new (1269 before, 1302 after, in the app suite). `backup-restore-v4.test.ts` (26): the round trip with photos, audio, names, a
+- *Tests.* 36 new (1269 before, 1305 after, in the app suite). `backup-restore-v4.test.ts` (29): the round trip with photos, audio, names, a
   sealed memoir and an opened capsule, and the same bytes again; streaming; what is left out; refusals on pending Delete all and a
   newer format (also an empty library with Delete all pending); Delete all beginning mid-backup; the unsaved edit; replace as is and
   untouched memoirs byte for byte; unreadable stored records and the rerun; seals; quota part way and the rerun; a crash before and after
@@ -1882,7 +1891,9 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   are), so a change to the shared `createLibraryBackup` or to the flows shows as a difference (a test run confirmed it). `library-fuzz.test.ts` (3):
   the two runs with restores, and the shrunk scenario of seed 27 (see the fuzz bullet). Review round 1 added to `backup-restore-v4.test.ts`:
   a Delete all that lands between the restore's look and its first step, the two wordings above, and the unsaved edit against a memoir
-  that lost a photo and against a save in another tab.
+  that lost a photo and against a save in another tab. Round 2 added three: the edit that holds a photo the stored copy lost (stands
+  whole; beside a newer copy), a stored memoir with the id of the edit's copy (copy made, no copy made, new edit), and a restore whose
+  look for a Delete all failed once on a library that had been cleared.
 - *Mutation runs.* The behaviours above were broken on purpose, one change at a time, and the tests run: 29 changes to the code (a backup that
   reads the whole library first, `each()` without `onSkip`, tombstones respected, no pending Delete all check on restore or on backup,
   no `clearedAt` guard, no list-again after a partial restore, a partial memoir still named unreadable, `incomplete` not counted, the
@@ -1897,7 +1908,9 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   reads the library once it is), so it was removed. Review round 1: six more, all caught (no `expectedClearedAt`; the cancelled restore
   without its count; the pending-intent wording; the edit placed with a look that refuses a memoir that lost a photo, and with a look taken
   before the stream; a change to the shared `createLibraryBackup`, seen through the vendored side of the Release A test), and the oracle
-  fix of the fuzz undone (see below).
+  fix of the fuzz undone (see below). Round 2: seven more, all caught (the merge against a trimmed copy again; `incomplete` not reduced;
+  the unseen baseline passed as `null`; and each of the four yields and holds of the copy-id clash: held never given, kept copy-id memoir
+  not given after no copy, given beside a copy, not held).
 - *The fuzz.* `newRestore` is a restore of a backup made from the library's own memoirs: one a version newer, one older, one new. After a
   run that finishes, the newer and the new one must be in the library (`restore-effect`; breaking the merge so that it never
   writes, or never adds, fails it), and a memoir the restore replaced may lose the fields only a later build knows (the one place
@@ -1915,7 +1928,7 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   they are labelled `pre-v4`, so for them it never applied. **One part of the review's suggestion was not done:** limiting that exemption to
   versions no newer than the removal. It contradicts the 4d decision quoted below (the scrub takes a removed id out of every old copy,
   whatever the version), and with the limit seeds 101 and 119 (default generator, `--restore`) fail on a held snapshot's newer copy of a removed
-  memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts` and fails with both fixes undone.
+  memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts`; each fix alone is enough for it, so it fails only with both undone (it pins the case, not each fix).
 - *For 5c.* Nothing: quota, the reminder and `recordBackup` are as they were (a backup records its time as before, only when it
   delivered the file; the reminder still reads `memoir.last-backup.v1`).
 - *For 5d.* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
