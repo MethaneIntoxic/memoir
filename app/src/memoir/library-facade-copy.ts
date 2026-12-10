@@ -37,7 +37,7 @@ export function describeClearPending(kind: ClearPendingKind): string {
 }
 
 /** "Some copies on this device could not be removed" (`DeleteAllResult.localKeysLeft`, 3.11). */
-export const LOCAL_KEYS_LEFT_NOTICE = 'Delete all finished, but some copies on this device could not be removed.'
+export const LOCAL_KEYS_LEFT_NOTICE = "Delete all finished, but some copies on this device couldn't be removed."
 
 // ---------------------------------------------------------------------------------------------------
 // The library is closed to this build
@@ -58,9 +58,10 @@ export function describeReadOnly(kind: ReadOnlyKind): string {
 // ---------------------------------------------------------------------------------------------------
 // The notices of 3.6 and 3.11
 
-export const OLD_DELETE_ALL_TITLE = 'An older version cleared its copy'
+// The bar shows the title in bold and the body after it, so the body must not say the title again (copy review, 5c).
+export const OLD_DELETE_ALL_TITLE = 'An older version of Memoir cleared its copy of your library.'
 
-export const OLD_DELETE_ALL_BODY = 'An older version of Memoir cleared its copy of your library. Your memoirs are still here. Remove them from this device too?'
+export const OLD_DELETE_ALL_BODY = 'Your memoirs are still here. Remove them from this device too?'
 
 /** One memoir of an `old-removed` notice. `title` is null for a sealed memoir, which is never named. */
 export type NoticeEntry = { id: string; title: string | null }
@@ -83,7 +84,7 @@ export function describeOldHeld(count: number, kind: HeldKind): string {
     return `An old copy holds ${memoirs(count)} that ${count === 1 ? "isn't" : "aren't"} in your library. Add ${count === 1 ? 'it' : 'them'}, or remove ${count === 1 ? 'it' : 'them'}?`
   }
   if (kind === 'older-than-clear') {
-    return `Memoir found ${memoirs(count)} that ${count === 1 ? 'was' : 'were'} on this device before you deleted everything, because an older version was still open. Add ${count === 1 ? 'it' : 'them'} back, or remove ${count === 1 ? 'it' : 'them'}?`
+    return `An older version of Memoir was still open when you deleted everything, and it still has ${memoirs(count)}. Add ${count === 1 ? 'it' : 'them'} back, or remove ${count === 1 ? 'it' : 'them'}?`
   }
   return `Memoir found ${memoirs(count)} in old copies that ${count === 1 ? "isn't" : "aren't"} in your library. Add ${count === 1 ? 'it' : 'them'}, or remove ${count === 1 ? 'it' : 'them'}?`
 }
@@ -133,7 +134,7 @@ export function describeStorageRefusal(error: unknown): string | null {
   if (error instanceof LibraryReadOnlyError) return describeReadOnly(error.gate.reason === 'newer-format' ? 'newer-format' : 'unreadable-meta')
   if (error instanceof LibraryOpenError && error.reason === 'newer-version') return describeReadOnly('newer-format')
   if (error instanceof LibraryClearPendingError) return "Delete all hasn't finished, so nothing can be saved yet."
-  if (error instanceof LibraryClearIncompleteError) return 'Delete all has begun but could not finish. It will finish the next time Memoir opens.'
+  if (error instanceof LibraryClearIncompleteError) return "Delete all has begun but couldn't finish. It will finish the next time Memoir opens."
   if (error instanceof LibraryClearedDuringRestoreError) return 'Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library.'
   if (error instanceof LibraryClearedBaseError) return "Delete all removed this memoir in another window, so this copy wasn't saved."
   if (error instanceof LibraryRecordError) {

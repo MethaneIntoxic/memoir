@@ -1,6 +1,7 @@
 import { useState, type ChangeEvent, type ReactNode } from 'react'
 import { getReminderBridge, getReminderStorage } from '../../platform/reminder-adapter.ts'
 import type { HealthState } from './health.ts'
+import { describeSpaceWarning } from '../storage-health-copy.ts'
 import { ReminderSection } from './ReminderSection.tsx'
 
 /** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
@@ -27,6 +28,12 @@ export type SettingsScreenProps = {
   onRequestClearArchive: () => void
   usageSlot?: ReactNode
   lastBackupLabel?: string
+  /** "About 41 MB used. About 2.1 GB of room left." Nothing when the size is not known (docs/19, 3.12). */
+  storageLine?: string | null
+  /** Low room: the line under the size, in the error colour for `red`. Always shown while it applies; it is a status, not a prompt. */
+  spaceLevel?: 'amber' | 'red' | null
+  /** Under "Last backed up ...": the library changed since, and a backup keeps it safe. Shown while the reminder is due, whatever was dismissed (3.13). */
+  reminderLine?: string | null
   isBackingUp?: boolean
   isRestoringBackup?: boolean
   backupNotice?: BackupNotice | null
@@ -86,6 +93,9 @@ export function SettingsScreen({
   onRequestClearArchive,
   usageSlot,
   lastBackupLabel = 'Not backed up',
+  storageLine = null,
+  spaceLevel = null,
+  reminderLine = null,
   isBackingUp = false,
   isRestoringBackup = false,
   backupNotice = null,
@@ -136,6 +146,13 @@ export function SettingsScreen({
         <div className="settings-meta">
           <p className="settings-description">{memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} saved {isEdgeAi ? 'in this browser' : 'on this device'}</p>
           <p className="settings-backup-status">{backupStatus}</p>
+          {reminderLine ? <p className="settings-backup-status settings-reminder">{reminderLine}</p> : null}
+          {storageLine ? <p className="settings-backup-status settings-storage">{storageLine}</p> : null}
+          {spaceLevel ? (
+            <p className={spaceLevel === 'red' ? 'settings-space is-warning' : 'settings-space'} role="status">
+              <strong>{describeSpaceWarning(spaceLevel).title}</strong> {describeSpaceWarning(spaceLevel).body}
+            </p>
+          ) : null}
         </div>
         <label className="settings-protect">
           <input

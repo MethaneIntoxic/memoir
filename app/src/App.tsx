@@ -88,15 +88,32 @@ import { scheduleLibraryMaintenance } from './memoir/library-maintenance.ts'
 import { describeStorageRefusal } from './memoir/library-facade-copy.ts'
 import { StorageGateScreen, StorageNotices } from './memoir/ui/StorageNotices.tsx'
 import {
-  formatLastBackup,
+  assertRoomForSave,
+  clearReminderSince,
+  describeBackupStatus,
+  ensureReminderSince,
+  isPersistenceDenied,
+  judgeSpace,
+  latestChange,
+  planStorageUi,
   readBackupSnoozedAt,
   readLastBackupAt,
+  readLastBackupAttemptAt,
+  readReminderSince,
+  readSpaceSnooze,
+  readSpaceStatus,
+  readStorageHealth,
   requestPersistentStorage,
   writeBackupSnoozedAt,
   writeLastBackupAt,
+  writeLastBackupAttemptAt,
+  writeSpaceSnooze,
+  type SpaceSnooze,
+  type SpaceStatus,
 } from './memoir/storage-health.ts'
+import { describeBackupReminder, describeReminderLine, describeStorageUse } from './memoir/storage-health-copy.ts'
+import { LibraryBackupBar } from './memoir/ui/LibraryBackupBar.tsx'
 import {
-  BACKUP_NUDGE_MESSAGE,
   chooseMemoirToKeep,
   followDraftAfterEdit,
   isFailureForOpenDraft,
@@ -106,6 +123,7 @@ import {
   describeSaveProblem,
   estimateArchiveBytes,
   estimateArchiveBytesWith,
+  estimateNewAssetBytes,
   shouldNudgeBackup,
   type FailedSave,
   type SaveProblemKind,
@@ -305,6 +323,13 @@ function App() {
   const backingUpRef = useRef(false)
   const [backupSnoozedAt, setBackupSnoozedAt] = useState<string | null>(() => readBackupSnoozedAt())
   const libraryBytes = useMemo(() => estimateArchiveBytes(memoirs), [memoirs])
+  // Room on the device and the backup reminder (docs/19, 3.12, 3.13). Read from localStorage and `navigator.storage` only: nothing here opens a database.
+  const [lastAttemptAt, setLastAttemptAt] = useState<string | null>(() => readLastBackupAttemptAt())
+  const [spaceSnooze, setSpaceSnooze] = useState<SpaceSnooze | null>(() => readSpaceSnooze())
+  const [spaceStatus, setSpaceStatus] = useState<SpaceStatus>({ level: 'unknown', usedBytes: null, freeBytes: null, quotaBytes: null })
+  // True when the browser has refused to keep the library, which brings the reminder forward.
+  const [persistenceDenied, setPersistenceDenied] = useState(false)
+  const latestMemoirChange = useMemo(() => latestChange(memoirs), [memoirs])
   const [passwordPrompt, setPasswordPrompt] = useState<{ retry: boolean; answer: (password: string | null) => void } | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
@@ -348,6 +373,32 @@ function App() {
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
   const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
+
+  // What the browser already says about keeping the library (a returning person asked on an earlier visit).
+  useEffect(() => {
+    let cancelled = false
+    void readStorageHealth().then((health) => {
+      if (!cancelled) setPersistenceDenied(isPersistenceDenied(null, health.persisted))
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  // The first time this device sees a library with memoirs is where the reminder counts from when there is no backup. Delete all forgets it.
+  const hasMemoirs = archiveReady && memoirs.length > 0
+  useEffect(() => {
+    if (hasMemoirs) ensureReminderSince()
+  }, [hasMemoirs])
+
+  // Room left, read when the Library or Settings is shown and again after the library changes. A read that is out of date is dropped.
+  const showsStorage = view === 'archive' || view === 'settings'
+  useEffect(() => {
+    if (!archiveReady || !showsStorage) return
+    let cancelled = false
+    void readSpaceStatus(libraryBytes).then((status) => {
+      if (!cancelled) setSpaceStatus(status)
+    })
+    return () => { cancelled = true }
+  }, [archiveReady, showsStorage, libraryBytes])
 
   const healthState = readHealthState(health)
 
@@ -832,7 +883,8 @@ function App() {
   function askForPersistentStorage() {
     if (persistenceAskedRef.current) return
     persistenceAskedRef.current = true
-    void requestPersistentStorage()
+    // A refusal brings the backup reminder forward (docs/19, 3.12).
+    void requestPersistentStorage().then((status) => setPersistenceDenied(isPersistenceDenied(status)))
   }
 
   function persistMemoir() {
@@ -860,6 +912,8 @@ function App() {
 
     try {
       await queueArchive(async () => {
+        // Judged before anything is written (docs/19, 3.12): a save that cannot fit is refused as a full device is, and the edit stays on screen.
+        await assertRoomForSave(estimateNewAssetBytes(nextSavedDraft, session.base))
         const stored = await commitArchive((current) => {
           const live = current.find(({ id }) => id === nextSavedDraft.id)
           return upsertMemoirInArchive(current, mergeDraftForSave(nextSavedDraft, session.base, live))
@@ -1078,6 +1132,8 @@ function App() {
     setClearing(true)
     const deletion = queueArchive(async () => {
       const { localKeysLeft } = await clearArchiveStorage()
+      // The next library starts its own count towards a backup reminder.
+      clearReminderSince()
       const before = memoirsRef.current
       memoirsRef.current = []
       archiveWrittenRef.current = true
@@ -1515,9 +1571,13 @@ function App() {
         ...(kept ? { source: backupSourceWithUnsavedMemoir(kept) } : {}),
         deliver: deliverBinaryFile,
         recordBackup: (at) => writeLastBackupAt(at),
+        recordAttempt: (at) => writeLastBackupAttemptAt(at),
       })
       if (outcome.ok && outcome.recordedAt) {
         setLastBackupAt(outcome.recordedAt)
+      }
+      if (outcome.ok && outcome.attemptedAt) {
+        setLastAttemptAt(outcome.attemptedAt)
       }
       if (outcome.ok && kept && failedSaveRef.current) {
         failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
@@ -1577,6 +1637,16 @@ function App() {
     const at = writeBackupSnoozedAt()
     // If the time can't be kept, hide it for this visit only.
     setBackupSnoozedAt(at ?? new Date().toISOString())
+  }
+
+  /** "Not now" on the Library's backup bar: the low-room line is kept away for 7 days at its level, the others as the nudge always was. */
+  function dismissLibraryBar(bar: 'space-amber' | 'space-red' | 'large' | 'reminder') {
+    if (bar === 'space-amber' || bar === 'space-red') {
+      const level = bar === 'space-red' ? 'red' : 'amber'
+      setSpaceSnooze(writeSpaceSnooze(level) ?? { level, at: new Date().toISOString() })
+      return
+    }
+    dismissBackupNudge()
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1684,6 +1754,28 @@ function App() {
     }).catch(() => showToast("Couldn't open your library yet. Try again in a moment.", true)).finally(() => setStorageBusy(false))
   }
 
+  // The backup reminder and the low-room line (docs/19, 3.12, 3.13). One backup bar at a time on the Library, and the same facts in Settings.
+  const { bar: libraryBar, reminder: backupReminder, spaceLevel } = planStorageUi({
+    view,
+    archiveReady,
+    saveProblem: saveProblem !== null,
+    memoirCount: memoirs.length,
+    changedAt: latestMemoirChange,
+    lastBackupAt,
+    lastAttemptAt,
+    sinceAt: readReminderSince(),
+    persistenceDenied,
+    space: spaceStatus.level,
+    spaceSnooze,
+    backupSnoozedAt,
+    largeLibrary: shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }),
+  })
+  const reminderText = backupReminder.due
+    ? describeBackupReminder({ basis: backupReminder.basis, lastAt: backupReminder.lastAt, denied: persistenceDenied })
+    : ''
+  // With no estimate the library's own count stands in, so Settings can still say how big it is.
+  const spaceShown = spaceStatus.level === 'unknown' ? judgeSpace({ usageBytes: null, quotaBytes: null, libraryBytes }) : spaceStatus
+
   // A Delete all that has not finished, or a library this build cannot open, is shown in place of the Library (3.11, 3.7).
   const storageGate = libraryState.clear !== null || libraryState.readOnly !== null
 
@@ -1755,22 +1847,14 @@ function App() {
             onRetryMigration={() => void answerStorageNotice(() => library.retryMigration())}
           />
         ) : null}
-        {view === 'archive' && archiveReady && !saveProblem && shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }) ? (
-          <NoticeBar
-            label="Backup suggestion"
-            actions={
-              <>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void backupFromNudge()}>
-                  Back up
-                </button>
-                <button type="button" className="btn btn-quiet btn-sm" onClick={dismissBackupNudge}>
-                  Not now
-                </button>
-              </>
-            }
-          >
-            {BACKUP_NUDGE_MESSAGE}
-          </NoticeBar>
+        {libraryBar ? (
+          <LibraryBackupBar
+            bar={libraryBar}
+            reminderText={reminderText}
+            busy={isBackingUp || isRestoringBackup}
+            onBackUp={() => void backupFromNudge()}
+            onNotNow={() => dismissLibraryBar(libraryBar)}
+          />
         ) : null}
         {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
@@ -1917,7 +2001,10 @@ function App() {
               showDebugUi={showDebugUi}
               hasDraft={draft !== null}
               usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
-              lastBackupLabel={formatLastBackup(lastBackupAt)}
+              lastBackupLabel={describeBackupStatus(lastBackupAt, lastAttemptAt)}
+              storageLine={memoirs.length > 0 ? describeStorageUse(spaceShown) : null}
+              spaceLevel={spaceLevel}
+              reminderLine={backupReminder.due ? describeReminderLine({ basis: backupReminder.basis, denied: persistenceDenied }) : null}
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}

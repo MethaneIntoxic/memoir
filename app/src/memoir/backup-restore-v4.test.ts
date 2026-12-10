@@ -343,7 +343,7 @@ test('a backup names what it could not include: a record that cannot be read, a 
   const words = describeBackupOutcome(outcome)
   assert.match(words.message, /^Backed up 3 memoirs\./)
   assert.ok(words.details?.some((detail) => /couldn't be read and wasn't included/.test(detail.text) && detail.items.includes('The damaged one')))
-  assert.ok(words.details?.some((detail) => /1 memoir is in the backup without a photo or recording/.test(detail.text)))
+  assert.ok(words.details?.some((detail) => /1 memoir is in the backup without some photos or recordings/.test(detail.text)))
   const read = await readLibraryBackup(new Blob([made.delivered[0].bytes as BlobPart]))
   assert.ok(read.ok)
   assert.deepEqual(read.memoirs.find(({ id }) => id === 'short')?.assets.map(({ id }) => id), ['asset-1', 'asset-3'], 'the photos it has are in the file')

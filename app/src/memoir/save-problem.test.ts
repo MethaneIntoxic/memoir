@@ -15,6 +15,7 @@ import {
   describeSaveFailureLine,
   describeSaveProblem,
   estimateArchiveBytes,
+  estimateNewAssetBytes,
   shouldNudgeBackup,
 } from './save-problem.ts'
 import { BACKUP_SNOOZE_STORAGE_KEY, readBackupSnoozedAt, writeBackupSnoozedAt, type KeyValueStorageLike } from './storage-health.ts'
@@ -282,4 +283,27 @@ test('a restore that hits the size limit or a full device says which, and change
   const other = await run(new Error('boom'))
   assert.equal(other.ok, false)
   assert.match(!other.ok ? other.error : '', /Couldn't save the restored memoirs/)
+})
+
+test('the new bytes of a save are the photos and recording the stored copy does not have, and a text edit adds none', () => {
+  const sample = createSampleMemoir()
+  const photo = (id: string, dataUrl: string) => ({ ...sample.assets[0], id, dataUrl })
+  const stored: Memoir = { ...sample, assets: [photo('a', 'x'.repeat(1000)), photo('b', 'y'.repeat(2000))], musicTrack: undefined }
+  // Nothing new: a changed title and caption cost no room.
+  assert.equal(estimateNewAssetBytes({ ...stored, title: 'Another title' }, stored), 0)
+  // One new photo: only that one is counted, not the two it sits beside.
+  const added: Memoir = { ...stored, assets: [...stored.assets, photo('c', 'z'.repeat(4000))] }
+  assert.equal(estimateNewAssetBytes(added, stored), 4000)
+  // A photo taken out is not new bytes.
+  assert.equal(estimateNewAssetBytes({ ...stored, assets: [stored.assets[0]] }, stored), 0)
+  // A new memoir (no stored copy): every photo is new.
+  assert.equal(estimateNewAssetBytes(stored, null), 3000)
+  assert.equal(estimateNewAssetBytes(stored, undefined), 3000)
+  // A recording: new when the stored copy has none or a different one, not when it is the same.
+  const track = { kind: 'audio' as const, name: 'song', dataUrl: 'm'.repeat(5000) }
+  assert.equal(estimateNewAssetBytes({ ...stored, musicTrack: track }, stored), 5000)
+  assert.equal(estimateNewAssetBytes({ ...stored, musicTrack: track }, { ...stored, musicTrack: track }), 0)
+  assert.equal(estimateNewAssetBytes({ ...stored, musicTrack: track }, { ...stored, musicTrack: { ...track, dataUrl: 'n'.repeat(5000) } }), 5000)
+  // A link has no bytes of its own.
+  assert.equal(estimateNewAssetBytes({ ...stored, musicTrack: { kind: 'link', name: 'l', url: 'https://example.com' } }, stored), 0)
 })

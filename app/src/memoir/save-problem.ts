@@ -71,6 +71,23 @@ export function estimateArchiveBytes(memoirs: readonly Memoir[]): number {
   return bytes
 }
 
+/**
+ * The bytes of photos and audio that saving `memoir` adds to what is stored: the assets whose ids the stored copy (`base`) does not have,
+ * and a recording it does not already hold. Text is not counted (a few KB), so an edit with nothing new is 0. It is what the room check
+ * before a save multiplies by 1.3 (docs/19, 3.12). With no `base` (a new memoir) everything is new.
+ */
+export function estimateNewAssetBytes(memoir: Memoir, base: Memoir | null | undefined): number {
+  const stored = new Set((base?.assets ?? []).map((asset) => asset.id))
+  let bytes = 0
+  for (const asset of memoir.assets ?? []) {
+    if (!stored.has(asset.id)) bytes += dataUrlLength((asset as { dataUrl?: unknown }).dataUrl)
+  }
+  const track = memoir.musicTrack as { dataUrl?: unknown } | null | undefined
+  const storedTrack = base?.musicTrack as { dataUrl?: unknown } | null | undefined
+  if (track && (!storedTrack || storedTrack.dataUrl !== track.dataUrl)) bytes += dataUrlLength(track.dataUrl)
+  return bytes
+}
+
 /** The library with `memoir` in it (replacing its stored copy), for judging how big a save would be. */
 export function estimateArchiveBytesWith(memoirs: readonly Memoir[], memoir: Memoir): number {
   return estimateArchiveBytes([memoir, ...memoirs.filter(({ id }) => id !== memoir.id)])
