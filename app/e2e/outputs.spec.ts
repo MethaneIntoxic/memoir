@@ -200,6 +200,11 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
   await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
 
+  // The step after the last photo is not a photo, so the arrows say only which way they go; the tap zones are not drawn over the card.
+  await expect(slideshow.getByRole('button', { name: 'Previous', exact: true })).toHaveCount(1)
+  await expect(slideshow.getByRole('button', { name: 'Next', exact: true })).toHaveCount(1)
+  await expect(slideshow.getByRole('button', { name: /photo$/ })).toHaveCount(0)
+
   // Focus still goes round inside, and Escape still closes it back to Play.
   for (let step = 0; step < 16; step += 1) {
     await page.keyboard.press('Tab')
@@ -208,6 +213,89 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await page.keyboard.press('Escape')
   await expect(slideshow).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeFocused()
+})
+
+const LONG_WORDS =
+  'We walked down to the water before anyone else was up, and the whole harbour smelled of salt and warm bread. I want to remember it exactly.'
+
+// Every line of the card must be reachable: it fits, or it scrolls and the keyboard can scroll it.
+async function expectCardReadable(page: Page, label: string): Promise<void> {
+  const card = page.locator('.cinema-card')
+  const result = await card.evaluate(async (element) => {
+    const rectOf = (selector: string) => (element.querySelector(selector) as HTMLElement).getBoundingClientRect()
+    const box = element.getBoundingClientRect()
+    const fits = element.scrollHeight <= element.clientHeight
+    element.scrollTop = 0
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+    const topOk = rectOf('.cinema-card-label').top >= box.top - 0.5
+    element.scrollTop = element.scrollHeight
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+    const bottomOk = rectOf('.cinema-card-line').bottom <= box.bottom + 0.5
+    const sideOk = rectOf('.cinema-card-words').right <= box.right + 0.5 && rectOf('.cinema-card-words').left >= box.left - 0.5
+    return {
+      fits,
+      topOk,
+      bottomOk,
+      sideOk,
+      focusable: element.tabIndex === 0,
+      named: element.getAttribute('aria-label') ?? '',
+      role: element.getAttribute('role'),
+    }
+  })
+  expect(result.topOk, `${label}: the label is reachable at the top`).toBe(true)
+  expect(result.bottomOk, `${label}: the line is reachable at the bottom`).toBe(true)
+  expect(result.sideOk, `${label}: the words stay inside the card`).toBe(true)
+  if (!result.fits) {
+    expect(result.focusable, `${label}: a card that scrolls takes the keyboard`).toBe(true)
+    expect(result.role).toBe('region')
+    expect(result.named).not.toBe('')
+  }
+}
+
+test('the slideshow card can be read in full on a short screen and with large text, and the keys still work from it', async ({ page }) => {
+  await page.setViewportSize({ width: 740, height: 360 })
+  await openApp(page)
+  await seedFullMemoir(page, { ownWords: LONG_WORDS })
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await slideshow.getByRole('button', { name: 'Pause' }).click()
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  const card = slideshow.locator('.cinema-card')
+  await expect(card).toBeVisible()
+
+  await expectCardReadable(page, 'short screen')
+  // On a screen this short the card does not fit, so it has to scroll; the real card is there to be seen.
+  expect(await card.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true)
+  await card.evaluate((element) => { element.scrollTop = 0 })
+  await saveElementShot(page, '.cinema-stage', 'slideshow-card-short-screen.png')
+  await card.evaluate((element) => { element.scrollTop = element.scrollHeight })
+  await saveElementShot(page, '.cinema-stage', 'slideshow-card-short-screen-end.png')
+  await expectNoViolations(page, 'Slideshow, the card on a short screen', { within: '.cinema-overlay' })
+
+  // The card is reached by keyboard (Tab), scrolls with the arrow keys, and Left and Right still move between steps.
+  await card.focus()
+  await expect(card).toBeFocused()
+  await card.evaluate((element) => { element.scrollTop = 0 })
+  await page.keyboard.press('ArrowDown')
+  await expect.poll(() => card.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  await page.keyboard.press('ArrowLeft')
+  await expect(slideshow.getByText(/· 3 of 4/)).toBeVisible()
+  await page.keyboard.press('ArrowRight')
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  for (let step = 0; step < 12; step += 1) {
+    await page.keyboard.press('Tab')
+    expect(await slideshow.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+  }
+
+  // Large text: the same card with everything bigger.
+  await page.evaluate(() => { document.documentElement.style.fontSize = '200%' })
+  await expectCardReadable(page, 'large text')
+  await page.evaluate(() => { document.documentElement.style.fontSize = '' })
+
+  // A tall screen shows it all without scrolling.
+  await page.setViewportSize({ width: 740, height: 900 })
+  await expectCardReadable(page, 'tall screen')
+  expect(await card.evaluate((element) => element.scrollHeight <= element.clientHeight)).toBe(true)
 })
 
 test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {

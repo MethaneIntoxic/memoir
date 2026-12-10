@@ -170,20 +170,29 @@
   color: rgba(255, 255, 255, 0.88);
 }
 
-/* The card after the last photo: the day's own words, feeling and people, on the day's colour. */
+/* The card after the last photo: the day's own words, feeling and people, on the day's colour. On a short screen, or with
+   large text, it is taller than the stage: it scrolls (and takes the keyboard), and centres only while it fits, so
+   neither end is ever cut off. It sits above the tap zones, which are not drawn while it shows. */
 .cinema-card {
   position: absolute;
   inset: 0;
-  z-index: 1;
+  z-index: 3;
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: safe center;
   gap: var(--space-4);
   padding: var(--space-6) var(--space-5);
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--day-fill, #1a1a1a);
   color: var(--day-on-fill, #ffffff);
   animation: rise-in 460ms var(--ease) both;
+}
+
+.cinema-card:focus-visible {
+  outline: 2px solid var(--day-on-fill, #ffffff);
+  outline-offset: -4px;
 }
 
 .cinema-card-label {

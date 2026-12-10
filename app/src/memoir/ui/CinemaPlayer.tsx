@@ -101,7 +101,7 @@ export function CinemaPlayer({
       } else if (isNamedKey(event, 'Tab')) {
         // The app behind is inert; keep Tab inside the overlay as a backstop.
         const focusable = Array.from(
-          overlayRef.current?.querySelectorAll<HTMLElement>('button:not([disabled])') ?? [],
+          overlayRef.current?.querySelectorAll<HTMLElement>('button:not([disabled]), [tabindex="0"]') ?? [],
         )
         const first = focusable[0]
         const last = focusable[focusable.length - 1]
@@ -175,6 +175,10 @@ export function CinemaPlayer({
     return null
   }
 
+  // With a card at the end the step after the last photo is not a photo, so the buttons say only which way they go.
+  const previousLabel = hasCard ? 'Previous' : 'Previous photo'
+  const nextLabel = hasCard ? 'Next' : 'Next photo'
+
   const songName = memoir.musicTrack?.kind === 'audio' ? memoir.musicTrack.name : null
   const soundLabel = soundOn
     ? songName ? (songName.length > 24 ? `${songName.slice(0, 23)}…` : songName) : 'Sound on'
@@ -231,18 +235,20 @@ export function CinemaPlayer({
           />
         ) : null}
         <div className="cinema-scrim" aria-hidden="true" />
-        <div className="cinema-tap-zones">
-          <button
-            type="button"
-            aria-label="Previous photo"
-            onClick={() => goToIndex((currentIndex - 1 + total) % total)}
-          />
-          <button
-            type="button"
-            aria-label="Next photo"
-            onClick={() => goToIndex((currentIndex + 1) % total)}
-          />
-        </div>
+        {activeSlide ? (
+          <div className="cinema-tap-zones">
+            <button
+              type="button"
+              aria-label={previousLabel}
+              onClick={() => goToIndex((currentIndex - 1 + total) % total)}
+            />
+            <button
+              type="button"
+              aria-label={nextLabel}
+              onClick={() => goToIndex((currentIndex + 1) % total)}
+            />
+          </div>
+        ) : null}
 
         {activeSlide ? (
           <div key={`sub-${activeSlide.id}`} className="cinema-subtitles">
@@ -250,7 +256,8 @@ export function CinemaPlayer({
             <p>{activeSlide.rawBody}</p>
           </div>
         ) : details ? (
-          <div key="day-card" className="cinema-card" style={dayStyle}>
+          // Taller than the stage on a short screen or with large text: it scrolls, and the keyboard can reach it.
+          <div key="day-card" className="cinema-card" style={dayStyle} role="region" aria-label="About this day" tabIndex={0}>
             {details.ownWords ? (
               <>
                 <h3 className="cinema-card-label">In your words</h3>
@@ -267,7 +274,7 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex - 1 + total) % total)}
-          aria-label="Previous photo"
+          aria-label={previousLabel}
         >
           <ArrowLeftIcon aria-hidden="true" />
         </button>
@@ -286,7 +293,7 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex + 1) % total)}
-          aria-label="Next photo"
+          aria-label={nextLabel}
         >
           <ArrowRightIcon aria-hidden="true" />
         </button>
