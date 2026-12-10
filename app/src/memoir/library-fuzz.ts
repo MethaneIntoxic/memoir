@@ -1171,21 +1171,29 @@ function checkResurrection(world: World, before: Snapshot, after: Snapshot): voi
  * For a record the imports replaced only. `seen` as a reader of the replaced version would have it next to `like`: strings trimmed
  * (parseMemoir does), and nested keys `like` lacks left out. A newer version's own nested unknown keys are not carried by the imports' replace (3.6 promises the stored record's, and the
  * pass-through itself replaces `diagnostics` whole and does not merge lists with repeated ids): a known limit, listed in 19 as built (4d).
+ * `nested` is set inside `assets`, `sections` and `musicTrack`, whose entries the pass-through merges key by key: a key this build does not
+ * know that both versions have keeps the stored record's value (`mergeObject`: "Keys this build does not know are kept from the raw object"),
+ * so the newer version's value for it is not expected to survive either (the sweep after 5d, seeds 21830 and 22558).
  */
-function normalised(seen: unknown, like: unknown): unknown {
+function normalised(seen: unknown, like: unknown, nested = false): unknown {
   if (typeof seen === 'string') return seen.trim()
-  if (Array.isArray(seen)) return seen.map((entry, index) => normalised(entry, Array.isArray(like) ? like[index] : undefined))
+  if (Array.isArray(seen)) return seen.map((entry, index) => normalised(entry, Array.isArray(like) ? like[index] : undefined, nested))
   if (isRecord(seen)) {
     const out: Dict = {}
     for (const [key, value] of Object.entries(seen)) {
       // parseMemoir repairs an orphan assetId by position (a duplicate photo id makes one): the repaired value is what was shown and is what is stored.
       if (key === 'assetId' || (isRecord(like) && !(key in like))) continue
-      out[key] = normalised(value, isRecord(like) ? like[key] : undefined)
+      if (nested && isRecord(like) && !PASS_THROUGH_NESTED_KNOWN.includes(key)) continue
+      out[key] = normalised(value, isRecord(like) ? like[key] : undefined, nested)
     }
     return out
   }
   return seen
 }
+
+/** The nested keys the pass-through knows (`assetFields`, `sectionFields` and `musicTrackFields` of stored-records.ts): every other nested key of these three fields is carried from the stored record. */
+const PASS_THROUGH_NESTED_KNOWN = ['id', 'assetId', 'name', 'dataUrl', 'width', 'height', 'takenAt', 'caption', 'body', 'kind', 'url', 'provider']
+const PASS_THROUGH_NESTED_FIELDS = ['assets', 'sections', 'musicTrack']
 
 /** Strings trimmed and orphan `assetId`s left out (parseMemoir's repairs), nothing else. */
 function plain(value: unknown): unknown {
@@ -1243,7 +1251,7 @@ function checkFields(world: World, before: Snapshot, after: Snapshot, step: Step
     if (!candidates?.length) continue
     // Exactly, but for a record the imports replaced (what 3.6's replace does to a newer version's nested keys and strings).
     const lenient = ledger.isReplaced(fact)
-    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameValue(fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key])) === canon(normalised(fact.raw[key], value)))))
+    const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameValue(fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key], PASS_THROUGH_NESTED_FIELDS.includes(key))) === canon(normalised(fact.raw[key], value, PASS_THROUGH_NESTED_FIELDS.includes(key))))))
     if (!complete) violate('no-field-stripped', `${describeFact(fact)} lacks something of what was written: ${candidates.map((raw) => Object.keys(raw).filter((key) => key !== '_w' && !sameValue(fact.raw[key], raw[key])).join(',')).join(' | ')}`)
   }
   // A key that goes away between two library versions of one memoir did so by a writer's stamp or the step 1 field set.
