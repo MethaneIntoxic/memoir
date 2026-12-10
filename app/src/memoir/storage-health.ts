@@ -354,23 +354,21 @@ export function formatLastShared(
 }
 
 /**
- * The line under the library count in Settings: the later of the last saved backup and the last backup handed to a share sheet. A shared
- * one is worded as shared, because the phone cannot say whether the file was kept.
+ * The second line in Settings, under "Last backed up ...": "You last shared a backup 12 days ago", only when a backup went to a share sheet
+ * after the last saved one (or there is no saved one). It is a line of its own so that the time of the last real backup always stays in view:
+ * a phone cannot say whether a shared file was kept, so it is never allowed to stand in for a backup. Null when there is nothing to add.
  */
-export function describeBackupStatus(
+export function describeSharedStatus(
   lastBackupAt: string | null,
   lastAttemptAt: string | null,
   now: Date | string | number = new Date(),
-): string {
+): string | null {
   const backupMs = lastBackupAt ? parseStoredIso(lastBackupAt) : null
   const attemptMs = lastAttemptAt ? parseStoredIso(lastAttemptAt) : null
-  if (attemptMs !== null && (backupMs === null || attemptMs > backupMs)) {
-    const shared = formatLastShared(lastAttemptAt, now)
-    if (shared !== null) {
-      return shared
-    }
+  if (attemptMs === null || (backupMs !== null && attemptMs <= backupMs)) {
+    return null
   }
-  return formatLastBackup(lastBackupAt, now)
+  return formatLastShared(lastAttemptAt, now)
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -383,9 +381,9 @@ export const SPACE_AMBER_RATIO = 0.7
 export const SPACE_RED_RATIO = 0.9
 export const SPACE_AMBER_FREE_BYTES = 200 * MIB
 export const SPACE_RED_FREE_BYTES = 50 * MIB
-/** A save is refused beforehand only when the free room is less than its new photos and recordings times this (3.12). */
+/** What a save is judged to cost, as a multiple of its new photos and recordings (3.12). Used by `checkRoomForSave`, which no save waits on. */
 export const SAVE_COST_FACTOR = 1.3
-/** An `estimate()` that has not answered by now is taken as "cannot tell": a save never waits longer for it. */
+/** An `estimate()` that has not answered by now is taken as "cannot tell". */
 export const ESTIMATE_TIMEOUT_MS = 2000
 
 export type SpaceLevel = 'ok' | 'amber' | 'red' | 'unknown'
@@ -442,8 +440,11 @@ export type RoomCheck =
   | { ok: false; needBytes: number; freeBytes: number }
 
 /**
- * Whether a save with `newAssetBytes` of new photos and recordings fits, judged before anything is written (3.12): the room left must be
- * at least those bytes times 1.3. A save with nothing new to store is never refused here. Anything that cannot be known (no
+ * Whether a save with `newAssetBytes` of new photos and recordings would fit (3.12): the room left must be at least those bytes times 1.3.
+ * **Advisory only (5c review, M1): no save calls this or waits on it.** A save always tries the write and lets the browser decide, because
+ * the old layout writes in one all-or-nothing transaction and a real `QuotaExceededError` already keeps the draft and says so. The hard
+ * refusal before writing that 3.12 describes is deferred until the device pass (5d) shows `estimate()` can be trusted on each engine, and
+ * then only for the library layout. A save with nothing new to store is never short of room here. Anything that cannot be known (no
  * `navigator.storage`, no `estimate()`, one that throws, hangs or leaves out a number) says yes, and leaves a real `QuotaExceededError` to be
  * told as it always was. Reads only the estimate: no database is opened.
  */
@@ -483,21 +484,6 @@ export async function checkRoomForSave(
     if (timer !== undefined) {
       clearTimeout(timer)
     }
-  }
-}
-
-/**
- * `checkRoomForSave` for a save that is about to be written: throws the error a full device would (`QuotaExceededError`, so everything that
- * words a refused save words this one the same way), before anything is written. Nothing when it fits or cannot be known.
- */
-export async function assertRoomForSave(
-  newAssetBytes: number,
-  storage?: StorageManagerLike | null,
-  timeoutMs?: number,
-): Promise<void> {
-  const room = await checkRoomForSave(newAssetBytes, storage, timeoutMs)
-  if (!room.ok) {
-    throw new DOMException('There is not enough room on this device to save this.', 'QuotaExceededError')
   }
 }
 
@@ -600,6 +586,8 @@ export function isSpaceSnoozed(
 /** A calm reminder after this many days without a backup, and after 14 when the browser would not keep the library (3.13). */
 export const REMINDER_DAYS = 30
 export const REMINDER_DAYS_NOT_PERSISTED = 14
+/** A backup handed to a share sheet holds the reminder off for this long, not 30 days: the person may have cancelled it there, and the phone cannot say. */
+export const REMINDER_DAYS_AFTER_SHARE = 14
 
 export type BackupReminderInput = {
   now?: Date | string | number
@@ -647,8 +635,8 @@ export function evaluateBackupReminder(input: BackupReminderInput): BackupRemind
   const backedUpMs = latestMs([input.lastBackupAt])
   const attemptMs = latestMs([input.lastAttemptAt])
   const doneMs = latestMs([input.lastBackupAt, input.lastAttemptAt])
-  const countFromMs = latestMs([input.lastBackupAt, input.lastAttemptAt, input.sinceAt])
-  if (countFromMs === null) {
+  const sinceMs = latestMs([input.sinceAt])
+  if (backedUpMs === null && attemptMs === null && sinceMs === null) {
     return { due: false }
   }
 
@@ -657,8 +645,15 @@ export function evaluateBackupReminder(input: BackupReminderInput): BackupRemind
     return { due: false }
   }
 
+  // Each moment holds the reminder off for its own time; the reminder is due once all of them have passed.
   const days = input.persistenceDenied ? REMINDER_DAYS_NOT_PERSISTED : REMINDER_DAYS
-  if (nowMs - countFromMs < days * DAY_MS) {
+  const shareDays = Math.min(days, REMINDER_DAYS_AFTER_SHARE)
+  const quietUntil = Math.max(
+    backedUpMs === null ? Number.NEGATIVE_INFINITY : backedUpMs + days * DAY_MS,
+    attemptMs === null ? Number.NEGATIVE_INFINITY : attemptMs + shareDays * DAY_MS,
+    sinceMs === null ? Number.NEGATIVE_INFINITY : sinceMs + days * DAY_MS,
+  )
+  if (nowMs < quietUntil) {
     return { due: false }
   }
 
@@ -670,12 +665,20 @@ export function evaluateBackupReminder(input: BackupReminderInput): BackupRemind
     : { due: true, basis: 'backup', lastAt: input.lastBackupAt }
 }
 
-/** The latest `updatedAt` of the memoirs, or null for none. */
-export function latestChange(memoirs: ReadonlyArray<{ updatedAt: string }>): string | null {
+/**
+ * The latest `updatedAt` of the memoirs, or null for none. A time later than `now` plus the clock skew (a memoir written on a device whose
+ * clock was ahead, or restored from one) counts as `now`: otherwise it would stay "newer than the last backup" for good.
+ */
+export function latestChange(
+  memoirs: ReadonlyArray<{ updatedAt: string }>,
+  now: Date | string | number = new Date(),
+): string | null {
+  const nowMs = (toValidDate(now) ?? new Date()).getTime()
   let latest: string | null = null
   let latestAt = Number.NEGATIVE_INFINITY
   for (const { updatedAt } of memoirs) {
-    const ms = Date.parse(updatedAt)
+    const parsed = Date.parse(updatedAt)
+    const ms = parsed > nowMs + CLOCK_SKEW_MS ? nowMs : parsed
     if (!Number.isNaN(ms) && ms > latestAt) {
       latestAt = ms
       latest = new Date(ms).toISOString()

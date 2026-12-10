@@ -54,13 +54,13 @@ test('no backup bar takes the focus: no autofocus, no focus-once, no tabindex', 
   assert.doesNotMatch(settings, /\.focus\(|focusOnce|autoFocus/, 'Settings never moves the focus')
 })
 
-test('low room is the plain bar at amber and the error colour at red, and neither is read out as an alert', () => {
+test('low storage is the plain bar at amber and the error colour at red, and neither is read out as an alert', () => {
   const amber = bar('space-amber')
   const red = bar('space-red')
-  assert.match(amber, /aria-label="Low room"/)
-  assert.match(red, /aria-label="Low room"/)
-  assert.match(amber, /Room is getting low\./)
-  assert.match(red, /Room is almost gone\./)
+  assert.match(amber, /aria-label="Low storage"/)
+  assert.match(red, /aria-label="Low storage"/)
+  assert.match(amber, /Storage is getting full\./)
+  assert.match(red, /Storage is almost full\./)
   assert.doesNotMatch(amber, /is-alert/)
   assert.match(red, /class="[^"]*is-alert/, 'the error colour is the only second colour docs 16 allows')
   assert.match(red, /role="region"/, 'the colour does not make it an announcement')
@@ -134,11 +134,11 @@ test('Settings: the reminder is a plain line under "Last backed up", not a promp
 })
 
 test('Settings: the size and the low-room line, amber in the text colour and red in the error colour', () => {
-  const amber = settings({ storageLine: 'About 41 MB used. About 150 MB of room left.', spaceLevel: 'amber' })
-  assert.match(amber, /About 41 MB used\. About 150 MB of room left\./)
-  assert.match(amber, /<p class="settings-space" role="status"><strong>Room is getting low\.<\/strong> Back up your library/)
-  const red = settings({ storageLine: 'About 41 MB used. No room left.', spaceLevel: 'red' })
-  assert.match(red, /<p class="settings-space is-warning" role="status"><strong>Room is almost gone\.<\/strong> New memoirs may not save\./)
+  const amber = settings({ storageLine: 'About 41 MB used. About 150 MB of space left.', spaceLevel: 'amber' })
+  assert.match(amber, /About 41 MB used\. About 150 MB of space left\./)
+  assert.match(amber, /<p class="settings-space"><strong>Storage is getting full\.<\/strong> Back up your library/)
+  const red = settings({ storageLine: 'About 41 MB used. No space left.', spaceLevel: 'red' })
+  assert.match(red, /<p class="settings-space is-warning"><strong>Storage is almost full\.<\/strong> New memoirs may not save\./)
   assert.doesNotMatch(red, /role="alert"/)
   // The size alone, with no warning.
   const sized = settings({ storageLine: 'About 41 MB used.' })
@@ -163,4 +163,22 @@ test('every line the Library and Settings draw for 5c follows the wording rules'
   ]
   assert.ok(lines.length >= 10)
   for (const line of lines) assertPlainCopy(line.trim())
+})
+
+test('Settings shows both lines: the last backup stays, and the share sits under it', () => {
+  const both = settings({ lastBackupLabel: 'Last backed up 30 days ago', sharedBackupLine: 'You last shared a backup 3 days ago' })
+  const backed = both.indexOf('Last backed up 30 days ago')
+  const shared = both.indexOf('You last shared a backup 3 days ago')
+  assert.ok(backed > 0 && shared > backed, 'the real backup time first, the share under it')
+  assert.match(both, /<p class="settings-backup-status settings-shared">You last shared a backup 3 days ago<\/p>/)
+  const only = settings({ lastBackupLabel: 'Last backed up 30 days ago', sharedBackupLine: null })
+  assert.match(only, /Last backed up 30 days ago/)
+  assert.doesNotMatch(only, /settings-shared/)
+  // The low-room line is not a live region: it would be read out again each time Settings opens.
+  assert.doesNotMatch(settings({ spaceLevel: 'red' }), /settings-space[^>]*role=/)
+})
+
+test('the Library heading is a place for the focus to go when a bar is dismissed: it has the id and is not a tab stop', () => {
+  const source = withoutComments(readFileSync(new URL('./ArchiveScreen.tsx', import.meta.url), 'utf8'))
+  assert.match(source, /<h1 id=\{LIBRARY_HEADING_ID\} className="screen-title" tabIndex=\{-1\}>Library<\/h1>/)
 })

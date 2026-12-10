@@ -24,11 +24,11 @@ export function formatBytes(bytes: number): string {
 
 export type SpaceWarningLevel = 'amber' | 'red'
 
-export const SPACE_WARNING_LABEL = 'Low room'
+export const SPACE_WARNING_LABEL = 'Low storage'
 
-export const SPACE_AMBER_TITLE = 'Room is getting low.'
+export const SPACE_AMBER_TITLE = 'Storage is getting full.'
 export const SPACE_AMBER_BODY = "Back up your library, then free some space on this device or remove memoirs you don't need."
-export const SPACE_RED_TITLE = 'Room is almost gone.'
+export const SPACE_RED_TITLE = 'Storage is almost full.'
 export const SPACE_RED_BODY = "New memoirs may not save. Back up your library, then free some space on this device or remove memoirs you don't need."
 
 export function describeSpaceWarning(level: SpaceWarningLevel): { title: string; body: string } {
@@ -37,14 +37,14 @@ export function describeSpaceWarning(level: SpaceWarningLevel): { title: string;
     : { title: SPACE_AMBER_TITLE, body: SPACE_AMBER_BODY }
 }
 
-/** The one line in Settings: "About 41 MB used. About 2.1 GB of room left." Null when nothing is known. */
+/** The one line in Settings: "About 41 MB used. About 2.1 GB of space left." Null when nothing is known. */
 export function describeStorageUse(status: SpaceStatus): string | null {
   if (status.usedBytes === null) return null
   const used = status.usedBytes < MIB ? 'Under 1 MB used.' : `About ${formatBytes(status.usedBytes)} used.`
   if (status.freeBytes === null) return used
-  if (status.freeBytes <= 0) return `${used} No room left.`
-  if (status.freeBytes < MIB) return `${used} Almost no room left.`
-  return `${used} About ${formatBytes(status.freeBytes)} of room left.`
+  if (status.freeBytes <= 0) return `${used} No space left.`
+  if (status.freeBytes < MIB) return `${used} Almost no space left.`
+  return `${used} About ${formatBytes(status.freeBytes)} of space left.`
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -55,7 +55,7 @@ export const REMINDER_LABEL = 'Backup reminder'
 export type ReminderBasis = 'backup' | 'share' | 'never'
 
 /** Said when the browser would not keep the library, which is why the reminder came sooner. */
-export const REMINDER_NOT_KEPT = 'This device may clear your saved memoirs if it runs short of room. A backup keeps them safe.'
+export const REMINDER_NOT_KEPT = 'This device may clear your saved memoirs if it runs short of space. A backup keeps them safe.'
 export const REMINDER_KEEP_SAFE = 'A backup keeps your memoirs safe.'
 
 function reminderEnding(denied: boolean): string {

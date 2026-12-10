@@ -28,7 +28,9 @@ export type SettingsScreenProps = {
   onRequestClearArchive: () => void
   usageSlot?: ReactNode
   lastBackupLabel?: string
-  /** "About 41 MB used. About 2.1 GB of room left." Nothing when the size is not known (docs/19, 3.12). */
+  /** "You last shared a backup 12 days ago", on its own line under "Last backed up ..." (which always stays). Only when a share sheet was used after the last backup. */
+  sharedBackupLine?: string | null
+  /** "About 41 MB used. About 2.1 GB of space left." Nothing when the size is not known (docs/19, 3.12). */
   storageLine?: string | null
   /** Low room: the line under the size, in the error colour for `red`. Always shown while it applies; it is a status, not a prompt. */
   spaceLevel?: 'amber' | 'red' | null
@@ -93,6 +95,7 @@ export function SettingsScreen({
   onRequestClearArchive,
   usageSlot,
   lastBackupLabel = 'Not backed up',
+  sharedBackupLine = null,
   storageLine = null,
   spaceLevel = null,
   reminderLine = null,
@@ -146,10 +149,11 @@ export function SettingsScreen({
         <div className="settings-meta">
           <p className="settings-description">{memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} saved {isEdgeAi ? 'in this browser' : 'on this device'}</p>
           <p className="settings-backup-status">{backupStatus}</p>
+          {sharedBackupLine ? <p className="settings-backup-status settings-shared">{sharedBackupLine}</p> : null}
           {reminderLine ? <p className="settings-backup-status settings-reminder">{reminderLine}</p> : null}
           {storageLine ? <p className="settings-backup-status settings-storage">{storageLine}</p> : null}
           {spaceLevel ? (
-            <p className={spaceLevel === 'red' ? 'settings-space is-warning' : 'settings-space'} role="status">
+            <p className={spaceLevel === 'red' ? 'settings-space is-warning' : 'settings-space'}>
               <strong>{describeSpaceWarning(spaceLevel).title}</strong> {describeSpaceWarning(spaceLevel).body}
             </p>
           ) : null}

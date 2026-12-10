@@ -307,3 +307,19 @@ test('the new bytes of a save are the photos and recording the stored copy does 
   // A link has no bytes of its own.
   assert.equal(estimateNewAssetBytes({ ...stored, musicTrack: { kind: 'link', name: 'l', url: 'https://example.com' } }, stored), 0)
 })
+
+test('an existing photo is never new, even when the editing session has no base: the stored copy counts too', () => {
+  const sample = createSampleMemoir()
+  const photo = (id: string, dataUrl: string) => ({ ...sample.assets[0], id, dataUrl })
+  const track = { kind: 'audio' as const, name: 'song', dataUrl: 'm'.repeat(5000) }
+  const stored: Memoir = { ...sample, assets: [photo('a', 'x'.repeat(80_000)), photo('b', 'y'.repeat(2000))], musicTrack: track }
+  // A typo fix on a stored memoir whose session has no base: nothing is new.
+  assert.equal(estimateNewAssetBytes({ ...stored, title: 'Fixed' }, null, stored), 0)
+  assert.equal(estimateNewAssetBytes({ ...stored, title: 'Fixed' }, undefined, stored), 0)
+  // Without the stored copy it would all count, which is what the third argument is for.
+  assert.equal(estimateNewAssetBytes({ ...stored, title: 'Fixed' }, null), 87_000)
+  // A photo only the base has, and a photo only the stored copy has, are both known; a truly new one is counted.
+  const baseOnly: Memoir = { ...stored, assets: [photo('c', 'c'.repeat(300))], musicTrack: undefined }
+  const edited: Memoir = { ...stored, assets: [photo('a', 'x'.repeat(80_000)), photo('c', 'c'.repeat(300)), photo('d', 'd'.repeat(40))] }
+  assert.equal(estimateNewAssetBytes(edited, baseOnly, stored), 40)
+})

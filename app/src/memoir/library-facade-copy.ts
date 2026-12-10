@@ -84,7 +84,7 @@ export function describeOldHeld(count: number, kind: HeldKind): string {
     return `An old copy holds ${memoirs(count)} that ${count === 1 ? "isn't" : "aren't"} in your library. Add ${count === 1 ? 'it' : 'them'}, or remove ${count === 1 ? 'it' : 'them'}?`
   }
   if (kind === 'older-than-clear') {
-    return `An older version of Memoir was still open when you deleted everything, and it still has ${memoirs(count)}. Add ${count === 1 ? 'it' : 'them'} back, or remove ${count === 1 ? 'it' : 'them'}?`
+    return `An older version of Memoir saved ${memoirs(count)} after you deleted everything. Add ${count === 1 ? 'it' : 'them'} back, or remove ${count === 1 ? 'it' : 'them'}?`
   }
   return `Memoir found ${memoirs(count)} in old copies that ${count === 1 ? "isn't" : "aren't"} in your library. Add ${count === 1 ? 'it' : 'them'}, or remove ${count === 1 ? 'it' : 'them'}?`
 }

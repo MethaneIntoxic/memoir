@@ -370,7 +370,7 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
   if (outcome.incomplete) {
     const count = outcome.incomplete
     details.push({
-      text: `${count} ${plural(count, 'memoir is', 'memoirs are')} in the backup without some photos or recordings that are missing from this device.`,
+      text: `Some photos or recordings of ${count} ${plural(count, 'memoir', 'memoirs')} aren't on this device, so they're not in the backup.`,
       items: [],
     })
   }

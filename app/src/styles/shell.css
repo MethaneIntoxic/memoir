@@ -159,6 +159,10 @@
   }
 }
 
+.library-backup-bar {
+  display: contents;
+}
+
 .resume-bar strong {
   font-family: var(--font-story);
   font-weight: 600;

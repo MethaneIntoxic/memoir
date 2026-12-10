@@ -72,19 +72,28 @@ export function estimateArchiveBytes(memoirs: readonly Memoir[]): number {
 }
 
 /**
- * The bytes of photos and audio that saving `memoir` adds to what is stored: the assets whose ids the stored copy (`base`) does not have,
- * and a recording it does not already hold. Text is not counted (a few KB), so an edit with nothing new is 0. It is what the room check
- * before a save multiplies by 1.3 (docs/19, 3.12). With no `base` (a new memoir) everything is new.
+ * The bytes of photos and audio that saving `memoir` adds to what is stored: the assets that neither the stored copy (`stored`, what the
+ * library holds now) nor the copy the editing session started from (`base`) has, and a recording neither holds. Both are looked at because
+ * `base` can be null for a memoir that is already stored (a session opened another way), and then a typo fix on a memoir with 80 MB of photos
+ * would count them all as new. Text is not counted (a few KB), so an edit with nothing new is 0. With neither copy (a new memoir) everything
+ * is new. It feeds the advisory room check (docs/19, 3.12); no save waits on it.
  */
-export function estimateNewAssetBytes(memoir: Memoir, base: Memoir | null | undefined): number {
-  const stored = new Set((base?.assets ?? []).map((asset) => asset.id))
+export function estimateNewAssetBytes(
+  memoir: Memoir,
+  base: Memoir | null | undefined,
+  stored?: Memoir | null,
+): number {
+  const known = new Set([...(base?.assets ?? []), ...(stored?.assets ?? [])].map((asset) => asset.id))
   let bytes = 0
   for (const asset of memoir.assets ?? []) {
-    if (!stored.has(asset.id)) bytes += dataUrlLength((asset as { dataUrl?: unknown }).dataUrl)
+    if (!known.has(asset.id)) bytes += dataUrlLength((asset as { dataUrl?: unknown }).dataUrl)
   }
   const track = memoir.musicTrack as { dataUrl?: unknown } | null | undefined
-  const storedTrack = base?.musicTrack as { dataUrl?: unknown } | null | undefined
-  if (track && (!storedTrack || storedTrack.dataUrl !== track.dataUrl)) bytes += dataUrlLength(track.dataUrl)
+  const heldTracks = [base, stored].flatMap((copy) => {
+    const held = copy?.musicTrack as { dataUrl?: unknown } | null | undefined
+    return held ? [held.dataUrl] : []
+  })
+  if (track && !heldTracks.includes(track.dataUrl)) bytes += dataUrlLength(track.dataUrl)
   return bytes
 }
 

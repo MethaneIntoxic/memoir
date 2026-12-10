@@ -100,8 +100,8 @@ test('5a: only the question about this build\'s own Delete all says "you deleted
     // The Delete all the person made here, and an older version that was still open: that one is theirs.
     const own = describeOldHeld(count, 'older-than-clear')
     assertPlainCopy(own, { allowYouDeleted: true })
-    assert.match(own, /when you deleted everything/)
-    assert.match(own, /^An older version of Memoir was still open/)
+    assert.match(own, /after you deleted everything/)
+    assert.match(own, /^An older version of Memoir saved /)
   }
   for (const line of [OLD_DELETE_ALL_TITLE, OLD_DELETE_ALL_BODY]) assert.doesNotMatch(line, /\byou (have )?delet|\bdeleted\b/i, line)
 })
@@ -198,8 +198,8 @@ test('5b: the line about a photo the device lost is plain, counts, and is the on
   const base = { ok: true as const, fileName: 'f.zip', savedCount: 3, skipped: [], unreadable: [], recordedAt: AT }
   const one = describeBackupOutcome({ ...base, incomplete: 1 }).details?.[0].text
   const many = describeBackupOutcome({ ...base, incomplete: 4 }).details?.[0].text
-  assert.equal(one, '1 memoir is in the backup without some photos or recordings that are missing from this device.')
-  assert.equal(many, '4 memoirs are in the backup without some photos or recordings that are missing from this device.')
+  assert.equal(one, "Some photos or recordings of 1 memoir aren't on this device, so they're not in the backup.")
+  assert.equal(many, "Some photos or recordings of 4 memoirs aren't on this device, so they're not in the backup.")
   assert.doesNotMatch(String(one), /\bid\b|asset|record\b/i)
 })
 

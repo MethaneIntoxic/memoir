@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createFakeBrowser } from '../test-support/fake-idb.ts'
-import { classifySaveError } from './save-problem.ts'
+import * as health from './storage-health.ts'
 import {
   ESTIMATE_TIMEOUT_MS,
   LAST_BACKUP_ATTEMPT_STORAGE_KEY,
@@ -15,11 +15,10 @@ import {
   SPACE_RED_FREE_BYTES,
   SPACE_SNOOZE_STORAGE_KEY,
   agoPhrase,
-  assertRoomForSave,
   checkRoomForSave,
   clearLastBackupAt,
   clearReminderSince,
-  describeBackupStatus,
+  describeSharedStatus,
   ensureReminderSince,
   evaluateBackupReminder,
   formatLastBackup,
@@ -369,7 +368,7 @@ test("the fake browser's estimate drives the status: its usage against its quota
   assert.equal((await readSpaceStatus(0, storage)).level, 'unknown', 'a failing estimate is unknown')
 })
 
-test('a save is refused beforehand only when the room left is under its new bytes times 1.3', async () => {
+test('a save would be judged short only when the room left is under its new bytes times 1.3 (advisory: nothing refuses on it)', async () => {
   const roomLeft = (free: number): StorageManagerLike => ({ estimate: async () => ({ usage: 1000 * MIB - free, quota: 1000 * MIB }) })
   const newBytes = 10 * MIB
   const need = Math.ceil(newBytes * SAVE_COST_FACTOR)
@@ -416,16 +415,9 @@ test('an estimate that never answers does not hold a save: it is let through aft
   assert.deepEqual(await pending, { ok: true })
 })
 
-test('assertRoomForSave throws what a full device throws, so every message for a refused save fits it', async () => {
-  const full: StorageManagerLike = { estimate: async () => ({ usage: 100, quota: 101 }) }
-  await assert.rejects(assertRoomForSave(MIB, full), (error: unknown) => {
-    assert.ok(error instanceof DOMException)
-    assert.equal(error.name, 'QuotaExceededError')
-    assert.equal(classifySaveError(error), 'quota', 'told as "not enough room", not as an unknown error')
-    return true
-  })
-  await assert.doesNotReject(assertRoomForSave(MIB, { estimate: async () => ({ usage: 0, quota: 10 * GIB }) }))
-  await assert.doesNotReject(assertRoomForSave(MIB, null))
+test('nothing in storage-health refuses a save: the room check is advisory and the browser decides (5c review, M1)', () => {
+  assert.equal('assertRoomForSave' in health, false)
+  assert.equal(Object.keys(health).some((name) => /^assert/.test(name)), false)
 })
 
 test("the browser's answer to persist(): only \"denied\" brings the reminder forward", async () => {
@@ -661,10 +653,10 @@ test('a fake clock moves the reminder from quiet to due to snoozed to due again,
   snoozedAt = at(37).toISOString()
   assert.deepEqual(state(40), { due: false, shown: false })
   assert.deepEqual(state(66), { due: false, shown: false }, 'nothing changed since, so it never asks again')
-  // An edit on day 50 starts it counting again from the share: due 30 days after day 37.
+  // An edit on day 50: the share holds the reminder off for 14 days (it may have been cancelled), so it is due on day 51, not day 67.
   memoirs.push({ updatedAt: at(50).toISOString() })
-  assert.deepEqual(state(66), { due: false, shown: false })
-  assert.equal(state(67).due, true)
+  assert.equal(state(50).due, false)
+  assert.equal(state(51).due, true)
   // A saved backup on day 70 ends it again.
   writeLastBackupAt(at(70), storage)
   assert.deepEqual(state(71), { due: false, shown: false })
@@ -694,14 +686,15 @@ test('which bar the Library shows: low room, then a large library, then the remi
   assert.equal(pickLibraryBar({ ...quiet, memoirCount: 0, space: 'red', largeLibrary: true, reminderDue: true }), null)
 })
 
-test('"Last backed up" says shared when the phone only shared it, and the later of the two wins', () => {
+test('the shared line stands beside "Last backed up", never in place of it, and only when the share is the later one', () => {
   const now = NOW
-  assert.equal(describeBackupStatus(null, null, now), 'Not backed up')
-  assert.equal(describeBackupStatus(daysBefore(3), null, now), 'Last backed up 3 days ago')
-  assert.equal(describeBackupStatus(null, daysBefore(12), now), 'You last shared a backup 12 days ago')
-  assert.equal(describeBackupStatus(daysBefore(3), daysBefore(12), now), 'Last backed up 3 days ago')
-  assert.equal(describeBackupStatus(daysBefore(12), daysBefore(3), now), 'You last shared a backup 3 days ago')
-  assert.equal(describeBackupStatus(null, 'garbage', now), 'Not backed up')
+  assert.equal(describeSharedStatus(null, null, now), null)
+  assert.equal(describeSharedStatus(daysBefore(3), null, now), null)
+  assert.equal(describeSharedStatus(null, daysBefore(12), now), 'You last shared a backup 12 days ago')
+  assert.equal(describeSharedStatus(daysBefore(3), daysBefore(12), now), null, 'an older share adds nothing')
+  assert.equal(describeSharedStatus(daysBefore(12), daysBefore(3), now), 'You last shared a backup 3 days ago')
+  assert.equal(describeSharedStatus(null, 'garbage', now), null)
+  assert.equal(formatLastBackup(daysBefore(12), now), 'Last backed up 12 days ago', 'the real backup time is always the first line')
   assert.equal(formatLastShared(daysBefore(12), now), 'You last shared a backup 12 days ago')
   assert.equal(formatLastShared(null, now), null)
   // One phrase for all of them.
@@ -770,4 +763,46 @@ test('refusing to persist brings the reminder to Settings and the Library after 
   assert.equal(planStorageUi(at20).bar, null)
   assert.equal(planStorageUi({ ...at20, persistenceDenied: true }).bar, 'reminder')
   assert.equal(planStorageUi({ ...at20, persistenceDenied: true }).reminder.due, true)
+})
+
+test('a backup handed to a share sheet holds the reminder off for 14 days, not 30; a saved backup for 30 (14 when not persisted)', () => {
+  const base: { memoirCount: number; changedAt: string; sinceAt: string; persistenceDenied: boolean; lastBackupAt: string | null; lastAttemptAt: string | null } = { memoirCount: 3, changedAt: daysBefore(1), sinceAt: daysBefore(200), persistenceDenied: false, lastBackupAt: null, lastAttemptAt: null }
+  const due = (input: Partial<typeof base>, days: number) => evaluateBackupReminder({ ...base, ...input, now: new Date(NOW.getTime() + days * DAY_MS) }).due
+  const sharedAt = NOW.toISOString()
+  const changed = { changedAt: new Date(NOW.getTime() + 1000).toISOString() }
+  assert.equal(due({ lastAttemptAt: sharedAt, ...changed }, 13), false)
+  assert.equal(due({ lastAttemptAt: sharedAt, ...changed }, 14), true, 'a share counts 14 days')
+  assert.equal(due({ lastBackupAt: sharedAt, ...changed }, 29), false)
+  assert.equal(due({ lastBackupAt: sharedAt, ...changed }, 30), true, 'a saved backup counts 30 days')
+  // When the browser does not keep the library both are 14.
+  assert.equal(due({ lastAttemptAt: sharedAt, persistenceDenied: true, ...changed }, 13), false)
+  assert.equal(due({ lastAttemptAt: sharedAt, persistenceDenied: true, ...changed }, 14), true)
+  assert.equal(due({ lastBackupAt: sharedAt, persistenceDenied: true, ...changed }, 14), true)
+  // A saved backup of 20 days ago and a share of 2 days ago: the later quiet time stands (the share's 14 days end on day 12, the backup's 30 on day 10).
+  const mixed = { lastBackupAt: daysBefore(20), lastAttemptAt: daysBefore(2), changedAt: new Date(NOW.getTime() - 1000).toISOString() }
+  assert.equal(due(mixed, 0), false)
+  assert.equal(due(mixed, 11), false)
+  assert.equal(due(mixed, 12), true)
+  // The basis is still "share", so the line says so.
+  const reminder = evaluateBackupReminder({ ...base, ...changed, lastAttemptAt: sharedAt, now: new Date(NOW.getTime() + 14 * DAY_MS) })
+  assert.equal(reminder.due && reminder.basis, 'share')
+})
+
+test('a memoir with a time in the future is a change of now, not of that day, and does not stay newer than every backup', () => {
+  const now = new Date('2026-06-01T12:00:00.000Z')
+  const future = '2030-01-01T00:00:00.000Z'
+  assert.equal(latestChange([{ updatedAt: '2026-05-01T00:00:00.000Z' }, { updatedAt: future }], now), now.toISOString())
+  assert.equal(latestChange([{ updatedAt: future }], now), now.toISOString())
+  // A few minutes ahead is only skew and is kept as written.
+  const skew = '2026-06-01T12:03:00.000Z'
+  assert.equal(latestChange([{ updatedAt: skew }], now), skew)
+  assert.equal(latestChange([{ updatedAt: '2026-05-01T00:00:00.000Z' }], now), '2026-05-01T00:00:00.000Z')
+  assert.equal(latestChange([], now), null)
+  // So a backup made after that moment ends the reminder: the future date does not hold it open for ever.
+  const changedAt = latestChange([{ updatedAt: future }], now)
+  const later = new Date(now.getTime() + 40 * DAY_MS)
+  const backupAt = new Date(now.getTime() + 1000).toISOString()
+  const due = (lastBackupAt: string | null) => evaluateBackupReminder({ now: later, memoirCount: 1, changedAt, lastBackupAt, lastAttemptAt: null, sinceAt: now.toISOString(), persistenceDenied: false }).due
+  assert.equal(due(null), true)
+  assert.equal(due(backupAt), false)
 })

@@ -24,7 +24,7 @@ import { clearArchiveStorage as storageClear, readArchiveWithReport as storageRe
 import {
   LAST_BACKUP_ATTEMPT_STORAGE_KEY,
   LAST_BACKUP_STORAGE_KEY,
-  assertRoomForSave,
+  checkRoomForSave,
   ensureReminderSince,
   planStorageUi,
   readSpaceStatus,
@@ -1240,14 +1240,14 @@ test('switch off, 5c: reading the room, checking a save and working out the remi
   const before = browser.idb.snapshot()
   const now = new Date('2026-09-01T12:00:00.000Z')
 
-  // Room: a fit, and a refusal when the fake device has no room (the estimate is the only thing asked).
+  // Room: a fit, and a "no" (advisory: nothing refuses a save on it) when the fake device has no room (the estimate is the only thing asked).
   browser.navigator.parts.storage.quota = 1000 * MIB
   browser.navigator.parts.storage.usageOffset = 100 * MIB
   assert.equal((await readSpaceStatus(50 * MIB, storage)).level, 'ok')
-  await assertRoomForSave(10 * MIB, storage)
+  assert.deepEqual(await checkRoomForSave(10 * MIB, storage), { ok: true })
   browser.navigator.parts.storage.usageOffset = 995 * MIB
   assert.equal((await readSpaceStatus(50 * MIB, storage)).level, 'red')
-  await assert.rejects(assertRoomForSave(10 * MIB, storage), /not enough room/)
+  assert.equal((await checkRoomForSave(10 * MIB, storage)).ok, false)
   // The reminder: the first sight is kept in localStorage, and the plan is a pure function of what it is given.
   assert.equal(ensureReminderSince(now, browser.localStorage as unknown as Storage), now.toISOString())
   const plan = planStorageUi({
