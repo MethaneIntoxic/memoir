@@ -2,6 +2,7 @@ import { memo, useEffect, useId, useRef, useState, type ChangeEvent, type CSSPro
 import { MAX_CLIENT_ASSETS } from '../assets.ts'
 import { dayColourVars, type DayColour } from '../day-colour.ts'
 import { latestDay } from '../day-date.ts'
+import { hasSystemModifier, isComposingKey, isNamedKey } from '../keys.ts'
 import type { ComposeGenerationProgress } from '../generation.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
 import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
@@ -104,7 +105,7 @@ function PhotoGrid({
   const [dragIndex, setDragIndex] = useState<number | null>(null)
   const [overIndex, setOverIndex] = useState<number | null>(null)
   return (
-    <div className="compose-photo-grid" aria-label={`${assets.length} selected photos`}>
+    <div className="compose-photo-grid" role="group" aria-label={`${assets.length} selected photos`}>
       {assets.map((asset, index) => (
         <PhotoTile
           key={asset.id} asset={asset} index={index} total={assets.length} isGenerating={isGenerating}
@@ -217,8 +218,10 @@ export function ComposeScreen(props: ComposeScreenProps) {
     } catch (error) { setAudioError(error instanceof Error ? error.message : 'Could not attach that audio file.') }
   }
   function handleVoiceKeyDown(event: KeyboardEvent<HTMLButtonElement>, index: number) {
-    const next = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? (index + 1) % toneOptions.length
-      : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? (index - 1 + toneOptions.length) % toneOptions.length : -1
+    const key = event.nativeEvent
+    if (isComposingKey(key) || hasSystemModifier(key)) return
+    const next = isNamedKey(key, 'ArrowRight') || isNamedKey(key, 'ArrowDown') ? (index + 1) % toneOptions.length
+      : isNamedKey(key, 'ArrowLeft') || isNamedKey(key, 'ArrowUp') ? (index - 1 + toneOptions.length) % toneOptions.length : -1
     if (next >= 0) { event.preventDefault(); onToneChange(toneOptions[next].value); voiceRefs.current[next]?.focus() }
   }
 
