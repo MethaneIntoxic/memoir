@@ -1,0 +1,77 @@
+import { describeFeeling, todayDay } from '../../../packages/memoir-core/index.mjs'
+import { feelingOf } from './feeling.ts'
+import { ownWordsOf } from './own-words.ts'
+import { namesOf } from './people-places.ts'
+import type { Feeling, Memoir } from './types.ts'
+
+/**
+ * What the slideshow, the carousel images, the poster and the video say about a day besides its photos: the
+ * person's own words, how the day felt, and who and where it was with. One reader for all four, so they agree.
+ *
+ * A sealed memoir has none of it: every field is read through the same sealed-aware readers the Library and the
+ * Reader use, so a memoir that is still sealed gives back nothing, whatever it holds. (The single-memoir exports
+ * also refuse a sealed memoir outright; this is the second lock.) Nothing here is sent anywhere: the words and the
+ * names go into the file or the screen the person asked for, and never to the AI.
+ */
+
+export type DayDetails = {
+  /** The person's own words, kept as typed (line breaks included), or ''. */
+  ownWords: string
+  /** The feeling, or null when the person did not say. */
+  feeling: Feeling | null
+  people: string[]
+  places: string[]
+}
+
+type Source = Pick<Memoir, 'ownWords' | 'feeling' | 'people' | 'places' | 'sealedUntil'>
+
+export const NO_DETAILS: Readonly<DayDetails> = Object.freeze({ ownWords: '', feeling: null, people: [], places: [] })
+
+/** The details of an open memoir. A sealed one (today before its seal day) has none. */
+export function dayDetails(memoir: Source, today: string = todayDay()): DayDetails {
+  return {
+    ownWords: ownWordsOf(memoir, today),
+    feeling: feelingOf(memoir, today),
+    people: namesOf(memoir, 'people', today),
+    places: namesOf(memoir, 'places', today),
+  }
+}
+
+/** True when there is anything to show. Without it an output makes no card, no line and no gap. */
+export function hasDayDetails(details: DayDetails): boolean {
+  return details.ownWords !== '' || details.feeling !== null || details.people.length > 0 || details.places.length > 0
+}
+
+/** True when the line under the title (the feeling, the people, the places) has something in it. */
+export function hasDetailsLine(details: DayDetails): boolean {
+  return detailsLine(details) !== ''
+}
+
+/** How many names a line names before it says "and 3 more". */
+export const MAX_NAMES_SHOWN = 3
+
+/**
+ * "Mum, Sam", or "Mum, Sam, Jo and 4 more" when there are more than `limit`. One name over the limit is named
+ * instead of counted ("and 1 more" says less than the name does).
+ */
+export function namesText(names: readonly string[], limit: number = MAX_NAMES_SHOWN): string {
+  if (names.length <= limit + 1) return names.join(', ')
+  return `${names.slice(0, limit).join(', ')} and ${names.length - limit} more`
+}
+
+/**
+ * "Felt good · With Mum, Sam and 3 more · In Tokyo": the one line that says how the day felt and who and where it was
+ * with. The same words the Reader and the web page use. Empty parts are left out, and '' when there is nothing.
+ */
+export function detailsLine(details: DayDetails, limit: number = MAX_NAMES_SHOWN): string {
+  return [
+    details.feeling ? describeFeeling(details.feeling) : '',
+    details.people.length ? `With ${namesText(details.people, limit)}` : '',
+    details.places.length ? `In ${namesText(details.places, limit)}` : '',
+  ].filter(Boolean).join(' · ')
+}
+
+/** How big the slideshow's card sets a line of own words: a longer line is set smaller, so the card never has to scroll. */
+export function ownWordsSize(text: string): 'is-short' | 'is-medium' | 'is-long' {
+  return text.length <= 90 ? 'is-short' : text.length <= 180 ? 'is-medium' : 'is-long'
+}

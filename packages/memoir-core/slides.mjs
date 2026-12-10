@@ -71,13 +71,21 @@ async function exportInstagramFeedSlides(memoir, options = {}) {
     width: INSTAGRAM_FEED_SLIDE_WIDTH,
     height: INSTAGRAM_FEED_SLIDE_HEIGHT,
     aspectRatio: '4:5',
-    slideCount: slides.length,
-    slides: slides.map((slide) => ({
-      index: slide.index,
-      path: slide.fileName,
-      sectionId: slide.id,
-      assetId: slide.asset.id,
-    })),
+    slideCount: slideFiles.length,
+    slides: [
+      ...slides.map((slide) => ({
+        index: slide.index,
+        path: slide.fileName,
+        sectionId: slide.id,
+        assetId: slide.asset.id,
+      })),
+      // The closing card, when there is one, belongs to no photo.
+      ...slideFiles.slice(slides.length).map((file, offset) => ({
+        index: slides.length + offset + 1,
+        path: `slides/${file.name}`,
+        kind: 'day-card',
+      })),
+    ],
   }
 
   return encodeZip([
@@ -110,6 +118,22 @@ async function renderInstagramFeedSlideFiles(memoir, options = {}) {
       mimeType: 'image/png',
       content,
     })
+  }
+
+  // A closing card with the day's own words, feeling and names. The app decides whether there is one (it knows when a
+  // memoir is sealed); a renderer that returns nothing adds nothing.
+  if (typeof options.renderDayCard === 'function') {
+    const card = await options.renderDayCard()
+    if (card != null) {
+      if (!(card instanceof Uint8Array)) {
+        throw new Error('invalid-instagram-slide-render:day-card')
+      }
+      files.push({
+        name: `${String(slides.length + 1).padStart(2, '0')}-${slugify(parsedMemoir.title)}-day.png`,
+        mimeType: 'image/png',
+        content: card,
+      })
+    }
   }
 
   return files

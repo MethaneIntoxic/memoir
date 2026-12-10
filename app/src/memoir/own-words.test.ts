@@ -426,13 +426,14 @@ test('the Month book shows the words for a day, escaped and with line breaks, on
   assert.equal(plain.includes('In your words'), false)
 })
 
-test('the words stay out of slides, the poster and the video: no export module for them reads the field', () => {
+test('the outputs read the words only through day-details, which hides them while a memoir is sealed', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
-  for (const path of ['../../../packages/memoir-core/slides.mjs', './reel-export.ts', './ui/CinemaPlayer.tsx']) {
-    assert.equal(/ownWords/.test(read(path)), false, path)
+  // No output module touches the stored field itself (`memoir.ownWords`, `draft.ownWords`): a sealed memoir's words would leak.
+  for (const path of ['../../../packages/memoir-core/slides.mjs', './reel-export.ts', './ui/CinemaPlayer.tsx', './export.ts', './day-layout.ts']) {
+    assert.equal(/\b(memoir|draft)\??\.ownWords\b/.test(read(path)), false, path)
   }
-  // export.ts reads the field nowhere: the single HTML page gets it from the shared page renderer.
-  assert.equal(/ownWords/.test(read('./export.ts')), false)
+  // The single HTML page still gets them from the shared page renderer, which only runs for a memoir that is not sealed.
+  assert.match(read('../../../packages/memoir-core/html.mjs'), /parseOwnWords\(memoir\.ownWords\)/)
 })
 
 /* ---------- search and the time capsule ---------- */

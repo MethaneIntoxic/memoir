@@ -153,8 +153,13 @@ export type MemoirSlide = {
   asset: Asset
 }
 
+export const INSTAGRAM_FEED_SLIDE_WIDTH: 1080
+export const INSTAGRAM_FEED_SLIDE_HEIGHT: 1350
+
 export type InstagramFeedSlideExportOptions = {
   renderSlide: (slide: MemoirSlide) => Uint8Array | Promise<Uint8Array>
+  /** Makes the closing card (own words, feeling, people) after the photo images; nothing back means no card. */
+  renderDayCard?: () => Uint8Array | null | undefined | Promise<Uint8Array | null | undefined>
 }
 
 export type InstagramFeedSlideFile = {

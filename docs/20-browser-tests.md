@@ -48,6 +48,7 @@ From the repository root, `npm run e2e` does the same.
 | `journey.spec.ts` | First launch with an empty library. Writing a memoir with a note, three photos and own words; adding a feeling (Reader) and people (Editor); editing; reload; the memoir is still there. A sealed memoir (the date is refused if it is today; the Library and Reader show only the seal; opening early asks first; on the day it opens). Delete one memoir (cancel, then confirm), then Delete all (cancel, then confirm, also after a reload). Backup to a file and restore in a fresh profile, with and without a password (a wrong password is refused). Settings, including the storage line ("About 41 MB used. About 2 GB of space left."). The low-storage bar (`navigator.storage.estimate` is mocked) and "Not now". The backup reminder (a date in localStorage) and clearing it by backing up. |
 | `a11y.spec.ts` | axe-core on: Library (empty, with memoirs, with the low-storage bar, with the reminder, with a sealed memoir, year view), New memoir (empty and with photos and details), Reader (not saved, saved, sealed), Editor, Settings (also with the password fields and after a backup), and every dialog (Share, slideshow, Seal also with its error, Delete all, a day with two memoirs, Month book, the backup password question also with a wrong password). Also in dark colours and on a 390 px wide screen. |
 | `dialogs.spec.ts` | Focus traps, see below. |
+| `outputs.spec.ts` | The own words, feeling, people and places in every output, for a memoir that has all of them: the slideshow's last card (steps, keys, focus and axe as before), the carousel's last image (the tray says 4 images; the zip's manifest marks it `day-card`), the poster (many people counted, long words shown whole, Hebrew set from the right), the video (its closing frame), and the Share dialog's finished state for images, poster and video under axe. A memoir with none of the fields makes the same three images and no card. A sealed memoir offers no output and shows none of its words. The canvas outputs cannot be read from the page, so the page is told to write down every `fillText` call (`support/canvas.ts`) and the tests read what was drawn. |
 | `keyboard.spec.ts` | A memoir made and saved with the keyboard alone (the system file chooser aside). Every Tab stop on each main screen shows a focus ring. Undo and redo on QWERTY, AZERTY, Dvorak and Russian layouts, not inside a text field, not while an input method composes. The slideshow's keys (Space, arrows, M). |
 
 ## Accessibility check (axe)
@@ -81,7 +82,7 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
   link would be a change to the look of every screen.
 - The browser's own `confirm()` boxes (delete one memoir, open a sealed memoir early, discard unsaved changes) are not Memoir's dialogs and
   are not scanned or trapped.
-- Not covered: the Share dialog once a poster, slides or video are made (the next part of this epic changes those); the print preview; a
+- Not covered: the print preview; a
   screen reader itself (axe checks rules, not what a person hears); Windows high-contrast mode; Firefox and Safari (Chromium only).
 
 ## Dialogs
@@ -132,7 +133,37 @@ One module, `app/src/memoir/keys.ts`. Two rules:
 
 There is no Save shortcut (Ctrl + S) in the app today; if one is added it belongs in the letter group above.
 
+## The new fields in the outputs
+
+What the slideshow, the carousel images, the poster and the video show of a day beyond its photos: the person's own words, how it felt, and who
+and where it was with. One reader, `memoir/day-details.ts`, for all four. Pure layout in `memoir/day-layout.ts` and `memoir/canvas-text.ts`,
+checked by `day-layout.test.ts`, `canvas-text.test.ts`, `day-details.test.ts` and `day-outputs.test.ts`.
+
+| Output | What it shows | When there is nothing to show |
+| --- | --- | --- |
+| Slideshow | One more step after the last photo: a card on the day's colour with "In your words", the words as typed, and one line "Felt good · With Maya, Sam · In Lisbon". Own words are set smaller when long, so the card never scrolls. Same pacing, controls, keys and focus trap; the progress bar gets a step "Go to the last card". | No card, no step: exactly as before. |
+| Carousel images | A last image, `NN-title-day.png`: the date band, the title, the own words as large as they fit, and the line. The zip's `manifest.json` counts it and marks it `kind: "day-card"`. | No extra image. |
+| Poster | The line "Felt good · With Maya, Sam · In Lisbon" under "3 photos · Romantic" in the day-coloured header, and the own words in a block under the photos (a 2 px rule, then the text), above the quote. | No line, no block, no gap: the poster lays out to the pixel as it did (`day-layout.test.ts` compares it with the old arithmetic). |
+| Video | The last frame (date and title on the day's colour) also carries the own words and the line. | The last frame is the date and title alone. |
+
+Rules, held by the unit tests:
+
+- **People are counted past three**: "With Mum, Sam, Jo and 4 more". One name over the limit is named, not counted ("and 1 more" says less). Twenty
+  names stay one short line. A line of names is wrapped to two lines at most and ends in "…" if it still does not fit; a break on " · " takes the dot.
+- **Own words are kept as typed.** Line breaks stay line breaks (blank lines are dropped on an image). The words are set in the largest size that shows
+  all of them; only when the smallest does not fit are they cut, with "…" on the last line. A word wider than a line is broken between characters,
+  never inside one (an accented letter, a flag or a joined emoji is one).
+- **Right to left**: text whose first letter is Hebrew, Arabic or another right to left script is set from the right edge on the canvas
+  (`direction = "rtl"`), and is `dir="auto"` in the slideshow.
+- **The poster's photos keep a minimum height** (110 px). If the grid would get shorter, the quote loses lines first, then the line under the
+  title (to one line), then the own words (down to two lines).
+- **Sealed memoirs**: every output refuses a sealed memoir (`MEMOIR_SEALED`), and the readers (`dayDetails`) give nothing back for one that is
+  still sealed. A test checks that no output module reads `memoir.ownWords`, `feeling`, `people` or `places` directly.
+- **Nothing leaves the device**: the fields go into the file or the screen the person asked for. They are not sent to the AI (docs/19, own words), and
+  the web page, print preview and Month book already carry them.
+
+Pictures of each output are made by `MEMOIR_E2E_SHOTS=<folder> npm run e2e:run -- e2e/outputs.spec.ts`; nothing is written without that.
+
 ## Not part of this
 
-The new fields (people, feeling, own words) in the slideshow, poster, video and slides are the next part of the epic. Their screens and
-the Share dialog's finished-file state should get axe scans when they change.
+Nothing is deferred: the Share dialog's finished states (images, poster, video) are scanned in `outputs.spec.ts`.

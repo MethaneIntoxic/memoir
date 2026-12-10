@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import type { MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
+import { detailsLine, hasDayDetails, ownWordsSize, type DayDetails } from '../day-details.ts'
 import { hasSystemModifier, isComposingKey, isDismissKey, isNamedKey, letterOf } from '../keys.ts'
 import type { Memoir } from '../types.ts'
 import {
@@ -20,6 +21,13 @@ type CinemaPlayerProps = {
   soundOn: boolean
   onToggleSound: () => void
   onClose: () => void
+  /**
+   * The day's own words, feeling and people. When there is anything in them the slideshow ends with one more card
+   * that shows them (nothing is added when there is not). A sealed memoir passes none: it is never played.
+   */
+  details?: DayDetails
+  /** The day's colour variables (`dayColourVars`), for the card. The overlay sits outside the Reader, so it does not inherit them. */
+  dayStyle?: CSSProperties
 }
 
 const SPEED_OPTIONS = [0.75, 1, 1.35] as const
@@ -31,8 +39,13 @@ export function CinemaPlayer({
   soundOn,
   onToggleSound,
   onClose,
+  details,
+  dayStyle,
 }: CinemaPlayerProps) {
-  const [currentIndex, setCurrentIndex] = useState(() => Math.min(Math.max(0, initialIndex), Math.max(0, slides.length - 1)))
+  // The card for the day's own words, feeling and people comes after the photos, and only when there is something to say.
+  const hasCard = details !== undefined && hasDayDetails(details)
+  const total = slides.length + (hasCard ? 1 : 0)
+  const [currentIndex, setCurrentIndex] = useState(() => Math.min(Math.max(0, initialIndex), Math.max(0, total - 1)))
   const [isPlaying, setIsPlaying] = useState(true)
   const [speedIdx, setSpeedIdx] = useState(1)
   const [elapsedRatio, setElapsedRatio] = useState(0)
@@ -41,7 +54,8 @@ export function CinemaPlayer({
 
   const speed = SPEED_OPTIONS[speedIdx] ?? 1
   const slideDurationMs = Math.round(5600 / speed)
-  const activeSlide = slides[currentIndex] ?? slides[0]
+  // Past the last photo is the card (when there is one).
+  const activeSlide = slides[currentIndex]
 
   const goToIndex = (nextIndex: number) => {
     setElapsedRatio(0)
@@ -49,7 +63,7 @@ export function CinemaPlayer({
   }
 
   useEffect(() => {
-    if (!isPlaying || !slides.length) {
+    if (!isPlaying || !total) {
       return
     }
 
@@ -65,7 +79,7 @@ export function CinemaPlayer({
 
       if (nextRatio >= 1) {
         setElapsedRatio(0)
-        setCurrentIndex((idx) => (idx + 1) % slides.length)
+        setCurrentIndex((idx) => (idx + 1) % total)
         return
       }
       setElapsedRatio(nextRatio)
@@ -76,7 +90,7 @@ export function CinemaPlayer({
     return () => window.cancelAnimationFrame(rafId)
     // Intentionally drive RAF loop by slide change, play toggle, and speed
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentIndex, isPlaying, slideDurationMs, slides.length])
+  }, [currentIndex, isPlaying, slideDurationMs, total])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -114,17 +128,17 @@ export function CinemaPlayer({
         setIsPlaying((playing) => !playing)
       } else if (isNamedKey(event, 'ArrowRight')) {
         setElapsedRatio(0)
-        setCurrentIndex((idx) => (idx + 1) % slides.length)
+        setCurrentIndex((idx) => (idx + 1) % total)
       } else if (isNamedKey(event, 'ArrowLeft')) {
         setElapsedRatio(0)
-        setCurrentIndex((idx) => (idx - 1 + slides.length) % slides.length)
+        setCurrentIndex((idx) => (idx - 1 + total) % total)
       } else if (letterOf(event) === 'm') {
         onToggleSound()
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose, onToggleSound, slides.length])
+  }, [onClose, onToggleSound, total])
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow
@@ -157,7 +171,7 @@ export function CinemaPlayer({
     }
   }, [])
 
-  if (!activeSlide) {
+  if (total === 0) {
     return null
   }
 
@@ -184,11 +198,21 @@ export function CinemaPlayer({
               </button>
             )
           })}
+          {hasCard ? (
+            <button
+              type="button"
+              className="cinema-segment"
+              onClick={() => goToIndex(slides.length)}
+              aria-label="Go to the last card"
+            >
+              <div className="cinema-segment-fill" style={{ transform: `scaleX(${currentIndex === slides.length ? elapsedRatio : 0})` }} />
+            </button>
+          ) : null}
         </div>
 
         <div className="cinema-meta-bar">
           <span className="cinema-roll-label">
-            {memoir.title} · {currentIndex + 1} of {slides.length}
+            {memoir.title} · {currentIndex + 1} of {total}
           </span>
           <button ref={closeButtonRef} type="button" className="cinema-btn" onClick={onClose} aria-label="Close slideshow">
             <XIcon aria-hidden="true" />
@@ -198,37 +222,51 @@ export function CinemaPlayer({
       </header>
 
       <div className="cinema-stage">
-        <img
-          key={activeSlide.id}
-          className={isPlaying ? 'cinema-photo' : 'cinema-photo is-paused'}
-          src={activeSlide.asset.dataUrl}
-          alt={activeSlide.rawCaption}
-        />
+        {activeSlide ? (
+          <img
+            key={activeSlide.id}
+            className={isPlaying ? 'cinema-photo' : 'cinema-photo is-paused'}
+            src={activeSlide.asset.dataUrl}
+            alt={activeSlide.rawCaption}
+          />
+        ) : null}
         <div className="cinema-scrim" aria-hidden="true" />
         <div className="cinema-tap-zones">
           <button
             type="button"
             aria-label="Previous photo"
-            onClick={() => goToIndex((currentIndex - 1 + slides.length) % slides.length)}
+            onClick={() => goToIndex((currentIndex - 1 + total) % total)}
           />
           <button
             type="button"
             aria-label="Next photo"
-            onClick={() => goToIndex((currentIndex + 1) % slides.length)}
+            onClick={() => goToIndex((currentIndex + 1) % total)}
           />
         </div>
 
-        <div key={`sub-${activeSlide.id}`} className="cinema-subtitles">
-          <h3>{activeSlide.rawCaption}</h3>
-          <p>{activeSlide.rawBody}</p>
-        </div>
+        {activeSlide ? (
+          <div key={`sub-${activeSlide.id}`} className="cinema-subtitles">
+            <h3>{activeSlide.rawCaption}</h3>
+            <p>{activeSlide.rawBody}</p>
+          </div>
+        ) : details ? (
+          <div key="day-card" className="cinema-card" style={dayStyle}>
+            {details.ownWords ? (
+              <>
+                <h3 className="cinema-card-label">In your words</h3>
+                <p className={`cinema-card-words ${ownWordsSize(details.ownWords)}`} dir="auto">{details.ownWords}</p>
+              </>
+            ) : null}
+            {detailsLine(details) ? <p className="cinema-card-line" dir="auto">{detailsLine(details)}</p> : null}
+          </div>
+        ) : null}
       </div>
 
       <footer className="cinema-controls">
         <button
           type="button"
           className="cinema-btn"
-          onClick={() => goToIndex((currentIndex - 1 + slides.length) % slides.length)}
+          onClick={() => goToIndex((currentIndex - 1 + total) % total)}
           aria-label="Previous photo"
         >
           <ArrowLeftIcon aria-hidden="true" />
@@ -247,7 +285,7 @@ export function CinemaPlayer({
         <button
           type="button"
           className="cinema-btn"
-          onClick={() => goToIndex((currentIndex + 1) % slides.length)}
+          onClick={() => goToIndex((currentIndex + 1) % total)}
           aria-label="Next photo"
         >
           <ArrowRightIcon aria-hidden="true" />

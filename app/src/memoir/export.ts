@@ -5,6 +5,8 @@ import {
   buildPortableMemoirArchive,
   buildPortableMemoirFileName,
   exportInstagramFeedSlides,
+  INSTAGRAM_FEED_SLIDE_HEIGHT,
+  INSTAGRAM_FEED_SLIDE_WIDTH,
   parsePortableMemoirArchive,
   PORTABLE_MEMOIR_MIME,
   PORTABLE_MEMOIR_NEWER_VERSION,
@@ -24,8 +26,11 @@ import {
   type BinaryShareFile,
 } from '../platform/export-adapter.ts'
 import { isSealed } from './capsule.ts'
+import { CANVAS_HEADING_SCALE, drawTextLines, wrapCanvasText } from './canvas-text.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
+import { dayDetails, detailsLine, hasDayDetails, type DayDetails } from './day-details.ts'
+import { POSTER_HEIGHT, POSTER_WIDTH, layoutDayCard, layoutPoster, type DayCardSpec, type PosterFonts } from './day-layout.ts'
 import { extractDayPalette } from './palette.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 
@@ -36,7 +41,7 @@ export type ExportVisualOptions = {
 export const EXPORT_STAMP_TEXT = 'Made with Memoir · memoir.memoir-press.workers.dev'
 export const CANVAS_STORY_FONT = '"Archivo Variable", Archivo, "Arial Narrow", sans-serif'
 export const CANVAS_META_FONT = CANVAS_STORY_FONT
-export const CANVAS_HEADING_SCALE = 0.72
+export { CANVAS_HEADING_SCALE, wrapCanvasText }
 
 type ExportPageStyle = {
   page: string
@@ -127,55 +132,6 @@ export async function loadCanvasStoryFonts(fonts: string[], text: string) {
   } catch {
     // Canvas will use the fallback fonts if the web font cannot load.
   }
-}
-
-export function wrapCanvasText(
-  context: CanvasRenderingContext2D,
-  text: string,
-  maxWidth: number,
-  maxLines: number,
-): string[] {
-  const lines: string[] = []
-  let line = ''
-
-  wrap: for (const word of text.match(/\S+/g) ?? []) {
-    const candidate = line ? `${line} ${word}` : word
-    if (context.measureText(candidate).width <= maxWidth) {
-      line = candidate
-      continue
-    }
-
-    if (line) {
-      lines.push(line)
-      if (lines.length === maxLines) break
-      line = ''
-    }
-
-    if (context.measureText(word).width <= maxWidth) {
-      line = word
-      continue
-    }
-
-    for (const character of word) {
-      if (line && context.measureText(line + character).width > maxWidth) {
-        lines.push(line)
-        if (lines.length === maxLines) break wrap
-        line = ''
-      }
-      line += character
-    }
-  }
-
-  if (lines.length < maxLines) {
-    if (line) lines.push(line)
-  } else {
-    const last = Array.from(lines[maxLines - 1])
-    while (last.length && context.measureText(last.join('').trimEnd() + '…').width > maxWidth) {
-      last.pop()
-    }
-    lines[maxLines - 1] = last.join('').trimEnd() + '…'
-  }
-  return lines
 }
 
 function drawCroppedImage(
@@ -327,6 +283,99 @@ async function renderInstagramSlidePng(
   return canvasToPngBytes(canvas)
 }
 
+/** How the closing image of the carousel sets the title, the own words and the line of feeling and names. */
+export function slideCardSpec(width: number, maxHeight: number): DayCardSpec {
+  return {
+    width,
+    maxHeight,
+    title: { font: `900 52px ${CANVAS_STORY_FONT}`, lineHeight: 54, maxLines: 2, scale: CANVAS_HEADING_SCALE },
+    words: { sizes: [60, 54, 48, 42, 36, 32], fontFor: (size) => `400 ${size}px ${CANVAS_STORY_FONT}`, lineHeightRatio: 1.4 },
+    details: { font: `600 30px ${CANVAS_META_FONT}`, lineHeight: 42, maxLines: 3 },
+    gap: 36,
+  }
+}
+
+/**
+ * The carousel's last image, made only when the day has own words, a feeling, people or places: the date as on the
+ * other images, the title, the own words as large as they fit, and one line of feeling and names.
+ */
+async function renderDayCardPng(
+  memoir: Pick<Memoir, 'title'>,
+  details: DayDetails,
+  style: ExportPageStyle,
+  date: string,
+  includeStamp: boolean,
+): Promise<Uint8Array> {
+  const canvas = document.createElement('canvas')
+  canvas.width = INSTAGRAM_FEED_SLIDE_WIDTH
+  canvas.height = INSTAGRAM_FEED_SLIDE_HEIGHT
+  const context = canvas.getContext('2d')
+  if (!context) {
+    throw new Error('instagram-slide-canvas-unavailable')
+  }
+
+  const dateFont = `900 72px ${CANVAS_STORY_FONT}`
+  const creditFont = `600 17px ${CANVAS_META_FONT}`
+  const margin = 64
+  const contentWidth = INSTAGRAM_FEED_SLIDE_WIDTH - margin * 2
+  const headerHeight = 112
+  const contentTop = headerHeight + 72
+  const ruleTop = INSTAGRAM_FEED_SLIDE_HEIGHT - (includeStamp ? 70 : 40)
+  const spec = slideCardSpec(contentWidth, ruleTop - 48 - contentTop)
+  await loadCanvasStoryFonts(
+    [dateFont, spec.title.font, spec.words.fontFor(spec.words.sizes[0]!), spec.details.font, ...(includeStamp ? [creditFont] : [])],
+    `${date} ${memoir.title} ${detailsLine(details)} ${details.ownWords} ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
+  )
+
+  context.textBaseline = 'top'
+  const card = layoutDayCard(context, memoir.title, details, spec)
+  // The block sits a little above the middle of the space between the date and the footer, so a short card does not hang from the top.
+  const blockTop = contentTop + Math.max(0, Math.floor((spec.maxHeight - card.height) / 2.4))
+
+  context.fillStyle = style.page
+  context.fillRect(0, 0, INSTAGRAM_FEED_SLIDE_WIDTH, INSTAGRAM_FEED_SLIDE_HEIGHT)
+  context.fillStyle = style.day.fill
+  context.fillRect(0, 0, INSTAGRAM_FEED_SLIDE_WIDTH, headerHeight)
+  context.fillStyle = style.day.onFill
+  context.font = dateFont
+  drawCanvasHeading(context, [date], margin, 20, 0)
+
+  context.fillStyle = style.ink
+  context.font = spec.title.font
+  drawCanvasHeading(context, card.titleLines, margin, blockTop + card.titleTop, spec.title.lineHeight)
+  if (card.words.lines.length) {
+    context.fillStyle = style.ink
+    context.font = spec.words.fontFor(card.words.size)
+    drawTextLines(context, card.words.lines, margin, blockTop + card.words.top, card.words.lineHeight, contentWidth, card.words.direction)
+  }
+  if (card.detailLines.length) {
+    context.fillStyle = style.accent
+    context.font = spec.details.font
+    card.detailLines.forEach((line, index) => {
+      context.fillText(line, margin, blockTop + card.detailsTop + index * spec.details.lineHeight)
+    })
+  }
+
+  context.fillStyle = style.line
+  context.fillRect(margin, ruleTop, contentWidth, 1)
+  if (includeStamp) {
+    drawExportCredit(context, margin, ruleTop + 15, style.muted)
+  }
+  drawDayColourStrip(context, style.day, 0, INSTAGRAM_FEED_SLIDE_HEIGHT - 8, INSTAGRAM_FEED_SLIDE_WIDTH)
+
+  return canvasToPngBytes(canvas)
+}
+
+/**
+ * What the carousel adds to the photo images: a closing card when there is something to put on it, else nothing.
+ * Returns the `renderDayCard` option of the carousel builders.
+ */
+function dayCardRenderer(memoir: Memoir, style: ExportPageStyle, date: string, includeStamp: boolean) {
+  const details = dayDetails(memoir)
+  if (!hasDayDetails(details)) return undefined
+  return () => renderDayCardPng(memoir, details, style, date, includeStamp)
+}
+
 export async function prepareInstagramSlideFiles(
   memoir: Memoir,
   options: ExportVisualOptions = {},
@@ -336,7 +385,7 @@ export async function prepareInstagramSlideFiles(
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
   const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
-  return renderInstagramFeedSlideFiles(memoir, { renderSlide })
+  return renderInstagramFeedSlideFiles(memoir, { renderSlide, renderDayCard: dayCardRenderer(memoir, style, date, includeStamp) })
 }
 
 export async function exportInstagramSlides(memoir: Memoir, options: ExportVisualOptions = {}) {
@@ -345,15 +394,40 @@ export async function exportInstagramSlides(memoir: Memoir, options: ExportVisua
   const style = await resolveExportPageStyle(memoir)
   const date = formatExportDate(memoirDay(memoir))
   const renderSlide = (slide: MemoirSlide) => renderInstagramSlidePng(slide, style, date, includeStamp)
+  const renderDayCard = dayCardRenderer(memoir, style, date, includeStamp)
 
   if (isNativeMobile()) {
-    const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide })
+    const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide, renderDayCard })
     await deliverBinaryFiles(files)
     return
   }
 
-  const bytes = await exportInstagramFeedSlides(memoir, { renderSlide })
+  const bytes = await exportInstagramFeedSlides(memoir, { renderSlide, renderDayCard })
   await deliverBinaryFile(buildMemoirFileName(memoir.title, 'instagram-slides.zip'), bytes, 'application/zip')
+}
+
+/** The fonts the poster uses, as canvas font strings. */
+export function posterFonts(): PosterFonts & { date: string; credit: string } {
+  return {
+    date: `900 124px ${CANVAS_STORY_FONT}`,
+    title: `900 64px ${CANVAS_STORY_FONT}`,
+    meta: `600 24px ${CANVAS_META_FONT}`,
+    quote: `400 34px ${CANVAS_STORY_FONT}`,
+    words: (size) => `400 ${size}px ${CANVAS_STORY_FONT}`,
+    credit: `600 17px ${CANVAS_META_FONT}`,
+  }
+}
+
+/** The line the poster sets under the grid for the story: the quote in quotation marks, or the summary. */
+export function posterQuoteText(memoir: Pick<Memoir, 'quote' | 'summary'>): string {
+  return memoir.quote ? `“${memoir.quote}”` : memoir.summary
+}
+
+/** "3 photos · Romantic", the poster's line under the title. */
+export function posterMetaText(memoir: Pick<Memoir, 'assets' | 'tone'>): string {
+  const count = memoir.assets.length
+  const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
+  return `${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`
 }
 
 export async function prepareContactSheetPosterFile(
@@ -362,8 +436,9 @@ export async function prepareContactSheetPosterFile(
 ): Promise<BinaryShareFile> {
   assertNotSealed(memoir)
   const includeStamp = options.includeStamp === true
-  const width = 1080
-  const height = 1350
+  const details = dayDetails(memoir)
+  const width = POSTER_WIDTH
+  const height = POSTER_HEIGHT
   const canvas = document.createElement('canvas')
   canvas.width = width
   canvas.height = height
@@ -372,86 +447,73 @@ export async function prepareContactSheetPosterFile(
     throw new Error('poster-canvas-unavailable')
   }
 
-  const quote = memoir.quote ? `“${memoir.quote}”` : memoir.summary
+  const quote = posterQuoteText(memoir)
   const date = formatExportDate(memoirDay(memoir))
-  const count = memoir.assets.length
-  const voice = memoir.tone.charAt(0).toUpperCase() + memoir.tone.slice(1)
-  const meta = `${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}`
-  const dateFont = `900 124px ${CANVAS_STORY_FONT}`
-  const titleFont = `900 64px ${CANVAS_STORY_FONT}`
-  const metaFont = `600 24px ${CANVAS_META_FONT}`
-  const quoteFont = `400 34px ${CANVAS_STORY_FONT}`
-  const creditFont = `600 17px ${CANVAS_META_FONT}`
+  const meta = posterMetaText(memoir)
+  const fonts = posterFonts()
   const [style, images] = await Promise.all([
     resolveExportPageStyle(memoir),
     Promise.all(memoir.assets.map((asset) => loadImage(asset.dataUrl))),
     loadCanvasStoryFonts(
-      [dateFont, titleFont, metaFont, quoteFont, ...(includeStamp ? [creditFont] : [])],
-      `${date} ${memoir.title} ${meta} ${quote}… ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
+      [fonts.date, fonts.title, fonts.meta, fonts.quote, fonts.words(30), ...(includeStamp ? [fonts.credit] : [])],
+      `${date} ${memoir.title} ${meta} ${quote}… ${detailsLine(details)} ${details.ownWords} ${includeStamp ? EXPORT_STAMP_TEXT : ''}`,
     ),
   ])
 
-  const margin = 64
-  const contentWidth = width - margin * 2
-  const titleTop = 152
-  const titleLineHeight = 64
+  ctx.textBaseline = 'top'
+  const layout = layoutPoster(
+    ctx,
+    { title: memoir.title, meta, quote, photoCount: images.length, details, includeStamp },
+    fonts,
+  )
+  const { margin, contentWidth } = layout
+
   ctx.fillStyle = style.page
   ctx.fillRect(0, 0, width, height)
-  ctx.textBaseline = 'top'
-
-  ctx.font = titleFont
-  const titleLines = wrapCanvasText(ctx, memoir.title, contentWidth / CANVAS_HEADING_SCALE, 2)
-  const metaTop = titleTop + titleLines.length * titleLineHeight + 12
-  const headerHeight = metaTop + 58
   ctx.fillStyle = style.day.fill
-  ctx.fillRect(0, 0, width, headerHeight)
+  ctx.fillRect(0, 0, width, layout.headerHeight)
   ctx.fillStyle = style.day.onFill
-  ctx.font = dateFont
+  ctx.font = fonts.date
   drawCanvasHeading(ctx, [date], margin, 32, 0)
-  ctx.font = titleFont
-  drawCanvasHeading(ctx, titleLines, margin, titleTop, titleLineHeight)
-  ctx.font = metaFont
-  ctx.fillText(meta, margin, metaTop)
-
-  ctx.font = quoteFont
-  const quoteLines = wrapCanvasText(ctx, quote, contentWidth - 26, 3)
-  const quoteLineHeight = 46
-  const quoteHeight = quoteLines.length * quoteLineHeight
-  const quoteGap = quoteLines.length ? 28 : 0
-  const footerTop = height - (includeStamp ? 74 : 40)
-
-  const gridTop = headerHeight + 32
-  const cols = count <= 4 ? 2 : 3
-  const rows = Math.max(1, Math.ceil(count / cols))
-  const gridHeight = footerTop - 24 - quoteGap - quoteHeight - gridTop
-  const gap = 4
-  const cellWidth = (contentWidth - gap * (cols - 1)) / cols
-  const cellHeight = (gridHeight - gap * (rows - 1)) / rows
-
-  images.forEach((image, index) => {
-    const col = index % cols
-    const row = Math.floor(index / cols)
-    const rowCount = Math.min(cols, count - row * cols)
-    const rowOffset = (cols - rowCount) * (cellWidth + gap) / 2
-    const x = margin + rowOffset + col * (cellWidth + gap)
-    const y = gridTop + row * (cellHeight + gap)
-    drawCroppedImage(ctx, image, x, y, cellWidth, cellHeight)
+  ctx.font = fonts.title
+  drawCanvasHeading(ctx, layout.titleLines, margin, layout.titleTop, layout.titleLineHeight)
+  ctx.font = fonts.meta
+  layout.metaLines.forEach((line, index) => {
+    ctx.fillText(line, margin, layout.metaTop + index * layout.metaLineHeight)
   })
 
-  if (quoteLines.length) {
-    const quoteTop = count ? gridTop + gridHeight + quoteGap : gridTop
+  const count = images.length
+  images.forEach((image, index) => {
+    const col = index % layout.cols
+    const row = Math.floor(index / layout.cols)
+    const rowCount = Math.min(layout.cols, count - row * layout.cols)
+    const rowOffset = (layout.cols - rowCount) * (layout.cellWidth + layout.gap) / 2
+    const x = margin + rowOffset + col * (layout.cellWidth + layout.gap)
+    const y = layout.gridTop + row * (layout.cellHeight + layout.gap)
+    drawCroppedImage(ctx, image, x, y, layout.cellWidth, layout.cellHeight)
+  })
+
+  if (layout.words.lines.length) {
+    ctx.fillStyle = style.ink
+    ctx.fillRect(margin, layout.words.ruleTop, contentWidth, 2)
+    ctx.font = fonts.words(layout.words.size)
+    drawTextLines(ctx, layout.words.lines, margin, layout.words.top, layout.words.lineHeight, contentWidth, layout.words.direction)
+  }
+
+  if (layout.quoteLines.length) {
     ctx.fillStyle = style.accent
-    ctx.fillRect(margin, quoteTop, 6, quoteHeight)
+    ctx.fillRect(margin, layout.quoteTop, 6, layout.quoteHeight)
     ctx.fillStyle = style.inkSoft
-    quoteLines.forEach((line, index) => {
-      ctx.fillText(line, margin + 26, quoteTop + index * quoteLineHeight)
+    ctx.font = fonts.quote
+    layout.quoteLines.forEach((line, index) => {
+      ctx.fillText(line, margin + 26, layout.quoteTop + index * layout.quoteLineHeight)
     })
   }
 
   ctx.fillStyle = style.line
-  ctx.fillRect(margin, footerTop, contentWidth, 1)
+  ctx.fillRect(margin, layout.footerTop, contentWidth, 1)
   if (includeStamp) {
-    drawExportCredit(ctx, margin, footerTop + 15, style.muted)
+    drawExportCredit(ctx, margin, layout.footerTop + 15, style.muted)
   }
   drawDayColourStrip(ctx, style.day, 0, height - 8, width)
 

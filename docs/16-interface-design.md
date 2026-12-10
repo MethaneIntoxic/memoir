@@ -145,3 +145,8 @@ Exports are the same day book page, flattened: a day-colour header block with th
 chapters and the day colour strip. Canvas exports use Archivo (wait for `document.fonts`); the HTML export
 uses `'Archivo', 'Arial Narrow', 'Roboto Condensed', system-ui, sans-serif` (no network fonts). Optional
 one-line credit "Made with Memoir · memoir.memoir-press.workers.dev".
+
+A day's own words, how it felt, and who and where it was with show in every export, in the same words as the Reader ("Felt good", "With Maya, Sam", "In
+Lisbon"; more than three names are counted, "With Mum, Sam, Jo and 4 more"). The web page and print carry them in the cover and in an "In your words"
+note; the slideshow, the carousel and the video end with a card on the day's colour; the poster sets one line in the header and the own words in a ruled
+block under the photos. A field with nothing in it takes no room, and a sealed memoir shows none of it (details in docs/20).

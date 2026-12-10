@@ -81,3 +81,58 @@ test('renderInstagramFeedSlideFiles exposes ordered PNGs for native carousel sha
   assert.ok(files.every((file) => file.mimeType === 'image/png'))
   assert.deepEqual([...files[2].content], [3, 3])
 })
+
+test('a closing day card is added after the photo images, in the zip, its manifest and the native file list', async () => {
+  const memoir = createSampleMemoir()
+  const card = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 99])
+  const options = {
+    renderSlide: (slide) => new Uint8Array([slide.index]),
+    renderDayCard: async () => card,
+  }
+
+  const files = await renderInstagramFeedSlideFiles(memoir, options)
+  assert.deepEqual(files.map((file) => file.name), [
+    '01-train-window-keepsake.png',
+    '02-train-window-keepsake.png',
+    '03-train-window-keepsake.png',
+    '04-train-window-keepsake-day.png',
+  ])
+  assert.equal(files[3].mimeType, 'image/png')
+  assert.deepEqual([...files[3].content], [...card])
+
+  const entries = decodeZip(await exportInstagramFeedSlides(memoir, options))
+  assert.deepEqual([...entries.keys()], [
+    'manifest.json',
+    'slides/01-train-window-keepsake.png',
+    'slides/02-train-window-keepsake.png',
+    'slides/03-train-window-keepsake.png',
+    'slides/04-train-window-keepsake-day.png',
+  ])
+  const manifest = JSON.parse(new TextDecoder().decode(entries.get('manifest.json')))
+  assert.equal(manifest.slideCount, 4)
+  assert.deepEqual(manifest.slides[3], { index: 4, path: 'slides/04-train-window-keepsake-day.png', kind: 'day-card' })
+  // The photo entries are as they were.
+  assert.deepEqual(Object.keys(manifest.slides[0]), ['index', 'path', 'sectionId', 'assetId'])
+})
+
+test('no card is added when the app has nothing to put on it, so the files are as before', async () => {
+  const memoir = createSampleMemoir()
+  const renderSlide = (slide) => new Uint8Array([slide.index])
+  const plain = await exportInstagramFeedSlides(memoir, { renderSlide })
+  for (const renderDayCard of [undefined, () => null, async () => undefined]) {
+    const files = await renderInstagramFeedSlideFiles(memoir, { renderSlide, renderDayCard })
+    assert.equal(files.length, 3)
+    const manifest = JSON.parse(new TextDecoder().decode(decodeZip(await exportInstagramFeedSlides(memoir, { renderSlide, renderDayCard })).get('manifest.json')))
+    assert.equal(manifest.slideCount, 3)
+  }
+  const manifest = JSON.parse(new TextDecoder().decode(decodeZip(plain).get('manifest.json')))
+  assert.equal(manifest.slideCount, 3)
+  assert.equal(manifest.slides.some((slide) => 'kind' in slide), false)
+})
+
+test('a day card that is not bytes is refused, as a photo image is', async () => {
+  await assert.rejects(
+    renderInstagramFeedSlideFiles(createSampleMemoir(), { renderSlide: () => new Uint8Array([1]), renderDayCard: () => 'not bytes' }),
+    /invalid-instagram-slide-render:day-card/,
+  )
+})
