@@ -2009,9 +2009,9 @@ Release A pick up. Review round 1 changed several things below; they say so.
   older build's Delete all, a clear that finished at launch, or the last memoir removed one by one; but not while the empty list may be
   wrong (the library failed to load, its size is unknown, records are damaged, a Delete all is pending, the library is read-only). "Changed
   since" is the latest memoir `updatedAt`, **measured from the last saved backup, never from a share (review round 2)**: a share may have
-  been cancelled, so a library that was edited before the share and never saved as a backup is still reminded (14 days after the share),
-  whether or not it is edited again. With a share and no saved backup, it is measured from the first sight of the library; with neither,
-  there is nothing to measure from and any memoir counts, as before. **A time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
+  been cancelled, so a library that was never saved as a backup is still reminded 14 days after a share, edited again or not. **A library
+  with no saved backup always counts as changed** (a share alone never silences the reminder for good); with a saved backup, changes are
+  measured from it. **A time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
   on a device whose clock ran ahead does not stay "newer than every backup" for ever. Dismissing writes the 7-day snooze. The same line in
   Settings ignores the snooze: the snooze is for the bar. Wording: "Your last backup was 12 days ago." / "You last shared a backup 12 days
   ago." / "Your library hasn't been backed up yet.", then "A backup keeps your memoirs safe." (or, when not persisted, "This device may clear
@@ -2061,7 +2061,7 @@ Release A pick up. Review round 1 changed several things below; they say so.
     "... if it runs short of room" -> "... short of space".
   A copy test (`copy-review.test.ts`) checks every line of 5a, 5b and 5c against the docs 16 rules (no exclamation marks, the banned
   words, sentence case, no "archive", no "you deleted" for an older build's Delete all, no sealed memoir named, buttons are verbs).
-- *Tests.* 93 new (1305 before, 1398 after, in the app suite). `storage-health.test.ts` (8 -> 43): the thresholds at both edges on a small and
+- *Tests.* 94 new (1305 before, 1399 after, in the app suite). `storage-health.test.ts` (8 -> 44): the thresholds at both edges on a small and
   a large quota; `navigator.storage` missing, `estimate` throwing, hanging, lacking numbers, quota 0; the advisory room check (edges, zero
   bytes, no timeout hang) and that nothing in the module refuses a save; `persist()`; the reminder with a fake clock over weeks (30, 14,
   changed since, a share holding 14 days, a backup 30, first sight, snooze 7 days, a snooze with a future time, the low-storage snooze
@@ -2090,7 +2090,8 @@ Release A pick up. Review round 1 changed several things below; they say so.
   moves and the persist question removed). **Two did not fail and are the same program:** the plan reading `readReminderSince() ?? lastBackupAt`
   (a backup already counts from its own time, so using it as the first-sight time changes nothing), and a no-op edit to `describeSharedStatus`.
   The plan can no longer be given a first-sight time by `App.tsx` at all (`planStorageUiFromStore` takes none).
-- *Review round 2 mutations.* Fourteen more, all caught (the four call-site changes of the review, as the closest equivalents now that the
+- *Review round 2 mutations.* Fourteen more, all caught (a fifteenth, reverting the baseline for a library with no saved backup to first sight,
+  is caught by the test of a never-backed-up library untouched since first sight that shares once and is reminded on day 14 and not before) (the four call-site changes of the review, as the closest equivalents now that the
   call sites hold no made-up values: the load-failed flag fixed to true, the two outcome fields swapped, the dismissal fixed to the reminder bar,
   and the list reduced above 1000 memoirs; a share hiding changes, the baseline with no first sight or none at all; focus without
   `preventScroll` in both moves; the timeout missing on `estimate()`, on `persisted()`, not passed on by `readSpaceStatus`, and the two

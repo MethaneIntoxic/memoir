@@ -549,13 +549,16 @@ test("a backup handed to a phone's share sheet counts: it restarts the clock and
   // The other way round, the saved backup is the later one.
   assert.deepEqual(evaluateBackupReminder({ ...base, lastBackupAt: daysBefore(31), lastAttemptAt: daysBefore(40) }), { due: true, basis: 'backup', lastAt: daysBefore(31) })
   // A share is not a backup (the person may have cancelled it), so an edit that came before the share still counts as "changed since":
-  // with no saved backup the change is measured from the first sight of the library, and the share does not hide it.
+  // with no saved backup the library always counts as changed, and the share does not hide it.
   assert.deepEqual(
     evaluateBackupReminder({ ...base, changedAt: daysBefore(50), lastBackupAt: null, lastAttemptAt: daysBefore(31) }),
     { due: true, basis: 'share', lastAt: daysBefore(31) },
   )
-  // Nothing changed since the first sight: nothing to be reminded of.
-  assert.deepEqual(evaluateBackupReminder({ ...base, changedAt: daysBefore(500), lastBackupAt: null, lastAttemptAt: daysBefore(31) }), { due: false })
+  // Even a library untouched since long before its first sight is reminded: nothing was ever saved as a backup.
+  assert.deepEqual(
+    evaluateBackupReminder({ ...base, changedAt: daysBefore(500), lastBackupAt: null, lastAttemptAt: daysBefore(31) }),
+    { due: true, basis: 'share', lastAt: daysBefore(31) },
+  )
   // With a saved backup, the change is measured from that backup, not from the later share: edited after the backup, shared, never edited again.
   assert.deepEqual(
     evaluateBackupReminder({ ...base, changedAt: daysBefore(35), lastBackupAt: daysBefore(40), lastAttemptAt: daysBefore(31) }),
@@ -873,4 +876,23 @@ test('a browser that answers at once is not waited for, and one that throws, eve
   assert.deepEqual(await readStorageHealth(null), { supported: false, persisted: null, usageBytes: null, quotaBytes: null })
   // A value that is not a boolean is not an answer.
   assert.equal((await readStorageHealth({ persisted: (async () => 'yes') as never })).persisted, null)
+})
+
+test('a never-backed-up library that is untouched since its first sight, shares once, is reminded 14 days later and not before', () => {
+  const sharedAt = new Date('2026-03-01T10:00:00.000Z')
+  const at = (days: number) => new Date(sharedAt.getTime() + days * DAY_MS)
+  // First seen and last edited 40 days before the share; nothing saved as a backup, one share (cancelled or not: the app cannot tell).
+  const library = {
+    memoirCount: 3,
+    changedAt: new Date(sharedAt.getTime() - 40 * DAY_MS).toISOString(),
+    sinceAt: new Date(sharedAt.getTime() - 40 * DAY_MS).toISOString(),
+    lastBackupAt: null,
+    lastAttemptAt: sharedAt.toISOString(),
+    persistenceDenied: false,
+  }
+  for (const days of [0, 1, 7, 13]) assert.equal(evaluateBackupReminder({ ...library, now: at(days) }).due, false, `day ${days}: not yet`)
+  assert.deepEqual(evaluateBackupReminder({ ...library, now: at(14) }), { due: true, basis: 'share', lastAt: sharedAt.toISOString() })
+  assert.equal(evaluateBackupReminder({ ...library, now: at(200) }).due, true, 'and it does not go away on its own')
+  // Once a backup is saved, changes are measured from it: untouched since, the reminder is over.
+  assert.equal(evaluateBackupReminder({ ...library, lastBackupAt: at(15).toISOString(), now: at(60) }).due, false)
 })

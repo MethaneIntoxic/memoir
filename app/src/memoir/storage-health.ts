@@ -635,10 +635,10 @@ export function evaluateBackupReminder(input: BackupReminderInput): BackupRemind
     return { due: false }
   }
 
-  // "Changed since" is measured from the last real backup. A share-sheet attempt does not move it (it may have been cancelled, and a library
-  // that is not edited after it must still be reminded of): with a share and no backup it is measured from the first sight of the library.
+  // "Changed since" is measured from the last saved backup only. A share-sheet attempt does not move it (it may have been cancelled), and a
+  // library with no saved backup always counts as changed: a share alone must never silence the reminder for good.
   const changedMs = latestMs([input.changedAt])
-  const changedSinceMs = backedUpMs ?? (attemptMs !== null ? sinceMs : null)
+  const changedSinceMs = backedUpMs
   if (changedMs === null || (changedSinceMs !== null && changedMs <= changedSinceMs)) {
     return { due: false }
   }
