@@ -43,7 +43,11 @@ export function describeError(error) {
 
 /** The scratch database names for a prefix, so a caller can delete every one of them when it is done. */
 export function scratchDatabaseNames(prefix) {
-  return [`${prefix}.old`, `${prefix}.new`, `${prefix}.form-dataUrl`, `${prefix}.form-bytes`, `${prefix}.form-blob`, `${prefix}.wall`]
+  return [
+    `${prefix}.old`, `${prefix}.new`, `${prefix}.form-dataUrl`, `${prefix}.form-bytes`, `${prefix}.form-blob`, `${prefix}.wall`,
+    // The listing, estimate() and library checks (5d): stand-ins for `memoir.client` and `memoir.library`, never the real ones.
+    `${prefix}.listing`, `${prefix}.estimate`, `${prefix}.client`, `${prefix}.library`,
+  ]
 }
 
 /* ---------- IndexedDB helpers ---------- */
@@ -429,16 +433,19 @@ function wallVerdict(steps, stopped, stepsMib) {
 
 /**
  * The `attempt` for runValueSizeProbe on a real IndexedDB, in one scratch database.
+ * `kind` is what one value is made of: 'string' is an ASCII string, one byte a character, which is what the app's record is made of (a
+ * library is mostly photo data URLs) and so the shape the 127 MiB wall of docs/19 2.1 was measured on; 'bytes' is a typed array of the same
+ * size, for comparison (an engine may store it differently).
  * Returns { attempt, finish }. `finish()` closes the database and deletes it; call it when done.
  */
-export function createValueAttempt(indexedDB, databaseName) {
+export function createValueAttempt(indexedDB, databaseName, kind = 'string') {
   let db = null
   return {
     async attempt(bytes) {
       if (!db) db = await openDatabase(indexedDB, databaseName, (d) => d.createObjectStore('wall'))
       let value
       try {
-        value = new Uint8Array(bytes)
+        value = kind === 'bytes' ? new Uint8Array(bytes) : 'A'.repeat(bytes)
       } catch (error) {
         throw new Error(`could not allocate ${bytes} bytes (${describeError(error)})`)
       }

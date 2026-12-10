@@ -51,7 +51,7 @@ export function runValueSizeProbe(options: {
   now?: () => number
   sleep?: () => Promise<void>
 }): Promise<WallResult>
-export function createValueAttempt(indexedDB: IDBFactoryLike, databaseName: string): { attempt: (bytes: number) => Promise<void>; finish: () => Promise<DeleteOutcome> }
+export function createValueAttempt(indexedDB: IDBFactoryLike, databaseName: string, kind?: 'string' | 'bytes'): { attempt: (bytes: number) => Promise<void>; finish: () => Promise<DeleteOutcome> }
 export function formatWallResult(result: WallResult): string[]
 
 export type LocksLike = {
