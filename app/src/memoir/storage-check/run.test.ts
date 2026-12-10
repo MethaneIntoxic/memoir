@@ -140,6 +140,7 @@ test('the library check opens its stand-ins by their scratch names, and only the
   assert.ok(opened.has('memoir.storage-check.client') && opened.has('memoir.storage-check.library'), [...opened].join())
   for (const name of opened) assert.equal(isScratchDatabaseName(name), true, String(name))
   assert.equal(page.realSnapshot(), page.before)
+  assert.deepEqual(page.browser.idb.snapshot().databases.map((db) => db.name).sort(), [...REAL].sort(), 'the check deleted its scratch databases itself')
 })
 
 test('leftovers of a killed tab are cleared on open, including a scratch name nobody lists by hand, and the real databases stay', async () => {

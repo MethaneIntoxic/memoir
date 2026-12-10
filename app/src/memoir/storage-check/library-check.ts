@@ -203,6 +203,8 @@ async function runMigration(env: LibraryCheckEnv, kind: RunKind, label: string):
   if (waiter) { try { await waiter } catch { /* the wait is what is measured */ } }
   const stall = sampler.stop()
   const phases: Record<string, number> = {}
+  // The run reports a phase when it begins; what came before the first report is the open, the gates and the read of the old record.
+  phases['start (open, gates, read of the old record)'] = roundMs((phaseStarts[0]?.at ?? endedAt) - startedAt)
   phaseStarts.forEach((entry, index) => { phases[entry.phase] = roundMs((phaseStarts[index + 1]?.at ?? endedAt) - entry.at) })
   const gaps = fenceTimes.slice(1).map((t, index) => t - fenceTimes[index])
   const run: RunStats = {

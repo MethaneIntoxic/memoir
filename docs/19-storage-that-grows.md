@@ -131,7 +131,7 @@ The wall is 133,169,152 bytes (127 MiB) for one value. Where it lands:
 | 3 | 0.33 MB | about 400 |
 
 I measured Chrome only. Electron and Android WebView use the same engine, so expect the same wall. iOS
-WKWebView was not measured (the in-app debug page in phase 5d exists to measure it). Structured clone of
+WKWebView was not measured (the in-app debug page of phase 5d exists to measure it; it has been built and run on Chrome only, see Results (Chrome headless)). Structured clone of
 the library costs about as much as the put itself (260 ms at 120 memoirs), and every save also holds the old
 and new copies in memory.
 
@@ -1803,7 +1803,7 @@ and what 5b, 5c and 5d pick up:
   (which counts it and goes on) lets the rest of the backup in.
 - *For 5c (done, see As built (5c)).* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
   reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
-- *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
+- *For 5d (done, see As built (5d)).* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
   there. It should also print `indexedDB.databases()` next to a plain open of `memoir.library` on each engine, to show
   whether the listing is complete (the facade does not rely on it alone, see the two guards above).
 
@@ -1934,7 +1934,7 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts`; each fix alone is enough for it, so it fails only with both undone (it pins the case, not each fix).
 - *For 5c (done, see As built (5c)).* Nothing was needed from 5b: quota, the reminder and `recordBackup` were as they were (a backup records its time as before, only when it
   delivered the file; the reminder still reads `memoir.last-backup.v1`). 5c added the share-sheet attempt time beside it.
-- *For 5d.* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
+- *For 5d (done in Chrome, see As built (5d)).* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
   figures to look at on a device: a backup of a large library (the file is still built whole) and a restore of a large file (read whole).
   A streaming ZIP writer and reader are not planned; 8a and 8b change how much the app holds and may make them worth it.
 - *Not done, on purpose.* The copy review (the new "in the backup without a photo" line and the Delete-all-during-restore message; **done in 5c**, the first line was reworded, the second kept); a
@@ -2103,7 +2103,7 @@ Release A pick up. Review round 1 changed several things below; they say so.
   `privacy.ts` is untouched); a toast or a second line when a save is refused (it is the browser's refusal and the existing notice words it);
   the restore's line "renamed ... new id" in `describeRestoreOutcome`, which predates 5b and still says "id" (seen, left); the iOS
   and Android native change for the share result (above); the thresholds themselves, which wait for device numbers (below).
-- *For 5d.* Print `estimate()` usage and quota and `persisted()` on each engine and each store (Chrome, Safari, Firefox, Electron,
+- *For 5d (done in Chrome; the other engines need a device, see As built (5d)).* Print `estimate()` usage and quota and `persisted()` on each engine and each store (Chrome, Safari, Firefox, Electron,
   both WebViews): they settle whether 70% / 90% and 200 / 50 MB are right, in particular on iOS (where `estimate()` may be coarse or
   missing) and where a quota is a share of free disk (the absolute lines only matter on small quotas). Also print how long
   `estimate()` takes and whether it is right after a large write: both decide whether the refusal before a write (deferred above, library
@@ -2115,6 +2115,122 @@ Release A pick up. Review round 1 changed several things below; they say so.
   reminder at 30 days (14 after a share, 14 when not persisted); check on Android and iOS that the share sheet records an attempt, shows
   "You last shared a backup ..." and does not change "Last backed up"; check that an older build ignores the new keys. For 8a:
   `meta.stats` replaces the count in `App.tsx` (see deviation 5).
+
+**As built (5d)** (`storage-check/` in `app/src/memoir/`: `StorageCheckEntry.tsx` (lazy), `StorageCheckPage.tsx`, `route.ts`, `scratch.ts`,
+`scratch-env.ts` (new), `real-look.ts` (new), `checks.ts` (new), `memoirs.ts` (new), `library-check.ts` (new), `run.ts` (new), `measure-core.mjs`
+(shared with `tools/storage-measure/measure.mjs`), `fake-scratch-idb.ts`; `app/scripts/storage-check.mjs` (new); tests in `run.test.ts` (new),
+`checks.test.ts` (new), `scratch.test.ts`, `measure-core.test.ts`). The places where the build chose, what it measured, and what still needs a
+device. A first, smaller page (the 4 size steps and the lock test) was in the line this branch came from; this phase extended it.
+
+- *Entry.* Only on load with `#storage-check` (`route.ts`, an exact match on the hash); `main.tsx` decides once, so the running app never
+  opens it, and a `hashchange` or `popstate` away from the page reloads into the app. The page is a lazy chunk (`StorageCheckPage-*.js`, 44.7 kB,
+  16.4 kB gzip) and is not loaded in a normal launch. The main bundle grew from 507.26 kB to 508.00 kB (gzip 159.82 to 160.05), because
+  more of `storage-health.ts` is now reachable from the main chunk (the lazy page imports it); it is not the page itself. Nothing in the app links to it.
+- *Scratch only.* Every database is one of the ten `memoir.storage-check*` names. `scratch.ts` wraps `indexedDB` in a guard that refuses to open
+  or delete any other name (and the real `memoir.client` and `memoir.library` are in `scratch.ts` only, a source-contract test pins this).
+  The library code is run on **renamed stand-ins**: `createRenamingFactory` maps `memoir.client` to `memoir.storage-check.client` and
+  `memoir.library` to `memoir.storage-check.library` beneath the guard; `localStorage` is an in-memory `Storage` (`createMemoryStorage`) so no key
+  of the page's origin is read or written; and the Web Lock names get the prefix `memoir.storage-check.` (`createTimedLocks`, which also times
+  queue, grant and release). On open the page lists databases (where `databases()` exists) and deletes every scratch one it finds, plus the ten known
+  names where listing is missing; after each section it deletes again and prints how many requests were made.
+- *The one look at the real databases* (`real-look.ts`, read only): `plainOpen(name)` opens with no version and aborts in `upgradeneeded`, so a
+  database that is absent stays absent; the answer is printed next to `indexedDB.databases()` for `memoir.client` and `memoir.library` (rehearsal 4),
+  with the verdict complete, INCOMPLETE (a database that opens but is not listed) or STALE (listed but absent), and `peekLibraryMeta(...,
+  {trustListing: false})` shows what the facade would see. The listing is read again after, and a WARNING is printed if the look changed it. That is
+  all the page does to real data; the text on the page says so.
+- *What the page runs* ("Run everything", in this order, or each part alone; "Stop" ends at the next step): the cleanup and the lock test (six
+  behaviours); `estimate()` and `persisted()`; the listing check, on the real databases and on a scratch database that is created, closed, upgraded
+  and deleted; the 5c check (`estimate()` timed five times, then a 32 MB random write sampled at 0, 250, 1000 and 3000 ms and again after deleting it,
+  `judgeSpace` and `checkRoomForSave` against the live numbers); the migration of a scratch copy of an old record (N memoirs of 10 photos, 100 to 107 KB
+  each) with reconcile off, on the Web Lock and again on the lease; `facade.backup()` and `facade.restore()` on the migrated scratch library
+  (the real `runLibraryBackup` and `runLibraryRestore`); the measurement of today's layout against the new one; and the value-size wall.
+  The scratch migration stops at the migration module and builds the facade over the migrated library: `storage.ts` reads `window.indexedDB`,
+  `localStorage` and `navigator.locks` directly on the old layout, so the facade itself cannot be pointed at scratch before the migration.
+- *The wall.* 8, 16, 32, 64, 96, 120 and 128 MiB (the sizes are an input of `run.ts`); 160 MiB is the opt-in checkbox; it stops at the first failure.
+  It writes one string with one byte a character (the shape of the app's record) and then one typed array, because the two clone differently.
+- *Output.* A text area with plain lines, a "Copy results" button, and `data-state` and `data-finished` on `main` for the script. The page prints the
+  checks and its own verdicts; it does not decide anything for the app.
+- *The script.* `app/scripts/storage-check.mjs` (not in `npm test`). Run it from `app/`: `npm run build && NODE_PATH=$(npm root -g) node
+  scripts/storage-check.mjs --memoirs 120 --heavy` (Playwright is a global, as in the other scripts; nothing is installed). It serves `dist` on
+  127.0.0.1, starts a plain `chrome --headless=new` with a temporary profile, `--enable-precise-memory-info` and `--js-flags="--expose-gc"`, drives it over
+  CDP, clicks the button, waits for `data-state=ready` and writes the text area to `--out` with `# ` header lines (browser version, time taken,
+  quota note, and the highest resident memory of all the browser's processes, sampled from `/proc`). Flags: `--memoirs N`, `--heavy` (the 160 MiB
+  step), `--quota MiB` (CDP `Storage.overrideQuotaForOrigin`), `--only quick|migration|library|wall`, `--out`, `--dist`, `--chrome`,
+  `--playwright-launch` (let Playwright start the browser), `--timeout-minutes`. `--browser firefox|webkit` is passed to Playwright and
+  only works where those browsers are installed (here they are not).
+- *Where the run differs from the text.* (1) The wall depends on how Chromium is started: with `chrome --headless=new --user-data-dir` (as the
+  script does) a value of 128 MiB fails and 120 MiB saves, as in 2.1; started by Playwright (`launch` with a persistent context, or `executablePath`)
+  160 MiB saves, so a Playwright-driven run can say "no wall" about a browser that has one. The script starts the browser itself for that reason;
+  `--playwright-launch` is kept to show the difference. A Playwright non-persistent launch (in-memory profile) did show the wall (127 MiB, measured
+  once by hand). (2) A forced low quota (`--quota`) is accepted by CDP and has **no effect** in this headless Chrome 158 (`estimate()` and writes are
+  unchanged, from the page's session; the browser session answers "Internal error"); the script prints a WARNING line when the quota did not
+  show. A low quota has to be simulated in headed devtools ("Simulate custom storage quota"), which is Release A's rehearsal. (3) The backup and
+  restore memory is the JS heap only (`performance.memory` after a collection); photo strings read from the database, the file and its Blob can sit outside it, so the
+  highest resident memory of all processes is printed next to it.
+
+**Results (Chrome headless)** (Chrome 158.0.8127.88 on Linux, 4 cores, 16 GB, a fresh profile, plain `chrome --headless=new` over CDP; the
+output is `final-120-heavy.txt` of the run, not kept in the repo). Desktop numbers: a phone is 3 to 10 times slower and has less memory.
+
+| Item | Result |
+|---|---|
+| `navigator.locks` | present and all six behaviours work (exclusive, `ifAvailable` refused while held, shared refused while exclusive, granted after release, queue in order, abort by signal) |
+| `estimate()` | 0.3 to 1.6 ms a call (median 0.5 ms); quota 10240 MB, usage 0.0 MB on a fresh profile; `usageDetails` empty; `persisted()` false (1.5 ms) |
+| `estimate()` after a large write | a 32 MB random value showed as +32.1 MB (100%) at 0, 250, 1000 and 3000 ms, and +0.0 MB at once after deleting it |
+| `checkRoomForSave` against the live numbers | 1 MiB fits, just under free/1.3 fits, exactly free is refused; 0.5 to 1.3 ms |
+| 5c thresholds on this quota | 70% and 90% decide; the two absolute lines (200 and 50 MiB free) decide only below a quota of 666.7 MB and 500 MB |
+| `indexedDB.databases()` | complete on a fresh profile (no real database exists, the listing is empty); a scratch database is listed at v1 when created, still at v1 closed, at v2 after an upgrade, not listed after delete |
+| Migration of a scratch old record, 25 / 50 / 100 / 120 memoirs (old record about 25 to 122 MB) | Web Lock path 498 / 992 / 1844 / 2147 ms, lock held the same time; a save asked for in the same tab waited 278 / 777 / 1518 / 1735 ms (4a's design: the lock is held for the whole run); longest gap between two fenced transactions 242 / 323 / 429 / 412 ms; longest stall of the main thread 43 / 114 / 176 / 262 ms; reading the old record is 300 to 640 ms of it |
+| Same on the lease (no Web Lock) | 213 / 356 / 390 / 438 ms longest gap; that is 0.3% of the 120 s lease at 120 memoirs |
+| `facade.backup()` | file 19.3 / 38.6 / 77.1 / 92.5 MB in 353 / 666 / 1522 / 1978 ms |
+| `facade.restore()` of that file | 1134 / 2293 / 4403 / 5361 ms, every memoir "unchanged" |
+| Memory (JS heap only, after a collection) | before 8 to 10 MB; backup peak +48 / +63 / +104 / +105 MB; restore peak +87 / +142 / +275 / +318 MB |
+| Highest resident memory, all browser processes | 1330 / 1668 / 2284 / 2414 MB for the four sizes (1.1 to 1.4 GB with no library check running) |
+| Value-size wall | 120 MiB saved, 128 MiB failed with `UnknownError: The serialized keys and/or value are too large (size=134217776 bytes, max=133169152 bytes)`; string and typed array alike; 160 MiB is not reached; none under a Playwright launch (see above) |
+| Forced quota (CDP) | no effect in headless 158 (see above) |
+| Time of the whole run, 120 memoirs, heavy | 36 s |
+
+- *What the numbers say.* (1) **Lease renewal:** no stretch without a fenced transaction came near a lease, even at 120 memoirs (the longest
+  gap is 0.4 s against 120 s). A phone 10 times slower is still 4 s; the open question of 4a ("does any plan or hash take longer than a lease") is
+  **answered for Chrome desktop** and stays open for a phone. (2) **Migration lock hold:** about 2 s at 120 memoirs (a 122 MB old record, which
+  is the size of the wall), so a save in the same tab waits as long as the run does; a phone could make that tens of seconds. The per-batch lock
+  that would fix it is 4a's to change and is still B's decision. A library bigger than the wall cannot exist in the old layout in a
+  wall-enforcing profile, so 120 memoirs is the largest old record this page needs to try. (3) **Memory:** the backup file is built whole
+  (+105 MB of JS heap at 120 memoirs, 92.5 MB of file) and the restore reads it whole and merges (+324 MB); both fit a desktop and are the
+  figures to look at on a phone (jetsam), see "needs a device". (4) **`estimate()`** was fast, exact and immediate in Chrome, so nothing here
+  rules out the refusal before a write for the library layout; but Chrome is the engine where it was always trusted (2.1 and 3.12 say Safari and
+  the WebViews are the doubtful ones). The decision stays deferred. (5) **Thresholds:** nothing here changes the 5c thresholds (70% and 90%,
+  200 and 50 MiB free): on a 10 GB quota the percentages decide, and the absolute lines are for small quotas that this run could not simulate.
+  **The decision of 3.12 stays as built in 5c** (no refusal before a save).
+- *For 5d, item by item* (the list of the 5a to 5c "For 5d" bullets, the risks table and rehearsal step 4):
+  - `estimate()` usage, quota, timing and `persisted()` per engine (5c): **done in Chrome only**; Firefox, Safari, Electron and both WebViews need a device.
+  - Is `estimate()` right straight after a large write, so the refusal before a write can be turned on (5c, 3.12): **done in Chrome only** (yes); the other engines
+    need a device, and the answer there is what turns the refusal on or leaves it off.
+  - `checkRoomForSave` against a real browser (5c): **done in Chrome only**; the page prints it on every engine it runs on.
+  - `indexedDB.databases()` beside a plain open and the listing's completeness (4b, rehearsal step 4): **done here** for the mechanism (the page prints both and a verdict,
+    and tests detect an incomplete listing); on a real, migrated library on each engine it **needs a device** (Chrome's fresh profile has no real database to compare).
+  - The facade's look at the library flag (`peekLibraryMeta`): **done here**, printed beside the listing.
+  - Backup memory peak through `facade.backup()` (5b): **done in Chrome only** (JS heap and resident memory); a phone's kill threshold **needs a device**.
+  - Restore memory (5b): **done in Chrome only**; same.
+  - Migration lock hold on a large library and the wait of a save (4a, 5a): **done in Chrome only**; a phone **needs a device**.
+  - Lease renewal gaps, whether any plan or hash outlasts a lease (5a): **done in Chrome only** (0.4 s of 120 s); a phone **needs a device**.
+  - Memory of the migration's read of the whole old record (5a): **done in Chrome only** (the resident figure above; the old record is at most the wall).
+  - Electron packaged build on `file://`: locks, `estimate()`, IndexedDB (risks table): **needs the packaged app** (open the page by `location.hash='#storage-check'; location.reload()` in its devtools).
+  - Safari, Firefox: **need those browsers** (not installed here; the script's Playwright path would run them).
+  - Android WebView: **needs a device** (it is Chrome's engine, so the same wall is expected; the page is how to check).
+  - iOS WKWebView (no 127 MiB wall known, `estimate()` coarse or missing, Web Locks missing before iOS 15.4): **needs a real phone** with an inspectable build.
+  - The value-size wall: **done in Chrome only** (127 MiB), with a note that the way the browser is started changes the answer.
+  - A forced low quota to see amber and red: **not done here** (CDP override has no effect in headless 158); **Release A's rehearsal** in headed devtools.
+  - Whether `persisted()` is true on an installed app: **needs a device** (it was false here, as expected for a page that never called `persist()`).
+- *Mutation checks* (each applied, the tests run, the file restored): the guard stops refusing a real name (caught, `scratch.test`); the Web Lock names lose their prefix (caught,
+  `run.test`); cleanup ignores the listed names (caught); `plainOpen` does not abort `upgradeneeded` (caught); the migration given the page's `localStorage` (caught); the facade
+  given the page's `localStorage` (caught); a raw `indexedDB` handed to the migration check (caught by the source contract); the hash route matching by prefix (caught); an
+  incomplete listing not noticed (caught); a flat `estimate()` believed (caught); the real-database look deleting an absent database (caught); and the migration check leaving its
+  scratch databases behind, which **survived the first run** and is caught since an assertion that they are deleted afterward was added to `run.test.ts`.
+- *Not done, on purpose.* Streaming the wall probe to find the exact byte limit (the page says "between 120 and 128 MiB"; `measure.mjs --sizes` takes other sizes); a run of the whole facade
+  (`getLibraryFacade()`) on scratch (the legacy paths in `storage.ts` read the page's own databases); a persistent history of results; changing any threshold or turning on the
+  refusal before a write.
+- *For Release A (6) and B (7).* Run the page on each engine in the rehearsal, with the same `--memoirs 120` shape as above, and keep the output beside the A version id.
+  B's review of the device numbers is this list: what is "needs a device" above has to be filled, or accepted as unknown, before B ships.
 
 ### 4.3 Memory
 
@@ -2501,7 +2617,7 @@ it is listed under. "Start now" means no other phase must finish first.
 | 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | done (see As built (5a); the chooser is `library-facade.ts`) |
 | 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | done (see As built (5b); `facade.backup()` and `facade.restore()`) |
 | 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | done (see As built (5c); `planStorageUi`, `LibraryBackupBar`, `storage-effects.ts`; a save is not refused beforehand) |
-| 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | **now** (small) |
+| 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | done (see As built (5d); Chrome measured, other engines need a device) |
 | 6 | **Release A** | Build, rehearsal steps 1 to 4, deploy, record the A version id | 5a to 5d, which carry **N1** (4b) and **N3** (D) | A | wait |
 | 7 | **Release B** | Flip `MIGRATE`, progress banner, `release-floor.json` and `rollback:web` script, full rehearsal 5 to 12 including Electron and both WebViews; device numbers from 5d reviewed | 6 plus its waiting time | B | wait |
 | 8a | **Summaries in state** | `App.tsx` holds `MemoirSummary[]`; Reader and Editor `load(id)` | 7 | UI refactor | wait |
