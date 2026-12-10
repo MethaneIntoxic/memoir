@@ -2241,7 +2241,7 @@ shadowing of the page's globals, the room rule, the cleanup in the app, the look
   `toStorableMemoirs` (`storage.ts`), `LEASE_MS` (`library-lease.ts`). They cannot be moved out without moving the modules, so they stay and are listed here. About 1.6 kB is
   the cleanup of leftovers (`leftovers.ts`, `scratch-names.ts` and the guard in it), which has to be in the main chunk. No measurement code is in it (the build output was
   searched for `measureLibrary`, `runValueSizeProbe` and `chooseWithinRoom`: none), and at launch the only work is registering one timer.
-  **After round 2:** the main chunk is 509.62 kB (gzip 160.70, +0.02 kB on round 1: the exported `peekOldRecord` is the only thing in it), the lazy chunk of the page 54.94 kB (gzip 19.48).
+  **After round 2:** the main chunk is 509.62 kB (gzip 160.71, +0.02 kB on round 1: the exported `peekOldRecord` is the only thing in it), the lazy chunk of the page 54.94 kB (gzip 19.48).
 
 **Results (Chrome headless)** (Chrome 158.0.8127.88 on Linux, 4 cores, 16 GB, a fresh profile, plain `chrome --headless=new` over CDP, after round 2;
 the outputs are `r1-120-heavy.txt` and `r1-migr-25|50|100|120.txt` of the runs, not kept in the repo). Desktop numbers: a phone is 3 to 10 times
