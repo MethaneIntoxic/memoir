@@ -186,6 +186,9 @@ test.describe('undo and redo shortcuts', () => {
     // AZERTY again: the key that is Z on QWERTY says W there, and Ctrl+W is not undo.
     await pressOnLayout(page, { key: 'w', code: 'KeyZ', ctrlKey: true })
     await expect(title).toHaveValue('Second title')
+    // Dvorak: the semicolon sits where QWERTY has Z, and Ctrl+; is not undo.
+    await pressOnLayout(page, { key: ';', code: 'KeyZ', ctrlKey: true })
+    await expect(title).toHaveValue('Second title')
   })
 
   test('the shortcuts do nothing while an input method is composing, or inside a text field', async ({ page }) => {
@@ -217,6 +220,9 @@ test('the slideshow keys follow the same rules', async ({ page }) => {
   await expect(dialog.getByRole('button', { name: 'Play' })).toBeVisible()
   await page.keyboard.press('Space')
   await expect(dialog.getByRole('button', { name: 'Pause' })).toBeVisible()
+  // Paused from here on, so the slideshow cannot move on by itself while the keys are checked.
+  await page.keyboard.press('Space')
+  await expect(dialog.getByRole('button', { name: 'Play' })).toBeVisible()
 
   // Arrow keys by physical key. Shift or a layout does not matter for them.
   await page.keyboard.press('ArrowRight')
@@ -232,6 +238,11 @@ test('the slideshow keys follow the same rules', async ({ page }) => {
   await expect(sound).toContainText('Sound on')
   await page.evaluate(() => {
     document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'ь', code: 'KeyM' }))
+  })
+  await expect(sound).toContainText('Sound off')
+  // AZERTY: the comma sits where QWERTY has M, and is a comma.
+  await page.evaluate(() => {
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: ',', code: 'KeyM' }))
   })
   await expect(sound).toContainText('Sound off')
   // Ctrl+M is the browser's, not the slideshow's.

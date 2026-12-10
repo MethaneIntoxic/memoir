@@ -8,8 +8,9 @@
  *
  *  - Letters in a shortcut (Ctrl or Cmd + Z, M for sound) go by the letter printed on the key, `event.key`, so Ctrl + Z is undo on
  *    AZERTY and Dvorak as it is in every other program: those layouts move the letters around, and a person presses the key that says Z.
- *    Where the layout types no Latin letter at all (Russian, Greek, Hebrew, Arabic, Japanese kana ...), `event.key` is not a letter a
- *    shortcut can use, so the physical key (`event.code`, "KeyZ") stands in: the key where Z sits on a QWERTY board.
+ *    Where the layout types no Latin letter at all (Russian, Greek, Hebrew, Arabic, Japanese kana ...), `event.key` is a letter of another
+ *    script (or nothing usable), so the physical key (`event.code`, "KeyZ") stands in: the key where Z sits on a QWERTY board. Only then:
+ *    a punctuation or symbol key is never turned into a letter, wherever it sits (Dvorak ";" is at KeyZ, AZERTY "," is at KeyM).
  *
  * Neither kind fires in the middle of an IME composition: Enter or Escape there belong to the input method, not to the app.
  */
@@ -70,6 +71,10 @@ export function hasSystemModifier(event: KeyEventLike): boolean {
 /** The Latin letter this key stands for, lower case, or null. See the note at the top for which of `key` and `code` is used when. */
 export function letterOf(event: KeyEventLike): string | null {
   if (/^[a-zA-Z]$/.test(event.key)) return event.key.toLowerCase()
+  // The physical key stands in only where the key types no Latin letter: one letter of another script, or no usable key at all. A
+  // punctuation key that happens to sit where QWERTY has a letter (Dvorak ";" at KeyZ, AZERTY "," at KeyM) is that punctuation, not the letter.
+  const noLatinLetter = /^\p{L}$/u.test(event.key) || event.key === 'Unidentified' || event.key === ''
+  if (!noLatinLetter) return null
   const physical = /^Key([A-Z])$/.exec(event.code ?? '')
   return physical ? physical[1].toLowerCase() : null
 }

@@ -35,7 +35,12 @@ test('the letter of a key is the printed letter on a Latin layout, and the physi
   assert.equal(letterOf(press('я', 'KeyZ')), 'z', 'Russian: no Latin letter, so the physical key')
   assert.equal(letterOf(press('ζ', 'KeyZ')), 'z', 'Greek')
   assert.equal(letterOf(press('ז', 'KeyZ')), 'z', 'Hebrew')
-  assert.equal(letterOf(press('Process', 'KeyZ')), 'z', 'a key the input method took')
+  assert.equal(letterOf(press('Unidentified', 'KeyZ')), 'z', 'a key the browser could not name')
+  assert.equal(letterOf(press('', 'KeyZ')), 'z', 'no key at all')
+  assert.equal(letterOf(press(';', 'KeyZ')), null, 'Dvorak: the semicolon is at the QWERTY Z, and is not Z')
+  assert.equal(letterOf(press(',', 'KeyM')), null, 'AZERTY: the comma is at the QWERTY M, and is not M')
+  assert.equal(letterOf(press('Process', 'KeyZ')), null, 'a key the input method took is not a letter (and never fires while composing)')
+  assert.equal(letterOf(press('Dead', 'KeyZ')), null, 'a dead key is not a letter')
   assert.equal(letterOf(press('1', 'Digit1')), null)
   assert.equal(letterOf(press('Escape', 'Escape')), null)
   assert.equal(letterOf(press('é', 'Digit2')), null, 'a letter that is not on a physical letter key, and not a Latin a to z')
@@ -77,6 +82,7 @@ test('undo and redo follow the letter on the key, on every layout', () => {
   assert.equal(historyShortcut(command('y', 'KeyY'), body), 'redo')
   // The key that is Z on QWERTY says W on AZERTY, and Ctrl + W is not undo there.
   assert.equal(historyShortcut(command('w', 'KeyZ'), body), null)
+  assert.equal(historyShortcut(command(';', 'KeyZ'), body), null, 'Dvorak: Ctrl + ; sits at the QWERTY Z and is not undo')
 })
 
 test('undo and redo wait while an input method is composing, and in text fields', () => {

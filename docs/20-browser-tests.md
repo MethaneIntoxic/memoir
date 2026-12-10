@@ -88,7 +88,9 @@ One module, `app/src/memoir/keys.ts`. Two rules:
   A phone keyboard sends no `code`, so the `key` name is accepted too.
 - **Letters in a shortcut** (Ctrl or Cmd + Z or Y, M in the slideshow) go by the letter printed on the key, `event.key`, so Ctrl + Z is
   undo on AZERTY and Dvorak, where a person presses the key that says Z. On a layout with no Latin letters (Russian, Greek, Hebrew,
-  Arabic ...), `event.key` is not a letter a shortcut can use, so `event.code` stands in (`KeyZ`, the key where Z sits on a QWERTY board).
+  Arabic ...), `event.key` is a letter of another script, so `event.code` stands in (`KeyZ`, the key where Z sits on a QWERTY board).
+  It stands in only for a single letter of another script, or for a key the browser cannot name (`Unidentified`, empty). A punctuation key
+  is never turned into a letter: Dvorak's `;` sits at `KeyZ` and AZERTY's `,` sits at `KeyM`, and Ctrl + ; is not undo nor `,` mute.
   Using `code` alone would make Ctrl + Z the wrong key on AZERTY and Dvorak; using `key` alone would give a Russian typist no undo.
 - Nothing fires during an input-method composition (`isComposing`, or `keyCode` 229): Enter or Escape there belong to the input method.
   Ctrl, Cmd or Alt held with an arrow, Escape or M is left to the browser (Alt + Left is Back).
