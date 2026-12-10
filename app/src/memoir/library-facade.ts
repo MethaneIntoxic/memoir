@@ -1145,6 +1145,15 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
   // --- the answers
 
+  /** An answer the imports skipped because a Delete all is pending was not given: say so, as every other write does, and show the gate. */
+  function refuseIfClearPending(outcome: { result: string; reason?: string }): void {
+    if (outcome.result === 'skipped' && outcome.reason === 'clear-pending') {
+      const error = new LibraryClearPendingError()
+      noteRefusal(error)
+      throw error
+    }
+  }
+
   async function afterAnswer(changedMemoirs: boolean): Promise<void> {
     await refreshNotices()
     if (changedMemoirs) bump()
@@ -1203,19 +1212,25 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
     async keepAfterOldDeleteAll() {
       await ready()
-      await parts().clear.keepAfterOldDeleteAll()
+      try {
+        await parts().clear.keepAfterOldDeleteAll()
+      } catch (error) {
+        // A Delete all began (another tab, or the launch could not finish it): the screen says "Delete all not finished", not a generic refusal.
+        noteRefusal(error)
+        throw error
+      }
       await afterAnswer(false)
     },
 
     async answerOldRemoved(answer) {
       await ready()
-      await parts().imports.answerOldRemoved(answer)
+      refuseIfClearPending(await parts().imports.answerOldRemoved(answer))
       await afterAnswer(answer === 'remove')
     },
 
     async answerOldHeld(answer) {
       await ready()
-      await parts().imports.answerOldHeld(answer)
+      refuseIfClearPending(await parts().imports.answerOldHeld(answer))
       await afterAnswer(answer === 'add')
     },
 

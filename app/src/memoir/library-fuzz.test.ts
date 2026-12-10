@@ -82,3 +82,29 @@ test('the scrub of a removed memoir whose renamed survivor was edited since is n
   const result = await runScenario(scenario)
   assert.ok(result.stats.steps > 0)
 })
+
+// The other findings of the sweep after 5d, pinned (each fails on its own before its fix, in both lock modes). Seed 30632 (with restores) was a real bug:
+// a scrub that ran before the first retire dropped the removed id from its lists, and the retire then copied the removed memoir into `pre-v4`
+// (fixed in `library-imports.ts`, test there). Seeds 21830 and 22558 (plain generator) were a gap of the oracle: on a record the imports replaced,
+// an unknown key nested in a photo or a section that both versions had keeps the stored record's value (the pass-through's rule), and the oracle
+// expected the newer version's.
+test('the sweep after 5d: seeds 30632 (restores), 21830 and 22558 (no stories) pass in both lock modes', { timeout: 120000 }, async () => {
+  for (const lockMode of ['locks', 'lease'] as const) {
+    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }]] as const) {
+      const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, options))
+      assert.ok(outcome.ok, outcome.ok ? '' : `seed ${seed} (${lockMode})\n${formatFailure(outcome.failure)}`)
+    }
+  }
+})
+
+// Seed 24092 of the sweep after 5d (both lock modes). An older build's Delete all raised the notice, then a new Delete all stopped after its
+// first commit, and the answer "Keep" rejected with a plain Error ("A Delete all has not finished yet"). It is the typed
+// `LibraryClearPendingError` now, which the fuzz expects (a plain Error is still a failure): a refusal the facade can word.
+test('Keep on the older-Delete-all notice while a new Delete all is pending is a typed refusal (seed 24092)', { timeout: 60000 }, async () => {
+  for (const lockMode of ['locks', 'lease'] as const) {
+    const result = await runScenario(genScenario(24092, { lockMode }))
+    const answered = result.trace.filter((line) => /answerOldDeleteAll/.test(String(line)))
+    assert.ok(answered.some((line) => /LibraryClearPendingError/.test(String(line))), `${lockMode}: the answer was refused while the Delete all was pending\n${result.trace.join('\n')}`)
+    assert.ok((result.stats.threw.LibraryClearPendingError ?? 0) > 0, lockMode)
+  }
+})

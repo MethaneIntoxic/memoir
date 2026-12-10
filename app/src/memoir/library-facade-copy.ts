@@ -145,3 +145,12 @@ export function describeStorageRefusal(error: unknown): string | null {
   if (error instanceof LibraryNotAuthoritativeError) return "Memoir is still tidying your library, so nothing was saved here. Try again in a moment."
   return null
 }
+
+/**
+ * What to tell the person when the answer to a storage notice (Keep, Add, Remove) was refused. A Delete all that has not finished
+ * gets its own line: the answer was not given, which is not the same as "nothing can be saved". Any other refusal is worded as above.
+ */
+export function describeNoticeRefusal(error: unknown): string | null {
+  if (error instanceof LibraryClearPendingError) return "Delete all hasn't finished, so that can't be answered yet. Try again once it has."
+  return describeStorageRefusal(error)
+}

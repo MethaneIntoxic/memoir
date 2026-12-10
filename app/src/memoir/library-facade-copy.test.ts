@@ -11,6 +11,7 @@ import {
   describeOldHeld,
   describeOldRemoved,
   describeReadOnly,
+  describeNoticeRefusal,
   describeStorageRefusal,
   LIBRARY_NOT_FOUND,
   LOCAL_KEYS_LEFT_NOTICE,
@@ -94,4 +95,16 @@ test('a refusal is worded by what refused it, and an unknown error is left to th
   }
   assert.equal(describeStorageRefusal(new Error('boom')), null)
   assert.equal(describeStorageRefusal(new LibraryReadOnlyError({ writable: false, reason: 'newer-format' } as never)) !== null, true)
+})
+
+test('an answer to a notice that a pending Delete all refused is worded as "not answered yet", not as "cannot save"', () => {
+  const words = describeNoticeRefusal(new LibraryClearPendingError()) ?? ''
+  assert.match(words, /Delete all/)
+  assert.match(words, /can't be answered yet/)
+  assert.doesNotMatch(words, /saved/)
+  assert.notEqual(words, describeStorageRefusal(new LibraryClearPendingError()), 'the save line is not reused for an answer')
+  // Every other refusal keeps the words it had, and an unknown error is still left to the caller.
+  assert.equal(describeNoticeRefusal(new LibraryNotAuthoritativeError()), describeStorageRefusal(new LibraryNotAuthoritativeError()))
+  assert.equal(describeNoticeRefusal(new LibraryClearIncompleteError('begun')), describeStorageRefusal(new LibraryClearIncompleteError('begun')))
+  assert.equal(describeNoticeRefusal(new Error('The old Delete all marker could not be removed.')), null)
 })

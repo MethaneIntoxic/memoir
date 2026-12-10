@@ -8,11 +8,12 @@ import { createLibraryFacade, getLibraryFacade, GATE_DAYS, MIGRATE, type FacadeO
 import { buildSentinel, isSentinel } from './library-clear.ts'
 import { runLibraryBackup, runLibraryRestore, sealedClashKind } from './backup-flow.ts'
 import { runLibraryBackup as runLibraryBackupBefore5b, runLibraryRestore as runLibraryRestoreBefore5b } from './old-builds/pre5b/backup-flow.ts'
-import { describeStorageRefusal } from './library-facade-copy.ts'
+import { describeNoticeRefusal, describeStorageRefusal } from './library-facade-copy.ts'
 import { createLibrary, LibraryNotAuthoritativeError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
 import {
   CLEAR_INTENT_KEY,
   createLibraryStore,
+  LibraryClearPendingError,
   LIBRARY_DB_NAME,
   LIBRARY_PENDING_CLEAR_KEY,
   STORE_ASSETS,
@@ -726,6 +727,46 @@ test('the notices: an older build cleared its copy (old-delete-all); Keep clears
   await facade.keepAfterOldDeleteAll()
   assert.equal(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), false)
   assert.deepEqual(ids(await facade.read()), ['a'], 'Keep leaves the memoirs where they are')
+})
+
+test('the answers to a notice, tapped while a Delete all is pending (another tab began one): refused in words, the gate shows, Try again finishes it', async () => {
+  // Seed 24092 of the migration fuzz: an older build's Delete all raised the notice, then a new Delete all stopped after its first commit.
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  install(browser)
+  const sentinelAt = '2026-05-01T00:00:00.000Z'
+  const meta = browser.idb.view(LIBRARY_DB_NAME, STORE_META)
+  meta.set('library', { ...(meta.get('library') as LibraryMeta), sentinelAt })
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [] }] })
+  const facade = tab(browser)
+  await facade.start()
+  await facade.whenIdle()
+  assert.ok(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), 'the question is asked')
+  assert.equal(facade.state().clear, null)
+
+  // The other tab's Delete all: its intent is in, nothing else has happened yet.
+  meta.set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: '2026-06-01T10:00:00.000Z', mode: 'authoritative' })
+  const answers = {
+    keep: () => facade.keepAfterOldDeleteAll(),
+    'held-remove': () => facade.answerOldHeld('remove'),
+    'removed-remove': () => facade.answerOldRemoved('remove'),
+  }
+  for (const [name, answer] of Object.entries(answers)) {
+    const error = await answer().then(() => null, (thrown: unknown) => thrown)
+    assert.ok(error instanceof LibraryClearPendingError, `${name}: ${String(error)}`)
+    const words = describeNoticeRefusal(error) ?? ''
+    assert.match(words, /Delete all hasn't finished/, name)
+    assert.match(words, /can't be answered yet/, name)
+    assert.equal(facade.state().clear?.kind, 'unfinished', `${name}: the person is shown "Delete all not finished" with Try again`)
+  }
+  assert.equal(browser.idb.view(CLIENT, ARCHIVE).get(LIVE), undefined, 'no sentinel was put over the old record')
+
+  // Try again replays the Delete all: it finishes, and the question is gone with everything else.
+  const done = await facade.retryClear()
+  assert.equal(done.clearPending, undefined)
+  assert.equal(facade.state().clear, null)
+  assert.deepEqual(ids(done), [])
+  assert.equal(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), false)
 })
 
 test('subscribers hear about changes; state() is stable between them', async () => {

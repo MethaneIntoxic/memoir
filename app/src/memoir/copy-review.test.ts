@@ -30,6 +30,7 @@ import {
   describeOldHeld,
   describeOldRemoved,
   describeReadOnly,
+  describeNoticeRefusal,
   describeStorageRefusal,
   LIBRARY_NOT_FOUND,
   LOCAL_KEYS_LEFT_NOTICE,
@@ -155,10 +156,11 @@ test('5a: what a refusal says follows the wording rules, and names no memoir', (
     new LibraryOpenError('newer-version', 'x'),
   ]
   for (const error of errors) {
-    const line = describeStorageRefusal(error)
-    assert.notEqual(line, null, error.name)
-    assertPlainCopy(line as string)
-    assert.doesNotMatch(line as string, /\bm1\b/, 'the id of a record is not shown')
+    for (const line of [describeStorageRefusal(error), describeNoticeRefusal(error)]) {
+      assert.notEqual(line, null, error.name)
+      assertPlainCopy(line as string)
+      assert.doesNotMatch(line as string, /\bm1\b/, 'the id of a record is not shown')
+    }
   }
 })
 

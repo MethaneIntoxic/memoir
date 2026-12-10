@@ -17,6 +17,7 @@ import {
   LIBRARY_PENDING_CLEAR_KEY,
   libraryGate,
   LibraryOpenError,
+  LibraryClearPendingError,
   LibraryReadOnlyError,
   MIGRATION_KEY,
   newLibraryMeta,
@@ -221,9 +222,16 @@ export type LibraryClear = {
    * library is then still closed to writes, and calling it again retries.
    */
   open(): Promise<LibraryClearOpenResult>
-  /** The notice's Keep: remove the v1 marker, put the sentinel back (when nothing else is in the old record), mark the notice `kept`. */
+  /**
+   * The notice's Keep: remove the v1 marker, put the sentinel back (when nothing else is in the old record), mark the notice `kept`.
+   * Rejects with `LibraryClearPendingError`, touching nothing, while a Delete all of this layout is unfinished: that Delete all removes
+   * everything, so "keep" would be a false answer. `open()` finishes it.
+   */
   keepAfterOldDeleteAll(): Promise<void>
-  /** The notice's Remove all: the new Delete all, which also removes the v1 marker and every notice. */
+  /**
+   * The notice's Remove all: the new Delete all, which also removes the v1 marker and every notice. With a Delete all already unfinished
+   * it does not refuse: it finishes that one, which is what the answer asks for.
+   */
   removeAfterOldDeleteAll(): Promise<DeleteAllResult>
 }
 
@@ -732,9 +740,9 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
 
     keepAfterOldDeleteAll() {
       return locked(async (handle) => {
-        if ((await readMetaKey(handle, CLEAR_INTENT_KEY)) !== undefined) {
-          throw new Error('A Delete all has not finished yet; finish it with open() first.')
-        }
+        // A Delete all that has begun will remove everything, the notice with it, so "Keep" cannot be answered until it has finished
+        // (`open()` replays it). Typed, so the facade can say so; nothing is touched.
+        if ((await readMetaKey(handle, CLEAR_INTENT_KEY)) !== undefined) throw new LibraryClearPendingError()
         // The v1 marker first: until it is gone an older build that is started again would replay it. Each step can
         // be repeated, and the notice stays open until the last one has been done.
         try {

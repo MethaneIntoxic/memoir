@@ -1509,6 +1509,10 @@ change to the order above):
   snapshot for 4b to collect; a sentinel over it would destroy it), then sets `sentinelAt` and the notice's state
   to `kept`. The notice stays `open` until the last step, so a crash in between is repeated by pressing Keep
   again. *Remove all* is `deleteAll()`; it removes every notice and the v1 marker with everything else.
+  **While a Delete all of this layout is pending** (`meta['clear-intent']`), Keep is refused with `LibraryClearPendingError`
+  and touches nothing (it was a plain `Error` until the sweep after 5d): that Delete all removes everything, the notice
+  included, so "your memoirs are still here" would be false. Remove all does not refuse in that state; `deleteAll()` resumes
+  the pending Delete all and finishes it, which is what the answer asks for. See "Fuzz sweep after 5d" in 5.3.
 - *For 5a: reads of the old layout are not withheld.* `loadArchive` and `readArchive` (the legacy path) still
   return the old record while a clear is pending; that is kept. 5a must call `peekClearState` before it shows
   the old list and, when it says a clear is pending (`intent`, or a v2 marker with no receipt), show "Delete all
@@ -2597,6 +2601,60 @@ as the old side, and the migration, the imports, Delete all, the lease and the l
     replace result and the replace's known limit applies; in the plain 214 the stripped copy of `v1` came from `memoir.archive.v1`, which
     the old reconcile ignores when a readable v2 exists, and the library holds the v2 copy of the same id and time, which has no nested
     keys to lose.
+
+**Fuzz sweep after 5d** (a long run on the final build, with the facade, backup and quota phases in; `library-fuzz.ts`,
+`library-imports.ts`, `library-clear.ts`, `library-facade.ts`; each fix has a regression test and the seeds are pinned in
+`library-fuzz.test.ts`). Seed 24092 (the finding) and a sweep over the ranges below found three distinct failures. Two are
+product, one is the oracle:
+
+- **Seed 24092, `unexpected-error`: Keep refused with a plain `Error` (product, typing).** An older build's Delete all raised
+  `old-delete-all`; a new Delete all then stopped after its first commit (the intent is in, nothing else); the answer Keep
+  rejected with `Error('A Delete all has not finished yet; finish it with open() first.')`. The refusal is right (that Delete
+  all removes everything, the notice included, so "your memoirs are still here" would be false), but it was untyped, so the
+  facade and `describeStorageRefusal` could not word it. *Decision.* `keepAfterOldDeleteAll` throws `LibraryClearPendingError`
+  and touches nothing. **Remove all does not refuse**: it is `deleteAll()`, which resumes the pending Delete all and finishes it,
+  which is the answer the person gave; a test pins both. The facade (`library-facade.ts`) now reports a refused Keep like any
+  other write that meets a pending clear (`noteRefusal` sets `state.clear = unfinished`, so the person gets the "Delete all not
+  finished" screen with Try again), and the answers to `old-removed` and `old-held`, which the imports return as `skipped:
+  'clear-pending'` and the facade used to ignore (the button did nothing and said nothing), now throw the same error. The toast
+  for an answer says "Delete all hasn't finished, so that can't be answered yet. Try again once it has." (`describeNoticeRefusal`,
+  used by `answerStorageNotice` in `App.tsx`); the save line ("nothing can be saved yet") was not true of an answer. The fuzz
+  already expected `LibraryClearPendingError`; plain `Error` acceptance is unchanged (still only "Archive storage unavailable").
+  Tests: `library-clear.test.ts` (Keep refused, nothing written, Remove all finishes the Delete all), `library-facade.test.ts` (all
+  three answers, the gate state, Try again), `library-facade-copy.test.ts` and `copy-review.test.ts` (the wording), and the seed in
+  `library-fuzz.test.ts`. The other plain `throw new Error(` of the library modules were checked and left: `The old Delete all
+  marker could not be removed.` (Keep; `localStorage` refused: the generic "Couldn't do that. Try again." is true), the
+  backup and restore messages (already written for the person and shown as they are by `backup-flow.ts`), `The library kept
+  changing under an import.` (a background run: nothing is shown), the argument checks of `library-backup.ts`, and `Archive
+  storage unavailable` (an old build with no storage; the fuzz expects it).
+- **Seed 30632 with `--restore`, `scrub`: a removed memoir lands in `pre-v4` (product bug, a privacy gap).** The migration
+  committed and stopped before its retire (the commit is durable, the retire is owed); the person then removed `m6`, and a scrub ran.
+  `pre-v4` did not exist yet, so the scrub had nothing to rewrite and **took `m6` off its lists**; the next run's retire then copied
+  the old live record, which still held `m6`, into `pre-v4`, and nothing ever scrubbed it again. `scrubLocked` now leaves the ids on
+  `imports.scrub` and `meta['scrub']` while the first retire is still owed (the live record is an older build's write, `pre-v4` is
+  absent and `imports.preV4` is `'none'`); the scrub that follows the retire takes them out of the copy. Salvage and held snapshots
+  are scrubbed on the first pass as before. Test: `library-imports.test.ts`. The product path to it is narrow (the facade runs the
+  imports before its idle scrub, so it needs a retire that did not finish and a delete in the same page), which is why 7500 plain seeds
+  never reached it.
+- **Seeds 21830 and 22558, `no-field-stripped` (harness gap, no product change).** On a record the imports' *replace* wrote, an
+  unknown key nested in a photo or a section that both the stored record and the newer version have keeps the **stored** record's
+  value, not the newer version's. That is the pass-through's rule (`mergeObject`: "Keys this build does not know are kept from the raw
+  object"; the edited memoir is a parse, so it cannot carry an unknown value) and the line this document already gives for the
+  replace ("the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track"); the oracle only
+  excused a nested key that one of the two versions lacked, not one with two values. `normalised` now also leaves out, for a record
+  the imports replaced and inside `assets`, `sections` and `musicTrack` only, a nested key that is not one of the pass-through's known
+  fields (`assetFields`, `sectionFields`, `musicTrackFields`) when both versions have it. Nothing else is relaxed: top-level
+  keys, known nested fields and every other path stay exact, and `nothing-from-nowhere` still demands that the library's value is one
+  some version had. The `carryUnknown` mutation of 4d (keeping the older top-level value) still fails seed 1235 on the new oracle.
+- *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
+  actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
+  `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed
+  as follows: default 20000 to 22999: 21830 and 22558 (the oracle gap, both modes); `--no-stories` 20000 to 21999: the same two;
+  `--restore` 30000 to 30999: 30632 (both modes). 24092, in neither range, was the finding itself; it fails before and passes after.
+  Mutation checks of the new tests (each one-line, each fails): Keep's `LibraryClearPendingError` back to a plain `Error` fails the
+  clear unit test, the facade test and the seed-24092 pin; the facade's `noteRefusal` removed fails the facade test; the facade's
+  ignoring of `skipped: 'clear-pending'` (the old behaviour) fails the facade test on `answerOldHeld`; the scrub's "retire owed" guard
+  switched off fails the imports test and seed 30632.
 
 ### 5.4 Browser rehearsal
 
