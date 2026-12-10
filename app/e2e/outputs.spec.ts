@@ -54,10 +54,23 @@ async function makeFile(page: Page, option: RegExp, ready: RegExp) {
   await expect(page.getByRole('heading', { name: ready })).toBeVisible({ timeout: 45_000 })
 }
 
+/** The Share dialog's line under "Carousel images", read without making anything. */
+async function carouselRowText(page: Page): Promise<string> {
+  await page.getByRole('button', { name: 'Share' }).click()
+  const dialog = page.getByRole('dialog', { name: /Share/ })
+  await expect(dialog).toBeVisible()
+  const text = await dialog.getByRole('button', { name: /Carousel images/ }).innerText()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  return text
+}
+
 test('the carousel ends with a card of the own words, the feeling and the places, without the people', async ({ page }, testInfo) => {
   await recordCanvasText(page)
   await openApp(page)
   await seedFullMemoir(page)
+  // The row does not promise "one image per photo" when a last image is added.
+  expect(await carouselRowText(page)).toContain('One image per photo, and one for your day')
   await makeFile(page, /Carousel images/, /^4 images ready$/)
 
   const drawn = await drawnTexts(page, POSTER_SIZE)
@@ -140,6 +153,9 @@ test('a memoir with none of the three fields makes the same outputs as before: n
   await writeMemoir(page)
   await saveOpenMemoir(page)
 
+  const row = await carouselRowText(page)
+  expect(row).toContain('One image per photo')
+  expect(row).not.toContain('for your day')
   await makeFile(page, /Poster/, /^Poster ready$/)
   const poster = await drawnTexts(page, POSTER_SIZE)
   expect(poster.join('\n')).not.toMatch(/Felt|With |In your/)

@@ -66,6 +66,7 @@ import {
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
 import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
+import { hasDayDetails, sharedFileDetails } from './memoir/day-details.ts'
 import {
   applyPop,
   createHistoryRouter,
@@ -2020,6 +2021,7 @@ function App() {
         <Suspense fallback={null}>
           <ShareExportDialog
             memoirTitle={draft.title}
+            hasDayCard={hasDayDetails(sharedFileDetails(draft))}
             includeExportStamp={includeExportStamp}
             onToggleExportStamp={toggleExportStamp}
             onClose={closeCurrentOverlay}
