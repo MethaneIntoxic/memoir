@@ -576,3 +576,65 @@ test('a restore leaves a stored sealed memoir alone when the backup holds an ope
   ])
   assert.equal(JSON.stringify(message).includes('Open copy'), false)
 })
+
+test('a backup handed to the share sheet records the attempt and not a backup time; a download records the backup and not an attempt', async () => {
+  const calls: string[] = []
+  const run = (delivery: 'share-sheet' | 'download') => runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => delivery,
+    recordBackup: (at) => { calls.push(`backup ${at.toISOString()}`); return at.toISOString() },
+    recordAttempt: (at) => { calls.push(`attempt ${at.toISOString()}`); return at.toISOString() },
+  })
+  const shared = await run('share-sheet')
+  assert.deepEqual(calls, [`attempt ${NOW.toISOString()}`], 'only the attempt: "Last backed up" must not claim a save the phone could not confirm')
+  assert.ok(shared.ok)
+  assert.equal(shared.recordedAt, null)
+  assert.equal(shared.attemptedAt, NOW.toISOString())
+  assert.equal(shared.shareSheet, true)
+
+  calls.length = 0
+  const downloaded = await run('download')
+  assert.deepEqual(calls, [`backup ${NOW.toISOString()}`])
+  assert.ok(downloaded.ok)
+  assert.equal(downloaded.recordedAt, NOW.toISOString())
+  assert.equal('attemptedAt' in downloaded, false, 'a download has no attempt to report')
+})
+
+test('a file that never left records neither a backup nor an attempt', async () => {
+  const calls: string[] = []
+  const outcome = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => { throw new Error('the share sheet failed') },
+    recordBackup: () => { calls.push('backup'); return null },
+    recordAttempt: () => { calls.push('attempt'); return null },
+  })
+  assert.equal(outcome.ok, false)
+  assert.deepEqual(calls, [])
+})
+
+test('the attempt is optional, and a time that cannot be kept is still a delivered backup', async () => {
+  const withoutHook = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => 'share-sheet' as const,
+    recordBackup: () => assert.fail('a share sheet is never recorded as a backup'),
+  })
+  assert.ok(withoutHook.ok)
+  assert.equal(withoutHook.attemptedAt, null)
+  const refused = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => 'share-sheet' as const,
+    recordBackup: () => null,
+    recordAttempt: () => null,
+  })
+  assert.ok(refused.ok)
+  assert.equal(refused.attemptedAt, null)
+  assert.equal(describeBackupOutcome(refused).message, SHARE_SHEET_FILE_NOTE, 'the words of the share sheet, whatever was or was not kept')
+})

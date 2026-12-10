@@ -1550,6 +1550,9 @@ change to the order above):
   it ships.
 - **Persistence.** `requestPersistentStorage()` stays after the first successful save. If the result is
   `denied`, the reminder below starts earlier.
+- *Built in 5c, with the places where it differs: see As built (5c).* The main one: **a save is never refused before writing** (the bullet
+  "Before a save" above is deferred until 5d shows `estimate()` can be trusted, and then only for the library layout); the browser's own
+  `QuotaExceededError` does that job, with the notice that already existed.
 
 ### 3.13 Backup reminder
 
@@ -1785,7 +1788,7 @@ and what 5b, 5c and 5d pick up:
   read for that, but nothing migrates in Release A (the bar would never show), and the progress banner and its copy are B's (section 8,
   row 7). Until then such a tab simply moves to `v4` at its next operation (the in-lock check above) and lists again.
 - *Not done in 5a, on purpose.* The migration bars (running, waiting, blocked, Try again) are drawn but never appear while the
-  switch is off; they have no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`). The fuzz drives the
+  switch is off; they had no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`; reviewed in 5c, see As built (5c)). The fuzz drives the
   modules directly (`makePage`), not the facade; the facade builds the same parts with the same options, and a facade-level fuzz
   is not built.
 - *For 5b (done, see As built (5b)).* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
@@ -1798,7 +1801,7 @@ and what 5b, 5c and 5d pick up:
   sealed makes `library.save` throw `LibraryRecordError`, so a restore that includes that id stops there on every run. It is now worded
   ("A memoir in your library can't be read ... This isn't about storage space") and does not say "run it again", but only `merge()`
   (which counts it and goes on) lets the rest of the backup in.
-- *For 5c.* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
+- *For 5c (done, see As built (5c)).* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
   reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
 - *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
   there. It should also print `indexedDB.databases()` next to a plain open of `memoir.library` on each engine, to show
@@ -1929,14 +1932,189 @@ chose, the places where it differs from the text above, and what 5c and 5d pick 
   versions no newer than the removal. It contradicts the 4d decision quoted below (the scrub takes a removed id out of every old copy,
   whatever the version), and with the limit seeds 101 and 119 (default generator, `--restore`) fail on a held snapshot's newer copy of a removed
   memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts`; each fix alone is enough for it, so it fails only with both undone (it pins the case, not each fix).
-- *For 5c.* Nothing: quota, the reminder and `recordBackup` are as they were (a backup records its time as before, only when it
-  delivered the file; the reminder still reads `memoir.last-backup.v1`).
+- *For 5c (done, see As built (5c)).* Nothing was needed from 5b: quota, the reminder and `recordBackup` were as they were (a backup records its time as before, only when it
+  delivered the file; the reminder still reads `memoir.last-backup.v1`). 5c added the share-sheet attempt time beside it.
 - *For 5d.* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
   figures to look at on a device: a backup of a large library (the file is still built whole) and a restore of a large file (read whole).
   A streaming ZIP writer and reader are not planned; 8a and 8b change how much the app holds and may make them worth it.
-- *Not done, on purpose.* The copy review (the new "in the backup without a photo" line and the Delete-all-during-restore message); a
+- *Not done, on purpose.* The copy review (the new "in the backup without a photo" line and the Delete-all-during-restore message; **done in 5c**, the first line was reworded, the second kept); a
   facade-level fuzz (the restore action drives `library.merge` as the facade does, not the facade); surfacing `restoredDeleted` (a deleted
   memoir that came back is not said, as before); a Web Lock around the whole restore (the per-memoir lock is the design).
+
+**As built (5c)** (`storage-health.ts`, `storage-health-copy.ts` (new), `storage-effects.ts` (new), `save-problem.ts`, `backup-flow.ts`,
+`library-facade-copy.ts`, `ui/LibraryBackupBar.tsx` (new), `ui/NoticeBar.tsx`, `ui/SettingsScreen.tsx`, `ui/ArchiveScreen.tsx`, `App.tsx`; tests in
+`storage-health.test.ts`, `storage-effects.test.ts` (new), `storage-health-copy.test.ts` (new), `copy-review.test.ts` (new),
+`ui/storage-health-ui.test.ts` (new), `storage-health-wiring.test.ts` (new), `save-problem.test.ts`, `backup-flow.test.ts`,
+`library-facade.test.ts`). The places where the build chose, the places where it differs from the text in 3.12 and 3.13, and what 5d and
+Release A pick up. Review round 1 changed several things below; they say so.
+
+- *What it reads.* 5c touches only `navigator.storage` (`estimate()`, `persisted()`, `persist()`) and `localStorage`. It never opens a
+  database and never takes a Web Lock, so it works the same on the old layout and on the library. Three new `localStorage` keys, all
+  ignored by older builds: `memoir.last-backup-attempt.v1`, `memoir.reminder-since.v1`, `memoir.space-snooze.v1` (the 7-day snooze of
+  3.13 keeps its own key, `memoir.backup-snooze.v1`, as before).
+- *Where the logic lives (review round 1).* Everything `App.tsx` does with storage for 5c is a plain function in `storage-effects.ts` with the
+  browser's storage, the clock and the setters handed in: the read of `persisted()` at launch, the question to the browser after a save,
+  keeping and forgetting the first-sight time, the attempt recorder, what the screen takes from a backup's outcome, the dismissals, the read of
+  the room left, the plan with the first-sight time read from the store, and the focus moves. `App.tsx` only calls them, **and hands over
+  the state whole (review round 2)**: the list, the facade's state and the load-failed ref go to `syncReminderSince` as they are; the times
+  and dismissals the reminder reads (`lastBackupAt`, `lastAttemptAt`, the two snoozes) are one value (`ReminderMarks`) that
+  `recordBackupOutcome` and `dismissBar` return the update for, and `dismissBar` takes the plan itself, so it always dismisses the bar the plan
+  chose. Nothing in a call in `App.tsx` is a value it made up, so there is no field to get wrong there.
+- *Early warning.* `judgeSpace` gives amber at 70% of quota used or less than 200 MiB free, red at 90% or less than 50 MiB free
+  (`SPACE_AMBER_RATIO`, `SPACE_RED_RATIO`, `SPACE_AMBER_FREE_BYTES`, `SPACE_RED_FREE_BYTES`). `readSpaceStatus` never throws: a missing
+  `navigator.storage`, a missing `estimate`, one that throws, one that does not answer within 2 s (`ESTIMATE_TIMEOUT_MS`), one without
+  numbers and a quota of 0 all give "unknown", and unknown shows nothing. **The 2 s limit is on every read of the browser's storage
+  (review round 2):** `readStorageHealth` (and so `readSpaceStatus` and the read at launch) waits at most 2 s for each of `persisted()` and
+  `estimate()`, and asks both at once, so it never takes longer than 2 s; an answer that did not come in time is "cannot tell". This read
+  feeds the bars and Settings only; nothing waits on it except itself. **The two absolute thresholds only decide on small quotas** (below about 667 MB for the 200 MB line, about 500 MB for the
+  50 MB line); above that the ratio comes first. That is the text's rule kept as written, and 5d's device numbers are what can say whether it
+  is right.
+- *Where it shows.* Library: one bar at a time, from `pickLibraryBar`, in this order: red, amber, the 100 MiB large-library nudge (P1b), the
+  backup reminder. All four are one component, `LibraryBackupBar`, on `NoticeBar`. Amber is the plain bar. Red uses the error colour
+  (`NoticeBar` has a new `danger` prop, class `is-alert`) and is the only colour in 5c (docs 16). **Neither is `role="alert"`**: they are
+  `region`s, so a screen reader does not read them again at every launch. Buttons are "Back up" (disabled while a backup runs) and "Not
+  now". The bar never takes the focus when it appears. **Focus when it goes (review round 1):** "Not now" moves the focus to the Library
+  heading first if it was inside the bar, and "Back up" remembers that it was, and if the bar clears when the backup is done and the focus is
+  on nothing, the heading gets it (`releaseFocusFromBar`, `returnFocusToLibrary`; the heading is `h1#library-heading`, `tabIndex={-1}`,
+  not a tab stop; focus that went anywhere else is never taken; **both move it with `focus({ preventScroll: true })`, review round 2**, so
+  the page does not jump). Settings: the line "Storage is getting full." or "Storage is almost
+  full." with its body (a plain paragraph, no live region), the line "About 41 MB used. About 2.1 GB of space left.", and the reminder line,
+  under "Last backed up ...". `planStorageUi` decides all of it from plain values: the view must be the library, the archive loaded, no
+  save problem showing, and a library with at least one memoir (an empty library gets no low-storage bar and no reminder).
+- *A save is never refused beforehand (review round 1, M1; a deliberate deviation from 3.12's "refuse before writing").* The first build of 5c
+  refused a save inside `queueArchive` when the free room was under its new bytes times 1.3. It was taken out. A save always attempts the write
+  and lets the browser decide: on the old layout a save is one all-or-nothing IndexedDB transaction, so the browser's own `QuotaExceededError`
+  already gives "nothing written, draft kept" and the existing notice ("There isn't enough room on this device." with Save to a file and
+  Not now). The check added false refusals and a wait: (a) the 1.3 band refuses a save that would fit; (b) `estimate()` is wrong on some engines
+  (coarse, or counting more than the origin can use) and a wrong "no" cannot be got past; (c) the new bytes were counted against
+  `session.base`, which is null for a memoir that is already stored but opened another way, so a typo fix on a memoir with 80 MB of photos
+  counted all 80 MB as new and could be refused; and (d) it waited on `estimate()` for up to 2 s before every save with photos. **The hard
+  refusal is deferred until 5d shows `estimate()` can be trusted on each engine, and then only for the library layout** (where a refusal
+  before the write can save the lock and the work of a big transaction). What stays: `checkRoomForSave` (advisory, never throws, "yes" for
+  anything it cannot know, nothing calls it) and `estimateNewAssetBytes`, **fixed** so that a photo is never new when either the stored copy
+  or the session's base has it (`estimateNewAssetBytes(memoir, base, stored)`), so they are right when they are used. `assertRoomForSave`
+  and the line in the save step are gone, and a test fails if `storage-health.ts` exports anything named `assert...` or `App.tsx` names the
+  room check.
+- *Persistence ("denied" means "not persisted"; review round 1, m4).* The result of `persist()` is kept after the first successful save, and
+  a `persisted()` of `false` at launch counts too: `isPersistenceDenied`. So "denied" here means **not persisted**, whatever the reason: never
+  asked, or Chrome's silent `false` for a site it does not rate as important (Chrome gives no prompt and often says no). **Most Chrome users
+  will therefore get the 14-day reminder and the line "This device may clear your saved memoirs if it runs short of space."** That is a
+  decision: the browser may clear storage under pressure whether or not anyone said no, and a backup is the answer either way. The line
+  does not claim the person refused anything (a test checks it), and it is a plain "may", not a warning.
+- *Reminder.* `evaluateBackupReminder`: it shows when the library has changed since the latest of last backup and last share-sheet attempt, and
+  each holds the reminder off for its own time counted from itself: a saved backup and the first sight of the library for 30 days (14 when
+  not persisted), **a share-sheet attempt for 14 days (review round 1, m3)**, because it may have been cancelled in the sheet and the app
+  cannot know. The first-sight time is the new `memoir.reminder-since.v1`, written at the first launch with a memoir
+  (`ensureReminderSince`). **It is cleared whenever a loaded library is seen empty (review round 1, m1)**: Delete all in this tab, an
+  older build's Delete all, a clear that finished at launch, or the last memoir removed one by one; but not while the empty list may be
+  wrong (the library failed to load, its size is unknown, records are damaged, a Delete all is pending, the library is read-only). "Changed
+  since" is the latest memoir `updatedAt`, **measured from the last saved backup, never from a share (review round 2)**: a share may have
+  been cancelled, so a library that was never saved as a backup is still reminded 14 days after a share, edited again or not. **A library
+  with no saved backup always counts as changed** (a share alone never silences the reminder for good); with a saved backup, changes are
+  measured from it. **A time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
+  on a device whose clock ran ahead does not stay "newer than every backup" for ever. Dismissing writes the 7-day snooze. The same line in
+  Settings ignores the snooze: the snooze is for the bar. Wording: "Your last backup was 12 days ago." / "You last shared a backup 12 days
+  ago." / "Your library hasn't been backed up yet.", then "A backup keeps your memoirs safe." (or, when not persisted, "This device may clear
+  your saved memoirs if it runs short of space. A backup keeps them safe."). In Settings the second sentence "Your library has changed
+  since then." comes first.
+- *The share sheet is an attempt, not a backup.* On Android and iOS the share sheet cannot say whether a file was kept, so the flow
+  (`backup-flow.ts`, `recordAttempt`, outcome `attemptedAt`) records the attempt time and not the backup time, as the text of 3.13 says.
+  Settings keeps "Last backed up ..." as it was **and, when a share came after the last backup, adds a line under it: "You last shared a
+  backup 12 days ago." (review round 1, m7: the first build showed only the later of the two, so a share hid the time of the last real
+  backup)**. A download still records the backup time. Both are recorded only after the file was delivered. **Follow-up, not done here
+  (m3):** on iOS the share sheet's `completionWithItemsHandler` says whether the person finished or cancelled, and the Android intent
+  can say a little; passing that up would let a cancelled share record no attempt. It is native code that this container cannot build or
+  test, so the 14 days above stand in for it.
+- *Deviations from 3.12 and 3.13, with the reason.* (1) **A save is never refused beforehand** (above). (2) **No "Free space" button.** The
+  app cannot free space on the device; the text says how ("free some space on this device or remove memoirs you don't need"), and Back up
+  is the button. (3) **The reminder's baseline is first sight of a library in `localStorage`**, not `library.createdAt`: the old layout has
+  none, and v4's is the time of the migration, which says nothing about when the person started. (4) **"Changed since" is the latest memoir
+  `updatedAt`**, not `meta.lastWrite`: it is the same on both layouts and a deletion is nothing to back up. (5) **`meta.stats` is not
+  used.** The app counts with `estimateArchiveBytes` over what it holds; 8a, which stops holding everything, must switch the Settings line
+  and the large-library nudge to `meta.stats`. (6) **A share holds the reminder off for 14 days, not 30** (above).
+- *Not covered: a quota refusal of the migration, and restore and import (review round 1, m9).* The amber and red logic is for what the device
+  says about space. A migration that is refused for quota is `state().migration.blocked` and has its own wording and Try again (4a, 5a);
+  tying it to the amber and red bars is **deferred to Release B**, where the migration runs (with the switch off it never shows). Restore and
+  import are not checked beforehand either: they already handle `QuotaExceededError` and say how far they got (5b). That matches the save
+  now: nothing in the app asks the browser for room before a write; the bars only say that room is getting short.
+- *With the switch off (Release A).* Unlike the migration bars, the 5c line and bars **do show** in Release A: they read only the
+  browser's estimate and `localStorage`. Nothing creates `memoir.library` and nothing takes a lock (two tests in `library-facade.test.ts`
+  against the pre5b flows: the reads touch no database and no lock; a share-sheet backup differs from the old flow by exactly one
+  `localStorage` key). A rollback to an older build leaves three unused keys behind and loses nothing. A save now behaves exactly as it
+  did before 5c (the room check is gone).
+- *Copy review (section 7).* The list, with what was done for each item, is in section 7. The lines reworded in 5c (old -> new):
+  - the `old-delete-all` title "An older version cleared its copy" -> "An older version of Memoir cleared its copy of your library." and its
+    body "An older version of Memoir cleared its copy of your library. Your memoirs are still here. Remove them from this device too?" ->
+    "Your memoirs are still here. Remove them from this device too?" (the bar showed the first sentence twice);
+  - `old-held` `older-than-clear`: "Memoir found N memoirs that were on this device before you deleted everything, because an older version
+    was still open. Add ... back, or remove ...?" -> (first build) "An older version of Memoir was still open when you deleted everything,
+    and it still has N memoirs. Add them back, or remove them?" -> (review round 1) "An older version of Memoir saved N memoirs after you
+    deleted everything. Add them back, or remove them?" ("you deleted" is right here: it is this build's own Delete all);
+  - "could not be removed" -> "couldn't be removed" (`LOCAL_KEYS_LEFT_NOTICE`) and "could not finish" -> "couldn't finish" (the Delete all
+    refusal);
+  - the backup's incomplete line "... without a photo or recording that is missing from this device." -> (first build) "N memoir(s) is/are in
+    the backup without some photos or recordings that are missing from this device." -> (review round 1) "Some photos or recordings of N
+    memoir(s) aren't on this device, so they're not in the backup." (singular and plural);
+  - the new low-storage lines: (first build) "Room is getting low." / "Room is almost gone." and "... of room left." -> (review round 1)
+    "Storage is getting full." / "Storage is almost full." (bodies unchanged: they already said "space"), the label "Low room" -> "Low
+    storage", and the Settings line "About 2.1 GB of space left." / "No space left." / "Almost no space left."; the not-persisted line
+    "... if it runs short of room" -> "... short of space".
+  A copy test (`copy-review.test.ts`) checks every line of 5a, 5b and 5c against the docs 16 rules (no exclamation marks, the banned
+  words, sentence case, no "archive", no "you deleted" for an older build's Delete all, no sealed memoir named, buttons are verbs).
+- *Tests.* 94 new (1305 before, 1399 after, in the app suite). `storage-health.test.ts` (8 -> 44): the thresholds at both edges on a small and
+  a large quota; `navigator.storage` missing, `estimate` throwing, hanging, lacking numbers, quota 0; the advisory room check (edges, zero
+  bytes, no timeout hang) and that nothing in the module refuses a save; `persist()`; the reminder with a fake clock over weeks (30, 14,
+  changed since, a share holding 14 days, a backup 30, first sight, snooze 7 days, a snooze with a future time, the low-storage snooze
+  coming back at a worse level); `latestChange` and a future time; `pickLibraryBar` and `planStorageUi`; the status lines.
+  `storage-effects.test.ts` (17, new in review round 1, extended in round 2): each effect of `App.tsx` against fakes: `persisted()` at launch and `persist()`
+  after a save (granted, denied, cannot say, an answer that came late), first sight (one memoir is enough, not moved by later looks), a
+  library seen empty forgets it and each doubt that stops that (count unknown, damaged, load failed, Delete all pending, read-only),
+  Delete all, the attempt recorder, what the screen takes from a backup outcome (a share, a download, a failure, a refusing store), the
+  dismissals per bar, the room read, the plan reading its first-sight time from the store, and the focus moves (with `preventScroll`).
+  `storage-health-copy.test.ts` (10), `copy-review.test.ts` (10), `ui/storage-health-ui.test.ts` (13: roles, no focus, buttons, both Settings
+  lines, no live region on the low-storage line, the heading's id), `storage-health-wiring.test.ts` (1), `save-problem.test.ts` (+2),
+  `backup-flow.test.ts` (+3: the share sheet records an attempt, a download a backup, the attempt only after delivery),
+  `library-facade.test.ts` (+2, Release A). **`App.tsx` still has no DOM test harness.** What remains in it is wiring: which function is
+  called and with which setter. `storage-health-wiring.test.ts` is the one source-contract test left, and asserts only that `App.tsx` calls each
+  function of `storage-effects.ts` and never names the room check. (The first build had eight string matches on the source; three behaviour
+  changes passed all eight and a rename failed them.)
+- *Mutation runs.* About 80 changes to the code and the copy in the first build, all caught, and in review round 1 forty-seven more against
+  the effects and the new rules, one at a time, each run against its tests and restored. Caught: first sight only above 1000 memoirs, an
+  invented first-sight time, an empty library that keeps its first sight, an unsettled empty list that clears it (five doubts, each on its own),
+  Delete all that keeps it, an attempt recorded as a backup, a failed backup applied, the attempt, the backup time or the snooze not given,
+  low-storage dismissal on the wrong snooze or level, a late room answer applied, the launch read inverted, the answer to `persist()` ignored,
+  focus moved from anywhere, focus taken from elsewhere, focus restored when the bar did not have it, the share holding 30 days or not at all,
+  a future change time kept or the skew not allowed, the shared line always shown, `estimateNewAssetBytes` ignoring the stored copy or the base,
+  a live region back on the Settings line, the shared line dropped, the heading without id or as a tab stop, and nine in `App.tsx` (the room
+  check back, and each call to `syncReminderSince`, the attempt recorder, `applyBackupOutcome`, Delete all's forget, `dismissBar`, both focus
+  moves and the persist question removed). **Two did not fail and are the same program:** the plan reading `readReminderSince() ?? lastBackupAt`
+  (a backup already counts from its own time, so using it as the first-sight time changes nothing), and a no-op edit to `describeSharedStatus`.
+  The plan can no longer be given a first-sight time by `App.tsx` at all (`planStorageUiFromStore` takes none).
+- *Review round 2 mutations.* Fourteen more, all caught (a fifteenth, reverting the baseline for a library with no saved backup to first sight,
+  is caught by the test of a never-backed-up library untouched since first sight that shares once and is reminded on day 14 and not before) (the four call-site changes of the review, as the closest equivalents now that the
+  call sites hold no made-up values: the load-failed flag fixed to true, the two outcome fields swapped, the dismissal fixed to the reminder bar,
+  and the list reduced above 1000 memoirs; a share hiding changes, the baseline with no first sight or none at all; focus without
+  `preventScroll` in both moves; the timeout missing on `estimate()`, on `persisted()`, not passed on by `readSpaceStatus`, and the two
+  questions asked one after the other). The call-site ones are caught by the one source-contract test, which now pins the exact argument text of
+  `syncReminderSince`, `dismissBar`, `onNotNow` and `recordBackupOutcome`; that is the weakest kind of test, kept to the four calls that
+  carry state.
+- *Not done, on purpose.* A switch in Settings to turn the reminder off (open question: 3.13 says "never blocks", the snooze is the
+  only control); the privacy sentence in Settings (5a to 5c wrote no new sentence about what is stored, so there was nothing to review;
+  `privacy.ts` is untouched); a toast or a second line when a save is refused (it is the browser's refusal and the existing notice words it);
+  the restore's line "renamed ... new id" in `describeRestoreOutcome`, which predates 5b and still says "id" (seen, left); the iOS
+  and Android native change for the share result (above); the thresholds themselves, which wait for device numbers (below).
+- *For 5d.* Print `estimate()` usage and quota and `persisted()` on each engine and each store (Chrome, Safari, Firefox, Electron,
+  both WebViews): they settle whether 70% / 90% and 200 / 50 MB are right, in particular on iOS (where `estimate()` may be coarse or
+  missing) and where a quota is a share of free disk (the absolute lines only matter on small quotas). Also print how long
+  `estimate()` takes and whether it is right after a large write: both decide whether the refusal before a write (deferred above, library
+  layout only) can ever be turned on. **Neither `checkRoomForSave` nor `estimateNewAssetBytes` is used by anything in Release A** (no
+  save calls them, nothing in the UI shows them): they are written, fixed and tested, and wait for this decision, so 5d is where they
+  first run against a real browser. The amber and red read waits on `estimate()` for at most 2 s, but no save waits on it.
+- *For Release A (6).* In the rehearsal: simulate a small quota (devtools "Simulate custom storage quota") and see amber and red, and that a
+  save is still attempted and the browser's own refusal gives the existing notice; set the three `localStorage` keys by hand to see the
+  reminder at 30 days (14 after a share, 14 when not persisted); check on Android and iOS that the share sheet records an attempt, shows
+  "You last shared a backup ..." and does not change "Last backed up"; check that an older build ignores the new keys. For 8a:
+  `meta.stats` replaces the count in `App.tsx` (see deviation 5).
 
 ### 4.3 Memory
 
@@ -2283,10 +2461,15 @@ WebViews (docs 15 acceptance), each with their own origin.
 - **P1a goes inside step 2**, together with S1, because step 2 has not been deployed. "2.5" is only the
   fallback if step 2 ships first.
 - **Backup manifest version 2 is accepted:** old builds refuse a file that contains a sealed memoir.
-- **Copy review list** (every new message, before it ships): the notice memoir; the `old-delete-all`,
-  `old-removed` and `old-held` notices; "library not found" and "library rebuilt from the copy of <date>";
-  "migration blocked" (quota, memory, verify); quota amber and red; "value too large" and "save this memoir
-  to a file"; the privacy sentence in Settings; the rollback-script refusal; the backup reminder chip.
+- **Copy review list** (every new message, before it ships). Reviewed in 5c against docs 16, with the status of each (the wording tests
+  are in `copy-review.test.ts`): the notice memoir (reviewed, kept; only an older build shows it, in B); `old-delete-all` (title and
+  body shared a sentence, fixed); `old-removed` (kept); `old-held` (the `older-than-clear` line tightened, the others kept);
+  "library not found" and "library rebuilt from the copy of <date>" (kept); "migration blocked" for quota, memory and verify (kept,
+  not shown while the switch is off, to be seen again in the Release B rehearsal); quota amber and red (new in 5c, reworded in review as "Storage is getting full." and "Storage is almost full."); "value too large"
+  and "save this memoir to a file" (kept; the button reads "Save to a file"); **the privacy sentence in Settings (deferred: 5a to 5c
+  wrote no new sentence about what is stored, so there was nothing to review; `privacy.ts` is untouched, and Release B, which changes
+  where the memoirs live, should read it again)**; the rollback-script refusal (developer-facing, kept); the backup reminder chip (new
+  in 5c).
 
 **Still open:** nothing blocks the design. Build-time questions that will come up and are left to the phase
 reviews: the exact wording of every message above, the thresholds in 3.12 once device numbers exist, and
@@ -2317,7 +2500,7 @@ it is listed under. "Start now" means no other phase must finish first.
 | 4d | **Migration fuzz** | the generator and the old-against-new comparison in 5.3 | 4a, 4b | none | wait |
 | 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | done (see As built (5a); the chooser is `library-facade.ts`) |
 | 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | done (see As built (5b); `facade.backup()` and `facade.restore()`) |
-| 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | wait |
+| 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | done (see As built (5c); `planStorageUi`, `LibraryBackupBar`, `storage-effects.ts`; a save is not refused beforehand) |
 | 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | **now** (small) |
 | 6 | **Release A** | Build, rehearsal steps 1 to 4, deploy, record the A version id | 5a to 5d, which carry **N1** (4b) and **N3** (D) | A | wait |
 | 7 | **Release B** | Flip `MIGRATE`, progress banner, `release-floor.json` and `rollback:web` script, full rehearsal 5 to 12 including Electron and both WebViews; device numbers from 5d reviewed | 6 plus its waiting time | B | wait |

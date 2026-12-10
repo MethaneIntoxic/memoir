@@ -34,6 +34,7 @@ import { PlayIcon, TrashIcon } from './icons.tsx'
 import { useDayColour, useDayColours } from './useDayColour.ts'
 import { useToday } from './useToday.ts'
 import { YearView } from './YearView.tsx'
+import { LIBRARY_HEADING_ID } from '../storage-effects.ts'
 
 type ArchiveScreenProps = {
   archiveReady: boolean
@@ -402,7 +403,7 @@ export function ArchiveScreen({
     <section className="screen library-screen">
       <header className="library-header">
         <div className="library-heading">
-          <h1 className="screen-title">Library</h1>
+          <h1 id={LIBRARY_HEADING_ID} className="screen-title" tabIndex={-1}>Library</h1>
           <p className="library-count">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
         </div>
         <div className="library-controls">

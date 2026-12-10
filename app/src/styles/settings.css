@@ -78,6 +78,21 @@
   font-variant-numeric: tabular-nums;
 }
 
+.settings-space {
+  max-width: 64ch;
+  color: var(--ink);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.settings-space.is-warning {
+  color: var(--danger);
+}
+
+.settings-space strong {
+  font-weight: 650;
+}
+
 .settings-privacy {
   max-width: 64ch;
   color: var(--muted);

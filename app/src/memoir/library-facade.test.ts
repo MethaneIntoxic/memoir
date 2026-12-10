@@ -21,7 +21,17 @@ import {
 } from './library-store.ts'
 import type { LibraryMeta } from './library-store.ts'
 import { clearArchiveStorage as storageClear, readArchiveWithReport as storageRead, updateArchive as storageUpdate } from './storage.ts'
-import { writeLastBackupAt } from './storage-health.ts'
+import {
+  LAST_BACKUP_ATTEMPT_STORAGE_KEY,
+  LAST_BACKUP_STORAGE_KEY,
+  checkRoomForSave,
+  ensureReminderSince,
+  planStorageUi,
+  readSpaceStatus,
+  writeLastBackupAt,
+  writeLastBackupAttemptAt,
+  type StorageManagerLike,
+} from './storage-health.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -1207,4 +1217,94 @@ test('restart, retryClear and deleteAll cancel the retry that sentinel-changed p
     delete (globalThis as unknown as { window?: unknown }).window
     restores.pop()?.()
   }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Release A and phase 5c (docs/19, 3.8, 3.12, 3.13): the room check, the reminder and the share-sheet note change nothing in storage
+
+const MIB = 1024 * 1024
+
+test('switch off, 5c: reading the room, checking a save and working out the reminder open no database and take no lock', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [packable('a'), packable('b')])
+  const locks: string[] = []
+  const recorder = {
+    request: (...args: unknown[]) => {
+      locks.push(String(args[0]))
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
+    },
+  }
+  ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+  restores.push(installFakeNavigator(Object.create(browser.navigator, { locks: { value: recorder } })))
+  const storage = browser.navigator.storage as StorageManagerLike
+  const before = browser.idb.snapshot()
+  const now = new Date('2026-09-01T12:00:00.000Z')
+
+  // Room: a fit, and a "no" (advisory: nothing refuses a save on it) when the fake device has no room (the estimate is the only thing asked).
+  browser.navigator.parts.storage.quota = 1000 * MIB
+  browser.navigator.parts.storage.usageOffset = 100 * MIB
+  assert.equal((await readSpaceStatus(50 * MIB, storage)).level, 'ok')
+  assert.deepEqual(await checkRoomForSave(10 * MIB, storage), { ok: true })
+  browser.navigator.parts.storage.usageOffset = 995 * MIB
+  assert.equal((await readSpaceStatus(50 * MIB, storage)).level, 'red')
+  assert.equal((await checkRoomForSave(10 * MIB, storage)).ok, false)
+  // The reminder: the first sight is kept in localStorage, and the plan is a pure function of what it is given.
+  assert.equal(ensureReminderSince(now, browser.localStorage as unknown as Storage), now.toISOString())
+  const plan = planStorageUi({
+    view: 'archive', archiveReady: true, saveProblem: false, memoirCount: 2, changedAt: '2026-08-30T00:00:00.000Z', lastBackupAt: null, lastAttemptAt: null,
+    sinceAt: now.toISOString(), persistenceDenied: false, space: 'red', spaceSnooze: null, backupSnoozedAt: null, largeLibrary: false, now,
+  })
+  assert.equal(plan.bar, 'space-red')
+
+  assert.deepEqual(browser.idb.snapshot(), before, 'not one byte of any database changed')
+  assert.deepEqual(browser.idb.databaseNames(), [CLIENT], 'memoir.library was not created')
+  assert.deepEqual(locks, [], 'no Web Lock was asked for')
+  // Reading the old record afterwards works as before and still creates nothing.
+  const facade = tab(browser)
+  assert.deepEqual(ids(await facade.start()), ['a', 'b'])
+  await facade.whenIdle()
+  assert.deepEqual(browser.idb.databaseNames(), [CLIENT])
+})
+
+/** One Release A backup that goes to a phone's share sheet, through the flow of the build before 5c or through this build's. */
+async function shareSheetRun(kind: 'plain' | 'facade') {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [packable('a'), packable('b')])
+  const locks: string[] = []
+  const recorder = {
+    request: (...args: unknown[]) => {
+      locks.push(String(args[0]))
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
+    },
+  }
+  ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+  restores.push(installFakeNavigator(Object.create(browser.navigator, { locks: { value: recorder } })))
+  const steps = { now: new Date('2026-06-01T10:00:00.000Z'), deliver: async () => 'share-sheet' as const, recordBackup: (at: Date) => writeLastBackupAt(at) }
+  let outcome: unknown
+  if (kind === 'plain') {
+    await storageRead({ migrateLegacy: true })
+    outcome = await runLibraryBackupBefore5b({ ...steps, readArchive: () => storageRead({ strict: true }) })
+  } else {
+    await getLibraryFacade().start()
+    outcome = await runLibraryBackup({ ...steps, recordAttempt: (at) => writeLastBackupAttemptAt(at) })
+  }
+  const result = { idb: browser.idb.snapshot(), locks, local: Object.fromEntries(browser.localStorage.data.entries()), databases: browser.idb.databaseNames(), outcome }
+  delete (globalThis as unknown as { window?: unknown }).window
+  restores.pop()?.()
+  return result
+}
+
+test('switch off, 5c: a backup handed to the share sheet writes the same bytes and takes the same locks as before, and adds one localStorage key', async () => {
+  const plain = await shareSheetRun('plain')
+  const viaFacade = await shareSheetRun('facade')
+  assert.deepEqual(viaFacade.idb, plain.idb, 'every database byte for byte')
+  assert.deepEqual(viaFacade.locks, plain.locks, 'the same Web Lock requests')
+  assert.ok(plain.locks.length >= 1)
+  assert.deepEqual(viaFacade.databases, [CLIENT])
+  assert.deepEqual(plain.databases, [CLIENT])
+  // The one difference, on purpose: the time the file went to the share sheet. "Last backed up" is not written (the phone cannot say it was kept).
+  const attempt = '2026-06-01T10:00:00.000Z'
+  assert.deepEqual(viaFacade.local, { ...plain.local, [LAST_BACKUP_ATTEMPT_STORAGE_KEY]: attempt })
+  assert.equal(LAST_BACKUP_STORAGE_KEY in viaFacade.local, false)
+  assert.deepEqual((viaFacade.outcome as { attemptedAt: string }).attemptedAt, attempt)
 })

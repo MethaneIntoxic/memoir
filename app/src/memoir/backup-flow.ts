@@ -53,6 +53,8 @@ export type BackupOutcome =
       /** Memoirs that are in the file without a photo or a recording whose data is missing from this device. Only present when above zero. */
       incomplete?: number
       recordedAt: string | null
+      /** When the file went to a phone's share sheet, which cannot say whether it was kept (3.13). Only present for a share sheet. */
+      attemptedAt?: string | null
       shareSheet?: boolean
       /** Title of an unsaved edit that went into the file as a separate copy (see `readArchiveWithUnsavedMemoir`). */
       editCopy?: string
@@ -78,6 +80,11 @@ export type BackupInput = {
   deliver: (name: string, content: Uint8Array, mimeType: string) => Promise<FileDelivery>
   /** Remembers the time of a download. */
   recordBackup: (at: Date) => string | null
+  /**
+   * Remembers that the file went to a phone's share sheet, which cannot confirm a save (docs/19, 3.13). It is not a backup time: "Last backed
+   * up" stays as it was, and only the backup reminder counts from it.
+   */
+  recordAttempt?: (at: Date) => string | null
 }
 
 export function describeBackupError(error: unknown): string {
@@ -300,6 +307,7 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   }
 
   const recordedAt = shareSheet ? null : input.recordBackup(now)
+  const attemptedAt = shareSheet && input.recordAttempt ? input.recordAttempt(now) : null
   return {
     ok: true,
     fileName,
@@ -308,7 +316,7 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
     unreadable,
     ...(incomplete > 0 ? { incomplete } : {}),
     recordedAt,
-    ...(shareSheet ? { shareSheet } : {}),
+    ...(shareSheet ? { shareSheet, attemptedAt } : {}),
     ...(editCopy !== undefined ? { editCopy } : {}),
   }
 }
@@ -362,7 +370,7 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
   if (outcome.incomplete) {
     const count = outcome.incomplete
     details.push({
-      text: `${count} ${plural(count, 'memoir is', 'memoirs are')} in the backup without a photo or recording that is missing from this device.`,
+      text: `Some photos or recordings of ${count} ${plural(count, 'memoir', 'memoirs')} aren't on this device, so they're not in the backup.`,
       items: [],
     })
   }

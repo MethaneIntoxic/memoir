@@ -33,7 +33,10 @@ test('the words for a Delete all that did not finish', () => {
 test('an older version\'s Delete all is never "you deleted"', () => {
   const texts = [OLD_DELETE_ALL_TITLE, OLD_DELETE_ALL_BODY, describeOldRemoved(1), describeOldRemoved(4)]
   for (const text of texts) assert.doesNotMatch(text, /you (have )?delet/i, text)
-  assert.match(OLD_DELETE_ALL_BODY, /older version of Memoir cleared its copy/)
+  // The bar prints the title in bold and the body after it: together they say it once (the copy review of 5c found it said twice).
+  assert.match(OLD_DELETE_ALL_TITLE, /older version of Memoir cleared its copy/)
+  assert.doesNotMatch(OLD_DELETE_ALL_BODY, /cleared its copy/)
+  assert.equal(`${OLD_DELETE_ALL_TITLE} ${OLD_DELETE_ALL_BODY}`.match(/older version/gi)?.length, 1)
   assert.match(describeOldRemoved(1), /no longer in an older version's copy/)
   assert.match(describeOldRemoved(3), /^These 3 memoirs are/)
 })
@@ -47,7 +50,7 @@ test('a sealed memoir is never named, and one that cannot be found is just "A me
 
 test('the held-snapshot question says how many and offers an answer for each', () => {
   for (const kind of ['older-than-clear', 'stale-source', 'mixed'] as const) {
-    assert.match(describeOldHeld(1, kind), /1 memoir /)
+    assert.match(describeOldHeld(1, kind), /1 memoir[ .]/)
     assert.match(describeOldHeld(5, kind), /5 memoirs/)
     assert.match(describeOldHeld(2, kind), /\?$/)
   }

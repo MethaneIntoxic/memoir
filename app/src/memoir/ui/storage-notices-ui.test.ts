@@ -58,6 +58,7 @@ test('an older version\'s Delete all asks Keep, Back up first or Remove all, wit
   assert.match(html, />Back up first</)
   assert.match(html, />Remove all</)
   assert.match(html, /older version of Memoir cleared its copy/)
+  assert.equal(html.match(/cleared its copy of your library/g)?.length, 1, 'said once: the bold title and the sentence after it do not repeat each other')
   assert.doesNotMatch(html, /you (have )?delet/i)
   assert.match(html, /<button[^>]*data-focus-once="old-delete-all@[^"]*"[^>]*>Keep</, 'Keep is the one that takes the focus, once')
   assert.doesNotMatch(html, /autofocus/i, 'never an autoFocus, which fires on every mount')
@@ -103,7 +104,7 @@ test('the information notices close with Done', () => {
 test('keys that could not be removed are an alert', () => {
   const html = notices([], { localKeysLeft: ['memoir.archive.v2'] })
   assert.match(html, /role="alert"/)
-  assert.match(html, /could not be removed/)
+  assert.match(html, /couldn&#x27;t be removed/)
   assert.doesNotMatch(html, /memoir\.archive\.v2/, 'a storage key is not shown')
 })
 
