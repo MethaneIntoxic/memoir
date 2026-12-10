@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import type { StorageNotice, MigrationView, ClearState, ReadOnlyState } from '../library-facade.ts'
 import {
   CLEAR_PENDING_TITLE,
@@ -15,6 +16,7 @@ import {
   OLD_DELETE_ALL_BODY,
   OLD_DELETE_ALL_TITLE,
 } from '../library-facade-copy.ts'
+import { focusOnce } from './focus-once.ts'
 import { NoticeBar } from './NoticeBar.tsx'
 
 /*
@@ -40,10 +42,15 @@ export function StorageGateScreen({ clear, readOnly, busy, onRetry }: GateProps)
   const title = clear ? CLEAR_PENDING_TITLE : readOnly === 'unavailable' ? "Memoir couldn't open your library" : 'Update Memoir'
   const body = clear ? describeClearPending(clear.kind) : readOnly ? describeReadOnly(readOnly) : ''
   const canRetry = clear !== null && clear !== undefined ? true : readOnly === 'unavailable'
+  // The heading takes the focus when the screen appears, so a screen reader starts at what happened; only the message is a live alert.
+  const heading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => {
+    heading.current?.focus()
+  }, [])
   return (
-    <section className="screen storage-gate" role="alert" aria-labelledby="storage-gate-title">
-      <h1 id="storage-gate-title" className="screen-title">{title}</h1>
-      <p>{body}</p>
+    <section className="screen storage-gate" aria-labelledby="storage-gate-title">
+      <h1 id="storage-gate-title" ref={heading} tabIndex={-1} className="screen-title">{title}</h1>
+      <p role="alert">{body}</p>
       {canRetry ? (
         <button type="button" className="btn btn-primary" onClick={onRetry} disabled={busy}>
           {busy ? 'Trying…' : 'Try again'}
@@ -90,6 +97,11 @@ export function StorageNotices({
 }: NoticesProps) {
   let questions = 0
   const firstQuestion = () => questions++ === 0
+  /** Props of a Keep button: the first question of the page is the one that takes the focus, once. */
+  const keepFocus = (notice: StorageNotice) => {
+    if (!firstQuestion()) return {}
+    return { 'data-focus-once': `${notice.kind}@${notice.at}`, ref: focusOnce(`${notice.kind}@${notice.at}`) }
+  }
   const bars = [
     ...notices.map((notice) => {
       switch (notice.kind) {
@@ -101,7 +113,7 @@ export function StorageNotices({
               title={OLD_DELETE_ALL_TITLE}
               actions={
                 <>
-                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} autoFocus={firstQuestion()} onClick={onKeepAfterOldDeleteAll}>Keep</button>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} {...keepFocus(notice)} onClick={onKeepAfterOldDeleteAll}>Keep</button>
                   <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={onBackUpFirst}>Back up first</button>
                   <button type="button" className="btn btn-danger btn-sm" disabled={busy} onClick={onRemoveAll}>Remove all</button>
                 </>
@@ -124,7 +136,7 @@ export function StorageNotices({
               }
               actions={
                 <>
-                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} autoFocus={firstQuestion()} onClick={() => onOldRemoved('keep')}>Keep</button>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={busy} {...keepFocus(notice)} onClick={() => onOldRemoved('keep')}>Keep</button>
                   <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => onOldRemoved('remove')}>Remove</button>
                 </>
               }

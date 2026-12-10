@@ -666,6 +666,16 @@ export type LibraryPeek =
  */
 export async function peekLibraryMeta(factory: IDBFactory | null, keys: readonly string[]): Promise<LibraryPeek> {
   if (!factory) return { state: 'absent' }
+  // Where the engine can list its databases, a library that is not listed is absent without opening anything: the cheap look.
+  // A listing that fails, or an engine without `databases()`, falls through to the open that is aborted when it would create.
+  if (typeof factory.databases === 'function') {
+    try {
+      const listed = await factory.databases()
+      if (Array.isArray(listed) && !listed.some((entry) => entry?.name === LIBRARY_DB_NAME)) return { state: 'absent' }
+    } catch {
+      // Look by opening.
+    }
+  }
   let absent = false
   let db: IDBDatabase
   try {
@@ -694,7 +704,9 @@ export async function peekLibraryMeta(factory: IDBFactory | null, keys: readonly
     return absent ? { state: 'absent' } : { state: 'unreadable' }
   }
   try {
-    if (!db.objectStoreNames.contains(STORE_META)) return { state: 'unreadable' }
+    // No meta store: an upgrade that never finished (an engine that keeps the empty database after an aborted first open). The
+    // real library creates its stores in one upgrade, so this is no library, and the Release A skip must not read it as one.
+    if (!db.objectStoreNames.contains(STORE_META)) return { state: 'absent' }
     const metas = db.transaction(STORE_META, 'readonly').objectStore(STORE_META)
     const found = await Promise.all(keys.map((key) => idbRequest(metas.get(key))))
     return { state: 'present', values: Object.fromEntries(keys.map((key, index) => [key, found[index]])) }

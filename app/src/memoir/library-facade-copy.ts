@@ -1,5 +1,5 @@
 import { LibraryClearIncompleteError } from './library-clear.ts'
-import { LibraryClearedBaseError, LibraryNotAuthoritativeError } from './library-ops.ts'
+import { LibraryClearedBaseError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError, LibraryReadOnlyError } from './library-store.ts'
 
 /*
@@ -112,12 +112,14 @@ export function describeMigrationRunning(copied: number, total: number): string 
     : 'Memoir is tidying your library. You can keep using it.'
 }
 
-export const MIGRATION_WAITING = 'Memoir will finish tidying your library later.'
+// While tidying has not finished, anything an older version of Memoir saves stays in its own copy (3.6, open question 2).
+export const MIGRATION_WAITING = 'Memoir will finish tidying your library later. Until then, anything an older version saves stays in its own copy.'
 
 export function describeMigrationBlocked(reason: MigrationBlockReason): string {
+  const until = ' Until it is done, anything an older version saves stays in its own copy.'
   return reason === 'quota'
-    ? 'Memoir needs room to tidy your library. Back up your library, then free some space.'
-    : "Memoir couldn't finish tidying your library. Back up your library, then try again."
+    ? `Memoir needs room to tidy your library. Back up your library, then free some space.${until}`
+    : `Memoir couldn't finish tidying your library. Back up your library, then try again.${until}`
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -133,6 +135,11 @@ export function describeStorageRefusal(error: unknown): string | null {
   if (error instanceof LibraryClearPendingError) return "Delete all hasn't finished, so nothing can be saved yet."
   if (error instanceof LibraryClearIncompleteError) return 'Delete all has begun but could not finish. It will finish the next time Memoir opens.'
   if (error instanceof LibraryClearedBaseError) return "Delete all removed this memoir in another window, so this copy wasn't saved."
+  if (error instanceof LibraryRecordError) {
+    return error.reason === 'unreadable'
+      ? "A memoir in your library can't be read, so Memoir left it as it is and didn't save over it. This isn't about storage space."
+      : "A memoir in your library is missing a photo or recording, so Memoir left it as it is and didn't save over it. This isn't about storage space."
+  }
   if (error instanceof LibraryNotAuthoritativeError) return "Memoir is still tidying your library, so nothing was saved here. Try again in a moment."
   return null
 }

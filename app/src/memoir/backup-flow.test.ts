@@ -259,6 +259,47 @@ test('a restore that stopped part way through the new layout says how far it got
   assert.doesNotMatch(message, /Nothing was changed/)
 })
 
+test('a restore that stopped part way says why: no room says to free space, a memoir that cannot be read says running it again will not help', async () => {
+  const live = [memoir('a')]
+  const progress = { added: 1, updated: 1, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
+  const outcomeFor = async (failure: Error) => runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    update: async (transform) => {
+      transform(live)
+      Object.defineProperty(failure, 'mergeProgress', { value: progress, enumerable: false })
+      throw failure
+    },
+  })
+  const quota = await outcomeFor(new DOMException('full', 'QuotaExceededError'))
+  assert.equal(quota.ok, false)
+  const quotaMessage = describeRestoreOutcome(quota).message
+  assert.match(quotaMessage, /2 memoirs were saved/)
+  assert.match(quotaMessage, /enough room/)
+  assert.match(quotaMessage, /Free some space, then run it again/)
+
+  const { LibraryRecordError } = await import('./library-ops.ts')
+  const unreadable = await outcomeFor(new LibraryRecordError('unreadable', 'x'))
+  const unreadableMessage = describeRestoreOutcome(unreadable).message
+  assert.match(unreadableMessage, /2 memoirs were saved/)
+  assert.match(unreadableMessage, /can't be read/)
+  assert.doesNotMatch(unreadableMessage, /run it again/i)
+  assert.doesNotMatch(unreadableMessage, /out of storage space/)
+})
+
+test('a restore refused before anything was written says why in the words of the refusal, not "storage space"', async () => {
+  const { LibraryRecordError } = await import('./library-ops.ts')
+  const outcome = await runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    update: async () => { throw new LibraryRecordError('unreadable', 'b') },
+  })
+  assert.equal(outcome.ok, false)
+  const message = describeRestoreOutcome(outcome).message
+  assert.match(message, /can't be read/)
+  assert.doesNotMatch(message, /out of storage space/)
+})
+
 test('a restore already committed succeeds even if Delete all starts before it returns', async () => {
   const guard = createRestoreGuard()
   const signal = guard.start()

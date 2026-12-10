@@ -37,7 +37,9 @@ test('while a Delete all is pending the screen says so, offers Try again, and li
     const html = gate({ clear: { kind } })
     assert.match(html, /Delete all not finished/)
     assert.match(html, />Try again</)
-    assert.match(html, /role="alert"/)
+    assert.match(html, /<p role="alert">/, 'only the message is the alert')
+    assert.doesNotMatch(html, /<section[^>]*role=/, 'not the whole screen')
+    assert.match(html, /<h1[^>]*tabindex="-1"/i, 'the heading can take the focus')
   }
   assert.match(gate({ clear: { kind: 'unfinished' }, busy: true }), /disabled/)
 })
@@ -57,7 +59,8 @@ test('an older version\'s Delete all asks Keep, Back up first or Remove all, wit
   assert.match(html, />Remove all</)
   assert.match(html, /older version of Memoir cleared its copy/)
   assert.doesNotMatch(html, /you (have )?delet/i)
-  assert.match(html, /<button[^>]*autofocus=""[^>]*>Keep</, 'Keep carries the focus')
+  assert.match(html, /<button[^>]*data-focus-once="old-delete-all@[^"]*"[^>]*>Keep</, 'Keep is the one that takes the focus, once')
+  assert.doesNotMatch(html, /autofocus/i, 'never an autoFocus, which fires on every mount')
   assert.ok(html.indexOf('>Keep<') < html.indexOf('>Remove all<'), 'Keep comes first')
 })
 
@@ -122,4 +125,35 @@ test('nothing is drawn when there is nothing to say, and the per-device gate say
 test('buttons wait while an answer is being carried out', () => {
   const html = notices([{ kind: 'old-delete-all', at: AT }, { kind: 'old-held', at: AT, count: 1, held: 'mixed' }], { busy: true })
   assert.equal((html.match(/<button/g) ?? []).length, (html.match(/<button[^>]*disabled/g) ?? []).length)
+})
+
+test('Keep takes the focus once per notice, not while typing, and not while it is disabled', async () => {
+  const { focusOnce } = await import('./focus-once.ts')
+  const globals = globalThis as unknown as { document?: unknown }
+  const before = globals.document
+  const button = (disabled = false) => {
+    const calls = { focus: 0 }
+    return { calls, element: { disabled, focus: () => { calls.focus += 1 } } as unknown as HTMLButtonElement }
+  }
+  try {
+    globals.document = { body: {}, activeElement: null }
+    const first = button()
+    focusOnce('n1@a')(first.element)
+    focusOnce('n1@a')(first.element)
+    focusOnce('n1@a')(button().element)
+    assert.equal(first.calls.focus, 1, 'once for a notice, however often it renders or mounts')
+
+    const disabled = button(true)
+    focusOnce('n2@a')(disabled.element)
+    assert.equal(disabled.calls.focus, 0, 'a disabled button cannot take it')
+
+    globals.document = { body: {}, activeElement: { matches: (selector: string) => selector.includes('textarea') } }
+    const typing = button()
+    focusOnce('n3@a')(typing.element)
+    assert.equal(typing.calls.focus, 0, 'a notice that arrives while someone types leaves the cursor alone')
+
+    focusOnce('n4@a')(null)
+  } finally {
+    globals.document = before
+  }
 })

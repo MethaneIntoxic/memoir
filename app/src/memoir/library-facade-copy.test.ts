@@ -18,7 +18,7 @@ import {
   OLD_DELETE_ALL_BODY,
   OLD_DELETE_ALL_TITLE,
 } from './library-facade-copy.ts'
-import { LibraryClearedBaseError, LibraryNotAuthoritativeError } from './library-ops.ts'
+import { LibraryClearedBaseError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError, LibraryReadOnlyError } from './library-store.ts'
 
 test('the words for a Delete all that did not finish', () => {
@@ -58,7 +58,9 @@ test('other lines stay short and plain', () => {
   assert.match(describeLibraryRebuilt('nonsense'), /earlier day/)
   assert.ok(LIBRARY_NOT_FOUND.length < 90)
   assert.ok(LOCAL_KEYS_LEFT_NOTICE.length < 90)
-  assert.ok(MIGRATION_WAITING.length < 90)
+  assert.ok(MIGRATION_WAITING.length < 150)
+  // 3.6, open question 2: until the migration commits, what an older version saves stays in its own copy.
+  for (const line of [MIGRATION_WAITING, describeMigrationBlocked('quota'), describeMigrationBlocked('error')]) assert.match(line, /older version saves stays in its own copy/)
   assert.match(describeMigrationRunning(3, 10), /3 of 10/)
   assert.doesNotMatch(describeMigrationRunning(0, 0), /undefined|NaN/)
   assert.match(describeMigrationBlocked('quota'), /room/)
@@ -82,6 +84,11 @@ test('a refusal is worded by what refused it, and an unknown error is left to th
   assert.match(describeStorageRefusal(new LibraryClearedBaseError('x')) ?? '', /Delete all removed this memoir/)
   assert.match(describeStorageRefusal(new LibraryClearIncompleteError('begun')) ?? '', /finish/)
   assert.equal(describeStorageRefusal(new LibraryOpenError('newer-version', 'x')) !== null, true)
+  for (const reason of ['unreadable', 'missing-assets'] as const) {
+    const words = describeStorageRefusal(new LibraryRecordError(reason, 'm1')) ?? ''
+    assert.match(words, /left it as it is/, reason)
+    assert.doesNotMatch(words, /out of storage space/, 'a memoir that cannot be read is not a storage problem')
+  }
   assert.equal(describeStorageRefusal(new Error('boom')), null)
   assert.equal(describeStorageRefusal(new LibraryReadOnlyError({ writable: false, reason: 'newer-format' } as never)) !== null, true)
 })

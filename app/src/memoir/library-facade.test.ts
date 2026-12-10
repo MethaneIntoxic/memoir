@@ -1,22 +1,25 @@
 // Phase 5a (docs/19, 4.1, 5.4): the facade chooses between the old record and the new library, on every launch and
 // every operation. Pages here are facades over one fake browser; a second page on the same browser is a second tab.
 import assert from 'node:assert/strict'
-import test, { afterEach } from 'node:test'
+import test, { afterEach, mock } from 'node:test'
 import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import { installFakeNavigator } from '../test-support/fake-navigator.ts'
 import { createLibraryFacade, GATE_DAYS, MIGRATE, type FacadeOptions, type LibraryFacade } from './library-facade.ts'
 import { buildSentinel, isSentinel } from './library-clear.ts'
-import { createLibrary, LibraryNotAuthoritativeError, mergeProgressOf } from './library-ops.ts'
+import { sealedClashKind } from './backup-flow.ts'
+import { describeStorageRefusal } from './library-facade-copy.ts'
+import { createLibrary, LibraryNotAuthoritativeError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
 import {
   CLEAR_INTENT_KEY,
   createLibraryStore,
   LIBRARY_DB_NAME,
   LIBRARY_PENDING_CLEAR_KEY,
+  STORE_ASSETS,
   STORE_META,
   STORE_MEMOIRS,
 } from './library-store.ts'
 import type { LibraryMeta } from './library-store.ts'
-import { readArchiveWithReport as storageRead, updateArchive as storageUpdate } from './storage.ts'
+import { clearArchiveStorage as storageClear, readArchiveWithReport as storageRead, updateArchive as storageUpdate } from './storage.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -104,20 +107,69 @@ async function seedV4(browser: Browser, held: Memoir[], options: { authoritative
   store.close()
 }
 
-/** Which databases were opened, in order. */
-function recordOpens(browser: Browser): { factory: IDBFactory; log: string[] } {
-  const log: string[] = []
-  const real = browser.idb.indexedDB
-  const factory = {
-    open: (name: string, version?: number) => {
-      log.push(name)
-      return real.open(name, version)
+/** A memoir the way an older or newer build may have stored it: fields this build does not know, at every level. */
+function withUnknownFields(id: string): Memoir {
+  const base = memoir(id)
+  return {
+    ...base,
+    futureTop: { keep: id },
+    sections: base.sections.map((section) => ({ ...section, futureSection: `${id}-section` })),
+    assets: base.assets.map((asset) => ({ ...asset, futureAsset: true })),
+  } as unknown as Memoir
+}
+
+/**
+ * One Release A session on a fresh browser, through plain `storage.ts` or through the facade with the switch off: the launch
+ * read, an edit, a restore-style replace, Delete all. Returns every database and the localStorage after each step, and the Web Lock
+ * requests, so the two can be compared byte for byte. The caller fixes the clock.
+ */
+async function releaseARun(kind: 'plain' | 'facade') {
+  const browser = createFakeBrowser({
+    localStorage: { 'memoir.archive.v2': JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', memoirs: [memoir('ls'), withUnknownFields('a'), withUnknownFields('b')] }) },
+  })
+  browser.idb.defineDatabase({
+    name: CLIENT,
+    version: 1,
+    stores: [{
+      name: ARCHIVE,
+      records: [{
+        key: LIVE,
+        value: { version: 3, updatedAt: SEEDED_AT, futureEnvelope: { n: 1 }, memoirs: [withUnknownFields('a'), withUnknownFields('b')] },
+      }],
+    }],
+  })
+  const locks: string[] = []
+  const recorder = {
+    request: (...args: unknown[]) => {
+      locks.push(String(args[0]))
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
     },
-    deleteDatabase: (name: string) => real.deleteDatabase(name),
-    cmp: (left: unknown, right: unknown) => real.cmp(left, right),
-    databases: () => real.databases(),
-  } as unknown as IDBFactory
-  return { factory, log }
+  }
+  ;(globalThis as unknown as { window: unknown }).window = { localStorage: browser.localStorage, indexedDB: browser.idb.indexedDB }
+  restores.push(installFakeNavigator(Object.create(browser.navigator, { locks: { value: recorder } })))
+  const steps: unknown[] = []
+  const snap = (memoirs: Memoir[]) => steps.push({ memoirs, idb: browser.idb.snapshot(), local: [...browser.localStorage.data.entries()] })
+  const edit = (current: Memoir[]) => current.map((one) => (one.id === 'a' ? { ...one, title: 'Edited', updatedAt: '2026-06-01T10:00:00.000Z' } : one))
+  const replace = (current: Memoir[]) => [...current.filter((one) => one.id !== 'b'), { ...memoir('b'), title: 'Restored' }]
+
+  if (kind === 'plain') {
+    snap((await storageRead({ migrateLegacy: true })).memoirs)
+    snap((await storageUpdate(edit)).memoirs)
+    snap((await storageUpdate(replace, undefined, { derivedFrom: 'replace' })).memoirs)
+    await storageClear()
+    snap([])
+  } else {
+    const facade = tab(browser, { locks: recorder })
+    snap((await facade.start()).memoirs)
+    snap((await facade.update(edit)).memoirs)
+    snap((await facade.update(replace, undefined, { derivedFrom: 'replace' })).memoirs)
+    await facade.deleteAll()
+    snap([])
+  }
+  const databases = browser.idb.databaseNames()
+  delete (globalThis as unknown as { window?: unknown }).window
+  restores.pop()?.()
+  return { steps, locks, databases }
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -127,41 +179,31 @@ test('the migration switch is off in this build', () => {
   assert.equal(MIGRATE, false)
 })
 
-test('switch off, no library: the old layout works exactly as storage.ts does, and memoir.library is never created', async () => {
-  const direct = createFakeBrowser()
-  const viaFacade = createFakeBrowser()
-  const steps = [
-    (update: typeof storageUpdate) => update(() => [memoir('a')]),
-    (update: typeof storageUpdate) => update((current) => [...current, memoir('b')]),
-    (update: typeof storageUpdate) => update((current) => current.map((one) => (one.id === 'a' ? { ...one, title: 'Renamed' } : one))),
-    (update: typeof storageUpdate) => update((current) => current.filter((one) => one.id !== 'b')),
-  ]
+test('switch off, no library: the old layout works exactly as storage.ts does (every byte, every lock), and memoir.library is never created', async () => {
+  mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-06-01T10:00:00.000Z') })
+  try {
+    const plain = await releaseARun('plain')
+    const viaFacade = await releaseARun('facade')
+    assert.equal(viaFacade.steps.length, plain.steps.length)
+    for (const [index, step] of plain.steps.entries()) assert.deepEqual(viaFacade.steps[index], step, `step ${index}`)
+    assert.deepEqual(viaFacade.locks, plain.locks, 'the same Web Lock requests, in the same order')
+    assert.ok(plain.locks.length >= 4, 'every operation takes the lock')
+    assert.deepEqual(viaFacade.databases, plain.databases)
+    assert.deepEqual(viaFacade.databases, [CLIENT], 'no new database')
 
-  install(direct)
-  const expected: string[][] = []
-  for (const step of steps) {
-    await step(storageUpdate)
-    expected.push(ids(await storageRead()))
+    // The run is not trivially equal: the localStorage fallback was imported, an edit kept what this build does not know, and a restore-style
+    // replace wrote the memoir as it is.
+    const afterRead = JSON.stringify(plain.steps[0])
+    assert.match(afterRead, /Title of ls/, 'the newer localStorage copy was imported by the launch read')
+    const afterEdit = JSON.stringify(plain.steps[1])
+    assert.match(afterEdit, /futureTop/, 'an edit keeps fields it does not know')
+    assert.match(afterEdit, /futureSection/)
+    assert.match(afterEdit, /futureAsset/)
+    assert.match(afterEdit, /Edited/)
+    assert.match(JSON.stringify(plain.steps[2]), /Restored/)
+  } finally {
+    mock.timers.reset()
   }
-  const directTitles = (await storageRead()).memoirs.map(({ title }) => title)
-  delete (globalThis as unknown as { window?: unknown }).window
-  restores.pop()?.()
-
-  install(viaFacade)
-  const facade = tab(viaFacade)
-  await facade.start()
-  const seen: string[][] = []
-  for (const step of steps) {
-    await step((transform, signal, options) => facade.update(transform, signal, options))
-    seen.push(ids(await facade.read()))
-  }
-  assert.deepEqual(seen, expected)
-  assert.deepEqual((await facade.read()).memoirs.map(({ title }) => title), directTitles)
-  assert.equal(facade.state().mode, 'legacy')
-  assert.deepEqual(viaFacade.idb.databaseNames(), direct.idb.databaseNames())
-  assert.deepEqual(viaFacade.idb.databaseNames(), [CLIENT], 'no new database')
-  assert.deepEqual([...viaFacade.localStorage.data.keys()].sort(), [...direct.localStorage.data.keys()].sort())
-  assert.equal(facade.state().migration.state, 'none')
 })
 
 test('switch off, an old record that already exists is read as before and the library stays absent', async () => {
@@ -241,19 +283,66 @@ test('the library refuses a save until the migration commits (LibraryNotAuthorit
 // ---------------------------------------------------------------------------------------------------
 // The launch order and a pending Delete all (3.11)
 
-test('on launch clear.open() runs before anything opens memoir.client: the library is opened first', async () => {
+/** The real order of a launch: the steps the facade reports and every open of a database, in one list. */
+function orderOf(browser: Browser, options: FacadeOptions = {}) {
+  const log: string[] = []
+  const real = browser.idb.indexedDB
+  const factory = {
+    open: (name: string, version?: number) => {
+      log.push(`open:${name}`)
+      return real.open(name, version)
+    },
+    deleteDatabase: (name: string) => real.deleteDatabase(name),
+    cmp: (left: unknown, right: unknown) => real.cmp(left, right),
+    databases: () => real.databases(),
+  } as unknown as IDBFactory
+  const facade = tab(browser, { indexedDB: factory, trace: (step) => log.push(step), ...options })
+  return { facade, log }
+}
+
+test('on every launch clear.open() finishes before the old layout is read, the migration runs, or the imports run (not authoritative)', async () => {
   const browser = createFakeBrowser()
   await seedV4(browser, [memoir('a')], { authoritative: false })
-  defineOldRecord(browser, [memoir('a')])
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
   install(browser)
-  const { factory, log } = recordOpens(browser)
-  const facade = tab(browser, { indexedDB: factory, migrate: true })
+  const { facade, log } = orderOf(browser, { migrate: true })
   await facade.start()
   await facade.whenIdle()
-  const firstLibrary = log.indexOf(LIBRARY_DB_NAME)
-  const firstClient = log.indexOf(CLIENT)
-  assert.ok(firstLibrary >= 0, 'the library was opened')
-  assert.ok(firstClient > firstLibrary, `memoir.client is opened after memoir.library: ${log.join(',')}`)
+  const at = (step: string) => log.indexOf(step)
+  assert.ok(at('clear.open') >= 0 && at('clear.opened') > at('clear.open'), log.join(','))
+  assert.ok(at('old-read') > at('clear.opened'), `the old layout is read after clear.open: ${log.join(',')}`)
+  assert.ok(at('migrate') > at('clear.opened'), `the migration runs after clear.open: ${log.join(',')}`)
+  assert.ok(at('migrate') > at('old-read'), 'and after the first view')
+  // Nothing of memoir.client is opened before clear.open() has begun (its own opens are inside it).
+  const clientOpen = log.indexOf(`open:${CLIENT}`)
+  assert.ok(clientOpen > at('clear.open'), `memoir.client is not opened before clear.open(): ${log.join(',')}`)
+})
+
+test('on every launch clear.open() finishes before the imports run (authoritative), and nothing reads the old layout', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  install(browser)
+  const { facade, log } = orderOf(browser)
+  await facade.start()
+  await facade.whenIdle()
+  const at = (step: string) => log.indexOf(step)
+  assert.ok(at('clear.opened') > at('clear.open') && at('clear.open') >= 0, log.join(','))
+  assert.ok(at('imports.run') > at('clear.opened'), `the imports run after clear.open: ${log.join(',')}`)
+  assert.equal(at('old-read'), -1, 'an authoritative library never reads the old layout')
+  assert.equal(at('migrate'), -1)
+  assert.ok(log.indexOf(`open:${CLIENT}`) > at('clear.open'), log.join(','))
+})
+
+test('maintain() on an authoritative library runs the imports, never the old layout first', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  install(browser)
+  const { facade, log } = orderOf(browser)
+  await facade.start()
+  const before = log.length
+  await facade.maintain()
+  assert.ok(log.slice(before).includes('imports.run'))
+  assert.equal(log.slice(before).includes('old-read'), false)
 })
 
 test('a v2 marker with a library that cannot be opened: "Delete all not finished", nothing is read, memoir.client is never opened', async () => {
@@ -388,26 +477,46 @@ test('a transform that changes nothing writes nothing', async () => {
   assert.equal(JSON.stringify(browser.idb.snapshot()), before)
 })
 
-test('a failing write part way through carries mergeProgress on the error', async () => {
+test('a write that fails part way carries mergeProgress, and running the same restore again finishes it', async () => {
   const browser = createFakeBrowser()
   await seedV4(browser, [memoir('a')])
   install(browser)
   const facade = tab(browser)
   await facade.start()
-  // The first memoir's transaction works; the next ones fail.
+  const restore = (current: Memoir[]) => {
+    const have = new Set(current.map(({ id }) => id))
+    const missing = [memoir('b'), memoir('c')].filter(({ id }) => !have.has(id))
+    return missing.length > 0 ? [...current, ...missing] : current
+  }
+  // The first memoir's write commits; the second and every later one fail.
   const rule = browser.idb.failCommit({ db: LIBRARY_DB_NAME, mode: 'readwrite', nth: 2, count: Infinity, error: 'QuotaExceededError' })
   let thrown: unknown
   try {
-    await facade.update((current) => [...current, memoir('b'), memoir('c')])
+    await facade.update(restore)
   } catch (error) {
     thrown = error
   }
   rule.remove()
   assert.ok(thrown, 'the write failed')
   const progress = mergeProgressOf(thrown)
-  if (progress) assert.ok(progress.added >= 1)
-  const stored = ids(await facade.read())
-  assert.ok(stored.includes('a'))
+  assert.ok(progress, 'the error says how far it got')
+  assert.equal(progress.added, 1)
+  assert.equal(progress.updated, 0)
+  assert.deepEqual(ids(await facade.read()), ['a', 'b'], 'what was written stays')
+  // The same restore, again, finishes the rest.
+  const view = await facade.update(restore)
+  assert.deepEqual(ids(view), ['a', 'b', 'c'])
+})
+
+test('a write that fails before anything was written carries no progress', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  install(browser)
+  const facade = tab(browser)
+  await facade.start()
+  const rule = browser.idb.failCommit({ db: LIBRARY_DB_NAME, mode: 'readwrite', count: Infinity, error: 'QuotaExceededError' })
+  await assert.rejects(facade.update((current) => [...current, memoir('b')]), (error: unknown) => mergeProgressOf(error) === null)
+  rule.remove()
 })
 
 // ---------------------------------------------------------------------------------------------------
@@ -530,23 +639,22 @@ test('the notices: an older build cleared its copy (old-delete-all); Keep clears
   const browser = createFakeBrowser()
   await seedV4(browser, [memoir('a')])
   install(browser)
-  // An older build's Delete all leaves the sentinel's successor: a valid empty envelope newer than the sentinel.
+  // An older build's Delete all: `memoir.client` exists, its store is empty, and the library had written a sentinel there.
   const sentinelAt = '2026-05-01T00:00:00.000Z'
   const meta = browser.idb.view(LIBRARY_DB_NAME, STORE_META)
   meta.set('library', { ...(meta.get('library') as LibraryMeta), sentinelAt })
   browser.idb.defineDatabase({
     name: CLIENT,
     version: 1,
-    stores: [{ name: ARCHIVE, records: [{ key: LIVE, value: { version: 3, updatedAt: '2026-05-10T00:00:00.000Z', memoirs: [] } }] }],
+    stores: [{ name: ARCHIVE, records: [] }],
   })
   const facade = tab(browser)
   await facade.start()
   await facade.whenIdle()
   const asked = facade.state().notices.find(({ kind }) => kind === 'old-delete-all')
-  if (asked) {
-    await facade.keepAfterOldDeleteAll()
-    assert.equal(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), false)
-  }
+  assert.ok(asked, 'an older build cleared its copy: the question is asked')
+  await facade.keepAfterOldDeleteAll()
+  assert.equal(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), false)
   assert.deepEqual(ids(await facade.read()), ['a'], 'Keep leaves the memoirs where they are')
 })
 
@@ -651,4 +759,305 @@ test('the information notices are closed on this device with dismiss, and stay c
   const later = tab(browser)
   await later.start()
   assert.deepEqual(later.state().notices.map(({ kind }) => kind), ['library-not-found'])
+})
+
+// ---------------------------------------------------------------------------------------------------
+// A read or a write on the old layout looks at the layout again inside the lock (review, MAJOR 1)
+
+/** Runs `onCopying` the first time the migration reports it is copying, which is while it holds the library lock. */
+function whenCopying(facade: LibraryFacade, onCopying: () => void): void {
+  let fired = false
+  facade.subscribe(() => {
+    const migration = facade.state().migration
+    if (fired || migration.state !== 'running' || migration.phase !== 'copying') return
+    fired = true
+    onCopying()
+  })
+}
+
+test('a read that waits behind the migration returns the migrated library, strict or not, in this tab and in another', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [memoir('a'), memoir('b')], { w: 'p1a' })
+  install(browser)
+  const second = tab(browser)
+  await second.start()
+  assert.equal(second.state().mode, 'legacy')
+  const revision = second.state().revision
+
+  const first = tab(browser, { migrate: true, batchMemoirs: 1 })
+  const reads: Array<Promise<{ name: string; ids: string[]; mode: string }>> = []
+  const read = (name: string, who: LibraryFacade, options: { strict?: boolean }) => {
+    reads.push(who.read(options).then((view) => ({ name, ids: ids(view), mode: view.mode })))
+  }
+  whenCopying(first, () => {
+    read('same tab, plain', first, {})
+    read('same tab, strict', first, { strict: true })
+    read('other tab, plain', second, {})
+    read('other tab, strict', second, { strict: true })
+  })
+  await first.start()
+  await first.whenIdle()
+  assert.equal(first.state().mode, 'v4')
+  const results = await Promise.all(reads)
+  assert.equal(results.length, 4, 'the reads were made while the migration was copying')
+  for (const result of results) {
+    assert.deepEqual(result.ids, ['a', 'b'], `${result.name}: the library, not the sentinel's notice memoir`)
+    assert.equal(result.mode, 'v4', result.name)
+  }
+  assert.equal(second.state().mode, 'v4')
+  assert.ok(second.state().revision > revision, 'the other tab is told to list again')
+})
+
+test('a launch read that waits for the lock reads the library another tab committed meanwhile, and writes nothing on the old layout', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [memoir('a'), memoir('b')], { w: 'p1a' })
+  install(browser)
+  let commit: (() => Promise<void>) | null = async () => {
+    const other = tab(browser, { migrate: true })
+    await other.start()
+    await other.whenIdle()
+    assert.equal(other.state().mode, 'v4')
+  }
+  // The first request for the lock is the launch read's: another tab commits just before it is granted.
+  const locks = {
+    request: async (...args: unknown[]) => {
+      const run = commit
+      commit = null
+      if (run) await run()
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
+    },
+  }
+  const late = tab(browser, { locks })
+  const view = await late.start()
+  assert.equal(view.mode, 'v4')
+  assert.deepEqual(ids(view), ['a', 'b'])
+  assert.equal(late.state().mode, 'v4')
+  assert.ok(isSentinel(browser.idb.view(CLIENT, ARCHIVE).get(LIVE)), 'the old record still holds only the sentinel')
+})
+
+test('a launch read with the localStorage fallback does not write the old layout after another tab committed', async () => {
+  const browser = createFakeBrowser({
+    localStorage: { 'memoir.archive.v2': JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', fallbackRevision: 'r1', memoirs: [memoir('ls')] }) },
+  })
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
+  install(browser)
+  let commit: (() => Promise<void>) | null = async () => {
+    const other = tab(browser, { migrate: true })
+    await other.start()
+    await other.whenIdle()
+  }
+  const locks = {
+    request: async (...args: unknown[]) => {
+      const run = commit
+      commit = null
+      if (run) await run()
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
+    },
+  }
+  const late = tab(browser, { locks })
+  const view = await late.start()
+  assert.equal(view.mode, 'v4')
+  assert.ok(ids(view).length > 0, 'the library is read')
+  assert.ok(isSentinel(browser.idb.view(CLIENT, ARCHIVE).get(LIVE)), 'the fallback import did not overwrite the sentinel')
+})
+
+test('a save on the old layout that waited behind the commit goes to the library', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
+  install(browser)
+  const second = tab(browser)
+  await second.start()
+  const first = tab(browser, { migrate: true, batchMemoirs: 1 })
+  let saved: Promise<unknown> | null = null
+  whenCopying(first, () => {
+    saved = second.update((current) => [...current, memoir('z')])
+  })
+  await first.start()
+  await first.whenIdle()
+  await saved
+  assert.deepEqual(ids(await first.read()), ['a', 'z'])
+  assert.equal(second.state().mode, 'v4')
+})
+
+// ---------------------------------------------------------------------------------------------------
+// The sealed ids of the shim on v4 (review, MAJOR 5)
+
+test('on v4 a restore never puts a plain copy over an unreadable sealed memoir, and the unreadable plain one is refused in words', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('ok'), memoir('s1', { sealedUntil: '2999-01-01', title: 'Hidden plan' }), memoir('u1', { title: 'Visible title' })])
+  // The sealed memoir loses a photo and the plain one is damaged: neither can be shown, and neither may be written over.
+  const assets = browser.idb.view(LIBRARY_DB_NAME, STORE_ASSETS)
+  for (const key of assets.keys()) {
+    const [owner] = Array.isArray(key) ? key : [String(key)]
+    if (owner === 's1') assets.delete(key)
+  }
+  // The plain one's record is damaged in itself (what a save is refused over).
+  const stored = browser.idb.view(LIBRARY_DB_NAME, STORE_MEMOIRS)
+  const damaged = stored.get('u1') as { body: Record<string, unknown> }
+  stored.set('u1', { ...damaged, body: { ...damaged.body, tone: 'not-a-tone' } })
+  install(browser)
+  const facade = tab(browser, { today: () => '2026-06-01' })
+  await facade.start()
+  const records = browser.idb.view(LIBRARY_DB_NAME, STORE_MEMOIRS)
+  const before = JSON.stringify([records.get('s1'), records.get('u1')])
+
+  let seen: ReadonlySet<string> | null = null
+  const unreadable: string[] = []
+  const restore = (current: Memoir[], context?: { sealedIds: ReadonlySet<string> }) => {
+    seen = context?.sealedIds ?? null
+    const incoming = [memoir('s1', { title: 'Plain copy' }), memoir('new')]
+    const landing = incoming.filter((one) => {
+      const clash = sealedClashKind(one, current, context, true)
+      if (clash) unreadable.push(`${one.id}:${clash}`)
+      return clash === null
+    })
+    return [...current, ...landing]
+  }
+  const view = await facade.update(restore)
+  assert.deepEqual([...(seen ?? [])], ['s1'], 'the sealed one is known by id, the plain one with a title is not')
+  assert.deepEqual(unreadable, ['s1:hidden'], 'the plain copy of the sealed memoir is left out')
+  assert.deepEqual(ids(view).filter((id) => id === 'new' || id === 's1'), ['new'])
+  assert.equal(JSON.stringify([records.get('s1'), records.get('u1')]), before, 'neither stored record was touched')
+
+  // A copy of the unreadable plain one is refused, in words that are not about storage space, and the stored record stays.
+  const error = await facade.update((current) => [...current, memoir('u1', { title: 'Plain copy' })]).then(() => null, (thrown: unknown) => thrown)
+  assert.ok(error instanceof LibraryRecordError, String(error))
+  const words = describeStorageRefusal(error)
+  assert.ok(words && !/out of storage/i.test(words) && /can't be read/.test(words), words ?? '')
+  assert.equal(JSON.stringify([records.get('s1'), records.get('u1')]), before)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// The device gate is looked at before the first read (review, MINOR 1)
+
+test('the gate sees a recent stamp-less localStorage envelope before the launch read imports it and removes the key', async () => {
+  const recent = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString()
+  const browser = createFakeBrowser({
+    localStorage: { 'memoir.archive.v2': JSON.stringify({ version: 2, updatedAt: recent, fallbackRevision: 'r1', memoirs: [memoir('ls')] }) },
+  })
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a', updatedAt: '2026-01-01T00:00:00.000Z' })
+  install(browser)
+  const facade = tab(browser, { migrate: true })
+  const view = await facade.start()
+  await facade.whenIdle()
+  assert.ok(ids(view).includes('ls'), 'the read took the newer copy in')
+  assert.equal(browser.localStorage.data.has('memoir.archive.v2'), false, 'and removed the key: the evidence is gone from storage')
+  assert.equal(facade.state().migration.state, 'held-back', 'but the gate had seen it')
+  assert.equal(facade.state().mode, 'legacy')
+  assert.equal(browser.idb.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0)
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Looking for the library never creates it, and an empty one is none (review, MINOR 2)
+
+test('an empty memoir.library with no meta store is no library: Release A neither uses nor completes it', async () => {
+  const browser = createFakeBrowser()
+  browser.idb.defineDatabase({ name: LIBRARY_DB_NAME, version: 1, stores: [] })
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
+  install(browser)
+  const before = JSON.stringify(browser.idb.snapshot().databases.find((db) => db.name === LIBRARY_DB_NAME))
+  const { facade, log } = orderOf(browser)
+  const view = await facade.start()
+  assert.equal(view.mode, 'legacy')
+  assert.deepEqual(ids(view), ['a'])
+  assert.equal(log.includes('clear.open'), false, 'the Release A skip held: nothing opened the library for writing')
+  assert.equal(JSON.stringify(browser.idb.snapshot().databases.find((db) => db.name === LIBRARY_DB_NAME)), before, 'the empty database is as it was')
+})
+
+test('where the engine cannot list its databases the look still creates nothing, and where it can the library is not even opened', async () => {
+  for (const listing of [true, false]) {
+    const browser = createFakeBrowser()
+    defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
+    install(browser)
+    const real = browser.idb.indexedDB
+    const opened: string[] = []
+    const factory = {
+      open: (name: string, version?: number) => {
+        opened.push(name)
+        return real.open(name, version)
+      },
+      deleteDatabase: (name: string) => real.deleteDatabase(name),
+      cmp: (left: unknown, right: unknown) => real.cmp(left, right),
+      ...(listing ? { databases: () => real.databases() } : {}),
+    } as unknown as IDBFactory
+    const facade = tab(browser, { indexedDB: factory })
+    await facade.start()
+    await facade.update((current) => [...current, memoir('z')])
+    assert.deepEqual(browser.idb.databaseNames(), [CLIENT], `listing ${listing}: no new database`)
+    assert.equal(opened.includes(LIBRARY_DB_NAME), !listing, `listing ${listing}`)
+    delete (globalThis as unknown as { window?: unknown }).window
+    restores.pop()?.()
+  }
+})
+
+// ---------------------------------------------------------------------------------------------------
+// Delete all decides the layout inside the lock (review, MINOR 3)
+
+test('Delete all clears the library too when another tab created and committed it between the look and the lock', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [memoir('a'), memoir('b')], { w: 'p1a' })
+  install(browser)
+  let commit: (() => Promise<void>) | null = null
+  const locks = {
+    request: async (...args: unknown[]) => {
+      const run = commit
+      commit = null
+      if (run) await run()
+      return (browser.locks.request as (...a: unknown[]) => Promise<unknown>)(...args)
+    },
+  }
+  const facade = tab(browser, { locks })
+  await facade.start()
+  assert.equal(browser.idb.databaseNames().includes(LIBRARY_DB_NAME), false)
+  commit = async () => {
+    const other = tab(browser, { migrate: true })
+    await other.start()
+    await other.whenIdle()
+    assert.equal(other.state().mode, 'v4')
+  }
+  await facade.deleteAll()
+  assert.equal(browser.idb.view(LIBRARY_DB_NAME, STORE_MEMOIRS).size, 0, 'nothing of the library survives')
+  assert.equal(browser.idb.view(LIBRARY_DB_NAME, STORE_ASSETS).size, 0)
+  assert.deepEqual(ids(await facade.read()), [])
+  assert.equal(facade.state().mode, 'v4')
+})
+
+// ---------------------------------------------------------------------------------------------------
+// "Try again soon" (review, MINOR 5)
+
+test('sentinel-changed says nothing and the imports run once more a moment later', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [{ key: LIVE, value: buildSentinel({ at: SEEDED_AT, migrationId: 'm1' }) }] }] })
+  browser.idb.view(LIBRARY_DB_NAME, STORE_META).set('imports', { preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [] })
+  browser.localStorage.data.set('memoir.archive.v2', JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', fallbackRevision: 'r9', memoirs: [memoir('ls')] }))
+  install(browser)
+  const real = browser.localStorage
+  let fired = false
+  const trap = new Proxy(real, {
+    get(target, property) {
+      const value = Reflect.get(target, property) as unknown
+      if (property !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return (key: string) => {
+        const text = target.getItem(key)
+        if (key === 'memoir.archive.v2' && text !== null && !fired) {
+          fired = true
+          // An older build saves: the sentinel is replaced by its own record.
+          browser.idb.view(CLIENT, ARCHIVE).set(LIVE, { version: 3, updatedAt: '2026-05-25T00:00:00.000Z', memoirs: [memoir('older')] })
+        }
+        return text
+      }
+    },
+  }) as unknown as Storage
+  const facade = tab(browser, { localStorage: trap, retryAfterMs: 10 })
+  await facade.start()
+  await facade.whenIdle()
+  assert.equal(fired, true, 'the older build wrote in the middle of the first run')
+  assert.deepEqual(facade.state().notices, [])
+  assert.equal(facade.state().clear, null)
+  assert.equal(facade.state().readOnly, null)
+  for (let waited = 0; waited < 40 && !ids(await facade.read()).includes('older'); waited += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(ids(await facade.read()).includes('older'), 'the retry collected what the older build saved')
 })

@@ -144,6 +144,13 @@ export type FacadeOptions = {
   /** A test can stand in for the whole new layout (`store`) or watch the migration's steps. */
   store?: LibraryStore
   clientTimeoutMs?: number
+  /**
+   * For tests: told each step that matters for the order of a launch, as it starts. `clear.open` and `clear.opened` bracket the
+   * replay of a Delete all; `old-read` is a read of the old layout, `migrate` and `imports.run` are the two runs that follow it.
+   */
+  trace?: (step: 'clear.open' | 'clear.opened' | 'old-read' | 'migrate' | 'imports.run') => void
+  /** How long after `sentinel-changed` ("try again soon", 3.5) the imports run once more. Default 3 s. */
+  retryAfterMs?: number
 }
 
 export type LibraryFacade = {
@@ -476,8 +483,15 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     const idb = factory()
     if (!idb) return state.mode
     const peek = await peekLibraryMeta(idb, [LIBRARY_META_KEY])
-    if (isAuthoritative(peek)) setState({ mode: 'v4' })
+    if (isAuthoritative(peek)) switchToV4()
     return state.mode
+  }
+
+  /** Another tab committed the migration: from now on this tab uses the library, and the app lists again. */
+  function switchToV4(): void {
+    if (state.mode === 'v4') return
+    setState({ mode: 'v4' })
+    bump()
   }
 
   /** Delete all pending (3.11): an intent, or a v2 marker with no receipt. A marker and a library that cannot be looked at is pending as well. */
@@ -566,7 +580,18 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
       if (readOptions.strict) throw new LibraryClearPendingError()
       return pendingView(pending)
     }
-    const report = await withLibraryLock(() => readArchiveWithReportLockHeld(readOptions), lockOption)
+    const idb = factory()
+    // The layout is looked at again inside the lock (3.5 "Multi-tab"): this read may have waited behind a migration, after
+    // which `memoir.client` holds only the sentinel, and a read with `migrateLegacy` would write the old layout again.
+    const report = await withLibraryLock(async () => {
+      if (idb && isAuthoritative(await peekLibraryMeta(idb, [LIBRARY_META_KEY]))) return 'switch' as const
+      options.trace?.('old-read')
+      return readArchiveWithReportLockHeld(readOptions)
+    }, lockOption)
+    if (report === 'switch') {
+      switchToV4()
+      return readV4(readOptions.strict === true)
+    }
     learnTitles(report.memoirs)
     setState({ indexedDbUnavailable: report.indexedDbUnavailable === true })
     return viewOf(report)
@@ -614,7 +639,9 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
     // The replay of a Delete all, and the look for an older build's, before anything reads or writes either layout.
     try {
+      options.trace?.('clear.open')
       await parts().clear.open()
+      options.trace?.('clear.opened')
     } catch (error) {
       return openFailed(error, peek)
     }
@@ -631,6 +658,9 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
       await runImports()
     } else {
       setState({ mode: 'legacy' })
+      // The evidence of the per-device gate is taken before the first read: that read imports a newer localStorage envelope into
+      // the old record and removes the key, which would erase it.
+      if (migrateOn) launchEvidence = await gateEvidence()
     }
     const view = await readCurrent({ migrateLegacy: true })
     // After the read: a notice names a memoir by the title the read just learned (a sealed one is never named).
@@ -685,23 +715,32 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
   // --- the migration
 
-  /** The per-device gate of 3.8: has a build without the P1a tag written to the old layout in the last `GATE_DAYS` days? */
-  async function deviceGate(): Promise<{ ok: true } | { ok: false; since: string }> {
+  /** What the launch saw before its read: the time of a recent write without the build tag, or null. Kept until it is old enough. */
+  let launchEvidence: string | null = null
+
+  /** The time of the newest write without the P1a tag in the old record or the localStorage fallback, if it is recent (3.8). */
+  async function gateEvidence(): Promise<string | null> {
     const idb = factory()
     const at = now().getTime()
     if (idb) {
-      const live = await peekOldRecord(idb)
-      const since = recentStampLessWrite(live, at)
-      if (since) return { ok: false, since }
+      const since = recentStampLessWrite(await peekOldRecord(idb), at)
+      if (since) return since
     }
     try {
       const raw = storage()?.getItem('memoir.archive.v2') ?? null
       const since = raw === null ? null : recentStampLessWrite(JSON.parse(raw), at)
-      if (since) return { ok: false, since }
+      if (since) return since
     } catch {
       // A value that is not JSON is no evidence of a recent write.
     }
-    return { ok: true }
+    return null
+  }
+
+  /** The per-device gate of 3.8: has a build without the P1a tag written to the old layout in the last `GATE_DAYS` days? */
+  async function deviceGate(): Promise<{ ok: true } | { ok: false; since: string }> {
+    const remembered = launchEvidence !== null && recentStampLessWrite({ version: 3, memoirs: [], updatedAt: launchEvidence }, now().getTime()) !== null
+    const since = remembered ? launchEvidence : await gateEvidence()
+    return since === null ? { ok: true } : { ok: false, since }
   }
 
   async function runMigration(retry: boolean): Promise<void> {
@@ -717,6 +756,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     setState({ migration: { state: 'running', phase: 'reading', copied: 0, total: 0 } })
     let outcome: MigrationOutcome
     try {
+      options.trace?.('migrate')
       outcome = await parts().migration.migrate({ retry })
     } catch (error) {
       // An unexpected failure: the old layout keeps working and the run stays counted (3.5). Nothing is said until it blocks.
@@ -760,6 +800,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     if (state.mode !== 'v4') return
     let outcome: ImportsOutcome
     try {
+      options.trace?.('imports.run')
       outcome = await parts().imports.run()
     } catch (error) {
       noteRefusal(error)
@@ -775,7 +816,22 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     } else if (outcome.reason === 'newer-format') {
       setState({ readOnly: 'newer-format' })
     }
-    // `superseded` is another tab's run and `sentinel-changed` is "try again soon": neither is a problem, and neither says anything.
+    // `superseded` is another tab's run: not a problem, and it says nothing. `sentinel-changed` is "try again soon" (3.5): once more
+    // after a short wait, a few times at most, and it says nothing either.
+    if (outcome.result === 'skipped' && outcome.reason === 'sentinel-changed') scheduleImportsRetry()
+    else if (outcome.result === 'done') importRetries = 0
+  }
+
+  let importRetries = 0
+
+  function scheduleImportsRetry(): void {
+    if (importRetries >= 3) return
+    importRetries += 1
+    const timer = setTimeout(() => {
+      void inBackground(runImports)
+    }, options.retryAfterMs ?? 3000)
+    // A pending retry never keeps a process alive.
+    ;(timer as { unref?: () => void }).unref?.()
   }
 
   // --- writes
@@ -843,8 +899,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
         learnTitles(done.memoirs)
         return done
       }
-      setState({ mode: 'v4' })
-      bump()
+      switchToV4()
     }
     return updateV4(transform, signal)
   }
@@ -854,10 +909,19 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
   async function deleteAll(): Promise<{ localKeysLeft: string[] }> {
     await ready()
     const idb = factory()
-    const peek = idb ? await peekLibraryMeta(idb, [LIBRARY_META_KEY]) : ({ state: 'absent' } as const)
-    if (!idb || (peek.state === 'absent' && marker() === null && !migrateOn)) {
-      // No new layout to clear: today's Delete all, exactly (a device without IndexedDB, or Release A that never migrated).
-      await withLibraryLock(() => clearArchiveStorageLockHeld(), lockOption)
+    // Which layout there is to clear is decided inside the lock: a library another tab creates and commits between a look and
+    // the lock would otherwise survive a Delete all that cleared only `memoir.client`. If there is none by then, one created
+    // afterwards migrates from a record that is already cleared.
+    const oldOnly = await withLibraryLock(async () => {
+      const peek = idb ? await peekLibraryMeta(idb, [LIBRARY_META_KEY]) : ({ state: 'absent' } as const)
+      if (!idb || (peek.state === 'absent' && marker() === null && !migrateOn)) {
+        // No new layout to clear: today's Delete all, exactly (a device without IndexedDB, or Release A that never migrated).
+        await clearArchiveStorageLockHeld()
+        return true
+      }
+      return false
+    }, lockOption)
+    if (oldOnly) {
       learnTitles([])
       setState({ localKeysLeft: [] })
       return { localKeysLeft: [] }

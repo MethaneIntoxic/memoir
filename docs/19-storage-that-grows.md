@@ -1698,18 +1698,36 @@ and what 5b, 5c and 5d pick up:
   database"; a test compares the two on separate fake browsers). A look for the library that never creates it
   (`peekLibraryMeta` in `library-store.ts`: opens read-only and aborts `upgradeneeded`) tells the cases apart. Any other case,
   including a library that exists with the switch off (a device that came back from Release B), runs the full launch.
+- *Looking for the library (`peekLibraryMeta`).* Where the engine has `indexedDB.databases()` and it does not list `memoir.library`, the
+  answer is "absent" without opening anything; otherwise the library is opened without a version and the open is aborted if it would
+  create. A database with **no meta store** (an engine that keeps the empty database after an aborted first upgrade) is "absent" too,
+  not "unreadable": the real library makes all its stores in one upgrade, and reading the empty one as unreadable would make the
+  next launch create the real library in Release A. A test pins the empty database, an engine without `databases()`, and one with it
+  (the library is then not opened at all). **Cost and caching.** Each legacy read or write adds one look (a `databases()` call, or an
+  open that is aborted where it is missing). The result is **not cached per tab**: another tab's migration can create and commit the
+  library at any time, and this tab must see it inside its next lock (see below), so a cached "absent" would be wrong exactly when
+  it matters. The cost is a few milliseconds on a device that never migrates.
 - *Launch order (`start()`).* (1) no IndexedDB: the localStorage fallback, unless a v2 marker is there (then "Delete all not
   finished"); (2) the look above; (3) `clear.open()` before anything opens `memoir.client` or runs `migrate()` or `imports.run()`;
   (4) authoritative library: mode `v4`, `imports.run()`, then the read; otherwise mode `legacy`; (5) notices are read after the
   first read, because a notice names a memoir by the title that read learned; (6) with the switch on, `migrate()` runs in the
-  background after the first view. The mode is decided per operation: a legacy read or write looks at `meta['library']` under the
-  lock and moves to `v4` if another tab committed (never back).
+  background after the first view. The mode is decided per operation: **every legacy read and write (the launch read, `read`, `update`,
+  Delete all) looks at `meta['library']` again inside the lock** and, if the library is authoritative by then, switches to `v4`,
+  bumps `revision` (the app lists again) and does the operation there. Without this a read that waited behind the migration finds
+  only the sentinel (a backup would hold only the notice memoir) and a launch read with `migrateLegacy` could write the old record
+  over it. `refreshMode` bumps whenever it flips the mode. The tests pin the order with a `trace` seam of the facade options
+  (`clear.open`, `clear.opened`, `old-read`, `migrate`, `imports.run`) and by the opens of each database.
 - *A pending Delete all.* `clear.open()` failing with `PartialArchiveClearError` or `LibraryClearIncompleteError` is
   `clear: { kind: 'unfinished' }`; a v2 marker with no receipt and a library that cannot be opened is `cannot-open`. In both the
   views carry `clearPending` and no memoirs, a strict read (backup) throws, writes are refused, and `App.tsx` shows
   `StorageGateScreen` ("Delete all not finished", Try again = `retryClear()`) in place of the Library. `deleteAll()` returns
   `{ localKeysLeft }` and the app says "Delete all finished, but some copies on this device could not be removed." (dismissable).
-  `superseded` and `sentinel-changed` from `imports.run()` / `migrate()` say nothing (`skipped: superseded` is another tab).
+  `superseded` and `sentinel-changed` from `imports.run()` / `migrate()` say nothing. `superseded` is another tab. `sentinel-changed`
+  is "run again soon" (3.5): the facade runs the imports once more after `retryAfterMs` (3 s; the timer never keeps a process
+  alive), up to three times in a row. The "Some copies could not be removed" line is the bar only (no toast as well).
+  Delete all decides which layout to clear **inside the lock**: with no library at that moment (and no marker, switch off) it clears
+  `memoir.client` as today; otherwise `clear.deleteAll()` clears both. A library another tab creates and commits after the lock is
+  released migrates from a record that is already empty.
 - *A library this build cannot open.* A newer format, or a `meta['library']` it cannot read, is `readOnly` and also a gate screen
   ("Update Memoir"); an authoritative library that cannot be opened at all is `readOnly: 'unavailable'` with Try again
   (`restart()`). A library that is not authoritative and cannot be opened falls back to the old layout, as the build before did.
@@ -1735,15 +1753,27 @@ and what 5b, 5c and 5d pick up:
   `memoir.notices-dismissed.v1` (`kind@at`), and does not touch the library.
 - *The per-device gate (3.8).* Before the migration starts: an envelope in the old record or in `memoir.archive.v2` that has no
   build tag `w`, is not a sentinel, and was written within `GATE_DAYS` (14) holds the migration back, silently
-  (`migration: { state: 'held-back' }`, drawn as nothing). "Try again" does not skip it. The localStorage look is thin in
-  practice: the old read imports that key into the old record (with the tag) before the migration looks, so the old record's own
-  `updatedAt` is the evidence that matters.
+  (`migration: { state: 'held-back' }`, drawn as nothing). "Try again" does not skip it. **The evidence is taken before the launch
+  read** (old record and `memoir.archive.v2`) and kept (`launchEvidence`) until it is 14 days old: that read imports a newer
+  localStorage envelope into the old record with the build tag and removes the key, which would erase it. (An earlier version of
+  this note said the old record's own `updatedAt` is the evidence; that is true only when nothing was imported first.) Later runs
+  (`maintain`, Try again) use the remembered evidence while it is recent, else look again.
+- *Focus and screen readers.* Keep takes the focus **once per notice** (`focusOnce`, keyed by `kind@at`, page lifetime), only when
+  it is the first question, not disabled, and the person is not in an input, a textarea or a select; no `autoFocus`, which fires on
+  every mount (a tab switch, a notice that arrives after `maintain()`) and does nothing while the button is disabled. The gate
+  screen is not itself an alert: only its message is (`role="alert"` on the paragraph), and its heading (`tabIndex=-1`) takes the
+  focus when the screen appears.
 - *Maintenance.* `scheduleLibraryMaintenance` (called once by `App.tsx`): `maintain()` on focus and `visibilitychange`, at most once
   a minute and never twice at once (it is `imports.run()` on a migrated library, the gate and migration on an old one);
   `tidy()` (the scrub of 3.6) at the first idle moment and then daily. Nothing it does throws.
 - *The migration while it runs.* It takes the library lock for the whole run, so a save on the old layout in the same tab waits
   for it. That is the 4a design; **5d and B should look at it on a large library** (a long wait on a save is a problem the
   lock-held variants cannot fix; the fix is a lock per batch, which is 4a's to change).
+- *The two "For 5a" items of 4a and 4b.* (4b open question 2) done: the waiting and blocked migration lines say that, until the
+  migration is done, "anything an older version saves stays in its own copy" (`library-facade-copy.ts`). (4a `status()`) **deferred
+  to Release B**, on purpose: another tab's running migration is not shown in a tab on the old layout. `status()` is the lock-free
+  read for that, but nothing migrates in Release A (the bar would never show), and the progress banner and its copy are B's (section 8,
+  row 7). Until then such a tab simply moves to `v4` at its next operation (the in-lock check above) and lists again.
 - *Not done in 5a, on purpose.* The migration bars (running, waiting, blocked, Try again) are drawn but never appear while the
   switch is off; they have no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`). The fuzz drives the
   modules directly (`makePage`), not the facade; the facade builds the same parts with the same options, and a facade-level fuzz
@@ -1751,7 +1781,13 @@ and what 5b, 5c and 5d pick up:
 - *For 5b.* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
   file). `each()` and the async-iterable `createLibraryBackup` are still 5b's; restore should call `library.merge()` (per-memoir,
   with `mergeProgress` and the abort signal) instead of the shim's `save` loop, and then the "stopped part way" wording in
-  `runLibraryRestore` can use `MergeOutcome` directly.
+  `runLibraryRestore` can use `MergeOutcome` directly. The wording now says why it stopped (the `classifySaveError` kind, or the words
+  of `describeStorageRefusal`) and whether running it again can help. **Two limits of the shim that `merge()` should remove:**
+  (1) it ignores `derivedFrom` on `v4` (`save` has no such option; a restore's 'replace' is a plain `save`), so a restored memoir goes
+  through the draft-and-base merge of 3b and not the "write as it is" of `merge()`; (2) a stored record that is unreadable and not
+  sealed makes `library.save` throw `LibraryRecordError`, so a restore that includes that id stops there on every run. It is now worded
+  ("A memoir in your library can't be read ... This isn't about storage space") and does not say "run it again", but only `merge()`
+  (which counts it and goes on) lets the rest of the backup in.
 - *For 5c.* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
   reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
 - *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
@@ -2025,7 +2061,10 @@ served on the **same origin and port one after another** (IndexedDB is per origi
    (a negative control, so the test cannot pass by accident).
 3. Serve the **feature batch**. The sealed memoir is now an envelope. Serve step 2 plus P1a: it does not
    show the sealed memoir and keeps it.
-4. Serve A. Open: library identical, no migration, no new database.
+4. Serve A. Open: library identical, no migration, no new database. **Check `indexedDB.databases()` on every engine** (Chrome, Firefox,
+   Safari, both WebViews, Electron): the facade uses it to answer "no library" without opening anything, and falls back to an aborted
+   open where it is missing. On each engine also look in devtools that `memoir.library` is not listed after the launch, an edit and a
+   Delete all.
 5. Serve B. Open: migration progress, library identical, `memoir.library` exists, the old key is a sentinel
    with one notice memoir.
 6. Serve **A**. Open: library identical (rollback B to A). Add and edit a memoir. Run

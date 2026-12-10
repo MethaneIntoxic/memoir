@@ -85,7 +85,7 @@ import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { PartialArchiveClearError, readApiBase, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import { clearArchiveStorage, getLibraryFacade, updateArchive, type ArchiveView } from './memoir/library-facade.ts'
 import { scheduleLibraryMaintenance } from './memoir/library-maintenance.ts'
-import { describeStorageRefusal, LOCAL_KEYS_LEFT_NOTICE } from './memoir/library-facade-copy.ts'
+import { describeStorageRefusal } from './memoir/library-facade-copy.ts'
 import { StorageGateScreen, StorageNotices } from './memoir/ui/StorageNotices.tsx'
 import {
   formatLastBackup,
@@ -1092,11 +1092,11 @@ function App() {
     })
     restoreGuard.invalidate(deletion.then(() => true, () => false))
     try {
-      const localKeysLeft = await deletion
+      await deletion
       const message = 'All memoirs deleted'
       setStage(message)
-      // Delete all is finished; copies that could not be removed are named in a bar that stays until it is closed.
-      showToast(localKeysLeft.length > 0 ? LOCAL_KEYS_LEFT_NOTICE : message, localKeysLeft.length > 0)
+      // Delete all is finished; copies that could not be removed are named in the bar that stays until it is closed (once, not here too).
+      showToast(message)
     } catch (error) {
       closeOverlay(entry)
       setStage('Delete failed')
