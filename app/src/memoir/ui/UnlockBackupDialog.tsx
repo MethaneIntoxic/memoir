@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { WRONG_BACKUP_PASSWORD } from '../backup-flow.ts'
 import { XIcon } from './icons.tsx'
+import { useModalFocus } from './modal-focus.ts'
 
 type UnlockBackupDialogProps = {
   /** True after a password that did not open the backup. */
@@ -12,21 +13,11 @@ type UnlockBackupDialogProps = {
 /** Asks for the password of a protected backup. The password lives here only until it is submitted. */
 export function UnlockBackupDialog({ retry, onSubmit, onCancel }: UnlockBackupDialogProps) {
   const [password, setPassword] = useState('')
+  const dialog = useRef<HTMLElement>(null)
   const field = useRef<HTMLInputElement>(null)
-  const cancel = useRef(onCancel)
 
-  useEffect(() => {
-    cancel.current = onCancel
-  })
-
-  useEffect(() => {
-    field.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') cancel.current()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  // The Restore backup button switches itself off while the restore runs; the Settings screen takes focus back to it when the restore ends.
+  useModalFocus(dialog, { onDismiss: onCancel, initialFocus: field })
 
   function submit(event: FormEvent) {
     event.preventDefault()
@@ -38,33 +29,35 @@ export function UnlockBackupDialog({ retry, onSubmit, onCancel }: UnlockBackupDi
 
   return (
     <div className="dialog-backdrop">
-      <form className="dialog confirm-dialog unlock-dialog" role="dialog" aria-modal="true" aria-labelledby="unlock-dialog-title" onSubmit={submit}>
-        <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">
-          <XIcon aria-hidden="true" />
-        </button>
-        <header className="dialog-header">
-          <h2 id="unlock-dialog-title" className="dialog-title">Open this backup</h2>
-        </header>
-        <label className="field">
-          <span className="field-label">Password</span>
-          <input
-            ref={field}
-            className="input"
-            type="password"
-            autoComplete="current-password"
-            spellCheck={false}
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            aria-invalid={retry || undefined}
-            aria-describedby={retry ? 'unlock-dialog-error' : undefined}
-          />
-        </label>
-        {retry ? <p id="unlock-dialog-error" className="field-error" role="alert">{WRONG_BACKUP_PASSWORD}</p> : null}
-        <footer className="dialog-footer">
-          <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
-          <button type="submit" className="btn btn-primary" disabled={!password}>Open backup</button>
-        </footer>
-      </form>
+      <section ref={dialog} className="dialog confirm-dialog unlock-dialog" role="dialog" aria-modal="true" aria-labelledby="unlock-dialog-title">
+        <form onSubmit={submit}>
+          <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">
+            <XIcon aria-hidden="true" />
+          </button>
+          <header className="dialog-header">
+            <h2 id="unlock-dialog-title" className="dialog-title">Open this backup</h2>
+          </header>
+          <label className="field">
+            <span className="field-label">Password</span>
+            <input
+              ref={field}
+              className="input"
+              type="password"
+              autoComplete="current-password"
+              spellCheck={false}
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              aria-invalid={retry || undefined}
+              aria-describedby={retry ? 'unlock-dialog-error' : undefined}
+            />
+          </label>
+          {retry ? <p id="unlock-dialog-error" className="field-error" role="alert">{WRONG_BACKUP_PASSWORD}</p> : null}
+          <footer className="dialog-footer">
+            <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={!password}>Open backup</button>
+          </footer>
+        </form>
+      </section>
     </div>
   )
 }

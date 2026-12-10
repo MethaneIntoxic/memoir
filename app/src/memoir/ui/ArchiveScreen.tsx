@@ -88,30 +88,43 @@ type DiaryRowProps = {
   summary: string
   photos: string[]
   colour: DayColour
-  openLabel: string
   showYear?: boolean
   onOpen: () => void
   actions?: ReactNode
 }
 
 /** One entry in the day book: [date block | text | photos | actions]. */
-function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showYear = false, onOpen, actions }: DiaryRowProps) {
+function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
   const year = showYear ? yearOfDay(day) : ''
+  const ids = useId()
+  const dateId = `${ids}-date`
+  const titleId = `${ids}-title`
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
-      <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
-        <span className="diary-date">
+      {/*
+        The button is named by the date and the title, which is what a person says to pick the row ("click the harbour one"). The voice and
+        the summary are ordinary text beside the button, not in it, so that its name can be short and still hold all the text it shows
+        (WCAG 2.5.3), and a screen reader reaches them by swiping on (VoiceOver skips a description when "Speak hints" is off). The date
+        block repeats the name, so it is hidden from them. The button's ::after covers the whole card, so a click anywhere on the card
+        opens the memoir (library.css).
+      */}
+      <div className="diary-card">
+        <span className="diary-date" id={dateId} aria-hidden="true">
           <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
           <span className="diary-date-meta">
             {year ? <span className="diary-year">{year}</span> : null}
             <span className="diary-month-day">{formatMonthWeekday(day)}</span>
+            {/* The list shows no year unless the row asks for it, so the name says it. */}
+            {!year && yearOfDay(day) ? <span className="sr-only"> {yearOfDay(day)}</span> : null}
           </span>
         </span>
         <span className="diary-text">
           {voice ? <span className="diary-voice">{voice}</span> : null}
-          <span className="diary-title">{title}</span>
+          <button type="button" className="diary-open" onClick={onOpen} aria-labelledby={`${dateId} ${titleId}`}>
+            <span className="diary-title" id={titleId}>{title}</span>
+          </button>
           {summary ? <span className="diary-summary">{summary}</span> : null}
         </span>
         {thumbs.length > 0 ? (
@@ -121,7 +134,7 @@ function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showY
             ))}
           </span>
         ) : null}
-      </button>
+      </div>
       {actions ? <div className="diary-actions">{actions}</div> : null}
     </article>
   )
@@ -156,7 +169,6 @@ const MemoirRow = memo(function MemoirRow({
         summary=""
         photos={[]}
         colour={colour}
-        openLabel={`Open sealed memoir, ${formatFullDay(day) || 'Saved memoir'}`}
         showYear={showYear}
         onOpen={() => onOpen(memoir)}
         actions={(
@@ -178,7 +190,6 @@ const MemoirRow = memo(function MemoirRow({
       summary={memoir.summary}
       photos={photos}
       colour={colour}
-      openLabel={`Open ${memoir.title}, ${formatFullDay(day) || 'Saved memoir'}`}
       showYear={showYear}
       onOpen={() => onOpen(memoir)}
       actions={(
@@ -238,7 +249,6 @@ function EmptyArchive({
           summary={sample.leadCaption}
           photos={sample.assets.map((asset) => asset.dataUrl)}
           colour={colour}
-          openLabel={`Open the example memoir, ${sample.title}`}
           onOpen={onOpenSampleRoll}
         />
       </div>

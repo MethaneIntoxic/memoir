@@ -17,6 +17,7 @@ import {
 } from '../month-book-export.ts'
 import type { Memoir } from '../types.ts'
 import { XIcon } from './icons.tsx'
+import { keepTabInside } from './modal-focus.ts'
 
 type MonthBookDialogProps = {
   month: MonthKey
@@ -172,6 +173,7 @@ export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose 
       className="dialog share-dialog year-day-dialog month-book-dialog"
       aria-labelledby={`${idPrefix}-title`}
       aria-describedby={`${idPrefix}-description`}
+      onKeyDown={(event) => { keepTabInside(event.nativeEvent, event.currentTarget) }}
       onCancel={(event) => {
         // Escape stops the work first, then closes.
         event.preventDefault()

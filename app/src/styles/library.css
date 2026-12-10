@@ -229,7 +229,8 @@
   background: var(--hover);
 }
 
-.diary-open {
+.diary-card {
+  position: relative;
   display: grid;
   grid-template-columns: 104px minmax(0, 1fr);
   grid-template-areas:
@@ -237,6 +238,13 @@
     'date photos';
   grid-template-rows: auto 1fr;
   align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+
+/* The button holds the title only; its ::after covers the whole card so that the card is the click target and the focus ring. */
+.diary-open {
+  display: block;
   width: 100%;
   min-width: 0;
   padding: 0;
@@ -248,7 +256,17 @@
   text-align: left;
 }
 
+.diary-open::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+
 .diary-open:focus-visible {
+  outline: none;
+}
+
+.diary-open:focus-visible::after {
   outline: 3px solid var(--focus);
   outline-offset: -3px;
 }
@@ -402,7 +420,7 @@
     margin-top: var(--space-9);
   }
 
-  .diary-open {
+  .diary-card {
     grid-template-columns: 168px minmax(0, 1fr) 200px;
     grid-template-areas: 'date text photos';
     grid-template-rows: auto;

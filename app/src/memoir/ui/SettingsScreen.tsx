@@ -1,7 +1,8 @@
-import { useState, type ChangeEvent, type ReactNode } from 'react'
+import { useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from 'react'
 import { getReminderBridge, getReminderStorage } from '../../platform/reminder-adapter.ts'
 import type { HealthState } from './health.ts'
 import { describeSpaceWarning } from '../storage-health-copy.ts'
+import { useFocusBackWhenDone } from './modal-focus.ts'
 import { ReminderSection } from './ReminderSection.tsx'
 
 /** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
@@ -58,10 +59,12 @@ function RestoreBackupButton({
   onRestoreBackup,
   disabled,
   isRestoring,
+  inputRef,
 }: {
   onRestoreBackup?: SettingsScreenProps['onRestoreBackup']
   disabled: boolean
   isRestoring: boolean
+  inputRef: RefObject<HTMLInputElement | null>
 }) {
   return (
     <label
@@ -70,6 +73,7 @@ function RestoreBackupButton({
     >
       <span>{isRestoring ? 'Restoring…' : 'Restore backup'}</span>
       <input
+        ref={inputRef}
         type="file"
         accept=".zip,.memoir-library,.memoir-locked,application/zip,application/vnd.memoir-library+zip,application/vnd.memoir+zip"
         onChange={onRestoreBackup}
@@ -106,6 +110,9 @@ export function SettingsScreen({
   onRestoreBackup,
 }: SettingsScreenProps) {
   const backupStatus = lastBackupLabel.trim() || 'Not backed up'
+  // The Restore backup button switches itself off while a restore runs, which takes focus off it; when the restore ends focus goes back.
+  const restoreInput = useRef<HTMLInputElement>(null)
+  useFocusBackWhenDone(restoreInput, isRestoringBackup)
   // The reminder is for the Android and iOS apps only; elsewhere there is no bridge and nothing is shown.
   const reminderBridge = getReminderBridge()
   // The password is only held here while the fields are on screen, and is emptied as soon as it is used.
@@ -213,6 +220,7 @@ export function SettingsScreen({
             onRestoreBackup={onRestoreBackup}
             disabled={isRestoringBackup || !onRestoreBackup}
             isRestoring={isRestoringBackup}
+            inputRef={restoreInput}
           />
           <ImportButton onImport={onImport} />
           <button type="button" className="btn btn-secondary" onClick={onOpenSampleRoll}>Open the example</button>

@@ -7,6 +7,7 @@ import type { Memoir } from '../types.ts'
 import { selectMonthMemoirs } from '../month-book.ts'
 import { adjacentYears, buildYear, formatYearDay, formatYearHeading, resolveActiveYear, yearsWithEntries } from '../year.ts'
 import { ArrowLeftIcon, ArrowRightIcon, XIcon } from './icons.tsx'
+import { keepTabInside } from './modal-focus.ts'
 import { useDayColours } from './useDayColour.ts'
 
 const MonthBookDialog = lazy(() => import('./MonthBookDialog.tsx').then((mod) => ({ default: mod.MonthBookDialog })))
@@ -305,6 +306,7 @@ export function YearView({ memoirs, today, initialYear, rememberYear, takeReturn
         ref={dialogRef}
         className="dialog year-day-dialog"
         aria-labelledby={`${idPrefix}-day-dialog-title`}
+        onKeyDown={(event) => { keepTabInside(event.nativeEvent, event.currentTarget) }}
         onCancel={(event) => {
           event.preventDefault()
           changeChooser(null)
