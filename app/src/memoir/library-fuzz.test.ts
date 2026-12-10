@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { formatFailure, runScenario, runSeed } from './library-fuzz.ts'
 import { createRng, genScenario } from './library-fuzz-gen.ts'
+import type { Scenario } from './library-fuzz-gen.ts'
 
 const SEEDS = Number(process.env.MEMOIR_FUZZ_SEEDS ?? 50)
 const START = Number(process.env.MEMOIR_FUZZ_START ?? 1)
@@ -22,10 +23,35 @@ for (const lockMode of ['locks', 'lease'] as const) {
   })
 }
 
+// 5b: the same fuzz with restores of a backup among the actions (library.merge, tombstones ignored). Off by default in the generator so that a
+// seed means the same run as before; on here for a smaller number of seeds.
+for (const lockMode of ['locks', 'lease'] as const) {
+  test(`migration fuzz with restores, ${lockMode === 'locks' ? 'with Web Locks' : 'without Web Locks (lease)'}: ${Math.min(SEEDS, 30)} seeds from ${START}`, { timeout: 240000 }, async () => {
+    const failures: string[] = []
+    let restores = 0
+    for (let seed = START; seed < START + Math.min(SEEDS, 30); seed += 1) {
+      const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, { restore: true }))
+      if (outcome.ok) restores += outcome.result.trace.filter((line) => /newRestore/.test(String(line))).length
+      else {
+        failures.push(formatFailure(outcome.failure))
+        if (failures.length >= 3) break
+      }
+    }
+    assert.equal(failures.length, 0, `\n${failures.join('\n\n')}`)
+    assert.ok(restores > 0, 'the scenarios hold restores')
+  })
+}
+
 test('the generator is a pure function of the seed', () => {
   const one = JSON.stringify(genScenario(77))
   assert.equal(JSON.stringify(genScenario(77)), one)
   assert.notEqual(JSON.stringify(genScenario(78)), one)
+  // Restores are added from their own stream: without them a seed is the scenario it always was, with them it only has more actions.
+  const plain = genScenario(77)
+  const withRestores = genScenario(77, { restore: true })
+  assert.equal(JSON.stringify(genScenario(77, { restore: false })), one)
+  assert.deepEqual(withRestores.actions.filter((action) => action.op !== 'newRestore'), plain.actions)
+  assert.ok(withRestores.actions.some((action) => action.op === 'newRestore'))
   const rng = createRng(5)
   assert.ok(rng.next() >= 0)
 })
@@ -44,4 +70,15 @@ test('a seed replays exactly: the same trace and the same counts, twice, in both
     }
   }
   assert.ok(crashes > 0, 'the replayed seeds include a crash')
+})
+
+// Seed 27 of the 5b run, shrunk to nothing and kept whole. The scrub dropped the pre-v4 copy of a memoir the person had removed and the
+// duplicate-id salvage copy of its renamed survivor, which the library holds in a newer version: the oracle called that a loss because it
+// only let a newer version of a renamed copy stand for the notice memoir's id, and because it compared the facts of `pre-v4` with the
+// key of the old record instead of their label. Both are fixed in `library-fuzz.ts`. Each fix alone is enough for this scenario (the renamed survivor is custody under the first, the scrub exemption
+// applies under the second), so it fails only with both undone; it pins the case, not each fix.
+test('the scrub of a removed memoir whose renamed survivor was edited since is not a loss (seed 27)', { timeout: 60000 }, async () => {
+  const scenario = JSON.parse(`{"seed":27,"lockMode":"locks","seedState":{"phase":"old","live":{"form":"v3","records":["just a string",{"id":"m1","createdAt":"2026-03-17T06:04:10.119Z","updatedAt":"2026-03-18T05:00:37.894Z","title":"Title m1-37894-624289141 ","summary":"Summary m1-37894-624289141 ","quote":"Quote m1-37894-624289141","tone":"editorial","theme":"noir-journal","notes":"Notes m1-37894-624289141 ","musicCue":"Station piano","assets":[{"id":"asset-1","name":"asset-1.jpg","dataUrl":"data:image/jpeg;base64,m1-37894-624289141p0QUJDQUJDQUJDQUJDQUJDQUJD","width":1164,"height":1276,"takenAt":"2026-02-17","unknownPhotoKey":{"nested":678}},{"id":"asset-2","name":"asset-2.jpg","dataUrl":"data:image/jpeg;base64,m1-37894-624289141p1QUJDQUJDQUJDQUJDQUJDQUJDQUJD","width":866,"height":1198}],"sections":[{"id":"section-1","assetId":"asset-1","caption":"Caption m1-37894-624289141","body":"Body m1-37894-624289141 word word word word "},{"id":"section-2","assetId":"asset-2","caption":"Caption m1-37894-624289141","body":"Body m1-37894-624289141 word word word word word word word word word word word word word word "}],"diagnostics":{"backend":"local-prototype","model":"unknown","reason":"Reason m1-37894-624289141"},"people":["Priya","Priya m1-37894-624289141"],"futureField":{"depth":{"value":"fut-m1-37894-624289141"}},"anotherUnknown":209},{"id":"m1","createdAt":"2026-05-06T06:24:41.785Z","updatedAt":"2026-05-07T22:10:46.391Z","title":"Title m1-46391-918659782 ","summary":"Summary m1-46391-918659782 ","quote":"Quote m1-46391-918659782","tone":"romantic","theme":"film-notes","notes":"Notes m1-46391-918659782 ","musicCue":"Station piano","assets":[{"id":"asset-1","name":"asset-1.jpg","dataUrl":"data:image/jpeg;base64,m1-46391-918659782p0QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD","width":937,"height":2703},{"id":"asset-2","name":"asset-2.jpg","dataUrl":"data:image/jpeg;base64,m1-46391-918659782p1QUJDQUJDQUJDQUJDQUJDQUJDQUJDQUJD","width":1596,"height":2281,"takenAt":"2026-03-10"},{"id":"asset-3","name":"asset-3.jpg","dataUrl":"data:image/jpeg;base64,m1-46391-918659782p2QUJDQUJDQUJD","width":834,"height":269,"takenAt":"2026-03-25"}],"sections":[{"id":"section-1","assetId":"asset-1","caption":"Caption m1-46391-918659782","body":"Body m1-46391-918659782 word word word word word word word word word "}],"diagnostics":{"backend":"local-prototype","model":"unknown","reason":"Reason m1-46391-918659782","unknownDiagKey":true},"feeling":"great","people":["Dad"],"capsuleOpenedOn":"2026-02-02","futureField":{"depth":{"value":"fut-m1-46391-918659782"}},"anotherUnknown":435}],"updatedAt":"2026-06-01T01:14:46.630Z"},"idbCorrupt":[],"inbox":[]},"actions":[{"op":"scrub"},{"op":"migrate","retry":false},{"op":"migrate","retry":false,"crash":{"kind":"before","n":3}},{"op":"imports"},{"op":"newSave","sel":0.2507},{"op":"newRemove","sel":0.9901},{"op":"open"}],"settle":{"held":"remove","removed":"none","oldDeleteAll":"keep"},"batch":25}`) as Scenario
+  const result = await runScenario(scenario)
+  assert.ok(result.stats.steps > 0)
 })

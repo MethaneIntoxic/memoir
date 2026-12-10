@@ -893,6 +893,62 @@ test('creating rejects invalid dates and a list that is not a list', async () =>
   await assert.rejects(createLibraryBackup('nope' as unknown as Memoir[], NOW))
 })
 
+async function* streamOf(memoirs: readonly Memoir[], seen?: string[]): AsyncGenerator<Memoir> {
+  for (const memoir of memoirs) {
+    seen?.push(memoir.id)
+    yield memoir
+  }
+}
+
+test('creating from a stream gives the same bytes as creating from a list', async () => {
+  const memoirs = [makePhotoMemoir('a', 400, 2, 1), makeMemoir('b'), makePhotoMemoir('c', 300, 1, 9)]
+  const fromList = await createLibraryBackup(memoirs, NOW)
+  const fromStream = await createLibraryBackup(streamOf(memoirs), NOW)
+  assert.deepEqual(fromStream.skipped, fromList.skipped)
+  assert.equal(fromStream.blob.size, fromList.blob.size)
+  assert.deepEqual(await bytesOf(fromStream.blob), await bytesOf(fromList.blob))
+  const read = await readLibraryBackup(fromStream.blob)
+  assert.equal(read.ok, true)
+  if (read.ok) assert.deepEqual(read.memoirs.map((memoir) => memoir.id), ['a', 'b', 'c'])
+})
+
+test('creating from a stream takes memoirs one at a time and closes the stream when it fails', async () => {
+  const seen: string[] = []
+  let closed = false
+  async function* failing(): AsyncGenerator<Memoir> {
+    try {
+      seen.push('a')
+      yield makeMemoir('a')
+      throw new Error('the library stopped answering')
+    } finally {
+      closed = true
+    }
+  }
+  await assert.rejects(createLibraryBackup(failing(), NOW), /stopped answering/)
+  assert.deepEqual(seen, ['a'])
+  assert.equal(closed, true)
+})
+
+test('creating from a stream skips a bad memoir and keeps counting the rest', async () => {
+  const broken = makeMemoir('bad', {
+    title: 'Damaged',
+    assets: [{ id: 'd1', name: 'd.jpg', dataUrl: 'data:image/jpeg;base64,@@@@@', width: 1, height: 1 }],
+    sections: [{ id: 's1', assetId: 'd1', caption: 'c', body: 'b' }],
+  })
+  const result = await createLibraryBackup(streamOf([makeMemoir('a'), broken, makeMemoir('c')]), NOW)
+  const listResult = await createLibraryBackup([makeMemoir('a'), broken, makeMemoir('c')], NOW)
+  assert.deepEqual(result.skipped.map((item) => item.title), ['Damaged'])
+  assert.deepEqual(result.skipped, listResult.skipped)
+  assert.deepEqual(await bytesOf(result.blob), await bytesOf(listResult.blob))
+})
+
+test('creating from an empty stream makes the same valid empty backup as an empty list', async () => {
+  const fromStream = await createLibraryBackup(streamOf([]), NOW)
+  const fromList = await createLibraryBackup([], NOW)
+  assert.deepEqual(await bytesOf(fromStream.blob), await bytesOf(fromList.blob))
+  assert.deepEqual(fromStream.skipped, [])
+})
+
 test('files that are not library backups get clear messages', async () => {
   const empty = await expectRejected(new Blob([]), /empty/i)
   assert.ok(empty)

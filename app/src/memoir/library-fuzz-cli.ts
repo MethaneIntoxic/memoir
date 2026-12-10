@@ -7,6 +7,7 @@
 //   --actions N      a fixed number of actions per scenario (default: the generator picks 4 to 25)
 //   --stop N         stop after N failing seeds (default 5)
 //   --no-stories     leave out the scripted sequences (a stale tab saving an edit, and so on) that the generator adds to about 60% of the seeds
+//   --restore        add one to three restores of a backup (5b, library.merge with tombstones ignored) among the actions of every scenario
 //   --no-shrink      print the failing scenario as it was generated
 //   --verbose        print the shrunk scenario as JSON, and a line per seed
 import { formatFailure, runSeed } from './library-fuzz.ts'
@@ -26,7 +27,7 @@ const lock = option('lock', 'both')
 const actions = process.argv.includes('--actions') ? Number(option('actions', '0')) : undefined
 const stopAfter = Number(option('stop', '5'))
 // What a replay needs besides the seed and the lock mode.
-const replayFlags = [flag('no-stories') ? '--no-stories' : '', actions !== undefined ? `--actions ${actions}` : ''].filter(Boolean).join(' ')
+const replayFlags = [flag('no-stories') ? '--no-stories' : '', flag('restore') ? '--restore' : '', actions !== undefined ? `--actions ${actions}` : ''].filter(Boolean).join(' ')
 const modes: LockMode[] = lock === 'locks' ? ['locks'] : lock === 'lease' ? ['lease'] : ['locks', 'lease']
 
 let failures = 0
@@ -41,7 +42,7 @@ let ran = 0
 
 for (let seed = start; seed < start + seeds && failures < stopAfter; seed += 1) {
   for (const mode of modes) {
-    const outcome = await runSeed(seed, mode, (value) => genScenario(value, { actions, stories: !flag('no-stories') }), { shrink: !flag('no-shrink') })
+    const outcome = await runSeed(seed, mode, (value) => genScenario(value, { actions, stories: !flag('no-stories'), restore: flag('restore') }), { shrink: !flag('no-shrink') })
     ran += 1
     if (outcome.ok) {
       steps += outcome.result.stats.steps

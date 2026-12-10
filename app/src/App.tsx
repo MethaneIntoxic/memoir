@@ -56,7 +56,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
-  readArchiveWithUnsavedMemoir,
+  backupSourceWithUnsavedMemoir,
   describeKeptSealed,
   describeSealedSkipped,
   sealedClashKind,
@@ -1512,7 +1512,7 @@ function App() {
       const kept = memoirToKeep()
       const outcome = await runLibraryBackup({
         password: options.password,
-        ...(kept ? { readArchive: readArchiveWithUnsavedMemoir(kept) } : {}),
+        ...(kept ? { source: backupSourceWithUnsavedMemoir(kept) } : {}),
         deliver: deliverBinaryFile,
         recordBackup: (at) => writeLastBackupAt(at),
       })
@@ -1606,7 +1606,13 @@ function App() {
           signal.addEventListener('abort', onAbort, { once: true })
           setPasswordPrompt({ retry, answer })
         }),
-        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
+        // The facade merges the copies into the library one memoir at a time, or on the old layout runs the old restore as before.
+        restore: (incoming, legacy) => queueArchive(async () => {
+          const run = await library.restore(incoming, legacy, signal)
+          const view = run.view
+          if (view && !view.clearPending && !view.readOnly) applyArchive(view.memoirs, view.unreadable, false)
+          return run
+        }),
       })
       const message = describeRestoreOutcome(outcome)
       if (!outcome.ok && outcome.cancelled) {

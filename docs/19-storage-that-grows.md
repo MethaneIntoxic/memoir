@@ -697,7 +697,7 @@ the paragraph above, with fencing and renewal, wired in as the default `fence` o
   (`LibraryNotAuthoritativeError`, nothing written), so a facade that routes a save to the library early fails loudly
   instead of writing a second copy that the commit would not know about.
   **For 5b (restore): a restore must stay on the old layout until the commit.** Before it, `library.merge` refuses with
-  `LibraryNotAuthoritativeError`, with nothing written (the check is in each step's transaction).
+  `LibraryNotAuthoritativeError`, with nothing written (the check is in each step's transaction). Done in 5b (see As built (5b)).
 - *The cost.* A run takes and releases the lease even when it finds nothing to do (a launch-time `imports.run()`): two small
   commits. It could not know before reading, and a run that read first and claimed at its first write could plan against a
   state that a run that finished in between had already changed. Where the library does not exist yet the claim is part of the
@@ -1788,7 +1788,7 @@ and what 5b, 5c and 5d pick up:
   switch is off; they have no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`). The fuzz drives the
   modules directly (`makePage`), not the facade; the facade builds the same parts with the same options, and a facade-level fuzz
   is not built.
-- *For 5b.* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
+- *For 5b (done, see As built (5b)).* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
   file). `each()` and the async-iterable `createLibraryBackup` are still 5b's; restore should call `library.merge()` (per-memoir,
   with `mergeProgress` and the abort signal) instead of the shim's `save` loop, and then the "stopped part way" wording in
   `runLibraryRestore` can use `MergeOutcome` directly. The wording now says why it stopped (the `classifySaveError` kind, or the words
@@ -1803,6 +1803,140 @@ and what 5b, 5c and 5d pick up:
 - *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
   there. It should also print `indexedDB.databases()` next to a plain open of `memoir.library` on each engine, to show
   whether the listing is complete (the facade does not rely on it alone, see the two guards above).
+
+**As built (5b)** (`library-facade.ts`, `library-backup.ts`, `library-ops.ts`, `backup-flow.ts`, `library-facade-copy.ts`, `App.tsx`; tests in
+`backup-restore-v4.test.ts`, `library-facade.test.ts`, `library-backup.test.ts`, `library-fuzz.test.ts`). The places where the build
+chose, the places where it differs from the text above, and what 5c and 5d pick up:
+
+- *Backup is a stream.* The facade has a new `backup()` that gives `{ memoirs, find, finish }`. On `v4` it takes the strict checks
+  from `library.list()` (a pending Delete all, a library closed to this build: nothing is made, the app is told why; the list
+  reads the text of every record and the keys of the assets, never a photo), then `memoirs` is `library.each()`: one memoir per
+  step, one lock hold per step. `createLibraryBackup` takes an array or an async iterable (`BackupMemoirs`) and gives the same bytes for
+  both; the flow counts what the stream gave, so "There is nothing to back up yet." is said after the stream has ended, and a stream
+  that fails says "Couldn't read your library. Try again." (`BackupReadError`). On the old layout `backup()` is the strict read, step for
+  step, and hands the array over. **Not done:** the file itself is still built whole in memory (`runLibraryBackup` keeps the blob and its
+  bytes; the ZIP writer is not a stream), and a restore still reads the whole file first, as 4.2 says (validate everything before
+  writing). What 5b removes is the read of the whole library into the page (a test asserts that when memoir *k* is handed over, only the
+  assets of the first *k* memoirs have been read).
+- *What the backup says it left out.* `each()`'s `onSkip` feeds the outcome: a record that cannot be read is named as before (title, or "a
+  memoir"), and a memoir that lost a photo or recording on this device is in the file without it and counted (`incomplete`, one new line
+  in `describeBackupOutcome`). `list()` also names such a memoir as damaged, so `finish()` takes it out of the unreadable ones. The file
+  format is unchanged: version 1, version 2 only when it holds a sealed envelope (S), and unknown fields are dropped from the
+  copies in the file, as `parseMemoir` has always done.
+- *The unsaved edit.* `backupSourceWithUnsavedMemoir` is `readArchiveWithUnsavedMemoir` for a stream, and it decides **when the stream
+  gives the stored memoir**, against that copy (review round 1: a look with `library.load(id)` before the stream refuses a memoir that
+  lost a photo, so the edit replaced a possibly newer copy, and it misses a save another tab makes before the stream gets there). The
+  edit takes its stored memoir's place (merged by `mergeDraftForSave` when it has a base), or, when it cannot be merged and the stored
+  copy is newer, goes in as a separate copy (the same `editCopyId`) next to the stored one; a stored memoir that is not given (new, or
+  unreadable) means the edit goes in last. A stored memoir that already has the copy's id is replaced by the copy when one is made, and
+  kept otherwise; the stream gives ids in key order, so it is met after the memoir it is a copy of, except when that memoir is not stored
+  (a new edit): then it is held until the end and given. The library is not read for it. For an array it calls the old function, unchanged.
+  **A stored copy that lost a photo is not merged into (review round 2).** `each()` says `missing-assets-partial` just before it gives
+  such a memoir, and the facade's `BackupRead.isPartial(id)` passes that on. A merge against the trimmed copy would drop a photo only the
+  edit still holds (the edit is the escape path after a failed save, so the file could have held the only copy). The edit stands whole
+  in its place instead (and the file's memoir is then not counted "incomplete"), or, when the trimmed copy is newer, goes in beside it as
+  the separate copy.
+- *Restore is `merge()`.* `facade.restore(incoming, legacy, signal)`: on `v4` it calls `library.merge(incoming, { tombstones: 'ignore' }, signal)`,
+  per memoir, and the flow's counts come from the `MergeOutcome` (added, updated, unchanged, renamed, `keptSealed`, `hiddenSealed`); the
+  memoirs the app shows are read again afterwards. On the old layout it runs the old transform through `updateLegacy(..., 'replace')`,
+  so with the switch off a restore writes the same bytes and takes the same locks as before 5b (the Release A test covers a
+  backup and a restore now). If the library turned authoritative while the restore waited for the lock, it goes to the library.
+  The shim's `update()` is untouched; a restore no longer uses it. **Both limits the 5a note listed are gone on this path:** a
+  replaced memoir is written as it is (no pass-through of the stored memoir's unknown fields; record-level keys a later build put
+  on the record stay, the stamp is this build's; a memoir the restore does not replace is not rewritten and stays byte for
+  byte), and a stored record that cannot be read is left alone: a copy of the backup's memoir goes in under a new id, remembered
+  (`restored-copies`) so that running the same restore again adds nothing, and a sealed one is never replaced (`hiddenSealed`).
+  Restoring a memoir the person deleted brings it back (tombstones are ignored on an explicit restore, as the old restore did).
+- *A restore that stops.* Each memoir is its own transaction, so a crash, a quota refusal or a closed tab leaves the memoirs before it
+  written. The error carries `mergeProgress`; the flow says "The restore stopped part way. N memoirs were saved." and then why
+  (the refusal's own words, or "There isn't enough room on this device. Free some space, then run it again."), and "Run it again to
+  finish." when running it again can help (it does not for an unreadable stored record). The facade tells the app to list again when
+  anything was written (`bump()`), and a read-back that fails after a merge that succeeded is still a success with the same bump.
+  A rerun skips what is in already (counted `unchanged`) and finishes the rest: tested for a quota refusal and for a crash before
+  and after a commit on a restarted page. **A Delete all that stops it says something else** (review round 1): from another tab, when
+  its intent appears between two memoirs (`LibraryClearPendingError` with `mergeProgress`), the words are the ones of the cleared case,
+  "Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.", with no
+  "saved" and no "run it again" (it is refused until the Delete all is done, and what was saved goes with the rest). From this tab,
+  `RestoreCancelled.describe` still says "Nothing was restored because the library was deleted." when the deletion succeeded, but when it
+  did not (or timed out) and the guard stopped the restore after memoirs were written it says "The restore stopped part way because Delete
+  all was started. N memoirs were saved." from the error's `mergeProgress`.
+- *Refusals.* A restore is refused while Delete all is pending (intent or a v2 marker with no receipt), before anything is written,
+  and while the library is not authoritative it stays on the old layout (nothing is written to `memoir.library`; `library.merge` would
+  refuse too). **A guard beyond the text, a judgment call:** `library.merge` reads `meta.clearedAt` in every step and ends
+  the restore with `LibraryClearedDuringRestoreError` if it moved from the baseline, because a Delete all that finishes in
+  another tab while a restore runs would otherwise be followed by the rest of the backup coming back into the cleared library. The
+  words are "Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library."
+  A Delete all in the same tab still stops the restore through `createRestoreGuard` (unchanged). **The baseline is the facade's** (review
+  round 1): `lookClear()` reads the Delete all intent, the receipt and `meta['library']` in one look, and `restoreV4` passes that
+  `clearedAt` to `merge` as `expectedClearedAt`, so a Delete all that finishes between the pending check and the first step is caught
+  too (a baseline taken by the first step would have been the new value). Without the option the first step takes its own, as before, and
+  that is also what happens when the look did not get the library's record (no database, an open error, a timeout, a record that is
+  not there): `clearedAt` is then `undefined`, not `null` (review round 2; `null` means "never cleared" and, on a library that had been
+  cleared, would have made the first step end the restore with a false "Delete all finished").
+- *Two tabs.* The lock is taken per memoir, so a save in another tab can land between two memoirs of a restore: the restore decides
+  each memoir against what is stored then, by `updatedAt`, as 3.9 says, and a save that lands between two memoirs or just before the
+  restore writes a memoir is kept (an edit of a memoir the restore holds an older copy of, and a newer one, both tested in both
+  orders).
+- *Tests.* 36 new (1269 before, 1305 after, in the app suite). `backup-restore-v4.test.ts` (29): the round trip with photos, audio, names, a
+  sealed memoir and an opened capsule, and the same bytes again; streaming; what is left out; refusals on pending Delete all and a
+  newer format (also an empty library with Delete all pending); Delete all beginning mid-backup; the unsaved edit; replace as is and
+  untouched memoirs byte for byte; unreadable stored records and the rerun; seals; quota part way and the rerun; a crash before and after
+  a commit; nothing to write; refusal while Delete all is pending; Delete all finishing in another tab; a restore waiting behind
+  another tab's migration, and a library that is not authoritative; two tabs; the same-tab guard; `mergeProgress`; read-back failure;
+  a deleted memoir coming back. `library-backup.test.ts` (4): stream and list give the same bytes, a failing stream is closed, a
+  skipped memoir, an empty stream. `library-facade.test.ts`: the Release A comparison now runs a backup, a restore of it that
+  replaces a memoir with unknown fields, and a backup refused while the old database cannot be read, through `storage.ts` and
+  through the facade, and compares every byte and every lock. **The plain side is the flows of the build before 5b**: `old-builds/pre5b/`
+  holds `backup-flow.ts` and `library-backup.ts` from 31685f4, vendored with only the import paths changed (as `old-builds/step1` and `step2`
+  are), so a change to the shared `createLibraryBackup` or to the flows shows as a difference (a test run confirmed it). `library-fuzz.test.ts` (3):
+  the two runs with restores, and the shrunk scenario of seed 27 (see the fuzz bullet). Review round 1 added to `backup-restore-v4.test.ts`:
+  a Delete all that lands between the restore's look and its first step, the two wordings above, and the unsaved edit against a memoir
+  that lost a photo and against a save in another tab. Round 2 added three: the edit that holds a photo the stored copy lost (stands
+  whole; beside a newer copy), a stored memoir with the id of the edit's copy (copy made, no copy made, new edit), and a restore whose
+  look for a Delete all failed once on a library that had been cleared.
+- *Mutation runs.* The behaviours above were broken on purpose, one change at a time, and the tests run: 29 changes to the code (a backup that
+  reads the whole library first, `each()` without `onSkip`, tombstones respected, no pending Delete all check on restore or on backup,
+  no `clearedAt` guard, no list-again after a partial restore, a partial memoir still named unreadable, `incomplete` not counted, the
+  restored-copies memory not used, a restore that never takes the old layout, a backup of the old layout that is not strict, a
+  restore of the old layout that does not replace, the lookup of the unsaved edit, a version 1 file for a sealed memoir, the flow's counts of sealed
+  memoirs, an empty stream not noticed, and others). Five did not fail a test at first. Three got one (a deleted memoir coming back,
+  and in the Release A comparison the old layout's strict backup and its replace). The other two are not behaviour a test can see: a
+  restore that always asks the old layout first (it is told to switch and goes to the library, the same result), and the pending
+  Delete all check in the backup's list (`each()` refuses a pending Delete all itself, so it is a second line of defence, kept; an empty
+  library with Delete all pending is tested). Two more: the title cache of the old layout after a restore (`learnTitles`) is not observed
+  by any test, and a guard in the backup stream for "a library that is not the person's copy" could not be reached (the facade only
+  reads the library once it is), so it was removed. Review round 1: six more, all caught (no `expectedClearedAt`; the cancelled restore
+  without its count; the pending-intent wording; the edit placed with a look that refuses a memoir that lost a photo, and with a look taken
+  before the stream; a change to the shared `createLibraryBackup`, seen through the vendored side of the Release A test), and the oracle
+  fix of the fuzz undone (see below). Round 2: seven more, all caught (the merge against a trimmed copy again; `incomplete` not reduced;
+  the unseen baseline passed as `null`; and each of the four yields and holds of the copy-id clash: held never given, kept copy-id memoir
+  not given after no copy, given beside a copy, not held).
+- *The fuzz.* `newRestore` is a restore of a backup made from the library's own memoirs: one a version newer, one older, one new. After a
+  run that finishes, the newer and the new one must be in the library (`restore-effect`; breaking the merge so that it never
+  writes, or never adds, fails it), and a memoir the restore replaced may lose the fields only a later build knows (the one place
+  `no-field-stripped` lets a replacement do so). It is drawn from its own stream and **off by default** (`genScenario(seed, { restore: true })`,
+  `npm run fuzz -- --restore`), so every seed is the run it was; the unit test runs 30 seeds in each lock mode with it.
+  **Opt-in, and why:** putting `newRestore` in the main weighted list changes the action drawn at every position, so every seed would be a
+  different run (the 5.3 seed numbers quoted in 4d would mean something else); it is a separate stream instead, and the unit test runs it.
+  Run with `--restore`: 1500 seeds `--no-stories` and 1000 default, both lock modes, with restores on, 0 failing.
+  **Seed 27 was a gap in the 4d oracle, not a loss (fixed in review round 1):** with `newRestore` in the main list, seed 27 (`--no-stories`)
+  failed `no-memoir-lost` on a sequence without a restore. In it the live record held `m1` twice (03-18 and 05-07); the migration kept
+  the first and renamed the second to `37e0...`, `newSave` edited that copy, `newRemove` removed `m1`, and the scrub dropped the pre-v4 `m1`
+  and the duplicate-id salvage copy (the `salvage: 1`). The library still holds `37e0...` with every field. Two oracle fixes, each enough alone
+  and both right: `covered()` accepted a newer version of a renamed copy only for the notice memoir's id, and now accepts it for any
+  renamed copy; and the scrub exemption compared the facts of `pre-v4` with the key of the old record (`memoir.archive.pre-v4`) while
+  they are labelled `pre-v4`, so for them it never applied. **One part of the review's suggestion was not done:** limiting that exemption to
+  versions no newer than the removal. It contradicts the 4d decision quoted below (the scrub takes a removed id out of every old copy,
+  whatever the version), and with the limit seeds 101 and 119 (default generator, `--restore`) fail on a held snapshot's newer copy of a removed
+  memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts`; each fix alone is enough for it, so it fails only with both undone (it pins the case, not each fix).
+- *For 5c.* Nothing: quota, the reminder and `recordBackup` are as they were (a backup records its time as before, only when it
+  delivered the file; the reminder still reads `memoir.last-backup.v1`).
+- *For 5d.* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
+  figures to look at on a device: a backup of a large library (the file is still built whole) and a restore of a large file (read whole).
+  A streaming ZIP writer and reader are not planned; 8a and 8b change how much the app holds and may make them worth it.
+- *Not done, on purpose.* The copy review (the new "in the backup without a photo" line and the Delete-all-during-restore message); a
+  facade-level fuzz (the restore action drives `library.merge` as the facade does, not the facade); surfacing `restoredDeleted` (a deleted
+  memoir that came back is not said, as before); a Web Lock around the whole restore (the per-memoir lock is the design).
 
 ### 4.3 Memory
 
@@ -2024,7 +2158,16 @@ as the old side, and the migration, the imports, Delete all, the lease and the l
     snapshot's copy of a removed id that is *newer* than the tombstone (an edit the person never saw, waiting for an answer) goes
     with it. This is the "Privacy of deleted memoirs" rule of 3.6 as written (`imports.scrub` holds ids, and `pre-v4`, held snapshots and
     salvage are scrubbed by id, not by version); the alternative (compare versions, keep a later edit) would leave a removed memoir's
-    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots.
+    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots (the label
+    of the `pre-v4` facts was compared wrongly until 5b's review, which made that branch dead; fixed, and `covered()` now lets a newer
+    version of any renamed copy hold an older one, not only the notice memoir's).
+  - **The scrub also deletes the duplicate-id salvage copy of a surviving renamed memoir when the keeper's id is removed: on purpose.**
+    When a live record holds two versions of one id the migration keeps one under the id and the other under a fresh id, and keeps the
+    renamed one's original in salvage as a `duplicate-id` record. Removing the keeper's id puts the id in `imports.scrub`, and the scrub
+    takes every salvage record of that id (`library-imports.ts`, the salvage step: records matched by id, and by the store when the
+    index lists fewer than it holds). The renamed memoir is a different memoir, still in the library with every field, so nothing is
+    lost, and the salvage copy under the removed id would keep the removed memoir's id and text (3.6 "Privacy of deleted memoirs") for a
+    memoir that is only there under another id. Seed 27 of the 5b run is this case; the oracle now counts the successor as custody.
   - **A newer version's own nested unknown keys are lost in the imports' replace, and only there** (seeds 311, 751, 1134, 1235, 1336):
     the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track, and X's top-level ones, but not
     a key nested inside X's own photo, section or `diagnostics` that R lacks (the pass-through itself replaces `diagnostics` whole and
@@ -2173,7 +2316,7 @@ it is listed under. "Start now" means no other phase must finish first.
 | 4c | **Lease** | no-Web-Locks path with fencing and renewal; tests with fake locks absent | 4a | none | wait |
 | 4d | **Migration fuzz** | the generator and the old-against-new comparison in 5.3 | 4a, 4b | none | wait |
 | 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | done (see As built (5a); the chooser is `library-facade.ts`) |
-| 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | wait |
+| 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | done (see As built (5b); `facade.backup()` and `facade.restore()`) |
 | 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | wait |
 | 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | **now** (small) |
 | 6 | **Release A** | Build, rehearsal steps 1 to 4, deploy, record the A version id | 5a to 5d, which carry **N1** (4b) and **N3** (D) | A | wait |

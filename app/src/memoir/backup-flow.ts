@@ -4,6 +4,7 @@ import {
   LIBRARY_BACKUP_MIME,
   mergeLibrary,
   readLibraryBackup,
+  type BackupMemoirs,
   type LibraryBackupResult,
   type RenamedMemoir,
   type SkippedMemoir,
@@ -14,9 +15,10 @@ import { mergeDraftForSave, upsertMemoirInArchive } from './document.ts'
 import { createId } from './ids.ts'
 import { classifySaveError, estimateArchiveBytes } from './save-problem.ts'
 import type { FileDelivery } from '../platform/export-adapter.ts'
-import { readArchiveWithReport } from './library-facade.ts'
+import { getLibraryFacade, readArchiveWithReport, type BackupRead, type RestoreRun } from './library-facade.ts'
 import { describeStorageRefusal } from './library-facade-copy.ts'
-import { LibraryRecordError, mergeProgressOf } from './library-ops.ts'
+import { LibraryClearedDuringRestoreError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
+import { LibraryClearPendingError } from './library-store.ts'
 import type { ArchiveReport, ArchiveTransform, UnreadableArchiveRecord } from './storage.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
 import type { Memoir } from './types.ts'
@@ -25,6 +27,10 @@ import type { Memoir } from './types.ts'
  * The steps behind Settings > Back up library and Restore backup, with every outside effect passed in
  * so the order of things can be tested: a backup is only recorded after the file was handed over, and
  * a restore reads the live library, writes once, and changes nothing if that write fails.
+ *
+ * On the new layout (docs/19 4.2, phase 5b) a backup reads the library as a stream, one memoir at a time, and a restore
+ * merges the copies into it one memoir at a time, so it can stop part way and be run again. On the old layout both are
+ * exactly what they were.
  */
 
 export const SHARE_SHEET_FILE_NOTE = "Choose where to keep the file. Memoir can't tell if it was saved."
@@ -44,6 +50,8 @@ export type BackupOutcome =
       skipped: BackupSkipped[]
       /** Stored records that could not be read as memoirs, so they are not in the backup at all. */
       unreadable: UnreadableArchiveRecord[]
+      /** Memoirs that are in the file without a photo or a recording whose data is missing from this device. Only present when above zero. */
+      incomplete?: number
       recordedAt: string | null
       shareSheet?: boolean
       /** Title of an unsaved edit that went into the file as a separate copy (see `readArchiveWithUnsavedMemoir`). */
@@ -53,10 +61,15 @@ export type BackupOutcome =
 
 export type BackupInput = {
   now?: Date
-  /** Reads the authoritative library. Defaults to a strict read of device storage. */
+  /** Reads the authoritative library as a whole list. Without it and without `source`: a strict read of device storage through `source`. */
   readArchive?: () => Promise<ArchiveReport & { editCopy?: string }>
-  /** Defaults to the real backup writer. */
-  create?: (memoirs: readonly Memoir[], now: Date) => Promise<LibraryBackupResult>
+  /**
+   * Reads the library for a backup (docs/19 4.2): a list, or on the new layout a stream that gives one memoir at a time. Defaults to
+   * the facade's strict read, which rejects (never an empty file) while a Delete all is pending or the library is closed to this build.
+   */
+  source?: () => Promise<BackupRead>
+  /** Defaults to the real backup writer. It gets the list, or the stream, as `source` gave it. */
+  create?: (memoirs: BackupMemoirs, now: Date) => Promise<LibraryBackupResult>
   /** When set, the file is encrypted with this password before it is handed over. */
   password?: string
   /** Encrypts the finished backup. Defaults to the real thing; tests pass one with fewer iterations. */
@@ -119,38 +132,162 @@ export function readArchiveWithUnsavedMemoir(
   }
 }
 
+/**
+ * `readArchiveWithUnsavedMemoir` for a source that may be a stream (docs/19 4.2): the same decisions about the edit, made against the
+ * one stored copy of that memoir (`find`), and the library still goes into the file one memoir at a time. The edit takes the place of
+ * its stored copy, or comes first as a separate copy; an edit with no stored copy comes last.
+ */
+export function backupSourceWithUnsavedMemoir(
+  unsaved: { memoir: Memoir; base: Memoir | null },
+  read: () => Promise<BackupRead> = () => getLibraryFacade().backup(),
+): () => Promise<BackupRead> {
+  return async () => {
+    const source = await read()
+    if (isMemoirList(source.memoirs)) {
+      // The old layout: the list is whole in memory already, and the old rule is applied to it as it always was.
+      const list = source.memoirs
+      const placed = await readArchiveWithUnsavedMemoir(unsaved, async () => ({ memoirs: [...list], unreadable: source.finish().unreadable }))()
+      return sourceOfArchive(placed)
+    }
+    const { memoir, base } = unsaved
+    const copyId = editCopyId(memoir)
+    const stream = source.memoirs
+    let editCopy = false
+    // The stored memoir was given without a photo it lacks here and the edit replaced it: the file holds it whole, so it is not "incomplete".
+    let replacedPartial = false
+    // The decision is made when the stream gives the stored memoir, against the copy that goes into the file: not against a look taken
+    // before the stream began (another tab may have saved since, and a memoir that lost a photo is given by the stream but refused by
+    // `load`).
+    async function* placed(): AsyncGenerator<Memoir, void, undefined> {
+      let decided = false
+      // A memoir that already has the id of the edit's copy is replaced by the copy if one is made, and that is not known until the stored one is met.
+      let held: Memoir | null = null
+      for await (const one of stream) {
+        if (!decided && one.id === memoir.id) {
+          decided = true
+          let merged = memoir
+          let mergeDone = false
+          // A copy that lost a photo or recording on this device is not merged into: the edit may be the only holder of that data, and a merge
+          // against the trimmed copy would drop it from the file. The edit stands whole, or beside the copy when the copy is newer.
+          const trimmed = source.isPartial?.(one.id) === true
+          if (base && !trimmed) {
+            try {
+              merged = mergeDraftForSave(memoir, base, one)
+              mergeDone = true
+            } catch {
+              // A merge that makes an invalid memoir is treated like no merge at all.
+            }
+          }
+          if (!mergeDone && one.updatedAt > memoir.updatedAt) {
+            editCopy = true
+            yield { ...memoir, id: copyId }
+            yield one
+          } else {
+            if (trimmed) replacedPartial = true
+            yield mergeDone ? { ...merged, updatedAt: one.updatedAt > merged.updatedAt ? one.updatedAt : merged.updatedAt } : memoir
+          }
+          continue
+        }
+        if (one.id === copyId && copyId !== memoir.id) {
+          if (!decided) held = one
+          else if (!editCopy) yield one
+          continue
+        }
+        yield one
+      }
+      // The stored memoir was not given (the edit is new, or what is stored cannot be read): the edit goes in as it is.
+      if (!decided) yield memoir
+      if (held && !editCopy) yield held
+    }
+    return {
+      memoirs: placed(),
+      find: source.find,
+      finish: () => {
+        const done = source.finish()
+        return { ...done, incomplete: done.incomplete - (replacedPartial ? 1 : 0), ...(editCopy ? { editCopy: memoir.title } : {}) }
+      },
+    }
+  }
+}
+
+/** A failure of the read, told apart from a failure of the writer: the stream of a backup throws it. */
+class BackupReadError extends Error {
+  constructor(cause: unknown) {
+    super('Reading the library for a backup failed', { cause })
+    this.name = 'BackupReadError'
+  }
+}
+
+function isMemoirList(memoirs: BackupRead['memoirs']): memoirs is readonly Memoir[] {
+  return Array.isArray(memoirs)
+}
+
+/** The memoirs of a stream as the writer takes them, counted, and any failure of the stream marked as a failure of the read. */
+async function* countedStream(stream: AsyncIterable<Memoir>, count: { given: number }): AsyncGenerator<Memoir, void, undefined> {
+  try {
+    for await (const memoir of stream) {
+      count.given += 1
+      yield memoir
+    }
+  } catch (error) {
+    throw new BackupReadError(error)
+  }
+}
+
+/** `readArchive`'s whole list as a source. */
+function sourceOfArchive(archive: ArchiveReport & { editCopy?: string }): BackupRead {
+  return {
+    memoirs: archive.memoirs,
+    find: async (id) => archive.memoirs.find((memoir) => memoir.id === id) ?? null,
+    finish: () => ({ unreadable: archive.unreadable, incomplete: 0, ...(archive.editCopy !== undefined ? { editCopy: archive.editCopy } : {}) }),
+  }
+}
+
 export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcome> {
   const now = input.now ?? new Date()
-  let archive: ArchiveReport & { editCopy?: string }
+  let source: BackupRead
   try {
-    const readArchive = input.readArchive ?? (() => readArchiveWithReport({ strict: true }))
-    archive = await readArchive()
+    source = input.source ? await input.source()
+      : input.readArchive ? sourceOfArchive(await input.readArchive())
+        : await getLibraryFacade().backup()
   } catch {
     return { ok: false, error: "Couldn't read your library. Try again." }
   }
-  if (archive.memoirs.length === 0) {
-    return { ok: false, error: 'There is nothing to back up yet.' }
+  const count = { given: 0 }
+  let memoirs: BackupMemoirs
+  if (isMemoirList(source.memoirs)) {
+    if (source.memoirs.length === 0) {
+      return { ok: false, error: 'There is nothing to back up yet.' }
+    }
+    count.given = source.memoirs.length
+    memoirs = source.memoirs
+  } else {
+    memoirs = countedStream(source.memoirs, count)
   }
 
   let skipped: SkippedMemoir[]
   let content: Uint8Array
   try {
-    const create = input.create ?? ((memoirs, at) => createLibraryBackup(memoirs, at))
+    const create = input.create ?? ((list, at) => createLibraryBackup(list, at))
     // Only one whole copy of the file is kept at a time: the plain ZIP is let go once it is encrypted.
     let file: Blob
     {
-      const created = await create(archive.memoirs, now)
+      const created = await create(memoirs, now)
       skipped = created.skipped
       file = created.blob
     }
+    // A stream can only say it was empty once it has been read to the end.
+    if (count.given === 0) return { ok: false, error: 'There is nothing to back up yet.' }
     if (input.password) {
       const plain = new Uint8Array(await file.arrayBuffer())
       file = await (input.lock ?? lockBackup)(plain, input.password)
     }
     content = new Uint8Array(await file.arrayBuffer())
   } catch (error) {
+    if (error instanceof BackupReadError) return { ok: false, error: "Couldn't read your library. Try again." }
     return { ok: false, error: describeBackupError(error) }
   }
+  const { unreadable, incomplete, editCopy } = source.finish()
 
   const fileName = input.password ? buildLockedBackupFileName(now) : buildLibraryBackupFileName(now)
   const mimeType = input.password ? LOCKED_BACKUP_MIME : LIBRARY_BACKUP_MIME
@@ -166,12 +303,13 @@ export async function runLibraryBackup(input: BackupInput): Promise<BackupOutcom
   return {
     ok: true,
     fileName,
-    savedCount: Math.max(0, archive.memoirs.length - skipped.length),
+    savedCount: Math.max(0, count.given - skipped.length),
     skipped,
-    unreadable: archive.unreadable,
+    unreadable,
+    ...(incomplete > 0 ? { incomplete } : {}),
     recordedAt,
     ...(shareSheet ? { shareSheet } : {}),
-    ...(archive.editCopy !== undefined ? { editCopy: archive.editCopy } : {}),
+    ...(editCopy !== undefined ? { editCopy } : {}),
   }
 }
 
@@ -221,6 +359,13 @@ export function describeBackupOutcome(outcome: BackupOutcome): BackupMessage {
       items: titles,
     })
   }
+  if (outcome.incomplete) {
+    const count = outcome.incomplete
+    details.push({
+      text: `${count} ${plural(count, 'memoir is', 'memoirs are')} in the backup without a photo or recording that is missing from this device.`,
+      items: [],
+    })
+  }
   return {
     message: (outcome.shareSheet ? SHARE_SHEET_FILE_NOTE : `Backed up ${outcome.savedCount} ${plural(outcome.savedCount, 'memoir', 'memoirs')}.${timeNote}`)
       + (outcome.editCopy === undefined ? '' : ` Your unsaved edit to “${outcome.editCopy || 'Untitled memoir'}” is in the file as a separate copy, because a newer version was already saved.`),
@@ -268,8 +413,17 @@ export type RestoreInput = {
    * every wrong password. Without it, a protected file cannot be restored.
    */
   askPassword?: (request: PasswordRequest) => Promise<string | null>
-  /** Merges with the current library and commits in the same transaction. */
-  update: (transform: ArchiveTransform) => Promise<Memoir[]>
+  /**
+   * Merges with the current library and commits in the same transaction (the old layout's way: one transform, one write). Used when
+   * `restore` is not given.
+   */
+  update?: (transform: ArchiveTransform) => Promise<Memoir[]>
+  /**
+   * The restore of the storage facade (docs/19 4.2, 5b). On the new layout it merges the copies into the library one memoir at a time
+   * (`Library.merge`); on the old layout it runs `legacy`, the transform the old restore was, through `updateArchive`. It takes the
+   * place of `update`.
+   */
+  restore?: (incoming: Memoir[], legacy: ArchiveTransform, signal?: AbortSignal) => Promise<RestoreRun>
   read?: typeof readLibraryBackup
   merge?: typeof mergeLibrary
 }
@@ -280,6 +434,8 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
 
   const restoreId = createId()
   let merged: ReturnType<typeof mergeLibrary> | undefined
+  // What the library's own merge did, on the new layout (`merged` is the old restore's).
+  let placed: Pick<ReturnType<typeof mergeLibrary>, 'added' | 'updated' | 'unchanged' | 'renamed'> | undefined
   let memoirs: Memoir[]
   // The library the failed write saw, to tell a too-large library from a full device.
   let live: Memoir[] | undefined
@@ -304,7 +460,7 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     input.signal?.throwIfAborted()
     if (!backup.ok) return { ok: false, error: backup.error }
 
-    memoirs = await input.update((current, context) => {
+    const legacy: ArchiveTransform = (current, context) => {
       live = current
       input.signal?.throwIfAborted()
       let suffix = 0
@@ -326,14 +482,48 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
       unreadableSkipped = backup.skippedUnreadable ?? 0
       merged = merge(current, incoming, { createId: () => `${restoreId}-${++suffix}` })
       return merged.added + merged.updated > 0 ? merged.memoirs : current
-    })
+    }
+    if (input.restore) {
+      const run = await input.restore(backup.memoirs, legacy, input.signal)
+      if (run.layout === 'v4') {
+        // Merged into the library one memoir at a time; the counts are the library's own (docs/19 4.2, 3c).
+        const { outcome } = run
+        placed = {
+          added: outcome.added,
+          updated: outcome.updated,
+          unchanged: outcome.unchanged,
+          renamed: outcome.renamed,
+        }
+        sealedSkipped = (backup.skippedSealed ?? 0) + outcome.hiddenSealed
+        keptSealed = outcome.keptSealed
+        unreadableSkipped = backup.skippedUnreadable ?? 0
+        // When the library could not be read again the write is done all the same: the app lists it again by itself.
+        memoirs = run.view?.memoirs ?? []
+      } else {
+        memoirs = run.view.memoirs
+      }
+    } else if (input.update) {
+      memoirs = await input.update(legacy)
+    } else {
+      throw new TypeError('runLibraryRestore needs `restore` or `update`.')
+    }
   } catch (error) {
     const failure = input.signal?.aborted ? input.signal.reason : error
-    if (failure instanceof RestoreCancelled) return { ok: false, error: await failure.describe('restored') }
+    if (failure instanceof RestoreCancelled) {
+      const done = mergeProgressOf(error) ?? mergeProgressOf(failure)
+      return { ok: false, error: await failure.describe('restored', done ? done.added + done.updated : 0) }
+    }
     // A restore into the new layout writes one memoir at a time, so it may stop part way (docs/19 4.2).
     const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytes(merged?.memoirs ?? live ?? []) })
     const refusal = describeStorageRefusal(error)
     const progress = mergeProgressOf(error)
+    // What a Delete all cleared since is not "saved": the words of the refusal say so.
+    if (error instanceof LibraryClearedDuringRestoreError && refusal) return { ok: false, error: refusal }
+    // A Delete all that began in another window while the restore ran: what was saved is going to be cleared with the rest, and running
+    // it again is refused until the Delete all is done, so neither "saved" nor "run it again" is said.
+    if (error instanceof LibraryClearPendingError && progress && progress.added + progress.updated > 0) {
+      return { ok: false, error: 'Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.' }
+    }
     if (progress && progress.added + progress.updated > 0) {
       const count = progress.added + progress.updated
       const saved = `The restore stopped part way. ${count} ${count === 1 ? 'memoir was' : 'memoirs were'} saved.`
@@ -347,16 +537,17 @@ export async function runLibraryRestore(input: RestoreInput): Promise<RestoreOut
     if (kind === 'quota') return { ok: false, error: "There isn't enough room on this device to restore this. Nothing was changed." }
     return { ok: false, error: "Couldn't save the restored memoirs. Your browser may be out of storage space. Nothing was changed." }
   }
-  if (!merged) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
+  const counts = placed ?? merged
+  if (!counts) return { ok: false, error: "That backup couldn't be restored. Nothing was changed." }
 
   return {
     ok: true,
     memoirs,
-    added: merged.added,
-    updated: merged.updated,
-    unchanged: merged.unchanged,
-    renamed: merged.renamed ?? [],
-    wrote: merged.added + merged.updated > 0,
+    added: counts.added,
+    updated: counts.updated,
+    unchanged: counts.unchanged,
+    renamed: counts.renamed ?? [],
+    wrote: counts.added + counts.updated > 0,
     ...(sealedSkipped > 0 ? { sealedSkipped } : {}),
     ...(unreadableSkipped > 0 ? { unreadableSkipped } : {}),
     ...(keptSealed > 0 ? { keptSealed } : {}),
@@ -408,8 +599,16 @@ export class RestoreCancelled extends Error {
     })
   }
 
-  async describe(action: 'restored' | 'imported'): Promise<string> {
-    const reason = await this.deleted ? 'the library was deleted' : 'Delete all was started'
+  /**
+   * What the person is told. `written` is how many memoirs a restore had saved when it was stopped (`mergeProgress`): if the library was
+   * deleted none of them are there, but if the Delete all did not go through they are, and "Nothing was restored" would be false.
+   */
+  async describe(action: 'restored' | 'imported', written = 0): Promise<string> {
+    const deleted = await this.deleted
+    if (!deleted && written > 0) {
+      return `The ${action === 'restored' ? 'restore' : 'import'} stopped part way because Delete all was started. ${written} ${written === 1 ? 'memoir was' : 'memoirs were'} saved.`
+    }
+    const reason = deleted ? 'the library was deleted' : 'Delete all was started'
     return 'Nothing was ' + action + ' because ' + reason + '.'
   }
 }

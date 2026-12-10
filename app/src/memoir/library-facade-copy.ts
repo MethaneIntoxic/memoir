@@ -1,5 +1,5 @@
 import { LibraryClearIncompleteError } from './library-clear.ts'
-import { LibraryClearedBaseError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
+import { LibraryClearedBaseError, LibraryClearedDuringRestoreError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError, LibraryReadOnlyError } from './library-store.ts'
 
 /*
@@ -134,6 +134,7 @@ export function describeStorageRefusal(error: unknown): string | null {
   if (error instanceof LibraryOpenError && error.reason === 'newer-version') return describeReadOnly('newer-format')
   if (error instanceof LibraryClearPendingError) return "Delete all hasn't finished, so nothing can be saved yet."
   if (error instanceof LibraryClearIncompleteError) return 'Delete all has begun but could not finish. It will finish the next time Memoir opens.'
+  if (error instanceof LibraryClearedDuringRestoreError) return 'Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library.'
   if (error instanceof LibraryClearedBaseError) return "Delete all removed this memoir in another window, so this copy wasn't saved."
   if (error instanceof LibraryRecordError) {
     return error.reason === 'unreadable'

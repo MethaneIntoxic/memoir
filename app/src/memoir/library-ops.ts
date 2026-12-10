@@ -174,6 +174,12 @@ export type LibraryMergeOptions = MergeOptions & {
    *   memoirs they deleted since to be there again; refusing would turn a restore into a recovery that loses data.
    */
   tombstones?: 'respect' | 'ignore'
+  /**
+   * `meta['library'].clearedAt` as the caller saw it when it checked that no Delete all was pending (`null`: never cleared). Every
+   * step compares it with what is stored, so a Delete all that finished after that look and before the first step ends the restore
+   * too (`LibraryClearedDuringRestoreError`). Without it the first step takes its own baseline.
+   */
+  expectedClearedAt?: string | null
 }
 
 /**
@@ -290,6 +296,19 @@ export class LibraryClearedBaseError extends Error {
     super(`The memoir ${id} was removed by Delete all, so this copy of it is not saved.`)
     this.name = 'LibraryClearedBaseError'
     this.id = id
+  }
+}
+
+/**
+ * A restore that stopped because a Delete all finished while it was running (3.11, 5b): `meta['clearedAt']` is not what it
+ * was when the restore began. The memoirs it had written before are gone with everything else, and writing the rest into the
+ * cleared library would bring part of a deleted diary back after the person asked for all of it to go. Nothing more is
+ * written; `mergeProgress` on the error says what was written before the clear (it is not in the library any more).
+ */
+export class LibraryClearedDuringRestoreError extends Error {
+  constructor() {
+    super('A Delete all finished while this restore was running, so the restore stopped.')
+    this.name = 'LibraryClearedDuringRestoreError'
   }
 }
 
@@ -953,6 +972,8 @@ export function createLibrary(options: LibraryOptions): Library {
     origin: Map<string, boolean>
     makeId: () => string
     tombstones: 'respect' | 'ignore'
+    /** `meta['clearedAt']` as the first step of this restore found it (`null`: never cleared); undefined until then. A Delete all that moves it ends the restore. */
+    clearedAt: string | null | undefined
   }
 
   /** `meta['restored-copies']` */
@@ -1022,6 +1043,11 @@ export function createLibrary(options: LibraryOptions): Library {
     const tombstones = tx.objectStore(STORE_TOMBSTONES)
     const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
     if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
+    // A Delete all that finished since the restore began ends it (see `LibraryClearedDuringRestoreError`). The first step takes the
+    // baseline; a step that is run again after a dropped connection reads the same one.
+    const clearedAt = typeof meta.clearedAt === 'string' ? meta.clearedAt : null
+    if (state.clearedAt === undefined) state.clearedAt = clearedAt
+    else if (state.clearedAt !== clearedAt) throw new LibraryClearedDuringRestoreError()
     const stored: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(candidate.id))
 
     let current: { record: MemoirRecord; memoir: Memoir } | null = null
@@ -1263,6 +1289,7 @@ export function createLibrary(options: LibraryOptions): Library {
         origin: new Map(),
         makeId: mergeOptions?.createId ?? createId,
         tombstones: mergeOptions?.tombstones ?? 'respect',
+        clearedAt: mergeOptions?.expectedClearedAt,
       }
       const outcome: MergeProgress = { added: 0, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
       try {
