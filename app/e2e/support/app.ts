@@ -116,3 +116,8 @@ export async function freshProfile(browser: Browser, baseURL: string | undefined
   await mockWritingApi(context)
   return context.newPage()
 }
+
+/** The button that opens a memoir in the Library list. It is named by what the row shows: the date, the voice, the title and the summary. */
+export function openButtonFor(page: Page, title: string) {
+  return page.locator('.diary-open', { hasText: title })
+}

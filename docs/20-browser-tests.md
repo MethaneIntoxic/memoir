@@ -1,0 +1,111 @@
+# Browser tests, accessibility checks, dialogs and shortcuts
+
+What this covers: Playwright tests of the built web app in Chromium, an axe accessibility check on every main screen and dialog,
+the rule that every modal dialog traps focus, and one rule for how the keyboard is read. Code is in `app/e2e/`, `app/playwright.config.ts`,
+`app/src/memoir/keys.ts` and `app/src/memoir/ui/modal-focus.ts`.
+
+## Running them
+
+```
+cd app
+npm ci
+npm run e2e          # builds app/dist, then runs every browser test
+npm run e2e:run      # the same, with the dist that is already built (after you changed only a test)
+npx playwright test e2e/dialogs.spec.ts            # one file
+MEMOIR_AXE_INCOMPLETE=1 npm run e2e:run            # also list what axe could not decide (see below)
+```
+
+From the repository root, `npm run e2e` does the same.
+
+- The tests serve `app/dist` themselves (`e2e/support/serve.mjs`, on port 4179, or `MEMOIR_E2E_PORT`), with the single-page fallback the
+  real site has. A test that changes the app has to be run against a fresh build: `npm run e2e` always builds.
+- Playwright is pinned to **1.63.0** in `app/package.json`; its Chromium must be the one for that version
+  (`npx playwright install chromium` on a new machine; CI installs it with `--with-deps`). On a machine that has a Chromium binary but not
+  Playwright's own browser folder, set `MEMOIR_E2E_CHROMIUM` to the binary's path.
+- Traces, screenshots and video are off. A failed test leaves its page snapshot in `app/node_modules/.tmp/e2e-results/`.
+- Every test gets a fresh browser profile, so tests can run side by side. A test that restores a backup opens a second, empty profile.
+- The writing service is answered by the tests (`mockWritingApi` in `e2e/support/app.ts`): healthy, one story for any three photos.
+  No model and no network are used. A test fails if the page logs a console error, throws, or gets a failed request that is not `/api/`.
+- Not in `npm test`: the unit tests stay fast and need no browser. CI runs the browser tests as a separate job, "App browser tests
+  (Chromium)", in `.github/workflows/web-checks.yml`.
+
+## What the tests cover
+
+| File | What it does |
+| --- | --- |
+| `journey.spec.ts` | First launch with an empty library. Writing a memoir with a note, three photos and own words; adding a feeling (Reader) and people (Editor); editing; reload; the memoir is still there. A sealed memoir (the date is refused if it is today; the Library and Reader show only the seal; opening early asks first; on the day it opens). Delete one memoir (cancel, then confirm), then Delete all (cancel, then confirm, also after a reload). Backup to a file and restore in a fresh profile, with and without a password (a wrong password is refused). Settings, including the storage line ("About 41 MB used. About 2 GB of space left."). The low-storage bar (`navigator.storage.estimate` is mocked) and "Not now". The backup reminder (a date in localStorage) and clearing it by backing up. |
+| `a11y.spec.ts` | axe-core on: Library (empty, with memoirs, with the low-storage bar, with the reminder, with a sealed memoir, year view), New memoir (empty and with photos and details), Reader (not saved, saved, sealed), Editor, Settings (also with the password fields and after a backup), and every dialog (Share, slideshow, Seal also with its error, Delete all, a day with two memoirs, Month book, the backup password question also with a wrong password). Also in dark colours and on a 390 px wide screen. |
+| `dialogs.spec.ts` | Focus traps, see below. |
+| `keyboard.spec.ts` | A memoir made and saved with the keyboard alone (the system file chooser aside). Every Tab stop on each main screen shows a focus ring. Undo and redo on QWERTY, AZERTY, Dvorak and Russian layouts, not inside a text field, not while an input method composes. The slideshow's keys (Space, arrows, M). |
+
+## Accessibility check (axe)
+
+`e2e/support/axe.ts` injects axe-core (pinned, `axe-core` in `app/package.json`) and runs it against WCAG 2.0 and 2.1 A and AA, 2.2 AA
+and axe's best-practice rules. A failure lists the rule, how serious axe thinks it is, and the elements. One test visits several
+screens and reports all of them. For a dialog that is open the scan is limited to the dialog (`within`), because the page behind it is switched
+off and axe's whole-page rules (one main landmark, a level-one heading) would then describe the part that is off.
+
+**Found and fixed** (all were real, and each is now held by the checks):
+
+1. Library rows: the open button had an `aria-label` that did not contain the words it shows (date, voice, summary), which fails WCAG 2.5.3
+   (Label in Name) for people who control the page by speech. The label is gone; the button is named by what the row shows, and the year,
+   which the list does not show, is added for screen readers.
+2. The slideshow's speed button said "Change speed" while showing "1×". It now says "Change speed, now 1×".
+3. The backup password question was a `<form role="dialog">` (a form cannot be a dialog) and its header counted as a second page banner. It
+   is now a `<section role="dialog">` with the form inside, like the other dialogs.
+4. Two labelled blocks (the photo grid on New memoir, the slideshow's progress bar) were plain `div`s with an `aria-label`, which screen
+   readers ignore. They are `role="group"` now.
+5. Not axe, but found by the Tab test: the calendar button inside a date field had no focus ring. It has one now (`index.css`).
+
+**Not fixed, on purpose**
+
+- axe cannot decide the contrast of three things, and they are not failures. The big date numerals on a day's colour (white on the day
+  colour, about 5.5:1 for the example row; every day colour is held to AA by `day-colour.test.ts`), the selected voice on New memoir
+  (black on white), and the slideshow's subtitles, which sit over a photo. `MEMOIR_AXE_INCOMPLETE=1` lists these.
+- No "skip to content" link. The page has a banner, a navigation and one main landmark, which meets WCAG 2.4.1 (Bypass Blocks); a visible
+  link would be a change to the look of every screen.
+- The browser's own `confirm()` boxes (delete one memoir, open a sealed memoir early, discard unsaved changes) are not Memoir's dialogs and
+  are not scanned or trapped.
+- Not covered: the Share dialog once a poster, slides or video are made (the next part of this epic changes those); the print preview; a
+  screen reader itself (axe checks rules, not what a person hears); Windows high-contrast mode; Firefox and Safari (Chromium only).
+
+## Dialogs
+
+Every modal dialog traps focus, closes on Escape where closing is allowed, switches off the page behind, and gives focus back to the button
+that opened it.
+
+| Dialog | How |
+| --- | --- |
+| Share, Delete all, the backup password question | `useModalFocus` (`ui/modal-focus.ts`): focus goes in (to Close, Cancel, or the password field), Tab and Shift + Tab loop, Escape closes (Share waits while a file is being made, as its Close button does), `.app` is made `inert`, focus returns to the opener. The password question hands focus back to the Restore backup button, which switches itself off while a restore runs, once it is on again. |
+| Seal, Month book, a day with several memoirs | Native `<dialog>` with `showModal()`: the browser makes the page inert, handles Escape and returns focus. The browser lets Tab go on to its own controls, so they also call `keepTabInside`, which loops it. |
+| Slideshow | Its own version (it also reads the arrow keys, Space and M): inert page, Tab loop, Escape, focus returns to Play. |
+
+## Keyboard shortcuts
+
+One module, `app/src/memoir/keys.ts`. Two rules:
+
+- **Named keys** (Escape, Tab, Enter, Space, the arrows) are matched by `event.code`, the physical key, which does not depend on the layout.
+  A phone keyboard sends no `code`, so the `key` name is accepted too.
+- **Letters in a shortcut** (Ctrl or Cmd + Z or Y, M in the slideshow) go by the letter printed on the key, `event.key`, so Ctrl + Z is
+  undo on AZERTY and Dvorak, where a person presses the key that says Z. On a layout with no Latin letters (Russian, Greek, Hebrew,
+  Arabic ...), `event.key` is not a letter a shortcut can use, so `event.code` stands in (`KeyZ`, the key where Z sits on a QWERTY board).
+  Using `code` alone would make Ctrl + Z the wrong key on AZERTY and Dvorak; using `key` alone would give a Russian typist no undo.
+- Nothing fires during an input-method composition (`isComposing`, or `keyCode` 229): Enter or Escape there belong to the input method.
+  Ctrl, Cmd or Alt held with an arrow, Escape or M is left to the browser (Alt + Left is Back).
+- Undo and redo do not fire inside a text field, where the browser has its own.
+
+| Shortcut | Where | Reads |
+| --- | --- | --- |
+| Ctrl or Cmd + Z, + Shift + Z, Ctrl + Y | Editor | letter, `code` as fallback |
+| Escape | Share, Delete all, password question, slideshow | `code` |
+| Space, Left, Right, Tab | Slideshow | `code` |
+| M | Slideshow | letter, `code` as fallback |
+| Left, Right, Up, Down | Voice choice on New memoir | `code` |
+| Enter | Add a person or place | `code`, not during a composition |
+
+There is no Save shortcut (Ctrl + S) in the app today; if one is added it belongs in the letter group above.
+
+## Not part of this
+
+The new fields (people, feeling, own words) in the slideshow, poster, video and slides are the next part of the epic. Their screens and
+the Share dialog's finished-file state should get axe scans when they change.

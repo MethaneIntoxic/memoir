@@ -88,25 +88,27 @@ type DiaryRowProps = {
   summary: string
   photos: string[]
   colour: DayColour
-  openLabel: string
   showYear?: boolean
   onOpen: () => void
   actions?: ReactNode
 }
 
 /** One entry in the day book: [date block | text | photos | actions]. */
-function DiaryRow({ day, voice, title, summary, photos, colour, openLabel, showYear = false, onOpen, actions }: DiaryRowProps) {
+function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
   const year = showYear ? yearOfDay(day) : ''
 
   return (
     <article className="diary-row day" style={dayColourVars(colour) as CSSProperties}>
-      <button type="button" className="diary-open" onClick={onOpen} aria-label={openLabel}>
+      {/* No aria-label: the name is what the row shows (WCAG 2.5.3), so a person who says "click" and the words they see gets it. */}
+      <button type="button" className="diary-open" onClick={onOpen}>
         <span className="diary-date">
           <span className="diary-day">{dayOfMonth(day) ?? '–'}</span>
           <span className="diary-date-meta">
             {year ? <span className="diary-year">{year}</span> : null}
             <span className="diary-month-day">{formatMonthWeekday(day)}</span>
+            {/* The list shows no year unless the row asks for it, so the name says it. */}
+            {!year && yearOfDay(day) ? <span className="sr-only"> {yearOfDay(day)}</span> : null}
           </span>
         </span>
         <span className="diary-text">
@@ -156,7 +158,6 @@ const MemoirRow = memo(function MemoirRow({
         summary=""
         photos={[]}
         colour={colour}
-        openLabel={`Open sealed memoir, ${formatFullDay(day) || 'Saved memoir'}`}
         showYear={showYear}
         onOpen={() => onOpen(memoir)}
         actions={(
@@ -178,7 +179,6 @@ const MemoirRow = memo(function MemoirRow({
       summary={memoir.summary}
       photos={photos}
       colour={colour}
-      openLabel={`Open ${memoir.title}, ${formatFullDay(day) || 'Saved memoir'}`}
       showYear={showYear}
       onOpen={() => onOpen(memoir)}
       actions={(
@@ -238,7 +238,6 @@ function EmptyArchive({
           summary={sample.leadCaption}
           photos={sample.assets.map((asset) => asset.dataUrl)}
           colour={colour}
-          openLabel={`Open the example memoir, ${sample.title}`}
           onOpen={onOpenSampleRoll}
         />
       </div>

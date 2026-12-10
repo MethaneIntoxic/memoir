@@ -453,7 +453,9 @@ test('a sealed Library row keeps its date and colour block and shows only the se
   const markup = renderLibrary([sealed, open])
   assert.match(markup, /<span class="diary-day">14<\/span>/)
   assert.match(markup, /Sealed until/)
-  assert.match(markup, /aria-label="Open sealed memoir, /)
+  // The open button is named by what it shows (the date and the seal line), not by a label of its own.
+  assert.match(markup, /<button type="button" class="diary-open">/)
+  assert.match(markup, /<span class="sr-only"> 2026<\/span>/)
   assert.match(markup, /aria-label="Delete sealed memoir, /)
   for (const hidden of ['Secret harbour', 'lighthouse', 'Play Memoir s', 'Open Memoir s', 'Memoir s']) {
     assert.equal(markup.includes(hidden), false, `shows "${hidden}"`)

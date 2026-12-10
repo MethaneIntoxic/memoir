@@ -1,4 +1,4 @@
-import { expect, freshProfile, mockStorageEstimate, openApp, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
+import { expect, freshProfile, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
 
 test('first launch shows an empty library with a way to start', async ({ page }) => {
   await openApp(page)
@@ -62,7 +62,7 @@ test('a memoir with a note, photos, people, a feeling and own words is saved, ed
   await page.getByRole('button', { name: 'Library', exact: true }).first().click()
   await page.reload()
   await expect(page.getByText('1 memoir', { exact: true })).toBeVisible()
-  await expect(page.getByRole('button', { name: /^Open A day by the sea/ })).toBeVisible()
+  await expect(openButtonFor(page, 'A day by the sea')).toBeVisible()
 })
 
 test('a sealed memoir shows nothing of itself until its day, then opens', async ({ page }) => {
@@ -89,11 +89,11 @@ test('a sealed memoir shows nothing of itself until its day, then opens', async 
 
   // In the Library the row says "sealed" and does not name the memoir.
   await page.getByRole('button', { name: 'Library', exact: true }).first().click()
-  await expect(page.getByRole('button', { name: /^Open sealed memoir/ })).toBeVisible()
+  await expect(openButtonFor(page, 'Sealed until')).toBeVisible()
   await expect(page.getByText('A day by the water')).toHaveCount(0)
 
   // Opening it early asks first. Saying no keeps it sealed.
-  await page.getByRole('button', { name: /^Open sealed memoir/ }).click()
+  await openButtonFor(page, 'Sealed until').click()
   page.once('dialog', (confirm) => void confirm.dismiss())
   await page.getByRole('button', { name: 'Open it now' }).click()
   await expect(page.getByRole('heading', { level: 1, name: /^Sealed until/ })).toBeVisible()
@@ -179,7 +179,7 @@ test('a backup to a file restores into a fresh browser profile', async ({ page, 
     await expect(other.getByText('1 memoir saved')).toBeVisible()
     await other.reload()
     await other.getByRole('button', { name: 'Library', exact: true }).first().click()
-    await other.getByRole('button', { name: /^Open A day by the water/ }).click()
+    await openButtonFor(other, 'A day by the water').click()
     await expect(other.getByText('Own words in the backup.')).toBeVisible()
     await expect(other.getByText('Backed up note.')).toBeVisible()
     await expect(other.getByText('With Maya')).toBeVisible()
