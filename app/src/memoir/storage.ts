@@ -1,3 +1,4 @@
+import { ARCHIVE_LOCK_NAME } from './archive-lock.ts'
 import { createId } from './ids.ts'
 import {
   isLibraryPendingClearMarker,
@@ -599,7 +600,7 @@ async function assertNoClearPending(): Promise<void> {
 function withArchiveLock<T>(run: () => Promise<T> | T, signal?: AbortSignal): Promise<T> | T {
   // A deferred clear uses localStorage when it can't take an IndexedDB lock.
   const locks = typeof navigator === 'undefined' ? undefined : navigator.locks
-  return locks ? locks.request(archiveRecordKey, { signal }, run) : run()
+  return locks ? locks.request(ARCHIVE_LOCK_NAME, { signal }, run) : run()
 }
 
 /** Reads and changes the current archive under one IndexedDB write lock.
@@ -665,6 +666,11 @@ export class PartialArchiveClearError extends Error {
 
 export async function clearArchiveStorage(): Promise<void> {
   await withArchiveLock(clearArchive)
+}
+
+/** `clearArchiveStorage` for a caller that already holds the Web Lock `memoir.archive` (the facade, 5a: not reentrant). */
+export function clearArchiveStorageLockHeld(): Promise<void> {
+  return clearArchive()
 }
 
 async function clearArchive(): Promise<void> {

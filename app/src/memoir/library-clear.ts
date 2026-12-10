@@ -44,8 +44,8 @@ import { NOTICE_MEMOIR_ID } from './stored-records.ts'
  * Phase D of docs/19 (storage that grows), 3.11: Delete all and the pending-clear marker, the replay of one that
  * did not finish, the detection of an older build's Delete all, and the two answers its notice will call.
  *
- * The storage layer only. Nothing in the app calls this yet: the facade (5a) wires it, runs `open()` before the
- * first read or write, and shows the notice. Every operation here takes the Web Lock `memoir.archive` once and
+ * The storage layer only. The facade (`library-facade.ts`, 5a) wires it, runs `open()` before the
+ * first read or write, and the app shows the notice. Every operation here takes the Web Lock `memoir.archive` once and
  * uses lock-free steps inside (Web Locks are not reentrant), so it is the one place that touches `memoir.client`
  * and `memoir.library` under one lock.
  *

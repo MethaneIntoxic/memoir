@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
 import './styles/index.css'
 import {
   MAX_CLIENT_ASSETS,
@@ -82,7 +82,11 @@ import {
 } from './memoir/navigation.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
-import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { PartialArchiveClearError, readApiBase, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { clearArchiveStorage, getLibraryFacade, updateArchive, type ArchiveView } from './memoir/library-facade.ts'
+import { scheduleLibraryMaintenance } from './memoir/library-maintenance.ts'
+import { describeStorageRefusal, LOCAL_KEYS_LEFT_NOTICE } from './memoir/library-facade-copy.ts'
+import { StorageGateScreen, StorageNotices } from './memoir/ui/StorageNotices.tsx'
 import {
   formatLastBackup,
   readBackupSnoozedAt,
@@ -220,6 +224,10 @@ function App() {
   const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
   const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
+  // The storage facade (docs/19, 5a) chooses the layout and reports what the person has to be asked or told.
+  const library = useMemo(() => getLibraryFacade(), [])
+  const libraryState = useSyncExternalStore(library.subscribe, library.state)
+  const [storageBusy, setStorageBusy] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
@@ -431,7 +439,7 @@ function App() {
   useEffect(() => {
     let cancelled = false
 
-    void readArchiveWithReport({ migrateLegacy: true })
+    void library.start()
       .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
         if (cancelled) {
           return
@@ -460,7 +468,24 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [library])
+
+  // The library changed under the app (an older tab's writes were imported, or the migration committed): list it again.
+  const seenRevisionRef = useRef(libraryState.revision)
+  useEffect(() => {
+    if (!archiveReady || libraryState.revision === seenRevisionRef.current) return
+    seenRevisionRef.current = libraryState.revision
+    void queueArchive(async () => {
+      const view = await library.read()
+      if (view.clearPending || view.readOnly) return
+      applyArchive(view.memoirs, view.unreadable, view.indexedDbUnavailable === true)
+    }).catch(() => undefined)
+    // `applyArchive` only reads refs and state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [archiveReady, libraryState.revision, library, queueArchive])
+
+  // On launch, on coming back to the tab and when idle: what the imports and the migration owe (3.6), and the scrub of deleted memoirs.
+  useEffect(() => scheduleLibraryMaintenance(library), [library])
 
   // The router follows the browser's own history: one entry per screen, open memoir, dialog or slideshow.
   useEffect(() => {
@@ -719,18 +744,23 @@ function App() {
     derivedFrom: 'edit' | 'replace' = 'edit',
   ): Promise<Memoir[]> {
     const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
+    applyArchive(stored, unreadable, false)
+    return stored
+  }
+
+  /** What the screen shows after the library was read or written: the list, the damaged count, and the open draft followed. */
+  function applyArchive(stored: Memoir[], unreadable: ArchiveView['unreadable'], countUnknown: boolean) {
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
     archiveLoadFailedRef.current = false
     setMemoirs(stored)
     setDamagedCount(unreadable.length)
-    setArchiveCountUnknown(false)
+    setArchiveCountUnknown(countUnknown)
     setArchiveReady(true)
     const live = draftRef.current
     const next = resolveDraftAfterArchiveUpdate(live, before, stored)
     if (next !== live) setDraft(next, next)
-    return stored
   }
 
   // A failed save belongs to the memoir it was for. Once that one is no longer open, the notice goes.
@@ -852,8 +882,11 @@ function App() {
       return true
     } catch (error) {
       setStage('Save failed')
-      const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, nextSavedDraft) })
-      if (kind === 'other') {
+      const refusal = describeStorageRefusal(error)
+      const kind = refusal ? 'other' : classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, nextSavedDraft) })
+      if (refusal) {
+        showToast(refusal, true)
+      } else if (kind === 'other') {
         showToast("Couldn't save. Your browser may be out of storage space.", true)
       } else {
         // The edit is still on screen. Offer a way to keep it that does not depend on this storage.
@@ -944,9 +977,9 @@ function App() {
       }
       setStage('Memoir deleted')
       showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
-    } catch {
+    } catch (error) {
       setStage('Delete failed')
-      showToast("Couldn't delete that memoir. Try again.", true)
+      showToast(describeStorageRefusal(error) ?? "Couldn't delete that memoir. Try again.", true)
     }
   }
 
@@ -1044,7 +1077,7 @@ function App() {
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
     const deletion = queueArchive(async () => {
-      await clearArchiveStorage()
+      const { localKeysLeft } = await clearArchiveStorage()
       const before = memoirsRef.current
       memoirsRef.current = []
       archiveWrittenRef.current = true
@@ -1055,19 +1088,21 @@ function App() {
       setArchiveReady(true)
       closeOverlay(entry)
       closeDeletedDraft(before)
+      return localKeysLeft
     })
     restoreGuard.invalidate(deletion.then(() => true, () => false))
     try {
-      await deletion
+      const localKeysLeft = await deletion
       const message = 'All memoirs deleted'
       setStage(message)
-      showToast(message)
+      // Delete all is finished; copies that could not be removed are named in a bar that stays until it is closed.
+      showToast(localKeysLeft.length > 0 ? LOCAL_KEYS_LEFT_NOTICE : message, localKeysLeft.length > 0)
     } catch (error) {
       closeOverlay(entry)
       setStage('Delete failed')
-      showToast(error instanceof PartialArchiveClearError
+      showToast(describeStorageRefusal(error) ?? (error instanceof PartialArchiveClearError
         ? "Couldn't finish deleting your memoirs. Some may remain. Try again."
-        : "Couldn't delete your memoirs. Try again.", true)
+        : "Couldn't delete your memoirs. Try again."), true)
     } finally {
       setClearing(false)
     }
@@ -1616,6 +1651,58 @@ function App() {
   })
   const goToLibrary = () => navigateTo('archive')
 
+  /** One answer of a storage notice. The buttons wait while it runs; a refusal is said in words. */
+  async function answerStorageNotice(answer: () => Promise<void>) {
+    setStorageBusy(true)
+    try {
+      await answer()
+    } catch (error) {
+      showToast(describeStorageRefusal(error) ?? "Couldn't do that. Try again.", true)
+    } finally {
+      setStorageBusy(false)
+    }
+  }
+
+  /** "Remove all" of an older version's Delete all is the new Delete all, behind the same question. */
+  function removeAllAfterOldDeleteAll() {
+    rememberModalOpener('.notice-bar button.btn-danger')
+    routerRef.current?.openOverlay('clear')
+    setOverlay('clear')
+  }
+
+  function retryStorage() {
+    setStorageBusy(true)
+    void queueArchive(async () => {
+      const view = await library.retryClear()
+      if (!view.clearPending && !view.readOnly) applyArchive(view.memoirs, view.unreadable, view.indexedDbUnavailable === true)
+    }).catch(() => showToast("Couldn't open your library yet. Try again in a moment.", true)).finally(() => setStorageBusy(false))
+  }
+
+  // A Delete all that has not finished, or a library this build cannot open, is shown in place of the Library (3.11, 3.7).
+  const storageGate = libraryState.clear !== null || libraryState.readOnly !== null
+
+  if (storageGate) {
+    return (
+      <>
+        <MemoirShell
+          view={view}
+          stage={stage}
+          isModalOpen={modal !== null}
+          onLibrary={goToLibrary}
+          onCreate={startNewMemoir}
+          onSettings={() => navigateTo('settings')}
+        >
+          <StorageGateScreen clear={libraryState.clear} readOnly={libraryState.readOnly} busy={storageBusy} onRetry={retryStorage} />
+        </MemoirShell>
+        {toast ? (
+          <div className={toast.isError ? 'toast is-error' : 'toast'} role={toast.isError ? 'alert' : 'status'} aria-live="polite">
+            {toast.message}
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
   return (
     <>
       <MemoirShell
@@ -1646,6 +1733,21 @@ function App() {
           >
             {saveProblem.result ? saveProblem.result.message : describeSaveProblem(saveProblem.kind).body}
           </NoticeBar>
+        ) : null}
+        {view === 'archive' || view === 'settings' ? (
+          <StorageNotices
+            notices={libraryState.notices}
+            migration={libraryState.migration}
+            localKeysLeft={libraryState.localKeysLeft}
+            busy={storageBusy || isBackingUp || isRestoringBackup}
+            onKeepAfterOldDeleteAll={() => void answerStorageNotice(() => library.keepAfterOldDeleteAll())}
+            onBackUpFirst={() => void backupFromNudge()}
+            onRemoveAll={removeAllAfterOldDeleteAll}
+            onOldRemoved={(answer) => void answerStorageNotice(() => library.answerOldRemoved(answer))}
+            onOldHeld={(answer) => void answerStorageNotice(() => library.answerOldHeld(answer))}
+            onDismiss={library.dismiss}
+            onRetryMigration={() => void answerStorageNotice(() => library.retryMigration())}
+          />
         ) : null}
         {view === 'archive' && archiveReady && !saveProblem && shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }) ? (
           <NoticeBar

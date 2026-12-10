@@ -180,3 +180,28 @@
   border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   background: color-mix(in srgb, var(--danger) 8%, transparent);
 }
+
+/* A list under the sentence of a notice, on a line of its own (the memoirs an older version no longer lists). */
+.notice-bar-detail {
+  flex: 1 0 100%;
+  font-size: var(--text-md);
+}
+
+.notice-bar-detail ul {
+  margin: 0;
+  padding-left: var(--space-5);
+}
+
+/* Shown in place of the Library when it cannot be shown: a Delete all that has not finished, or a library this build cannot open. */
+.storage-gate {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding-bottom: var(--space-8);
+}
+
+.storage-gate p {
+  margin: 0;
+  max-width: 60ch;
+}

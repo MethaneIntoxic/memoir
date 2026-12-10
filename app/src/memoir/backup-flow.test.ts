@@ -240,6 +240,25 @@ test('a restore that cannot be written changes nothing and says so', async () =>
   assert.deepEqual(live.map((entry) => entry.id), ['a'])
 })
 
+test('a restore that stopped part way through the new layout says how far it got, never "nothing was changed"', async () => {
+  const live = [memoir('a')]
+  const outcome = await runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b'), memoir('c'), memoir('d')] }),
+    update: async (transform) => {
+      transform(live)
+      const error = new Error('quota')
+      Object.defineProperty(error, 'mergeProgress', { value: { added: 2, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }, enumerable: false })
+      throw error
+    },
+  })
+  assert.equal(outcome.ok, false)
+  const message = describeRestoreOutcome(outcome).message
+  assert.match(message, /2 memoirs were saved/)
+  assert.match(message, /Run it again/)
+  assert.doesNotMatch(message, /Nothing was changed/)
+})
+
 test('a restore already committed succeeds even if Delete all starts before it returns', async () => {
   const guard = createRestoreGuard()
   const signal = guard.start()

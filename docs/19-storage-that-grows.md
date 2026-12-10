@@ -1680,6 +1680,83 @@ records than the store holds, and lists a stored record it meets that the index 
 salvage costs no read on every start. `readSalvage(key)` is the one deliberate read of the raw value. The title kept for a
 sealed value is judged on the library's own `today()`. Nothing in the scrub task (3.6) is built yet.
 
+**As built (5a)** (`library-facade.ts`, `library-facade-copy.ts`, `library-maintenance.ts`, `ui/StorageNotices.tsx`; tests in
+`library-facade.test.ts`, `library-facade-copy.test.ts`, `library-maintenance.test.ts`, `ui/storage-notices-ui.test.ts`; the
+callers are `App.tsx` and `backup-flow.ts`). The places where the build chose, the places where it differs from the text above,
+and what 5b, 5c and 5d pick up:
+
+- *Where the chooser lives (a deviation).* The task list says "`storage.ts` chooses". `library-clear.ts`, `library-imports.ts`
+  and `library-migrate.ts` import `storage.ts`, so a chooser inside it would be a cycle. `storage.ts` stays the old layout,
+  with one addition (`clearArchiveStorageLockHeld`, so Delete all can run under the lock the facade already holds, and the lock
+  name from `archive-lock.ts`). `library-facade.ts` sits above both and exports the old names with the old signatures
+  (`readArchiveWithReport`, `updateArchive`, `clearArchiveStorage`), so a caller changes one import line. `App.tsx` and the
+  default reader of `backup-flow.ts` now use it. `getLibraryFacade()` is one facade per page (made again if `indexedDB`,
+  `localStorage` or `navigator.locks` is a different object, as a test swaps them). `createLibraryFacade(options)` takes every
+  outside effect, as the modules do.
+- *The switch and Release A.* `MIGRATE = false`. With it off **and** no `memoir.library` **and** no v2 marker, the launch does
+  not call `clear.open()` and creates nothing: the old layout works exactly as the build before it (rehearsal step 4 says "no new
+  database"; a test compares the two on separate fake browsers). A look for the library that never creates it
+  (`peekLibraryMeta` in `library-store.ts`: opens read-only and aborts `upgradeneeded`) tells the cases apart. Any other case,
+  including a library that exists with the switch off (a device that came back from Release B), runs the full launch.
+- *Launch order (`start()`).* (1) no IndexedDB: the localStorage fallback, unless a v2 marker is there (then "Delete all not
+  finished"); (2) the look above; (3) `clear.open()` before anything opens `memoir.client` or runs `migrate()` or `imports.run()`;
+  (4) authoritative library: mode `v4`, `imports.run()`, then the read; otherwise mode `legacy`; (5) notices are read after the
+  first read, because a notice names a memoir by the title that read learned; (6) with the switch on, `migrate()` runs in the
+  background after the first view. The mode is decided per operation: a legacy read or write looks at `meta['library']` under the
+  lock and moves to `v4` if another tab committed (never back).
+- *A pending Delete all.* `clear.open()` failing with `PartialArchiveClearError` or `LibraryClearIncompleteError` is
+  `clear: { kind: 'unfinished' }`; a v2 marker with no receipt and a library that cannot be opened is `cannot-open`. In both the
+  views carry `clearPending` and no memoirs, a strict read (backup) throws, writes are refused, and `App.tsx` shows
+  `StorageGateScreen` ("Delete all not finished", Try again = `retryClear()`) in place of the Library. `deleteAll()` returns
+  `{ localKeysLeft }` and the app says "Delete all finished, but some copies on this device could not be removed." (dismissable).
+  `superseded` and `sentinel-changed` from `imports.run()` / `migrate()` say nothing (`skipped: superseded` is another tab).
+- *A library this build cannot open.* A newer format, or a `meta['library']` it cannot read, is `readOnly` and also a gate screen
+  ("Update Memoir"); an authoritative library that cannot be opened at all is `readOnly: 'unavailable'` with Try again
+  (`restart()`). A library that is not authoritative and cannot be opened falls back to the old layout, as the build before did.
+- *Not authoritative means legacy.* While the migration has not committed, saves, restore and merge go to the old layout through
+  `updateArchiveLockHeld` after a look at `meta['library']` under the lock, so `LibraryNotAuthoritativeError` is never what the
+  person sees from a normal save; `describeStorageRefusal` words it ("still tidying") for the rare race.
+- *The `updateArchive` shim on `v4` (4.1).* It reads everything (`list` + `loadResult`), runs the transform, then
+  `library.save({ draft, base })` for each memoir that is new or changed and `library.remove` for each that vanished, and reads
+  again. It is **not atomic**: a failure part way leaves what was written and attaches a non-enumerable `mergeProgress`
+  (`{ added, updated, ... }`) to the error, the same property `merge()` attaches (3c). `runLibraryRestore` reads it with
+  `mergeProgressOf` and says how many were saved and "Run it again to finish", never "Nothing was changed"; with no progress the
+  old wording stays. Restore's 'replace'-style writes ride on `save` with the memoir the transform started from as `base`, which
+  is exactly what the old transform-and-write did. The transform's `context.sealedIds` is rebuilt from the unreadable entries that
+  have an id and either no title or a title that starts with the seal line (a sealed memoir that cannot be read is stored that
+  way, 3.10), so a restore does not put a plain copy over one.
+- *The notices (3.6, 3.11).* `state().notices` carries `old-delete-all` (Keep, Back up first, Remove all), `old-removed` (a list
+  by title; a sealed memoir is "A sealed memoir", one this build does not know is "A memoir"; Keep, Remove) and `old-held`
+  (Add them, Remove them, **no default and no focus**), plus `library-rebuilt` and `library-not-found` (Done). The words never
+  say "you deleted" for an older build's Delete all: "An older version of Memoir cleared its copy of your library. Your memoirs
+  are still here. Remove them from this device too?"; `old-removed` says "no longer in an older version's copy". Back up first
+  is the ordinary backup (Settings' flow) and leaves the question open. Remove all opens the same confirmation as Delete all in
+  Settings. `library-rebuilt` and `library-not-found` have no answer in the library, so Done is kept on the device in
+  `memoir.notices-dismissed.v1` (`kind@at`), and does not touch the library.
+- *The per-device gate (3.8).* Before the migration starts: an envelope in the old record or in `memoir.archive.v2` that has no
+  build tag `w`, is not a sentinel, and was written within `GATE_DAYS` (14) holds the migration back, silently
+  (`migration: { state: 'held-back' }`, drawn as nothing). "Try again" does not skip it. The localStorage look is thin in
+  practice: the old read imports that key into the old record (with the tag) before the migration looks, so the old record's own
+  `updatedAt` is the evidence that matters.
+- *Maintenance.* `scheduleLibraryMaintenance` (called once by `App.tsx`): `maintain()` on focus and `visibilitychange`, at most once
+  a minute and never twice at once (it is `imports.run()` on a migrated library, the gate and migration on an old one);
+  `tidy()` (the scrub of 3.6) at the first idle moment and then daily. Nothing it does throws.
+- *The migration while it runs.* It takes the library lock for the whole run, so a save on the old layout in the same tab waits
+  for it. That is the 4a design; **5d and B should look at it on a large library** (a long wait on a save is a problem the
+  lock-held variants cannot fix; the fix is a lock per batch, which is 4a's to change).
+- *Not done in 5a, on purpose.* The migration bars (running, waiting, blocked, Try again) are drawn but never appear while the
+  switch is off; they have no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`). The fuzz drives the
+  modules directly (`makePage`), not the facade; the facade builds the same parts with the same options, and a facade-level fuzz
+  is not built.
+- *For 5b.* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
+  file). `each()` and the async-iterable `createLibraryBackup` are still 5b's; restore should call `library.merge()` (per-memoir,
+  with `mergeProgress` and the abort signal) instead of the shim's `save` loop, and then the "stopped part way" wording in
+  `runLibraryRestore` can use `MergeOutcome` directly.
+- *For 5c.* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
+  reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
+- *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
+  there.
+
 ### 4.3 Memory
 
 Today the app holds every photo of every memoir (about 1 MB per 10-photo memoir; 0.37 GB at 365). Target:
@@ -2043,7 +2120,7 @@ it is listed under. "Start now" means no other phase must finish first.
 | 4b | **Retire, inbox, imports** | sentinel, append-only inbox, pending tracking, import rules (watermark, renames, tombstones, per-record stamp and `seen` rule, P1a recursion), **lineage-safe deletion detection (N1)**, localStorage collection, `old-removed` and `old-held` notices, scrub task; **old-build pins** with the step-1 fixture; the M1, M2, M5, M7, N1 (both cases) and N2 tests | 4a, D | none | wait |
 | 4c | **Lease** | no-Web-Locks path with fencing and renewal; tests with fake locks absent | 4a | none | wait |
 | 4d | **Migration fuzz** | the generator and the old-against-new comparison in 5.3 | 4a, 4b | none | wait |
-| 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | wait |
+| 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | done (see As built (5a); the chooser is `library-facade.ts`) |
 | 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | wait |
 | 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | wait |
 | 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | **now** (small) |
