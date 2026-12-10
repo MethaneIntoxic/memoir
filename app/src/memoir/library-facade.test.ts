@@ -1061,3 +1061,90 @@ test('sentinel-changed says nothing and the imports run once more a moment later
   }
   assert.ok(ids(await facade.read()).includes('older'), 'the retry collected what the older build saved')
 })
+
+// ---------------------------------------------------------------------------------------------------
+// Review, round 3
+
+test('an engine whose databases() leaves out an existing library does not hide it: the sentinel is the sign to look by opening', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a'), memoir('b')])
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [{ key: LIVE, value: buildSentinel({ at: SEEDED_AT, migrationId: 'm1' }) }] }] })
+  install(browser)
+  const real = browser.idb.indexedDB
+  const forgetful = {
+    open: (name: string, version?: number) => real.open(name, version),
+    deleteDatabase: (name: string) => real.deleteDatabase(name),
+    cmp: (left: unknown, right: unknown) => real.cmp(left, right),
+    databases: async () => (await real.databases()).filter((entry) => entry.name !== LIBRARY_DB_NAME),
+  } as unknown as IDBFactory
+  const facade = tab(browser, { indexedDB: forgetful })
+  const view = await facade.start()
+  assert.equal(view.mode, 'v4', 'not the sentinel\'s notice memoir')
+  assert.deepEqual(ids(view), ['a', 'b'])
+  await facade.update((current) => [...current, memoir('c')])
+  assert.ok(isSentinel(browser.idb.view(CLIENT, ARCHIVE).get(LIVE)), 'nothing was saved into the old record')
+  assert.deepEqual(ids(await facade.read()), ['a', 'b', 'c'])
+})
+
+test('a look at the library that never answers counts as not authoritative after peekTimeoutMs, so a legacy operation is not stalled', async () => {
+  const browser = createFakeBrowser()
+  defineOldRecord(browser, [memoir('a')], { w: 'p1a' })
+  install(browser)
+  const real = browser.idb.indexedDB
+  let hang = false
+  const factory = {
+    open: (name: string, version?: number) => (hang && name === LIBRARY_DB_NAME ? ({} as IDBOpenDBRequest) : real.open(name, version)),
+    deleteDatabase: (name: string) => real.deleteDatabase(name),
+    cmp: (left: unknown, right: unknown) => real.cmp(left, right),
+  } as unknown as IDBFactory
+  const facade = tab(browser, { indexedDB: factory, peekTimeoutMs: 20 })
+  await facade.start()
+  hang = true
+  const view = await facade.read()
+  assert.deepEqual(ids(view), ['a'])
+  const saved = await facade.update((current) => [...current, memoir('z')])
+  assert.deepEqual(ids(saved), ['a', 'z'])
+  assert.equal(facade.state().mode, 'legacy')
+})
+
+test('restart, retryClear and deleteAll cancel the retry that sentinel-changed planned', async () => {
+  for (const cancel of ['restart', 'retryClear', 'deleteAll'] as const) {
+    const browser = createFakeBrowser()
+    await seedV4(browser, [memoir('a')])
+    browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [{ key: LIVE, value: buildSentinel({ at: SEEDED_AT, migrationId: 'm1' }) }] }] })
+    browser.idb.view(LIBRARY_DB_NAME, STORE_META).set('imports', { preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [] })
+    browser.localStorage.data.set('memoir.archive.v2', JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', fallbackRevision: 'r9', memoirs: [memoir('ls')] }))
+    install(browser)
+    const real = browser.localStorage
+    let fired = false
+    const trap = new Proxy(real, {
+      get(target, property) {
+        const value = Reflect.get(target, property) as unknown
+        if (property !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+        return (key: string) => {
+          const text = target.getItem(key)
+          if (key === 'memoir.archive.v2' && text !== null && !fired) {
+            fired = true
+            browser.idb.view(CLIENT, ARCHIVE).set(LIVE, { version: 3, updatedAt: '2026-05-25T00:00:00.000Z', memoirs: [memoir('older')] })
+          }
+          return text
+        }
+      },
+    }) as unknown as Storage
+    const runs: string[] = []
+    const facade = tab(browser, { localStorage: trap, retryAfterMs: 60, trace: (step) => { if (step === 'imports.run') runs.push(step) } })
+    await facade.start()
+    await facade.whenIdle()
+    assert.equal(fired, true)
+    const before = runs.length
+    if (cancel === 'restart') await facade.restart()
+    else if (cancel === 'retryClear') await facade.retryClear()
+    else await facade.deleteAll()
+    const after = runs.length
+    await new Promise<void>((resolve) => setTimeout(resolve, 150))
+    await facade.whenIdle()
+    assert.equal(runs.length, after, `${cancel}: the planned retry did not run (${before} before, ${after} after the call)`)
+    delete (globalThis as unknown as { window?: unknown }).window
+    restores.pop()?.()
+  }
+})

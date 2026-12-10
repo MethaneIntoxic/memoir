@@ -1706,7 +1706,15 @@ and what 5b, 5c and 5d pick up:
   (the library is then not opened at all). **Cost and caching.** Each legacy read or write adds one look (a `databases()` call, or an
   open that is aborted where it is missing). The result is **not cached per tab**: another tab's migration can create and commit the
   library at any time, and this tab must see it inside its next lock (see below), so a cached "absent" would be wrong exactly when
-  it matters. The cost is a few milliseconds on a device that never migrates.
+  it matters. The cost is a few milliseconds on a device that never migrates. **Two guards (`lookLibrary` in the facade).** (1) An
+  engine may list its databases incompletely, and trusting "absent" would send a Release A device that came back from B to the old
+  record (the sentinel's notice memoir shown as the library, saves going into the old record). So when the listing says "absent" but
+  the old live record is the sentinel (a library should exist), the answer is taken again by opening and aborting
+  (`trustListing: false`). It is skipped with the switch on (`clear.open()` opens the library itself) and with a v2 marker (the pending
+  Delete all decides), and nothing looks at `memoir.client` before `clear.open()` has had its turn. (2) Every look has a timeout
+  (`peekTimeoutMs`, 5 s) after which it answers "unreadable", which is never authoritative: the in-lock looks run on every legacy
+  operation, and a future format bump whose blocking connection never closes must not stall them all. A late answer closes its own
+  connection. Tests: a `databases()` that omits an existing library, and an open that never answers.
 - *Launch order (`start()`).* (1) no IndexedDB: the localStorage fallback, unless a v2 marker is there (then "Delete all not
   finished"); (2) the look above; (3) `clear.open()` before anything opens `memoir.client` or runs `migrate()` or `imports.run()`;
   (4) authoritative library: mode `v4`, `imports.run()`, then the read; otherwise mode `legacy`; (5) notices are read after the
@@ -1724,7 +1732,8 @@ and what 5b, 5c and 5d pick up:
   `{ localKeysLeft }` and the app says "Delete all finished, but some copies on this device could not be removed." (dismissable).
   `superseded` and `sentinel-changed` from `imports.run()` / `migrate()` say nothing. `superseded` is another tab. `sentinel-changed`
   is "run again soon" (3.5): the facade runs the imports once more after `retryAfterMs` (3 s; the timer never keeps a process
-  alive), up to three times in a row. The "Some copies could not be removed" line is the bar only (no toast as well).
+  alive), up to three times in a row. `restart`, `retryClear` and `deleteAll` cancel a retry that is waiting: each begins again from
+  its own state. The "Some copies could not be removed" line is the bar only (no toast as well).
   Delete all decides which layout to clear **inside the lock**: with no library at that moment (and no marker, switch off) it clears
   `memoir.client` as today; otherwise `clear.deleteAll()` clears both. A library another tab creates and commits after the lock is
   released migrates from a record that is already empty.
@@ -1762,7 +1771,8 @@ and what 5b, 5c and 5d pick up:
   it is the first question, not disabled, and the person is not in an input, a textarea or a select; no `autoFocus`, which fires on
   every mount (a tab switch, a notice that arrives after `maintain()`) and does nothing while the button is disabled. The gate
   screen is not itself an alert: only its message is (`role="alert"` on the paragraph), and its heading (`tabIndex=-1`) takes the
-  focus when the screen appears.
+  focus when the screen appears. A known nit, left as it is: a notice that skipped the focus because the person was typing is marked as
+  focused, so it never takes it later (a re-render that happened to follow the typing would otherwise move the cursor to Keep).
 - *Maintenance.* `scheduleLibraryMaintenance` (called once by `App.tsx`): `maintain()` on focus and `visibilitychange`, at most once
   a minute and never twice at once (it is `imports.run()` on a migrated library, the gate and migration on an old one);
   `tidy()` (the scrub of 3.6) at the first idle moment and then daily. Nothing it does throws.
@@ -1791,7 +1801,8 @@ and what 5b, 5c and 5d pick up:
 - *For 5c.* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
   reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
 - *For 5d.* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
-  there.
+  there. It should also print `indexedDB.databases()` next to a plain open of `memoir.library` on each engine, to show
+  whether the listing is complete (the facade does not rely on it alone, see the two guards above).
 
 ### 4.3 Memory
 
@@ -2063,7 +2074,9 @@ served on the **same origin and port one after another** (IndexedDB is per origi
    show the sealed memoir and keeps it.
 4. Serve A. Open: library identical, no migration, no new database. **Check `indexedDB.databases()` on every engine** (Chrome, Firefox,
    Safari, both WebViews, Electron): the facade uses it to answer "no library" without opening anything, and falls back to an aborted
-   open where it is missing. On each engine also look in devtools that `memoir.library` is not listed after the launch, an edit and a
+   open where it is missing or where the old live record is the sentinel. **Also check that the listing is complete**: after a
+   migration the listing must include `memoir.library` (5d's page should print `indexedDB.databases()` beside what a plain open
+   finds). On each engine also look in devtools that `memoir.library` is not listed after the launch, an edit and a
    Delete all.
 5. Serve B. Open: migration progress, library identical, `memoir.library` exists, the old key is a sentinel
    with one notice memoir.

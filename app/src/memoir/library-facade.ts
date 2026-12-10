@@ -149,6 +149,8 @@ export type FacadeOptions = {
    * replay of a Delete all; `old-read` is a read of the old layout, `migrate` and `imports.run` are the two runs that follow it.
    */
   trace?: (step: 'clear.open' | 'clear.opened' | 'old-read' | 'migrate' | 'imports.run') => void
+  /** How long a look at `memoir.library` is waited for (a connection that never closes must not stall the lock). Default 5 s. */
+  peekTimeoutMs?: number
   /** How long after `sentinel-changed` ("try again soon", 3.5) the imports run once more. Default 3 s. */
   retryAfterMs?: number
 }
@@ -465,8 +467,31 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     return result
   }
 
+  /**
+   * `peekLibraryMeta` with the two guards the facade needs. (1) An engine's `databases()` may list incompletely: when it says
+   * "absent" but the old live record is the sentinel (a library should exist), the answer is checked by opening and aborting
+   * instead. (2) A look that does not answer within `peekTimeoutMs` is "unreadable", which is never authoritative: it runs under
+   * the lock on every legacy operation, and a blocked upgrade elsewhere must not stall them all.
+   */
+  async function lookLibrary(idb: IDBFactory | null, keys: readonly string[]): Promise<LibraryPeek> {
+    const guarded = <T,>(work: Promise<T>, late: T): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(late), options.peekTimeoutMs ?? 5000)
+      })
+      return Promise.race([work, timeout]).finally(() => clearTimeout(timer))
+    }
+    const unreadable: LibraryPeek = { state: 'unreadable' }
+    const first = await guarded(peekLibraryMeta(idb, keys), unreadable)
+    // Only for Release A's skip (switch off, no marker): with the switch on `clear.open()` opens the library itself, and with a marker
+    // the pending Delete all decides; and nothing may look at `memoir.client` before `clear.open()` has had its turn.
+    if (first.state !== 'absent' || !idb || typeof idb.databases !== 'function' || migrateOn || marker() !== null) return first
+    const live = await guarded(peekOldRecord(idb), undefined)
+    return isSentinel(live) ? guarded(peekLibraryMeta(idb, keys, { trustListing: false }), unreadable) : first
+  }
+
   async function refreshNotices(): Promise<void> {
-    const peek = await peekLibraryMeta(factory(), ['notices', 'imports'])
+    const peek = await lookLibrary(factory(), ['notices', 'imports'])
     setState({ notices: peek.state === 'present' ? noticeViews(peek.values) : [] })
   }
 
@@ -482,7 +507,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     if (state.mode === 'v4') return 'v4'
     const idb = factory()
     if (!idb) return state.mode
-    const peek = await peekLibraryMeta(idb, [LIBRARY_META_KEY])
+    const peek = await lookLibrary(idb, [LIBRARY_META_KEY])
     if (isAuthoritative(peek)) switchToV4()
     return state.mode
   }
@@ -499,7 +524,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     const idb = factory()
     const hasMarker = marker() !== null
     if (!idb) return hasMarker ? { kind: 'cannot-open' } : null
-    const peek = await peekLibraryMeta(idb, [CLEAR_INTENT_KEY, CLEAR_RECEIPT_KEY])
+    const peek = await lookLibrary(idb, [CLEAR_INTENT_KEY, CLEAR_RECEIPT_KEY])
     if (peek.state === 'present') {
       const intent = peek.values[CLEAR_INTENT_KEY] !== undefined
       const receipt = peek.values[CLEAR_RECEIPT_KEY] !== undefined
@@ -584,7 +609,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     // The layout is looked at again inside the lock (3.5 "Multi-tab"): this read may have waited behind a migration, after
     // which `memoir.client` holds only the sentinel, and a read with `migrateLegacy` would write the old layout again.
     const report = await withLibraryLock(async () => {
-      if (idb && isAuthoritative(await peekLibraryMeta(idb, [LIBRARY_META_KEY]))) return 'switch' as const
+      if (idb && isAuthoritative(await lookLibrary(idb, [LIBRARY_META_KEY]))) return 'switch' as const
       options.trace?.('old-read')
       return readArchiveWithReportLockHeld(readOptions)
     }, lockOption)
@@ -628,7 +653,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
       return view
     }
 
-    const peek = await peekLibraryMeta(idb, [LIBRARY_META_KEY])
+    const peek = await lookLibrary(idb, [LIBRARY_META_KEY])
     if (peek.state === 'absent' && marker() === null && !migrateOn) {
       // Release A on a device that never migrated: the old layout, as it was, and no new database.
       setState({ mode: 'legacy' })
@@ -646,7 +671,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
       return openFailed(error, peek)
     }
 
-    const after = await peekLibraryMeta(idb, [LIBRARY_META_KEY])
+    const after = await lookLibrary(idb, [LIBRARY_META_KEY])
     const gate = gateOf(after)
     if (gate && !gate.writable && gate.reason !== 'no-meta') {
       const readOnly = gate.reason === 'newer-format' ? 'newer-format' : 'unreadable-meta'
@@ -823,15 +848,24 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
   }
 
   let importRetries = 0
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
 
   function scheduleImportsRetry(): void {
-    if (importRetries >= 3) return
+    if (importRetries >= 3 || retryTimer !== null) return
     importRetries += 1
-    const timer = setTimeout(() => {
+    retryTimer = setTimeout(() => {
+      retryTimer = null
       void inBackground(runImports)
     }, options.retryAfterMs ?? 3000)
     // A pending retry never keeps a process alive.
-    ;(timer as { unref?: () => void }).unref?.()
+    ;(retryTimer as { unref?: () => void }).unref?.()
+  }
+
+  /** A relaunch or a Delete all begins again from its own state: a retry planned by the run before it is not wanted. */
+  function cancelImportsRetry(): void {
+    if (retryTimer !== null) clearTimeout(retryTimer)
+    retryTimer = null
+    importRetries = 0
   }
 
   // --- writes
@@ -878,7 +912,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     const idb = factory()
     return withLibraryLock(async () => {
       // 3.5 "Multi-tab": another tab may have committed the migration. Looking is inside this lock, and the commit is too.
-      if (idb && isAuthoritative(await peekLibraryMeta(idb, [LIBRARY_META_KEY]))) return 'switch' as const
+      if (idb && isAuthoritative(await lookLibrary(idb, [LIBRARY_META_KEY]))) return 'switch' as const
       try {
         const report = await updateArchiveLockHeld(transform, signal, { derivedFrom })
         return viewOf(report)
@@ -907,13 +941,14 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
   // --- Delete all
 
   async function deleteAll(): Promise<{ localKeysLeft: string[] }> {
+    cancelImportsRetry()
     await ready()
     const idb = factory()
     // Which layout there is to clear is decided inside the lock: a library another tab creates and commits between a look and
     // the lock would otherwise survive a Delete all that cleared only `memoir.client`. If there is none by then, one created
     // afterwards migrates from a record that is already cleared.
     const oldOnly = await withLibraryLock(async () => {
-      const peek = idb ? await peekLibraryMeta(idb, [LIBRARY_META_KEY]) : ({ state: 'absent' } as const)
+      const peek = idb ? await lookLibrary(idb, [LIBRARY_META_KEY]) : ({ state: 'absent' } as const)
       if (!idb || (peek.state === 'absent' && marker() === null && !migrateOn)) {
         // No new layout to clear: today's Delete all, exactly (a device without IndexedDB, or Release A that never migrated).
         await clearArchiveStorageLockHeld()
@@ -943,6 +978,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
   }
 
   async function retryClear(): Promise<ArchiveView> {
+    cancelImportsRetry()
     launching = null
     return ready()
   }
@@ -967,6 +1003,7 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     retryClear,
 
     restart() {
+      cancelImportsRetry()
       launching = null
       return ready()
     },

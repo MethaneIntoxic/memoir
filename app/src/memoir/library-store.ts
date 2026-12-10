@@ -664,11 +664,16 @@ export type LibraryPeek =
  * database on a device that has never migrated (5.4 step 4: "no new database"), so the first question of every launch is
  * answered here, by looking. Reads the given `meta` keys in one read-only transaction.
  */
-export async function peekLibraryMeta(factory: IDBFactory | null, keys: readonly string[]): Promise<LibraryPeek> {
+export async function peekLibraryMeta(
+  factory: IDBFactory | null,
+  keys: readonly string[],
+  { trustListing = true }: { trustListing?: boolean } = {},
+): Promise<LibraryPeek> {
   if (!factory) return { state: 'absent' }
   // Where the engine can list its databases, a library that is not listed is absent without opening anything: the cheap look.
   // A listing that fails, or an engine without `databases()`, falls through to the open that is aborted when it would create.
-  if (typeof factory.databases === 'function') {
+  // `trustListing: false` skips it (the caller has another sign that a library should exist: an engine may list incompletely).
+  if (trustListing && typeof factory.databases === 'function') {
     try {
       const listed = await factory.databases()
       if (Array.isArray(listed) && !listed.some((entry) => entry?.name === LIBRARY_DB_NAME)) return { state: 'absent' }
