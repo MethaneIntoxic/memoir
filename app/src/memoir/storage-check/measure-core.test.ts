@@ -98,11 +98,23 @@ test('createValueAttempt writes to one scratch database, frees each value, and d
   assert.equal(result.lastOkMib, 8)
   assert.equal(result.firstFailMib, 24)
   assert.match(result.steps[2].error ?? '', /UnknownError.*max=/)
-  const store = idb.databases.get('memoir.storage-check.wall')!.stores.get('wall')!
+  const store = idb.dbs.get('memoir.storage-check.wall')!.stores.get('wall')!
   assert.equal(store.data.size, 0, 'the saved value was cleared again')
   assert.equal(await probe.finish(), 'deleted')
-  assert.equal(idb.databases.size, 0)
+  assert.equal(idb.dbs.size, 0)
   assert.deepEqual([...new Set(idb.opened())], ['memoir.storage-check.wall'])
+})
+
+test("createValueAttempt writes a string (the shape of the app's record) by default and a typed array on request, of the size asked for", async () => {
+  for (const [kind, isRight] of [[undefined, (v: unknown) => typeof v === 'string'], ['string', (v: unknown) => typeof v === 'string'], ['bytes', (v: unknown) => v instanceof Uint8Array]] as const) {
+    const idb = createFakeIdb()
+    const probe = createValueAttempt(idb, 'memoir.storage-check.wall', kind)
+    await probe.attempt(4096)
+    const value = idb.puts[0]
+    assert.ok(isRight(value), `${kind ?? 'default'} wrote a ${typeof value}`)
+    assert.equal((value as string | Uint8Array).length, 4096)
+    await probe.finish()
+  }
 })
 
 /* ---------- navigator.locks ---------- */
@@ -247,13 +259,13 @@ test('in a secure context the quick checks report both APIs', async () => {
 
 test('deleteDatabase waits out a block and reports pending, not failed, if it lasts', async () => {
   const idb = createFakeIdb()
-  idb.databases.set('memoir.storage-check.old', { stores: new Map(), version: 1 })
+  idb.dbs.set('memoir.storage-check.old', { stores: new Map(), version: 1 })
   idb.blocked.add('memoir.storage-check.old')
   const waiting = deleteDatabase(idb, 'memoir.storage-check.old', 1000)
   setTimeout(() => idb.unblock('memoir.storage-check.old'), 20)
   assert.equal(await waiting, 'deleted', 'a block that clears is a success')
 
-  idb.databases.set('memoir.storage-check.new', { stores: new Map(), version: 1 })
+  idb.dbs.set('memoir.storage-check.new', { stores: new Map(), version: 1 })
   idb.blocked.add('memoir.storage-check.new')
   assert.equal(await deleteDatabase(idb, 'memoir.storage-check.new', 30), 'blocked')
 })

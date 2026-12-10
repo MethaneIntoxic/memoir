@@ -292,8 +292,8 @@ function recentStampLessWrite(value: unknown, now: number): string | null {
   return now - at < GATE_DAYS * DAY_MS ? value.updatedAt : null
 }
 
-/** One read of the live record of `memoir.client` that never creates the database. `undefined` when there is none. */
-async function peekOldRecord(factory: IDBFactory): Promise<unknown> {
+/** One read of the live record of `memoir.client` that never creates the database. `undefined` when there is none. (Exported so a read-only look from outside can ask the same question.) */
+export async function peekOldRecord(factory: IDBFactory): Promise<unknown> {
   let created = false
   const db = await new Promise<IDBDatabase | null>((resolve) => {
     let request: IDBOpenDBRequest

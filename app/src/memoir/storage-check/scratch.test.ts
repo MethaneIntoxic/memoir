@@ -85,14 +85,14 @@ test('measureLibrary opens only scratch databases and leaves none behind', async
   assert.ok(opened.size >= 5)
   for (const name of opened) assert.equal(isScratchDatabaseName(name), true, name)
   for (const name of PROTECTED_DATABASES) assert.equal(opened.has(name), false)
-  assert.equal(fake.databases.size, 0, 'every scratch database was deleted')
+  assert.equal(fake.dbs.size, 0, 'every scratch database was deleted')
 })
 
 test('measureLibrary deletes its scratch databases when a measurement fails or is stopped', async () => {
   const failing = createFakeIdb()
   failing.failEveryPut = true
   await assert.rejects(measureLibrary(libraryEnv(failing), { n: 2, photos: 1, noise: 20, poolSize: 1 }), /put failed/)
-  assert.equal(failing.databases.size, 0)
+  assert.equal(failing.dbs.size, 0)
 
   const stopped = createFakeIdb()
   let calls = 0
@@ -100,7 +100,7 @@ test('measureLibrary deletes its scratch databases when a measurement fails or i
     measureLibrary(libraryEnv(stopped, { shouldStop: () => ++calls > 4 }), { n: 3, photos: 1, noise: 20, poolSize: 1 }),
     MeasureStopped,
   )
-  assert.equal(stopped.databases.size, 0)
+  assert.equal(stopped.dbs.size, 0)
   for (const name of stopped.opened()) assert.equal(isScratchDatabaseName(name), true, name)
 })
 
@@ -112,22 +112,56 @@ test('measureLibrary cannot be pointed at a real database, even by mistake', asy
   }
 })
 
-test('the storage-check source never names or imports the real storage', () => {
-  const files = readdirSync(here).filter((f) => !f.endsWith('.test.ts') && /\.(ts|tsx|mjs|mts)$/.test(f))
-  assert.ok(files.includes('StorageCheckPage.tsx') && files.includes('measure-core.mjs'))
-  for (const file of files) {
-    const source = readFileSync(path.join(here, file), 'utf8')
-    if (file !== 'scratch.ts') {
-      assert.doesNotMatch(source, /memoir\.client|memoir\.library/, `${file} names a real database`)
+/** The source of a file without its comments, line by line (the contracts below are about code). */
+function codeLines(file: string): string[] {
+  return readFileSync(path.join(here, file), 'utf8').split('\n').filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line))
+}
+
+const SOURCES = readdirSync(here).filter((f) => !f.endsWith('.test.ts') && /\.(ts|tsx|mjs|mts)$/.test(f))
+/** The only files that may import the app's own library code (to run it over scratch databases, or to look). */
+const MAY_IMPORT_APP = ['checks.ts', 'library-check.ts', 'memoirs.ts', 'real-look.ts', 'scratch-env.ts']
+
+test('the storage-check source names the real databases only in the guard, and reaches the app only where it must', () => {
+  assert.ok(SOURCES.includes('StorageCheckPage.tsx') && SOURCES.includes('measure-core.mjs') && SOURCES.includes('run.ts'))
+  for (const file of SOURCES) {
+    const code = codeLines(file).join('\n')
+    if (file !== 'scratch-names.ts') assert.doesNotMatch(code, /memoir\.client|memoir\.library/, `${file} names a real database`)
+    assert.doesNotMatch(code, /from ['"]\.\.\/\.\.\/App/, `${file} imports the app`)
+    if (!MAY_IMPORT_APP.includes(file)) assert.doesNotMatch(code, /from ['"]\.\.\//, `${file} imports app code`)
+    // The entry points that work on the person's own library through the page's globals: none of them, anywhere.
+    // The one exception: the library check empties its own scratch library, through the facade it built over the renaming factory
+    // (`makeFacade`), with the page's globals shadowed (run.test.ts proves that no real database is reached).
+    const checked = file === 'library-check.ts' ? code.replace('await facade.deleteAll()', '') : code
+    if (file === 'library-check.ts') assert.equal(code.split('facade.deleteAll()').length - 1, 1, 'one Delete all, on the scratch facade')
+    assert.doesNotMatch(checked, /getLibraryFacade|readArchiveWithReport|\bupdateArchive\b|clearArchiveStorage|updateArchiveLockHeld|\bdeleteAll\b|createLibraryClear|retryClear/, `${file} reaches for the real library`)
+    // localStorage: only ever the in-memory one, handed in as an option.
+    for (const line of code.split('\n')) {
+      if (!/localStorage/.test(line)) continue
+      // scratch-env.ts is where the globals are shadowed: it names `localStorage` as a property to replace, and never reads one.
+      if (file === 'scratch-env.ts') assert.doesNotMatch(line, /window\.localStorage|\blocalStorage\.(getItem|setItem|removeItem|clear|key)\b/, `${file}: ${line.trim()}`)
+      else assert.match(line, /localStorage: createMemoryStorage\(\)/, `${file}: ${line.trim()}`)
     }
-    assert.doesNotMatch(source, /from ['"]\.\.\/(storage|backup|library|document)/, `${file} imports real storage code`)
-    assert.doesNotMatch(source, /from ['"]\.\.\/\.\.\/App/, `${file} imports the app`)
   }
-  const page = readFileSync(path.join(here, 'StorageCheckPage.tsx'), 'utf8')
+  // The page draws; it holds no IndexedDB at all. The one reader of the page's globals is browserEnv in run.ts.
+  assert.deepEqual(codeLines('StorageCheckPage.tsx').filter((line) => /indexedDB|IDBFactory/i.test(line)), [])
+  const windowUses = codeLines('run.ts').filter((line) => /\bwindow\b/.test(line)).map((line) => line.trim())
+  assert.deepEqual(windowUses, [
+    'indexedDB: window.indexedDB ?? null,',
+    'IDBKeyRange: window.IDBKeyRange,',
+    'secure: window.isSecureContext,',
+    'screen: window.screen,',
+    'devicePixelRatio: window.devicePixelRatio,',
+    'gc: (window as unknown as { gc?: () => void }).gc,',
+    'scope: { window, navigator, aliases: [globalThis, self] },',
+  ])
+  // Everything that opens a database in run.ts goes through the guard, except the one read-only look.
+  const run = codeLines('run.ts').join('\n')
+  assert.match(run, /guardScratchIndexedDB\(env\.indexedDB\)/)
+  assert.equal([...run.matchAll(/env\.indexedDB/g)].length, 3, 'env.indexedDB is read for the guard, the guard check and the look')
+  assert.match(run, /lookAtRealDatabases\(env\.indexedDB\)/)
+  // The real look is read-only: it never deletes, never starts a transaction and never writes.
+  assert.doesNotMatch(codeLines('real-look.ts').join('\n'), /deleteDatabase|\.transaction\(|\.put\(|\.add\(|\.clear\(|readwrite/)
   const core = readFileSync(path.join(here, 'measure-core.mjs'), 'utf8')
-  assert.match(page, /guardScratchIndexedDB\(window\.indexedDB\)/)
-  const uses = page.split('\n').filter((line) => /indexedDB/.test(line) && !/^\s*(\/\/|\*)/.test(line))
-  assert.deepEqual(uses.map((line) => line.trim()), ['const [scratch] = useState(() => guardScratchIndexedDB(window.indexedDB))', 'indexedDB: scratch,'], 'the page uses IndexedDB only through the guard')
   assert.doesNotMatch(core, /globalThis\.indexedDB|window\.indexedDB|[^.\w]indexedDB\s*=/, 'the core takes IndexedDB as an argument')
 })
 
@@ -167,40 +201,42 @@ test('main.tsx picks the page from the hash alone: only #storage-check, only on 
 test('cleanScratchDatabases removes leftovers from a killed tab and leaves the real databases alone', async () => {
   const fake = createFakeIdb()
   for (const name of ['memoir.storage-check.wall', 'memoir.storage-check.old', 'memoir.client', 'memoir.library']) {
-    fake.databases.set(name, { stores: new Map(), version: 1 })
+    fake.dbs.set(name, { stores: new Map(), version: 1 })
   }
   const result = await cleanScratchDatabases(guardScratchIndexedDB(fake))
-  assert.deepEqual([...fake.databases.keys()].sort(), ['memoir.client', 'memoir.library'])
-  assert.deepEqual({ total: result.total, removed: result.removed, pending: result.pending, failed: result.failed }, { total: 6, removed: 6, pending: 0, failed: 0 })
-  assert.equal(result.line, 'scratch databases removed: 6 of 6')
+  assert.deepEqual([...fake.dbs.keys()].sort(), ['memoir.client', 'memoir.library'])
+  assert.deepEqual({ total: result.total, removed: result.removed, pending: result.pending, failed: result.failed }, { total: 10, removed: 10, pending: 0, failed: 0 })
+  assert.match(result.line, /cannot list databases, so 10 known names/)
   assert.deepEqual(fake.deleted().filter((n) => !isScratchDatabaseName(n)), [], 'only scratch names were asked to be deleted')
 })
 
 test('a delete blocked by another tab is pending, not a failure, and finishes when that tab lets go', async () => {
   const fake = createFakeIdb()
-  fake.databases.set('memoir.storage-check.wall', { stores: new Map(), version: 1 })
+  fake.dbs.set('memoir.storage-check.wall', { stores: new Map(), version: 1 })
   fake.blocked.add('memoir.storage-check.wall')
   const result = await cleanScratchDatabases(guardScratchIndexedDB(fake), 40)
-  assert.equal(result.removed, 5)
+  assert.equal(result.removed, 9)
   assert.equal(result.pending, 1)
   assert.equal(result.failed, 0)
-  assert.match(result.line, /removed: 5 of 6, 1 still pending/)
+  assert.match(result.line, /1 still pending/)
   assert.doesNotMatch(result.line, /could not/)
   fake.unblock('memoir.storage-check.wall')
   await new Promise((resolve) => setTimeout(resolve, 10))
-  assert.equal(fake.databases.size, 0, 'the browser finishes the delete once the other tab closes it')
+  assert.equal(fake.dbs.size, 0, 'the browser finishes the delete once the other tab closes it')
 })
 
-test('the page clears leftovers on mount and keeps every button but Stop disabled until that is done', () => {
+test('the page clears leftovers on mount and keeps every button but Stop and Copy disabled until that is done', () => {
   const page = readFileSync(path.join(here, 'StorageCheckPage.tsx'), 'utf8')
-  assert.match(page, /useEffect\(\(\) => \{[\s\S]*?cleanScratchDatabases\(scratch\)\.then\([\s\S]*?setSection\('cleanup', \[result\.line\]\)[\s\S]*?setReady\(true\)/)
+  assert.match(page, /void made\.open\(\)\.then\(\(\) => \{\s*if \(cancelled\) return\s*setRunner\(made\)\s*setReady\(true\)/)
   assert.match(page, /const \[ready, setReady\] = useState\(false\)/)
   assert.match(page, /const locked = busy !== null \|\| !ready/)
+  assert.match(page, /if \(busy \|\| !ready \|\| !runner\) return/)
   const buttons = page.split('\n').filter((line) => line.includes('<button'))
-  assert.equal(buttons.length, 5)
+  assert.equal(buttons.length, 7)
   for (const button of buttons) {
-    if (button.includes('>Stop<')) continue
-    assert.match(button, /disabled=\{(locked|!ready)\}/, button)
+    if (button.includes('>Stop<')) { assert.match(button, /disabled=\{busy === null\}/); continue }
+    if (button.includes('>Copy results<')) { assert.match(button, /disabled=\{!ready\}/); continue }
+    assert.match(button, /disabled=\{locked\}/, button)
   }
   assert.match(page, /<input type="checkbox"[^\n]*disabled=\{locked\}/)
   assert.match(page, /const \[heavy, setHeavy\] = useState\(false\)/, 'the 160 MiB step is off by default')
@@ -212,7 +248,15 @@ test('the page clears leftovers on mount and keeps every button but Stop disable
 test('main.tsx pulls in only the tiny route module, so the measurement code stays out of the main bundle', () => {
   const main = readFileSync(path.join(here, '..', '..', 'main.tsx'), 'utf8')
   const imports = [...main.matchAll(/^import .* from '(.+storage-check.+)'$/gm)].map((m) => m[1])
-  assert.deepEqual(imports.sort(), ['./memoir/storage-check/StorageCheckEntry.tsx', './memoir/storage-check/route.ts'])
+  assert.deepEqual(imports.sort(), ['./memoir/storage-check/StorageCheckEntry.tsx', './memoir/storage-check/leftovers.ts', './memoir/storage-check/route.ts'])
+  // The cleanup the app does after a launch is tiny: it imports only the names and the guard, and those import nothing at run time.
+  const importsOf = (file: string) => [...readFileSync(path.join(here, file), 'utf8').matchAll(/^import (?!type )(.*) from '(.+)'$/gm)].map((m) => m[2])
+  // ... and it is called once, after the app has been rendered, in the branch that starts the app (never in the storage-check branch).
+  const elseBranch = main.slice(main.indexOf('} else {'))
+  assert.equal([...main.matchAll(/scheduleScratchLeftovers\(window, navigator\)/g)].length, 1)
+  assert.ok(elseBranch.includes('scheduleScratchLeftovers(window, navigator)'), 'scheduled in the app branch')
+  assert.deepEqual(importsOf('leftovers.ts'), ['./scratch-names.ts'])
+  assert.deepEqual(importsOf('scratch-names.ts'), [])
   assert.doesNotMatch(readFileSync(path.join(here, 'route.ts'), 'utf8'), /^import /m)
   assert.doesNotMatch(readFileSync(path.join(here, 'StorageCheckEntry.tsx'), 'utf8'), /measure-core|scratch/)
 })

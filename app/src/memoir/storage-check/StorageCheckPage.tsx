@@ -1,53 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  createValueAttempt,
-  formatLibraryResult,
-  formatReport,
-  formatWallResult,
-  describeError,
-  MeasureStopped,
-  measureLibrary,
-  runQuickChecks,
-  runValueSizeProbe,
-  wallSteps,
-  WALL_HEAVY_STEP_MIB,
-  WALL_DEFAULT_STEPS_MIB,
-} from './measure-core.mjs'
+import { WALL_DEFAULT_STEPS_MIB, WALL_HEAVY_STEP_MIB, describeError } from './measure-core.mjs'
 import { COPIED_MESSAGE, copyReport, SELECTED_MESSAGE } from './report-copy.ts'
-import { cleanScratchDatabases, guardScratchIndexedDB, SCRATCH_PREFIX } from './scratch.ts'
+import { browserEnv, buildReport, createRunner, readHeader, type Runner, type Sections } from './run.ts'
+import { holdPageLock } from './scratch-env.ts'
+import { SCRATCH_PREFIX } from './scratch.ts'
 import './storage-check.css'
 
 /** The hidden in-app page for phase 5d of docs/19-storage-that-grows.md. Reached only by loading the app with `#storage-check` in the address. */
 
 const REPORT_KEY = 'memoir.storage-check.report'
-const PHOTOS_PER_MEMOIR = 10
-const SIZES = [10, 25, 50, 120]
+const SIZES = [25, 50, 100, 120]
 
-type Busy = 'quick' | 'wall' | 'library' | null
-type Sections = Record<string, string[]>
-
-const SECTION_TITLES: Array<[string, string]> = [
-  ['cleanup', 'Scratch databases found at load'],
-  ['locks', 'navigator.locks'],
-  ['storage', 'Storage estimate and persistence'],
-  ['wall', 'IndexedDB value-size wall'],
-  ['library', 'Library measurement (scratch database)'],
-]
-
-function readHeader(): string[] {
-  const nav = navigator as Navigator & { deviceMemory?: number }
-  return [
-    'Memoir storage check',
-    `Time: ${new Date().toISOString()}`,
-    `User agent: ${nav.userAgent}`,
-    `Secure context: ${window.isSecureContext}   cores: ${nav.hardwareConcurrency ?? 'n/a'}   device memory: ${nav.deviceMemory ?? 'n/a'} GB`,
-    `Screen: ${window.screen.width}x${window.screen.height} @${window.devicePixelRatio}`,
-  ]
-}
-
-function buildReport(header: string[], sections: Sections): string {
-  return formatReport(header, SECTION_TITLES.map(([id, title]) => ({ title, lines: sections[id] ?? [] })))
-}
+type Busy = 'quick' | 'wall' | 'library' | 'migration' | 'everything' | null
 
 function loadPrevious(): string {
   try {
@@ -71,16 +35,18 @@ function selectAndCopyFromTextarea(area: HTMLTextAreaElement | null): boolean {
 export default function StorageCheckPage() {
   const [sections, setSections] = useState<Sections>({})
   const [busy, setBusy] = useState<Busy>(null)
-  const [libraryN, setLibraryN] = useState(25)
+  const [memoirs, setMemoirs] = useState(50)
   const [heavy, setHeavy] = useState(false)
   const [ready, setReady] = useState(false)
   const [note, setNote] = useState('')
+  const [progress, setProgress] = useState('')
   const [previous] = useState(loadPrevious)
+  const [finished, setFinished] = useState(0)
   const sectionsRef = useRef<Sections>({})
   const stopRef = useRef(false)
   const areaRef = useRef<HTMLTextAreaElement | null>(null)
-  const [scratch] = useState(() => guardScratchIndexedDB(window.indexedDB))
-  const [header] = useState(readHeader)
+  const [env] = useState(browserEnv)
+  const [header] = useState(() => readHeader(env))
 
   const report = buildReport(header, sections)
 
@@ -95,96 +61,50 @@ export default function StorageCheckPage() {
     }
   }, [header])
 
-  const cleanScratch = async (): Promise<string> => (await cleanScratchDatabases(scratch)).line
+  const [runner, setRunner] = useState<Runner | null>(null)
 
   // A probe the phone killed leaves its scratch database behind. Remove those first; the buttons wait for it.
   useEffect(() => {
     let cancelled = false
-    void cleanScratchDatabases(scratch).then((result) => {
+    const made = createRunner(env, {
+      section: (id, lines) => { if (!cancelled) setSection(id, lines) },
+      progress: (text) => setProgress(text),
+      shouldStop: () => stopRef.current,
+      confirm: async (message) => window.confirm(message),
+    })
+    // The app's own cleanup of scratch leftovers (leftovers.ts) leaves everything alone while this page is open.
+    const letGo = holdPageLock(env.navigator.locks)
+    // Leaving the page (a reload, a closed tab): ask for the scratch databases to be deleted. A page that goes into the back/forward
+    // cache comes back as it was, so it keeps them.
+    const onPageHide = (event: PageTransitionEvent) => { if (!event.persisted) made.leaving() }
+    window.addEventListener('pagehide', onPageHide)
+    void made.open().then(() => {
       if (cancelled) return
-      setSection('cleanup', [result.line])
+      setRunner(made)
       setReady(true)
     })
-    return () => { cancelled = true }
-  }, [scratch, setSection])
+    return () => {
+      cancelled = true
+      window.removeEventListener('pagehide', onPageHide)
+      letGo()
+    }
+  }, [env, setSection])
 
-  const run = async (kind: Exclude<Busy, null>, work: () => Promise<void>) => {
-    if (busy || !ready) return
+  const run = async (kind: Exclude<Busy, null>, work: (runner: Runner) => Promise<void>) => {
+    if (busy || !ready || !runner) return
     stopRef.current = false
     setNote('')
+    setProgress('')
     setBusy(kind)
     try {
-      await work()
+      await work(runner)
     } catch (error) {
       setNote(`Stopped by an error: ${describeError(error)}`)
     } finally {
       setBusy(null)
+      setFinished((count) => count + 1)
     }
   }
-
-  const runQuick = () =>
-    run('quick', async () => {
-      setSection('locks', ['checking...'])
-      setSection('storage', ['checking...'])
-      const result = await runQuickChecks({ nav: navigator, secure: window.isSecureContext })
-      setSection('locks', result.locks)
-      setSection('storage', result.storage)
-    })
-
-  const runWall = () =>
-    run('wall', async () => {
-      const probe = createValueAttempt(scratch, `${SCRATCH_PREFIX}.wall`)
-      const done: string[] = []
-      try {
-        await cleanScratch()
-        setSection('wall', ['starting...'])
-        const result = await runValueSizeProbe({
-          stepsMib: wallSteps(heavy),
-          attempt: probe.attempt,
-          shouldStop: () => stopRef.current,
-          // The sizes the person sees are written before the work starts, so the last line survives a killed tab.
-          onStep: (step) => {
-            if (step.phase === 'starting') setSection('wall', [...done, `  ${String(step.mib).padStart(4)} MiB  trying...`])
-            else done.push(`  ${String(step.mib).padStart(4)} MiB  ${step.ok ? 'saved' : 'FAILED'}  ${Math.round(step.ms ?? 0)} ms${step.ok ? '' : `  ${step.error}`}`)
-          },
-          sleep: () => new Promise((resolve) => setTimeout(resolve, 100)),
-        })
-        setSection('wall', formatWallResult(result))
-      } finally {
-        await probe.finish()
-        const line = await cleanScratch()
-        setSection('wall', [...(sectionsRef.current.wall ?? []), line])
-      }
-    })
-
-  const runLibrary = () =>
-    run('library', async () => {
-      try {
-        await cleanScratch()
-        setSection('library', ['starting...'])
-        const heapSource = performance as Performance & { memory?: { usedJSHeapSize: number } }
-        const result = await measureLibrary(
-          {
-            indexedDB: scratch,
-            document,
-            storage: navigator.storage,
-            performance,
-            prefix: SCRATCH_PREFIX,
-            userAgent: navigator.userAgent,
-            heap: () => (heapSource.memory ? heapSource.memory.usedJSHeapSize : null),
-            shouldStop: () => stopRef.current,
-            onProgress: (text) => setSection('library', [`${libraryN} memoirs x ${PHOTOS_PER_MEMOIR} photos: ${text}...`]),
-          },
-          { n: libraryN, photos: PHOTOS_PER_MEMOIR, noise: 20 },
-        )
-        setSection('library', formatLibraryResult(result, PHOTOS_PER_MEMOIR))
-      } catch (error) {
-        setSection('library', [error instanceof MeasureStopped ? 'stopped' : `FAILED: ${describeError(error)}`])
-      } finally {
-        const line = await cleanScratch()
-        setSection('library', [...(sectionsRef.current.library ?? []), line])
-      }
-    })
 
   const copy = async () => {
     const outcome = await copyReport(report, navigator, () => selectAndCopyFromTextarea(areaRef.current))
@@ -194,11 +114,13 @@ export default function StorageCheckPage() {
   const locked = busy !== null || !ready
 
   return (
-    <main className="storage-check">
+    <main className="storage-check" data-state={busy ? 'busy' : ready ? 'ready' : 'opening'} data-finished={finished}>
       <h1>Storage check</h1>
       <p>
         Measures what this device can store. It uses only its own scratch databases ({SCRATCH_PREFIX}.*), which it deletes
-        when each check finishes. It never opens your memoirs. Close other apps first. The size probe goes up to{' '}
+        when each check finishes. It never writes to your memoirs and does not read them; it looks at which databases
+        exist and at the library's layout flag and, only if the library is missing from the list while the old database is
+        listed, at whether the old record is the small marker the migration leaves (it reads that record and keeps nothing of it). Close other apps first. The size probe goes up to{' '}
         {WALL_DEFAULT_STEPS_MIB[WALL_DEFAULT_STEPS_MIB.length - 1]} MiB, one step at a time, and can make a phone reload the page;
         if that happens, the last line it reached is kept below.
       </p>
@@ -208,8 +130,9 @@ export default function StorageCheckPage() {
       </p>
 
       <div className="storage-check-actions">
-        <button type="button" onClick={runQuick} disabled={locked}>Run quick checks</button>
-        <button type="button" onClick={runWall} disabled={locked}>Run size probe</button>
+        <button type="button" onClick={() => run('everything', (r) => r.everything({ heavy, memoirs }))} disabled={locked}>Run everything</button>
+        <button type="button" onClick={() => run('quick', async (r) => { await r.quick(); await r.listing(); await r.estimate() })} disabled={locked}>Run quick checks</button>
+        <button type="button" onClick={() => run('wall', (r) => r.wall(heavy))} disabled={locked}>Run size probe</button>
         <label>
           <input type="checkbox" checked={heavy} onChange={(event) => setHeavy(event.target.checked)} disabled={locked} />{' '}
           Also try {WALL_HEAVY_STEP_MIB} MiB (needs a lot of memory)
@@ -217,17 +140,18 @@ export default function StorageCheckPage() {
         <span className="storage-check-library">
           <label>
             Memoirs{' '}
-            <select value={libraryN} onChange={(event) => setLibraryN(Number(event.target.value))} disabled={locked}>
-              {SIZES.map((n) => <option key={n} value={n}>{n}{n >= 120 ? ' (heavy)' : ''}</option>)}
+            <select value={memoirs} onChange={(event) => setMemoirs(Number(event.target.value))} disabled={locked}>
+              {SIZES.map((n) => <option key={n} value={n}>{n}{n >= 100 ? ' (heavy)' : ''}</option>)}
             </select>
           </label>
-          <button type="button" onClick={runLibrary} disabled={locked}>Run library measurement</button>
+          <button type="button" onClick={() => run('migration', (r) => r.migration(memoirs))} disabled={locked}>Run migration and backup</button>
+          <button type="button" onClick={() => run('library', (r) => r.library(memoirs))} disabled={locked}>Run library measurement</button>
         </span>
-        <button type="button" onClick={() => { stopRef.current = true }} disabled={busy !== 'wall' && busy !== 'library'}>Stop</button>
+        <button type="button" onClick={() => { stopRef.current = true }} disabled={busy === null}>Stop</button>
         <button type="button" onClick={copy} disabled={!ready}>Copy results</button>
       </div>
 
-      <p role="status" aria-live="polite" className="storage-check-note">{busy ? `Running ${busy}...` : !ready ? 'Clearing old scratch databases...' : note}</p>
+      <p role="status" aria-live="polite" className="storage-check-note">{busy ? `Running ${busy}${progress ? `: ${progress}` : ''}...` : !ready ? 'Clearing old scratch databases...' : note}</p>
 
       <textarea ref={areaRef} className="storage-check-output" readOnly value={report} rows={24} aria-label="Results" spellCheck={false} />
 
