@@ -670,6 +670,26 @@ test('a newer copy replaces the memoir with the P1a recursion: unknown keys, nes
   assert.deepEqual(record(browser.idb, 'a'), snapshot)
 })
 
+test('a newer copy that edits a photo\'s name and a section\'s caption keeps the stored entries\' unknown keys (the entry is merged, not replaced)', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, seedWithUnknowns())
+  const x = edited(memoir('a', {
+    accentColor: '#aabbcc',
+    dayDate: '2026-04-25',
+    assets: [{ ...photo('asset-1', 'ax'), name: 'renamed.jpg' }, photo('asset-2', 'ay')],
+    sections: [{ id: 'section-1', assetId: 'asset-1', caption: 'a new caption', body: 'b' }],
+  }))
+  writeLive(browser, [x, memoir('b')])
+  assert.equal(done(await one.imports.run()).totals.updated, 1)
+  const stored = body(browser.idb, 'a')
+  const photos = stored.assets as Array<Record<string, unknown>>
+  const sections = stored.sections as Array<Record<string, unknown>>
+  assert.equal(photos[0].name, 'renamed.jpg', 'the edit is in')
+  assert.equal(sections[0].caption, 'a new caption', 'the edit is in')
+  assert.equal(photos[0].secretAsset, 'keep me', 'the photo\'s unknown key survived its edit')
+  assert.equal(sections[0].hiddenSection, 7, 'and the section\'s')
+})
+
 test('a newer copy that carries an unknown top-level key keeps its own value of it, not the older version\'s', async () => {
   // Fuzz seed 1235 (locks and lease), invariant no-field-stripped: the library kept the older version's futureField.
   const browser = createFakeBrowser()
@@ -1129,6 +1149,38 @@ test('a scrub before the first retire keeps the ids until the retire has copied 
   assert.deepEqual((clientView(browser.idb).get(PRE_V4) as { memoirs: Array<{ id: string }> }).memoirs.map(({ id }) => id), ['a', 'c'], 'the removed memoir is not left in pre-v4')
   assert.deepEqual(importsOf(browser.idb).scrub, [])
   assert.equal(metaValue(browser.idb, 'scrub'), undefined)
+})
+
+test('a tombstoned memoir that a later snapshot carries into a held inbox key is scrubbed from it too (review of the sweep after 5d)', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  await one.clear.deleteAll()
+  // A stale tab writes the list it had, with one memoir the library has never seen. The three old ones are held (older than the Delete all); the new one is added.
+  const stale = () => [memoir('a'), memoir('b'), memoir('c'), memoir('after', { title: 'the words of the removed memoir', updatedAt: LATER })]
+  writeLive(browser, stale())
+  done(await one.imports.run())
+  assert.deepEqual(libraryIds(browser.idb), ['after'])
+  const after = await summaryOf(one, 'after')
+  await one.library.remove('after', after.updatedAt, after.rev)
+  assert.equal((await one.imports.scrub()).result, 'done')
+  assert.equal(JSON.stringify(clientView(browser.idb).get(PRE_V4)).includes('the words of the removed memoir'), false, 'the first scrub took it out of pre-v4')
+  assert.deepEqual(importsOf(browser.idb).scrub, [], 'and released the id')
+
+  // The same stale tab writes the same list again: it is retired into an inbox key (pre-v4 is taken), the removed memoir is skipped by its
+  // tombstone, and the three held ones keep the key. The key still has the removed memoir's text, so its id is back on the list.
+  writeLive(browser, stale())
+  done(await one.imports.run())
+  assert.equal(inboxKeys(browser.idb).length, 1, 'the held snapshot stays in an inbox key')
+  assert.deepEqual(libraryIds(browser.idb), [], 'the removed memoir did not come back')
+  assert.deepEqual(importsOf(browser.idb).scrub, ['after'])
+  assert.equal(JSON.stringify(clientView(browser.idb).get(inboxKeys(browser.idb)[0])).includes('the words of the removed memoir'), true, 'until the scrub')
+
+  const outcome = await one.imports.scrub()
+  assert.deepEqual(outcome, { result: 'done', ids: ['after'], preV4: false, held: 1, salvage: 0 })
+  const text = JSON.stringify(clientView(browser.idb).values())
+  assert.equal(text.includes('the words of the removed memoir'), false, 'no copy of the removed memoir is left in memoir.client')
+  assert.deepEqual(importsOf(browser.idb).held.map(({ count }) => count), [3, 3], 'the held ones (pre-v4 and the inbox key) still wait for their answer')
+  assert.deepEqual(importsOf(browser.idb).scrub, [])
 })
 
 test('scrub moves a held snapshot to a new key without the ids (never edited in place), and updates the notice\'s count', async () => {
@@ -2251,7 +2303,7 @@ test('4c review: without Web Locks a scrub cannot put a held snapshot back after
       },
     },
   })
-  assert.deepEqual(await tabA.imports.scrub(), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(await tabA.imports.scrub(), { result: 'skipped', reason: 'cleared-meanwhile' }, 'the Delete all has finished: nothing is pending, so not clear-pending')
   assert.deepEqual(inboxKeys(browser.idb), [], 'the held snapshot did not come back under a new key')
   assert.equal(sentinelAtOf(browser.idb), '2026-06-03T00:00:00.000Z', 'and the Delete all\'s sentinel is untouched')
 
@@ -2287,7 +2339,7 @@ test('4c review: without Web Locks collect-local does not accept the fresh senti
     },
   }) as unknown as Storage
   const tabA = page(browser, { imports: { localStorage: trap } })
-  assert.deepEqual(await tabA.imports.run(), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(await tabA.imports.run(), { result: 'skipped', reason: 'cleared-meanwhile' })
   assert.equal(fired, true)
   assert.deepEqual(inboxKeys(browser.idb), [], 'the old fallback did not come back as an inbox key')
   assert.equal((clientView(browser.idb).get(LIVE) as { fallbackRevision?: string }).fallbackRevision, undefined, 'the fresh sentinel was not touched')
@@ -2370,7 +2422,7 @@ test('4c review: answering Add to held memoirs stops when a Delete all moved the
       },
     },
   })
-  assert.deepEqual(await answering.imports.answerOldHeld('add'), { result: 'skipped', reason: 'clear-pending' })
+  assert.deepEqual(await answering.imports.answerOldHeld('add'), { result: 'skipped', reason: 'cleared-meanwhile' })
   assert.deepEqual(libraryIds(browser.idb), [], 'the held memoirs were not added again')
 })
 
