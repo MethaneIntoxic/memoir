@@ -1,4 +1,5 @@
 import { LibraryClearIncompleteError } from './library-clear.ts'
+import { ImportsAnswerSkippedError } from './library-imports.ts'
 import { LibraryClearedBaseError, LibraryClearedDuringRestoreError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError, LibraryReadOnlyError } from './library-store.ts'
 
@@ -152,5 +153,29 @@ export function describeStorageRefusal(error: unknown): string | null {
  */
 export function describeNoticeRefusal(error: unknown): string | null {
   if (error instanceof LibraryClearPendingError) return "Delete all hasn't finished, so that can't be answered yet. Try again once it has."
+  if (error instanceof ImportsAnswerSkippedError) {
+    switch (error.reason) {
+      case 'newer-format':
+        return describeReadOnly('newer-format')
+      case 'unreadable-meta':
+        return describeReadOnly('unreadable-meta')
+      case 'unavailable':
+        return describeReadOnly('unavailable')
+      case 'old-clear-pending':
+        return "An older version of Memoir has a Delete all waiting to finish, so that can't be answered yet."
+      case 'not-authoritative':
+        return "Memoir is still tidying your library, so that can't be answered yet. Try again in a moment."
+      case 'damaged':
+        return "Memoir can't read part of its own notes about your library, so that wasn't done. Back up your library, then restart Memoir."
+      case 'clear-pending':
+        return "Delete all hasn't finished, so that can't be answered yet. Try again once it has."
+      // Another window was on it, or the library changed (an older version wrote, or a Delete all finished) while the answer was being
+      // given: nothing was changed and a second try is the answer. The caller's own "Try again" line says so.
+      case 'superseded':
+      case 'sentinel-changed':
+      case 'cleared-meanwhile':
+        return null
+    }
+  }
   return describeStorageRefusal(error)
 }

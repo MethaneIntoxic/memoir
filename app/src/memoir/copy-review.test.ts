@@ -38,6 +38,7 @@ import {
   OLD_DELETE_ALL_BODY,
   OLD_DELETE_ALL_TITLE,
 } from './library-facade-copy.ts'
+import { ImportsAnswerSkippedError } from './library-imports.ts'
 import { LibraryClearedBaseError, LibraryClearedDuringRestoreError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError } from './library-store.ts'
 import { describeSaveFailureLine, describeSaveProblem, BACKUP_NUDGE_MESSAGE } from './save-problem.ts'
@@ -141,6 +142,14 @@ test('5a: the gate screens follow the wording rules', () => {
     textsOf(renderToStaticMarkup(createElement(StorageGateScreen, { busy: false, onRetry: noop, ...props })))
   for (const props of [{ clear: { kind: 'unfinished' as const } }, { clear: { kind: 'cannot-open' as const } }, { readOnly: 'newer-format' as const }, { readOnly: 'unreadable-meta' as const }, { readOnly: 'unavailable' as const }]) {
     for (const line of gate(props)) assertPlainCopy(line)
+  }
+})
+
+test('the refusals of an answer to a notice follow the wording rules', () => {
+  for (const reason of ['newer-format', 'unreadable-meta', 'unavailable', 'old-clear-pending', 'not-authoritative', 'damaged', 'clear-pending'] as const) {
+    const line = describeNoticeRefusal(new ImportsAnswerSkippedError(reason))
+    assert.notEqual(line, null, reason)
+    assertPlainCopy(line as string)
   }
 })
 

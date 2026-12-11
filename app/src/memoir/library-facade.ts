@@ -6,7 +6,7 @@ import {
   LibraryClearIncompleteError,
   type LibraryClear,
 } from './library-clear.ts'
-import { createLibraryImports, type ImportsOutcome, type LibraryImports } from './library-imports.ts'
+import { createLibraryImports, ImportsAnswerSkippedError, type ImportsOutcome, type ImportsSkipReason, type LibraryImports } from './library-imports.ts'
 import { createLibraryMigration, type LibraryMigration, type MigrationOutcome } from './library-migrate.ts'
 import { createLibrary, mergeProgressOf, type Library, type LibraryReport, type MergeOutcome } from './library-ops.ts'
 import {
@@ -897,9 +897,9 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
     } else if (outcome.reason === 'newer-format') {
       setState({ readOnly: 'newer-format' })
     }
-    // `superseded` is another tab's run: not a problem, and it says nothing. `sentinel-changed` is "try again soon" (3.5): once more
+    // `superseded` is another tab's run: not a problem, and it says nothing. `sentinel-changed` and `cleared-meanwhile` (a Delete all finished while the run was looking) are "try again soon" (3.5): once more
     // after a short wait, a few times at most, and it says nothing either.
-    if (outcome.result === 'skipped' && outcome.reason === 'sentinel-changed') scheduleImportsRetry()
+    if (outcome.result === 'skipped' && (outcome.reason === 'sentinel-changed' || outcome.reason === 'cleared-meanwhile')) scheduleImportsRetry()
     else if (outcome.result === 'done') importRetries = 0
   }
 
@@ -1145,13 +1145,19 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
   // --- the answers
 
-  /** An answer the imports skipped because a Delete all is pending was not given: say so, as every other write does, and show the gate. */
-  function refuseIfClearPending(outcome: { result: string; reason?: string }): void {
-    if (outcome.result === 'skipped' && outcome.reason === 'clear-pending') {
+  /**
+   * An answer the imports did not give (`skipped`, whatever the reason but "already answered") is refused in words, as every other write is,
+   * never swallowed: a Delete all that is pending shows its screen; a library closed to this build says so; the rest are "try again".
+   */
+  function refuseSkippedAnswer(outcome: { result: string; reason?: ImportsSkipReason | 'no-notice' }): void {
+    if (outcome.result !== 'skipped' || outcome.reason === undefined || outcome.reason === 'no-notice') return
+    if (outcome.reason === 'clear-pending') {
       const error = new LibraryClearPendingError()
       noteRefusal(error)
       throw error
     }
+    if (outcome.reason === 'newer-format' || outcome.reason === 'unreadable-meta') setState({ readOnly: outcome.reason })
+    throw new ImportsAnswerSkippedError(outcome.reason)
   }
 
   async function afterAnswer(changedMemoirs: boolean): Promise<void> {
@@ -1224,13 +1230,13 @@ export function createLibraryFacade(options: FacadeOptions = {}): LibraryFacade 
 
     async answerOldRemoved(answer) {
       await ready()
-      refuseIfClearPending(await parts().imports.answerOldRemoved(answer))
+      refuseSkippedAnswer(await parts().imports.answerOldRemoved(answer))
       await afterAnswer(answer === 'remove')
     },
 
     async answerOldHeld(answer) {
       await ready()
-      refuseIfClearPending(await parts().imports.answerOldHeld(answer))
+      refuseSkippedAnswer(await parts().imports.answerOldHeld(answer))
       await afterAnswer(answer === 'add')
     },
 

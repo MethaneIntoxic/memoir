@@ -1718,6 +1718,8 @@ function App() {
     try {
       await answer()
     } catch (error) {
+      // A refusal because a Delete all has not finished puts up its own screen ("Delete all not finished", with Try again): not also a toast.
+      if (library.state().clear !== null) return
       showToast(describeNoticeRefusal(error) ?? "Couldn't do that. Try again.", true)
     } finally {
       setStorageBusy(false)
