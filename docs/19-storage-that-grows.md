@@ -2682,6 +2682,11 @@ product, one is the oracle:
     the time of a copy the person removed one at a time (`removedIds`). A first version of this counted every dead copy, which made seed
     90740 (`--restore`: Delete all, a stale tab, then Add on the held memoirs, whose older duplicate is still in `pre-v4`) fail in turn; a Delete
     all kills every version, and Add brings back what it held, so only a one-by-one removal counts.
+  - *Seeds run for round 1* (fresh ranges, both lock modes, final code, all passing): default generator 70000 to 71999 (4,000 runs, 111,338
+    actions, 2,659 crashes, 149,560 commits), `--no-stories` 80000 to 81499 (3,000 runs, 73,461 actions, 1,455 crashes) and `--restore` 90000
+    to 90999 (2,000 runs, 60,488 actions, 1,510 crashes). The first pass found 71085 (default) and, after its first oracle fix, 90740
+    (`--restore`), both described above; the others passed. With the held-snapshot rule switched off, 3,000 default seeds from 70000
+    fail only on 71085, so the fuzz does not reach the reviewer's state by itself; the unit test fails without the rule.
 - *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
   actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
   `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed
