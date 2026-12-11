@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import '../test-support/register-tsx.mjs'
 import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
 import { assertPlainCopy } from '../test-support/copy-rules.ts'
+import { storedFieldReads } from '../test-support/stored-field-reads.ts'
 import { dayDetails, detailsLine, sharedFileDetails, type DayDetails } from './day-details.ts'
 import {
   MEMOIR_SEALED,
@@ -145,9 +146,8 @@ test('slides, poster and video all refuse a sealed memoir before touching anythi
 
 test('no output reads the stored fields itself: each goes through day-details, which hides a sealed memoir', () => {
   const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
-  const stored = /\b(memoir|draft|slide)\??\.(ownWords|feeling|people|places)\b/
   for (const path of ['./export.ts', './reel-export.ts', './day-layout.ts', './ui/CinemaPlayer.tsx', '../../../packages/memoir-core/slides.mjs']) {
-    assert.equal(stored.test(read(path)), false, path)
+    assert.deepEqual(storedFieldReads(read(path)), [], path)
   }
   // And each of the three that draw does ask day-details (the files through sharedFileDetails, the slideshow through dayDetails).
   for (const path of ['./export.ts', './reel-export.ts', './ui/ReaderScreen.tsx']) {
