@@ -240,13 +240,25 @@ async function expectCardReadable(page: Page, label: string): Promise<void> {
   const card = page.locator('.cinema-card')
   const result = await card.evaluate(async (element) => {
     const rectOf = (selector: string) => (element.querySelector(selector) as HTMLElement).getBoundingClientRect()
-    const box = element.getBoundingClientRect()
+    const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+    // The card rises in when it appears; measure only once it has stopped moving.
+    await Promise.all(element.getAnimations({ subtree: true }).map((animation) => animation.finished))
+    // A change of text size takes a few frames to settle (the stage is as tall as the screen allows, and its width follows): wait until it has.
+    let steady = 0
+    let last = ''
+    for (let frames = 0; frames < 120 && steady < 6; frames += 1) {
+      await frame()
+      const now = `${element.scrollHeight}x${element.clientHeight}x${element.clientWidth}`
+      steady = now === last ? steady + 1 : 0
+      last = now
+    }
     const fits = element.scrollHeight <= element.clientHeight
-    element.scrollTop = 0
-    await new Promise((resolve) => requestAnimationFrame(resolve))
-    const topOk = rectOf('.cinema-card-label').top >= box.top - 0.5
-    element.scrollTop = element.scrollHeight
-    await new Promise((resolve) => requestAnimationFrame(resolve))
+    element.scrollTo({ top: 0, behavior: 'instant' })
+    await frame()
+    const topOk = rectOf('.cinema-card-label').top >= element.getBoundingClientRect().top - 0.5
+    element.scrollTo({ top: element.scrollHeight, behavior: 'instant' })
+    await frame()
+    const box = element.getBoundingClientRect()
     const bottomOk = rectOf('.cinema-card-line').bottom <= box.bottom + 0.5
     const sideOk = rectOf('.cinema-card-words').right <= box.right + 0.5 && rectOf('.cinema-card-words').left >= box.left - 0.5
     return {
