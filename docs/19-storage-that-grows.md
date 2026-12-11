@@ -860,6 +860,12 @@ moment while the app is open, then daily) removes it:
   are never overwritten, so the scrub never edits one.
 - Pending inbox keys are not scrubbed. They are imported first; the tombstone keeps the deleted id out, and
   the key is then deleted.
+- **Held snapshots are scrubbed for the tombstoned ids they contain, not only for the ids that were on the list when the memoir was
+  deleted.** When an import keeps a copy in `memoir.client` (a snapshot held whole, or `pre-v4`, which is never deleted), every id
+  in it that has a tombstone in the library is put on `imports.scrub` in the transaction that marks the snapshot done, so the next
+  scrub rewrites the key. Without this a stale tab that writes a list again after the memoir was removed (and after the first scrub
+  released the id) leaves the removed memoir's text in a held inbox key for good. The "retire still owed" guard of the scrub (see
+  "Fuzz sweep after 5d") stays: a retire that is verified against the migration is not imported, so nothing would list the ids.
 
 **Where `remove` puts the id (3b).** `meta['imports']` is written by 4a at migration (`source` once, `preV4`),
 so `remove` never creates it. If `imports` exists, the id is appended to `imports.scrub`. If it does not, the
@@ -2646,6 +2652,34 @@ product, one is the oracle:
   fields (`assetFields`, `sectionFields`, `musicTrackFields`) when both versions have it. Nothing else is relaxed: top-level
   keys, known nested fields and every other path stay exact, and `nothing-from-nowhere` still demands that the library's value is one
   some version had. The `carryUnknown` mutation of 4d (keeping the older top-level value) still fails seed 1235 on the new oracle.
+- **Review round 1 of this sweep (fixes on top of the above).**
+  - *Held and inbox snapshots* (privacy, product). The retire-owed guard closed only the case where `pre-v4` did not exist yet. A
+    stale tab that wrote a list again after a memoir was removed and its id released (the retire goes to an inbox key, the removed
+    memoir is skipped by its tombstone, the others are held) kept the removed memoir's text in the held key, because the scrub
+    had no ids. `importSnapshot` now adds, for a snapshot it keeps (held, or `pre-v4`), every id with a tombstone to `imports.scrub`
+    (3.6 line "Held snapshots are scrubbed for the tombstoned ids they contain"). The guard is still needed: a verified `pre-v4` is not imported at
+    all, so the general rule never sees it. Test: the reviewer's scenario in `library-imports.test.ts`, which fails without the rule. The fuzz's
+    final check now fails a held copy that holds a tombstoned id which is not on the scrub list; a 3,000-seed run with the rule switched
+    off did not reach that state (the scenario needs a Delete all, a stale tab twice and a remove in order), so the unit test is the proof.
+  - *Answers to a notice* (`library-facade.ts`, `library-facade-copy.ts`). Every `skipped` reason of an answer other than `no-notice` is
+    now thrown (`ImportsAnswerSkippedError`), never swallowed: `clear-pending` shows the gate as before, `newer-format` and
+    `unreadable-meta` set the read-only state, and each reason has its own line (`describeNoticeRefusal`); `superseded`, `sentinel-changed`
+    and `cleared-meanwhile` map to the caller's generic "Couldn't do that. Try again." In `App.tsx` the toast is dropped when the gate
+    shows (a refused Keep put up both).
+  - *`cleared-meanwhile`* (`library-imports.ts`). `clear-pending` was also raised when a Delete all had **finished** (a fresh sentinel in
+    the old record, `clearedAt` moved since an answer began, the marker gone) and the facade then showed "Delete all not finished". Those
+    three cases now stop with `cleared-meanwhile`, which the facade treats like `sentinel-changed` (no gate, no notice, the imports run once more).
+    A marker that is there and was not is still `clear-pending`. Tests: three expectations in `library-imports.test.ts` changed from
+    `clear-pending`, and a facade test for the retry.
+  - *Oracle: the stored record's unknown nested keys.* For a record the imports replaced, an unknown key of a stored photo, section
+    or music track must still be there with its value when the entry was merged (same id; same `dataUrl` for a photo; same kind, url and
+    data for the track; no repeated ids). Mutation: the merge dropping unknown keys inside `mergeList` fails seed 22558 and a new imports test
+    (a photo's name and a section's caption edited, `secretAsset` and `hiddenSection` must survive); `lostNestedUnknown` has its own unit test.
+  - *Seed 71085 (fresh range), `no-memoir-lost`: harness gap, no product change.* The source held two versions of `m6`; the migration
+    renamed the second to a copy, which the person removed. A stale step 2 tab then wrote both versions again, without the `feeling`
+    field it does not know. The imports skipped that version by the renamed entry's time (`unchanged`, as designed) and the oracle,
+    which matched a removed copy by exact content, called it lost. `isDead` now also counts a version of the original id whose time is
+    the time of a removed copy.
 - *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
   actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
   `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed

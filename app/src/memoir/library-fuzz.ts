@@ -418,8 +418,12 @@ class Ledger {
     if (this.deadPairs.has(this.pair(fact.id, fact.updatedAt)) || this.deadKeys.has(this.keyOf(fact.id, fact.key))) return true
     const origin = this.renamed.get(fact.id)
     if (origin !== undefined && this.deadKeys.has(this.keyOf(origin, fact.key))) return true
-    // The memoir a copy was made of goes with the copy (the person removed that memoir, in the copy's id).
-    for (const [copy, from] of this.renamed) if (from === fact.id && this.deadKeys.has(this.keyOf(copy, fact.key))) return true
+    // The memoir a copy was made of goes with the copy (the person removed that memoir, in the copy's id). A stale build that does not know a field
+    // writes that version again without it, so its content differs from the copy's: the imports know it by its time (a `renamed` entry's `updatedAt`),
+    // and so does this.
+    for (const [copy, from] of this.renamed) {
+      if (from === fact.id && (this.deadKeys.has(this.keyOf(copy, fact.key)) || this.deadPairs.has(this.pair(copy, fact.updatedAt)))) return true
+    }
     return this.twins.has(fact.id) && [...this.deadKeys].some((dead) => dead.endsWith(`\u0000${fact.key}`))
   }
 
@@ -1191,6 +1195,36 @@ function normalised(seen: unknown, like: unknown, nested = false): unknown {
   return seen
 }
 
+/**
+ * After the imports' replace of `stored` by `merged` (the pass-through of 3.6): an unknown key (not one of the pass-through's known nested fields) of an
+ * entry of `assets`, `sections` or `musicTrack` of the stored record is still there, with its value, in the entry of the same identity
+ * (same id, and for a photo the same `dataUrl`; for the music track the same kind, url and data). Lists with a repeated id, or entries that are
+ * not records, are written as the edit has them (`mergeList`), so they are not asked. Returns what was lost, or null.
+ */
+export function lostNestedUnknown(stored: Dict, merged: Dict): string | null {
+  const unknownKeys = (entry: Dict) => Object.keys(entry).filter((key) => !PASS_THROUGH_NESTED_KNOWN.includes(key))
+  const checkEntry = (field: string, was: Dict, now: Dict): string | null => {
+    for (const key of unknownKeys(was)) if (canon(now[key]) !== canon(was[key])) return `${field} key ${key} (${JSON.stringify(was[key])?.slice(0, 80)} became ${JSON.stringify(now[key])?.slice(0, 80)})`
+    return null
+  }
+  const repeated = (list: Dict[]) => new Set(list.map((entry) => entry.id)).size !== list.length
+  for (const field of ['assets', 'sections'] as const) {
+    const was = stored[field]
+    const now = merged[field]
+    if (!Array.isArray(was) || !Array.isArray(now) || !was.every(isRecord) || !now.every(isRecord)) continue
+    if (repeated(was as Dict[]) || repeated(now as Dict[])) continue
+    for (const entry of was as Dict[]) {
+      const same = (now as Dict[]).find((other) => other.id === entry.id && (field === 'sections' || other.dataUrl === entry.dataUrl))
+      const lost = same ? checkEntry(`${field}[${String(entry.id)}]`, entry, same) : null
+      if (lost) return lost
+    }
+  }
+  const was = stored.musicTrack
+  const now = merged.musicTrack
+  if (isRecord(was) && isRecord(now) && was.kind === now.kind && was.url === now.url && was.dataUrl === now.dataUrl) return checkEntry('musicTrack', was, now)
+  return null
+}
+
 /** The nested keys the pass-through knows (`assetFields`, `sectionFields` and `musicTrackFields` of stored-records.ts): every other nested key of these three fields is carried from the stored record. */
 const PASS_THROUGH_NESTED_KNOWN = ['id', 'assetId', 'name', 'dataUrl', 'width', 'height', 'takenAt', 'caption', 'body', 'kind', 'url', 'provider']
 const PASS_THROUGH_NESTED_FIELDS = ['assets', 'sections', 'musicTrack']
@@ -1253,6 +1287,12 @@ function checkFields(world: World, before: Snapshot, after: Snapshot, step: Step
     const lenient = ledger.isReplaced(fact)
     const complete = candidates.some((raw) => Object.entries(raw).every(([key, value]) => key === '_w' || sameValue(fact.raw[key], value) || (lenient && canon(normalised(value, fact.raw[key], PASS_THROUGH_NESTED_FIELDS.includes(key))) === canon(normalised(fact.raw[key], value, PASS_THROUGH_NESTED_FIELDS.includes(key))))))
     if (!complete) violate('no-field-stripped', `${describeFact(fact)} lacks something of what was written: ${candidates.map((raw) => Object.keys(raw).filter((key) => key !== '_w' && !sameValue(fact.raw[key], raw[key])).join(',')).join(' | ')}`)
+    // What the lenient comparison lets go of, `normalised` takes from the newer version; the stored record's own nested unknown keys must still be there.
+    if (lenient) {
+      const was = before.facts.find((other) => other.tier === 'L' && other.id === fact.id && canon(other.raw) !== canon(fact.raw))
+      const lost = was ? lostNestedUnknown(was.raw, fact.raw) : null
+      if (lost) violate('no-field-stripped', `${describeFact(fact)} replaced the stored version ${was?.updatedAt} and lost its ${lost}: the pass-through keeps the stored record's unknown nested keys`)
+    }
   }
   // A key that goes away between two library versions of one memoir did so by a writer's stamp or the step 1 field set.
   if (!before.authoritative) return
@@ -1584,6 +1624,13 @@ async function finalChecks(world: World, after: Snapshot): Promise<void> {
   const ledger = world.ledger
   if (after.pending) violate('settle-converges', 'a Delete all is still pending after settling')
   // The privacy of deleted memoirs: after the scrub no old copy of a removed memoir is left outside a held snapshot.
+  // A held snapshot keeps its key whole, so it may still hold a removed memoir's text; but then the id must be on the scrub's list (it is put
+  // there when the copy is held, or when the memoir is removed), so that the next scrub takes it out (3.6: by id, whenever the copy was made).
+  const waiting = new Set(after.imports?.scrub ?? [])
+  for (const fact of after.facts) {
+    if (fact.tier !== 'O' || !after.held.has(fact.where) || fact.notice) continue
+    if (after.tombstones.some((tomb) => tomb.id === fact.id) && !waiting.has(fact.id)) violate('scrub', `${describeFact(fact)} is in the held copy ${fact.where}, its id has a tombstone and is not on the scrub list: nothing will take it out`)
+  }
   for (const fact of after.facts) {
     if (fact.tier !== 'O' || after.held.has(fact.where) || fact.where === 'live' || fact.where.startsWith(LS_V2) || fact.where.startsWith(INBOX)) continue
     if (ledger.isDead(fact) && !fact.notice) violate('scrub', `${describeFact(fact)} was removed by the person and is still in ${fact.where} after the scrub`)

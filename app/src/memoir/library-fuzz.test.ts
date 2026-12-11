@@ -2,7 +2,7 @@
 // `MEMOIR_FUZZ_START` change it; for a long run use `npm run fuzz -- --seeds 5000` (app/scripts/fuzz.mjs).
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { formatFailure, runScenario, runSeed } from './library-fuzz.ts'
+import { formatFailure, lostNestedUnknown, runScenario, runSeed } from './library-fuzz.ts'
 import { createRng, genScenario } from './library-fuzz-gen.ts'
 import type { Scenario } from './library-fuzz-gen.ts'
 
@@ -87,10 +87,11 @@ test('the scrub of a removed memoir whose renamed survivor was edited since is n
 // a scrub that ran before the first retire dropped the removed id from its lists, and the retire then copied the removed memoir into `pre-v4`
 // (fixed in `library-imports.ts`, test there). Seeds 21830 and 22558 (plain generator) were a gap of the oracle: on a record the imports replaced,
 // an unknown key nested in a photo or a section that both versions had keeps the stored record's value (the pass-through's rule), and the oracle
-// expected the newer version's.
-test('the sweep after 5d: seeds 30632 (restores), 21830 and 22558 (no stories) pass in both lock modes', { timeout: 120000 }, async () => {
+// expected the newer version's. Seed 71085 (default generator) was another gap of the oracle: a stale build that does not know a field wrote a removed
+// copy's original version again without it, which the imports skip by the copy's time and the oracle did not count as the removed memoir.
+test('the sweep after 5d: seeds 30632 (restores), 21830 and 22558 (no stories) and 71085 pass in both lock modes', { timeout: 120000 }, async () => {
   for (const lockMode of ['locks', 'lease'] as const) {
-    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }]] as const) {
+    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }], [71085, {}]] as const) {
       const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, options))
       assert.ok(outcome.ok, outcome.ok ? '' : `seed ${seed} (${lockMode})\n${formatFailure(outcome.failure)}`)
     }
@@ -107,4 +108,39 @@ test('Keep on the older-Delete-all notice while a new Delete all is pending is a
     assert.ok(answered.some((line) => /LibraryClearPendingError/.test(String(line))), `${lockMode}: the answer was refused while the Delete all was pending\n${result.trace.join('\n')}`)
     assert.ok((result.stats.threw.LibraryClearPendingError ?? 0) > 0, lockMode)
   }
+})
+
+// The oracle for the imports' replace: the stored record's unknown nested keys must survive when the entry was merged (round 1 review of the sweep after 5d).
+test('lostNestedUnknown: an unknown key of a stored photo, section or music track must survive an edit of the entry', () => {
+  const stored = {
+    assets: [{ id: 'asset-1', name: 'a.jpg', dataUrl: 'data:1', secretAsset: 'keep me' }, { id: 'asset-2', name: 'b.jpg', dataUrl: 'data:2' }],
+    sections: [{ id: 'section-1', assetId: 'asset-1', caption: 'c', body: 'b', hiddenSection: 7 }],
+    musicTrack: { kind: 'upload', name: 'm', dataUrl: 'data:m', secretTrack: [1] },
+  }
+  const merged = () => ({
+    assets: [{ id: 'asset-1', name: 'renamed.jpg', dataUrl: 'data:1', secretAsset: 'keep me' }, { id: 'asset-2', name: 'b.jpg', dataUrl: 'data:2' }],
+    sections: [{ id: 'section-1', assetId: 'asset-1', caption: 'edited caption', body: 'b', hiddenSection: 7 }],
+    musicTrack: { kind: 'upload', name: 'm2', dataUrl: 'data:m', secretTrack: [1] },
+  })
+  assert.equal(lostNestedUnknown(stored, merged()), null, 'edited known fields, every unknown key kept')
+  const noPhotoKey = merged()
+  delete (noPhotoKey.assets[0] as Record<string, unknown>).secretAsset
+  assert.match(lostNestedUnknown(stored, noPhotoKey) ?? '', /assets\[asset-1\] key secretAsset/)
+  const noSectionKey = merged()
+  delete (noSectionKey.sections[0] as Record<string, unknown>).hiddenSection
+  assert.match(lostNestedUnknown(stored, noSectionKey) ?? '', /sections\[section-1\] key hiddenSection/)
+  const noTrackKey = merged()
+  delete (noTrackKey.musicTrack as Record<string, unknown>).secretTrack
+  assert.match(lostNestedUnknown(stored, noTrackKey) ?? '', /musicTrack key secretTrack/)
+  const otherValue = merged()
+  ;(otherValue.assets[0] as Record<string, unknown>).secretAsset = 'newer'
+  assert.match(lostNestedUnknown(stored, otherValue) ?? '', /secretAsset/, 'the stored value wins, not the newer version\'s')
+  // Not the same entry any more: a replaced photo (another data string), a repeated id, a new music track. The edit is written as it is.
+  const swapped = merged()
+  swapped.assets[0] = { id: 'asset-1', name: 'x.jpg', dataUrl: 'data:other' } as never
+  swapped.musicTrack = { kind: 'upload', name: 'm', dataUrl: 'data:other' } as never
+  assert.equal(lostNestedUnknown(stored, swapped), null)
+  const repeated = merged()
+  repeated.sections.push({ id: 'section-1', assetId: 'asset-2', caption: 'dup', body: '' } as never)
+  assert.equal(lostNestedUnknown(stored, repeated), null)
 })
