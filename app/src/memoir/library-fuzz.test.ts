@@ -88,10 +88,11 @@ test('the scrub of a removed memoir whose renamed survivor was edited since is n
 // (fixed in `library-imports.ts`, test there). Seeds 21830 and 22558 (plain generator) were a gap of the oracle: on a record the imports replaced,
 // an unknown key nested in a photo or a section that both versions had keeps the stored record's value (the pass-through's rule), and the oracle
 // expected the newer version's. Seed 71085 (default generator) was another gap of the oracle: a stale build that does not know a field wrote a removed
-// copy's original version again without it, which the imports skip by the copy's time and the oracle did not count as the removed memoir.
-test('the sweep after 5d: seeds 30632 (restores), 21830 and 22558 (no stories) and 71085 pass in both lock modes', { timeout: 120000 }, async () => {
+// copy's original version again without it, which the imports skip by the copy's time and the oracle did not count as the removed memoir. The first
+// fix of that counted every killed copy, so seed 90740 (a Delete all, then Add on the held memoirs) failed in turn: only a copy removed one at a time counts.
+test('the sweep after 5d: seeds 30632 (restores), 21830 and 22558 (no stories) 71085 and 90740 (restores) pass in both lock modes', { timeout: 120000 }, async () => {
   for (const lockMode of ['locks', 'lease'] as const) {
-    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }], [71085, {}]] as const) {
+    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }], [71085, {}], [90740, { restore: true }]] as const) {
       const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, options))
       assert.ok(outcome.ok, outcome.ok ? '' : `seed ${seed} (${lockMode})\n${formatFailure(outcome.failure)}`)
     }

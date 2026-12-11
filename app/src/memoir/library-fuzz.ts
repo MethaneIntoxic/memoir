@@ -420,9 +420,9 @@ class Ledger {
     if (origin !== undefined && this.deadKeys.has(this.keyOf(origin, fact.key))) return true
     // The memoir a copy was made of goes with the copy (the person removed that memoir, in the copy's id). A stale build that does not know a field
     // writes that version again without it, so its content differs from the copy's: the imports know it by its time (a `renamed` entry's `updatedAt`),
-    // and so does this.
+    // and so does this, for a copy the person removed one at a time (`removedIds`; a Delete all kills every version, and an Add answer brings back what it held).
     for (const [copy, from] of this.renamed) {
-      if (from === fact.id && (this.deadKeys.has(this.keyOf(copy, fact.key)) || this.deadPairs.has(this.pair(copy, fact.updatedAt)))) return true
+      if (from === fact.id && (this.deadKeys.has(this.keyOf(copy, fact.key)) || (this.removedIds.has(copy) && this.deadPairs.has(this.pair(copy, fact.updatedAt))))) return true
     }
     return this.twins.has(fact.id) && [...this.deadKeys].some((dead) => dead.endsWith(`\u0000${fact.key}`))
   }

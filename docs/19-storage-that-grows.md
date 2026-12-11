@@ -2679,7 +2679,9 @@ product, one is the oracle:
     renamed the second to a copy, which the person removed. A stale step 2 tab then wrote both versions again, without the `feeling`
     field it does not know. The imports skipped that version by the renamed entry's time (`unchanged`, as designed) and the oracle,
     which matched a removed copy by exact content, called it lost. `isDead` now also counts a version of the original id whose time is
-    the time of a removed copy.
+    the time of a copy the person removed one at a time (`removedIds`). A first version of this counted every dead copy, which made seed
+    90740 (`--restore`: Delete all, a stale tab, then Add on the held memoirs, whose older duplicate is still in `pre-v4`) fail in turn; a Delete
+    all kills every version, and Add brings back what it held, so only a one-by-one removal counts.
 - *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
   actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
   `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed
