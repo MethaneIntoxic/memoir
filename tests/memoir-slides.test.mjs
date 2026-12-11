@@ -59,6 +59,7 @@ test('exportInstagramFeedSlides renders 1080x1350 PNG entries in chapter order',
   assert.equal(manifest.width, 1080)
   assert.equal(manifest.height, 1350)
   assert.equal(manifest.slideCount, 3)
+  assert.equal(manifest.photoCount, 3)
 })
 
 test('renderInstagramFeedSlideFiles exposes ordered PNGs for native carousel sharing', async () => {
@@ -110,6 +111,9 @@ test('a closing day card is added after the photo images, in the zip, its manife
   ])
   const manifest = JSON.parse(new TextDecoder().decode(entries.get('manifest.json')))
   assert.equal(manifest.slideCount, 4)
+  // slideCount counts the card; photoCount is the photos alone.
+  assert.equal(manifest.photoCount, 3)
+  assert.equal(manifest.slides.filter((slide) => slide.kind === 'day-card').length, manifest.slideCount - manifest.photoCount)
   assert.deepEqual(manifest.slides[3], { index: 4, path: 'slides/04-train-window-keepsake-day.png', kind: 'day-card' })
   // The photo entries are as they were.
   assert.deepEqual(Object.keys(manifest.slides[0]), ['index', 'path', 'sectionId', 'assetId'])
@@ -124,9 +128,11 @@ test('no card is added when the app has nothing to put on it, so the files are a
     assert.equal(files.length, 3)
     const manifest = JSON.parse(new TextDecoder().decode(decodeZip(await exportInstagramFeedSlides(memoir, { renderSlide, renderDayCard })).get('manifest.json')))
     assert.equal(manifest.slideCount, 3)
+    assert.equal(manifest.photoCount, 3)
   }
   const manifest = JSON.parse(new TextDecoder().decode(decodeZip(plain).get('manifest.json')))
   assert.equal(manifest.slideCount, 3)
+  assert.equal(manifest.photoCount, 3)
   assert.equal(manifest.slides.some((slide) => 'kind' in slide), false)
 })
 

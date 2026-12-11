@@ -71,7 +71,9 @@ async function exportInstagramFeedSlides(memoir, options = {}) {
     width: INSTAGRAM_FEED_SLIDE_WIDTH,
     height: INSTAGRAM_FEED_SLIDE_HEIGHT,
     aspectRatio: '4:5',
+    // Every image in the zip, the closing card included; photoCount is the images that are a photo each.
     slideCount: slideFiles.length,
+    photoCount: slides.length,
     slides: [
       ...slides.map((slide) => ({
         index: slide.index,
@@ -120,7 +122,7 @@ async function renderInstagramFeedSlideFiles(memoir, options = {}) {
     })
   }
 
-  // A closing card with the day's own words, feeling and names. The app decides whether there is one (it knows when a
+  // A closing card with what the day wrote (the app chooses what goes on it). The app decides whether there is one (it knows when a
   // memoir is sealed); a renderer that returns nothing adds nothing.
   if (typeof options.renderDayCard === 'function') {
     const card = await options.renderDayCard()

@@ -93,6 +93,7 @@ test('the carousel ends with a card of the own words, the feeling and the places
   expect([...entries.keys()].filter((name) => name.startsWith('slides/'))).toHaveLength(4)
   const manifest = JSON.parse(new TextDecoder().decode(entries.get('manifest.json')))
   expect(manifest.slideCount).toBe(4)
+  expect(manifest.photoCount).toBe(3)
   expect(manifest.slides[3]).toMatchObject({ index: 4, kind: 'day-card' })
   expect(manifest.slides.slice(0, 3).some((slide: { kind?: string }) => slide.kind)).toBe(false)
 })
