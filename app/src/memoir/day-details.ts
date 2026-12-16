@@ -82,7 +82,19 @@ export function detailsLine(details: DayDetails, limit: number = MAX_NAMES_SHOWN
   ].filter(Boolean).join(' · ')
 }
 
-/** How big the slideshow's card sets a line of own words: a longer line is set smaller, so the card never has to scroll. */
+/** How long the slideshow shows a photo, at normal speed. The card shows at least this long. */
+export const SLIDE_BASE_MS = 5600
+/** The card stays longer when it has own words: this much for every character, up to CARD_MAX_MS. */
+export const CARD_MS_PER_CHARACTER = 15
+export const CARD_MAX_MS = 8000
+
+/** How long the slideshow's card stays on screen before it moves on: the photo time and 15 ms per character, up to 8 s, at the speed set. */
+export function cardDurationMs(ownWords: string, speed: number = 1): number {
+  const characters = Array.from(ownWords).length
+  return Math.round(Math.min(CARD_MAX_MS, SLIDE_BASE_MS + characters * CARD_MS_PER_CHARACTER) / speed)
+}
+
+/** How big the slideshow's card sets a line of own words: a longer line is set smaller (it scrolls only on a short screen or with large text). */
 export function ownWordsSize(text: string): 'is-short' | 'is-medium' | 'is-long' {
   return text.length <= 90 ? 'is-short' : text.length <= 180 ? 'is-medium' : 'is-long'
 }

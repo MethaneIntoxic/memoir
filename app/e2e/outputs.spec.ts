@@ -3,7 +3,7 @@ import { decodeZip } from '../../packages/memoir-core/zip-store.mjs'
 import { expectNoViolations } from './support/axe.ts'
 import { expect, openApp, saveOpenMemoir, seedFullMemoir, test, writeMemoir } from './support/app.ts'
 import { POSTER_SIZE, VIDEO_SIZE, drawnOn, drawnTexts, forgetDrawn, recordCanvasText, saveElementShot, saveShot, saveVideoEnd } from './support/canvas.ts'
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 
 // The new fields (own words, feeling, people and places) in the slideshow, the carousel images, the poster and the video, and the Share
 // dialog once a file is made (docs/20-browser-tests.md). The poster, the images and the video are drawn on a canvas, so the page is told to
@@ -70,7 +70,7 @@ test('the carousel ends with a card of the own words, the feeling and the places
   await openApp(page)
   await seedFullMemoir(page)
   // The row does not promise "one image per photo" when a last image is added.
-  expect(await carouselRowText(page)).toContain('One image per photo, and one for your day')
+  expect(await carouselRowText(page)).toContain('One image per photo, and one about your day')
   await makeFile(page, /Carousel images/, /^4 images ready$/)
 
   const drawn = await drawnTexts(page, POSTER_SIZE)
@@ -156,7 +156,7 @@ test('a memoir with none of the three fields makes the same outputs as before: n
 
   const row = await carouselRowText(page)
   expect(row).toContain('One image per photo')
-  expect(row).not.toContain('for your day')
+  expect(row).not.toContain('your day')
   await makeFile(page, /Poster/, /^Poster ready$/)
   const poster = await drawnTexts(page, POSTER_SIZE)
   expect(poster.join('\n')).not.toMatch(/Felt|With |In your/)
@@ -231,6 +231,11 @@ test('the slideshow ends with a card; its keys, steps and focus work as before, 
   await expect(slideshow).toHaveCount(0)
   await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeFocused()
 })
+
+/** Focus is on something inside the dialog, and not on the page's <body>. */
+async function focusInside(dialog: Locator): Promise<boolean> {
+  return dialog.evaluate((element) => document.activeElement !== document.body && element.contains(document.activeElement))
+}
 
 const LONG_WORDS =
   'We walked down to the water before anyone else was up, and the whole harbour smelled of salt and warm bread. I want to remember it exactly.'
@@ -307,13 +312,22 @@ test('the slideshow card can be read in full on a short screen and with large te
   await card.evaluate((element) => { element.scrollTop = 0 })
   await page.keyboard.press('ArrowDown')
   await expect.poll(() => card.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  // Space scrolls the card it is on, as it does any scrolling region, and does not start or stop the show.
+  await card.evaluate((element) => { element.scrollTop = 0 })
+  await page.keyboard.press('Space')
+  await expect.poll(() => card.evaluate((element) => element.scrollTop)).toBeGreaterThan(0)
+  await expect(slideshow.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
+  await expect(card).toBeFocused()
+  // Leaving the card by a key: focus goes to the button for that way, not to the page behind. Then back, and round with Tab.
   await page.keyboard.press('ArrowLeft')
   await expect(slideshow.getByText(/· 3 of 4/)).toBeVisible()
+  await expect(slideshow.locator('.cinema-controls').getByRole('button', { name: 'Previous', exact: true })).toBeFocused()
   await page.keyboard.press('ArrowRight')
   await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  await expect(slideshow.locator('.cinema-controls').getByRole('button', { name: 'Previous', exact: true })).toBeFocused()
   for (let step = 0; step < 12; step += 1) {
     await page.keyboard.press('Tab')
-    expect(await slideshow.evaluate((element) => element.contains(document.activeElement))).toBe(true)
+    expect(await focusInside(slideshow), `Tab step ${step + 1}`).toBe(true)
   }
 
   // Large text: the same card with everything bigger.
@@ -325,6 +339,105 @@ test('the slideshow card can be read in full on a short screen and with large te
   await page.setViewportSize({ width: 740, height: 900 })
   await expectCardReadable(page, 'tall screen')
   expect(await card.evaluate((element) => element.scrollHeight <= element.clientHeight)).toBe(true)
+})
+
+test('keyboard focus stays inside the slideshow when the card comes and goes', async ({ page }) => {
+  await openApp(page)
+  await seedFullMemoir(page)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await slideshow.getByRole('button', { name: 'Pause' }).click()
+  const card = slideshow.locator('.cinema-card')
+  const next = slideshow.locator('.cinema-controls').getByRole('button', { name: 'Next', exact: true })
+  const previous = slideshow.locator('.cinema-controls').getByRole('button', { name: 'Previous', exact: true })
+
+  // (a) On the last photo, the invisible Next tap zone has focus and is pressed: the card takes its place, and focus goes to the card.
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await expect(slideshow.getByText(/· 3 of 4/)).toBeVisible()
+  const nextZone = slideshow.locator('.cinema-tap-zones button').nth(1)
+  await nextZone.focus()
+  await expect(nextZone).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  await expect(card).toBeFocused()
+  expect(await focusInside(slideshow)).toBe(true)
+
+  // The same by key: the previous tap zone, then Right.
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await slideshow.locator('.cinema-tap-zones button').nth(0).focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  await expect(card).toBeFocused()
+
+  // (b) Leaving the card while it has focus: Left goes back to the last photo, with focus on Previous.
+  await page.keyboard.press('ArrowLeft')
+  await expect(slideshow.getByText(/· 3 of 4/)).toBeVisible()
+  await expect(previous).toBeFocused()
+  // Right from the card goes on round to the first photo, with focus on Next.
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await card.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(slideshow.getByText(/· 1 of 4/)).toBeVisible()
+  await expect(next).toBeFocused()
+  // The footer buttons themselves keep their focus as the card comes and goes.
+  await page.keyboard.press('Enter')
+  await expect(slideshow.getByText(/· 2 of 4/)).toBeVisible()
+  await expect(next).toBeFocused()
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+  await next.focus()
+  await page.keyboard.press('Enter')
+  await expect(slideshow.getByText(/· 1 of 4/)).toBeVisible()
+  await expect(next).toBeFocused()
+
+  // Every key leaves focus in the dialog, never on the page.
+  for (const key of ['ArrowRight', 'ArrowRight', 'ArrowRight', 'ArrowLeft', 'Tab', 'ArrowRight', 'Shift+Tab', 'ArrowLeft']) {
+    await page.keyboard.press(key)
+    expect(await focusInside(slideshow), `after ${key}`).toBe(true)
+  }
+})
+
+// The card stays for the photo time and 15 ms for every character, up to 8 s (day-details.ts), at the speed set, and does not move on while
+// the person has it focused or has scrolled it. 136 characters at 1.35 times: 5.7 s (the plain photo time at that speed is 4.1 s).
+test('the slideshow card stays long enough to read, and waits while it is focused or scrolled', async ({ page }) => {
+  test.setTimeout(120_000)
+  await page.setViewportSize({ width: 740, height: 360 })
+  await openApp(page)
+  await seedFullMemoir(page, { ownWords: LONG_WORDS })
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await slideshow.getByRole('button', { name: /^Change speed/ }).click()
+  await expect(slideshow.getByRole('button', { name: 'Change speed, now 1.35×' })).toBeVisible()
+  const card = slideshow.locator('.cinema-card')
+  const onCard = slideshow.getByText(/· 4 of 4/)
+  const first = slideshow.getByText(/· 1 of 4/)
+
+  // Not held: longer than a photo's 4.1 s, and on its way after the 5.7 s.
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await expect(card).toBeVisible()
+  await slideshow.getByRole('button', { name: 'Close slideshow' }).focus()
+  const arrived = Date.now()
+  await page.waitForTimeout(4800)
+  await expect(onCard).toBeVisible()
+  await expect(first).toBeVisible({ timeout: 4000 })
+  expect(Date.now() - arrived).toBeGreaterThan(5000)
+
+  // Held while it has focus: well past the time it needs.
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await card.focus()
+  await page.waitForTimeout(7000)
+  await expect(onCard).toBeVisible()
+  await expect(card).toBeFocused()
+  // And on its way again once focus has left it.
+  await slideshow.getByRole('button', { name: 'Close slideshow' }).focus()
+  await expect(first).toBeVisible({ timeout: 9000 })
+
+  // Held once it has been scrolled, even without focus.
+  await slideshow.getByRole('button', { name: 'Go to the last card' }).click()
+  await slideshow.getByRole('button', { name: 'Close slideshow' }).focus()
+  await card.evaluate((element) => { element.scrollTop = 40 })
+  await page.waitForTimeout(7000)
+  await expect(onCard).toBeVisible()
 })
 
 test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {
@@ -357,6 +470,11 @@ test('a memoir whose only field is people makes no card and no line in the files
   await expect(page.getByText('All changes saved')).toBeVisible()
   await page.getByRole('button', { name: 'Done' }).click()
   await expect(page.getByRole('button', { name: 'Saved', exact: true })).toBeVisible()
+
+  // There is nothing for a file's card to say, so the row does not promise one (the slideshow's card, with the names, is another matter).
+  const row = await carouselRowText(page)
+  expect(row).toContain('One image per photo')
+  expect(row).not.toContain('your day')
 
   await makeFile(page, /Poster/, /^Poster ready$/)
   const poster = await drawnTexts(page, POSTER_SIZE)

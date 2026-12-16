@@ -8,6 +8,9 @@ import {
   namesText,
   ownWordsSize,
   sharedFileDetails,
+  CARD_MAX_MS,
+  SLIDE_BASE_MS,
+  cardDurationMs,
 } from './day-details.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
@@ -155,4 +158,27 @@ test('a memoir whose only field is people has nothing to put in a shared file', 
 
 test('a sealed memoir still has nothing in a shared file', () => {
   assert.deepEqual(sharedFileDetails(make({ ...FULL, sealedUntil: SEALED }), TODAY), NO_DETAILS)
+})
+
+test('the slideshow card stays the photo time and 15 ms for every character, up to 8 seconds, at the speed set', () => {
+  assert.equal(SLIDE_BASE_MS, 5600)
+  assert.equal(cardDurationMs(''), 5600)
+  assert.equal(cardDurationMs('x'.repeat(100)), 7100)
+  assert.equal(cardDurationMs('x'.repeat(136)), 7640)
+  // The cap, and nothing past it.
+  assert.equal(cardDurationMs('x'.repeat(160)), CARD_MAX_MS)
+  assert.equal(cardDurationMs('x'.repeat(5000)), CARD_MAX_MS)
+  // The speed scales all of it, the cap included.
+  assert.equal(cardDurationMs('x'.repeat(100), 1.35), Math.round(7100 / 1.35))
+  assert.equal(cardDurationMs('', 0.75), Math.round(5600 / 0.75))
+  assert.equal(cardDurationMs('x'.repeat(5000), 1.35), Math.round(8000 / 1.35))
+  // Never shorter than a photo gets, and longer with every character until the cap.
+  let last = 0
+  for (const length of [0, 1, 10, 50, 100, 160, 400]) {
+    const ms = cardDurationMs('x'.repeat(length))
+    assert.ok(ms >= last && ms >= SLIDE_BASE_MS && ms <= CARD_MAX_MS, `${length}: ${ms}`)
+    last = ms
+  }
+  // A letter with its accent, or an emoji, is counted as the code points it is made of, not as bytes.
+  assert.equal(cardDurationMs('\u{1F600}'), 5600 + 15)
 })

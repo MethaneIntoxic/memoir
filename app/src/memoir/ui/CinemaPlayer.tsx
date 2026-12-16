@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { createPortal } from 'react-dom'
 import type { MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
-import { detailsLine, hasDayDetails, ownWordsSize, type DayDetails } from '../day-details.ts'
+import { SLIDE_BASE_MS, cardDurationMs, detailsLine, hasDayDetails, ownWordsSize, type DayDetails } from '../day-details.ts'
 import { hasSystemModifier, isComposingKey, isDismissKey, isNamedKey, letterOf } from '../keys.ts'
 import type { Memoir } from '../types.ts'
 import {
@@ -51,11 +51,20 @@ export function CinemaPlayer({
   const [elapsedRatio, setElapsedRatio] = useState(0)
   const overlayRef = useRef<HTMLDivElement>(null)
   const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const previousButtonRef = useRef<HTMLButtonElement>(null)
+  const nextButtonRef = useRef<HTMLButtonElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  const previousIndexRef = useRef(currentIndex)
+  // The step the card was focused or scrolled at: while the person is reading it, it does not move on by itself.
+  const [focusedAt, setFocusedAt] = useState<number | null>(null)
+  const [scrolledAt, setScrolledAt] = useState<number | null>(null)
 
   const speed = SPEED_OPTIONS[speedIdx] ?? 1
-  const slideDurationMs = Math.round(5600 / speed)
-  // Past the last photo is the card (when there is one).
+  // Past the last photo is the card (when there is one), which stays longer when it has words to read.
   const activeSlide = slides[currentIndex]
+  const onCard = hasCard && currentIndex === slides.length
+  const slideDurationMs = onCard ? cardDurationMs(details?.ownWords ?? '', speed) : Math.round(SLIDE_BASE_MS / speed)
+  const heldForReading = onCard && (focusedAt === currentIndex || scrolledAt === currentIndex)
 
   const goToIndex = (nextIndex: number) => {
     setElapsedRatio(0)
@@ -63,7 +72,7 @@ export function CinemaPlayer({
   }
 
   useEffect(() => {
-    if (!isPlaying || !total) {
+    if (!isPlaying || !total || heldForReading) {
       return
     }
 
@@ -90,7 +99,7 @@ export function CinemaPlayer({
     return () => window.cancelAnimationFrame(rafId)
     // Intentionally drive RAF loop by slide change, play toggle, and speed
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [currentIndex, isPlaying, slideDurationMs, total])
+  }, [currentIndex, isPlaying, slideDurationMs, total, heldForReading])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -120,8 +129,8 @@ export function CinemaPlayer({
           first.focus()
         }
       } else if (isNamedKey(event, 'Space')) {
-        // A focused control handles Space itself (Close, Play, speed, ...).
-        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) {
+        // A focused control handles Space itself (Close, Play, speed, ...), and the card scrolls with it.
+        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea, .cinema-card')) {
           return
         }
         event.preventDefault()
@@ -147,6 +156,26 @@ export function CinemaPlayer({
       document.body.style.overflow = previousOverflow
     }
   }, [])
+
+  // The card and the tap zones come and go with the step. When the element that had focus goes, so would focus (to <body>, outside the
+  // dialog's reach): put it where the person is. Onto the card when they arrive at it from a tap zone, and onto Next or Previous
+  // when they leave it by a key or the timer while it was focused. Focus that is still somewhere in the dialog is left alone.
+  useLayoutEffect(() => {
+    const before = previousIndexRef.current
+    previousIndexRef.current = currentIndex
+    if (before === currentIndex) return
+    // Leaving a step forgets that it was being read: coming back to the card starts it afresh.
+    setFocusedAt(null)
+    setScrolledAt(null)
+    if (!hasCard) return
+    const active = document.activeElement
+    if (active && active !== document.body) return
+    if (currentIndex === slides.length) {
+      cardRef.current?.focus()
+    } else if (before === slides.length) {
+      ;(currentIndex === before - 1 ? previousButtonRef : nextButtonRef).current?.focus()
+    }
+  }, [currentIndex, hasCard, slides.length])
 
   // Move focus into the overlay, make the app behind inert, and put everything back on close.
   useEffect(() => {
@@ -257,7 +286,18 @@ export function CinemaPlayer({
           </div>
         ) : details ? (
           // Taller than the stage on a short screen or with large text: it scrolls, and the keyboard can reach it.
-          <div key="day-card" className="cinema-card" style={dayStyle} role="region" aria-label="About this day" tabIndex={0}>
+          <div
+            key="day-card"
+            ref={cardRef}
+            className="cinema-card"
+            style={dayStyle}
+            role="region"
+            aria-label="About this day"
+            tabIndex={0}
+            onFocus={() => setFocusedAt(currentIndex)}
+            onBlur={() => setFocusedAt(null)}
+            onScroll={() => setScrolledAt(currentIndex)}
+          >
             {details.ownWords ? (
               <>
                 <h3 className="cinema-card-label">In your words</h3>
@@ -271,6 +311,7 @@ export function CinemaPlayer({
 
       <footer className="cinema-controls">
         <button
+          ref={previousButtonRef}
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex - 1 + total) % total)}
@@ -290,6 +331,7 @@ export function CinemaPlayer({
         </button>
 
         <button
+          ref={nextButtonRef}
           type="button"
           className="cinema-btn"
           onClick={() => goToIndex((currentIndex + 1) % total)}

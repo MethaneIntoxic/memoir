@@ -367,7 +367,7 @@ export function ShareExportDialog({
               <section className="share-group" aria-labelledby="share-post-heading">
                 <h3 className="label" id="share-post-heading">Post it</h3>
                 <ul>
-                  {optionRow('slides', 'Carousel images', hasDayCard ? 'One image per photo, and one for your day' : 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
+                  {optionRow('slides', 'Carousel images', hasDayCard ? 'One image per photo, and one about your day' : 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
                   {optionRow('reel', 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
                   {optionRow('poster', 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
                 </ul>
