@@ -82,14 +82,14 @@ async function blockOutsideWorld(context: BrowserContext, problems: string[]): P
 }
 
 /** Everything a context needs before its first page: nothing leaves the machine, the API is mocked, the clock stands still. */
-async function prepareContext(context: BrowserContext, problems: string[]): Promise<void> {
+export async function prepareContext(context: BrowserContext, problems: string[]): Promise<void> {
   await blockOutsideWorld(context, problems)
   await mockWritingApi(context, problems)
   await context.clock.setFixedTime(FIXED_NOW)
 }
 
 /** Writes down everything a page complains about. The console's line for a failed request is let through only for an expected failure. */
-function watchPage(page: Page, problems: string[], expected: readonly ExpectedFailure[]): void {
+export function watchPage(page: Page, problems: string[], expected: readonly ExpectedFailure[]): void {
   page.on('pageerror', (error) => problems.push(`page error: ${error.message}`))
   page.on('response', (response) => {
     const url = new URL(response.url())
