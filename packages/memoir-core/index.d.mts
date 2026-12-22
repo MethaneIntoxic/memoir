@@ -153,8 +153,31 @@ export type MemoirSlide = {
   asset: Asset
 }
 
+export const INSTAGRAM_FEED_SLIDE_WIDTH: 1080
+export const INSTAGRAM_FEED_SLIDE_HEIGHT: 1350
+
 export type InstagramFeedSlideExportOptions = {
   renderSlide: (slide: MemoirSlide) => Uint8Array | Promise<Uint8Array>
+  /** Makes the closing card (what the app puts on it) after the photo images; nothing back means no card. */
+  renderDayCard?: () => Uint8Array | null | undefined | Promise<Uint8Array | null | undefined>
+}
+
+/** The manifest.json in the carousel zip. */
+export type InstagramFeedSlideManifest = {
+  format: string
+  generatedAt: string
+  title: string
+  width: number
+  height: number
+  aspectRatio: '4:5'
+  /** Every image in the zip, the closing card included. */
+  slideCount: number
+  /** The images that are a photo each: slideCount, less the closing card when there is one. */
+  photoCount: number
+  slides: Array<
+    | { index: number; path: string; sectionId: string; assetId: string }
+    | { index: number; path: string; kind: 'day-card' }
+  >
 }
 
 export type InstagramFeedSlideFile = {

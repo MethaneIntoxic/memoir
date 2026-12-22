@@ -1,5 +1,5 @@
 import { expectNoViolations } from './support/axe.ts'
-import { expect, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, test, writeMemoir } from './support/app.ts'
+import { expect, mockStorageEstimate, openApp, openButtonFor, saveOpenMemoir, seedFullMemoir, test, writeMemoir } from './support/app.ts'
 import { samplePhotos } from './support/png.ts'
 import type { Page } from '@playwright/test'
 
@@ -10,20 +10,9 @@ async function toLibrary(page: Page) {
   await page.getByRole('button', { name: 'Library', exact: true }).first().click()
 }
 
-/** A saved memoir with a note, own words, a feeling and two people, so every screen has something on it. */
+/** A saved memoir with a note, own words, a feeling, a person and a place, so every screen has something on it. */
 async function seedMemoir(page: Page, day?: string) {
-  await writeMemoir(page, { notes: 'Rained in the afternoon.', ownWords: 'The smell of the market.', day })
-  await page.getByRole('button', { name: 'Good', exact: true }).click()
-  await saveOpenMemoir(page)
-  await page.getByRole('button', { name: 'Edit', exact: true }).click()
-  await page.getByLabel('People', { exact: true }).fill('Maya')
-  await page.getByLabel('People', { exact: true }).press('Enter')
-  await page.getByLabel('Places', { exact: true }).fill('Lisbon')
-  await page.getByLabel('Places', { exact: true }).press('Enter')
-  await page.getByRole('button', { name: 'Save', exact: true }).click()
-  await expect(page.getByText('All changes saved')).toBeVisible()
-  await page.getByRole('button', { name: 'Done' }).click()
-  await expect(page.getByRole('button', { name: 'Saved', exact: true })).toBeVisible()
+  await seedFullMemoir(page, { day, people: ['Maya'] })
 }
 
 test('accessibility: first launch and writing a memoir', async ({ page }) => {

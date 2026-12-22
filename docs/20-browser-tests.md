@@ -48,6 +48,7 @@ From the repository root, `npm run e2e` does the same.
 | `journey.spec.ts` | First launch with an empty library. Writing a memoir with a note, three photos and own words; adding a feeling (Reader) and people (Editor); editing; reload; the memoir is still there. A sealed memoir (the date is refused if it is today; the Library and Reader show only the seal; opening early asks first; on the day it opens). Delete one memoir (cancel, then confirm), then Delete all (cancel, then confirm, also after a reload). Backup to a file and restore in a fresh profile, with and without a password (a wrong password is refused). Settings, including the storage line ("About 41 MB used. About 2 GB of space left."). The low-storage bar (`navigator.storage.estimate` is mocked) and "Not now". The backup reminder (a date in localStorage) and clearing it by backing up. |
 | `a11y.spec.ts` | axe-core on: Library (empty, with memoirs, with the low-storage bar, with the reminder, with a sealed memoir, year view), New memoir (empty and with photos and details), Reader (not saved, saved, sealed), Editor, Settings (also with the password fields and after a backup), and every dialog (Share, slideshow, Seal also with its error, Delete all, a day with two memoirs, Month book, the backup password question also with a wrong password). Also in dark colours and on a 390 px wide screen. |
 | `dialogs.spec.ts` | Focus traps, see below. |
+| `outputs.spec.ts` | The own words, feeling, people and places in every output, for a memoir that has all of them: the slideshow's last card (steps, keys, focus and axe as before; it keeps the names), the carousel's last image (the tray says 4 images; the zip's manifest marks it `day-card`; no names), the poster (six people typed and none drawn, no count; long words shown whole, Hebrew set from the right), the video (its closing frame; no names), a memoir whose only field is people (no card and no line in the files, a card in the slideshow), and the Share dialog's finished state for images, poster and video under axe. A memoir with none of the fields makes the same three images and no card. A sealed memoir offers no output and shows none of its words. The canvas outputs cannot be read from the page, so the page is told to write down every `fillText` call (`support/canvas.ts`) and the tests read what was drawn. |
 | `keyboard.spec.ts` | A memoir made and saved with the keyboard alone (the system file chooser aside). Every Tab stop on each main screen shows a focus ring. Undo and redo on QWERTY, AZERTY, Dvorak and Russian layouts, not inside a text field, not while an input method composes. The slideshow's keys (Space, arrows, M). |
 
 ## Accessibility check (axe)
@@ -81,7 +82,7 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
   link would be a change to the look of every screen.
 - The browser's own `confirm()` boxes (delete one memoir, open a sealed memoir early, discard unsaved changes) are not Memoir's dialogs and
   are not scanned or trapped.
-- Not covered: the Share dialog once a poster, slides or video are made (the next part of this epic changes those); the print preview; a
+- Not covered: the print preview; a
   screen reader itself (axe checks rules, not what a person hears); Windows high-contrast mode; Firefox and Safari (Chromium only).
 
 ## Dialogs
@@ -132,7 +133,48 @@ One module, `app/src/memoir/keys.ts`. Two rules:
 
 There is no Save shortcut (Ctrl + S) in the app today; if one is added it belongs in the letter group above.
 
+## The new fields in the outputs
+
+What the slideshow, the carousel images, the poster and the video show of a day beyond its photos: the person's own words, how it felt, and who
+and where it was with. One reader, `memoir/day-details.ts`, for all four: `dayDetails` for the slideshow, which is watched on the device, and
+`sharedFileDetails` (the same, with the people taken out) for the three drawn files that can be sent on. The web page takes the same rule
+(`withoutPeople`). Pure layout in `memoir/day-layout.ts` and `memoir/canvas-text.ts`,
+checked by `day-layout.test.ts`, `canvas-text.test.ts`, `day-details.test.ts` and `day-outputs.test.ts`.
+
+| Output | What it shows | When there is nothing to show |
+| --- | --- | --- |
+| Slideshow | One more step after the last photo: a card on the day's colour with "In your words", the words as typed, and one line "Felt good · With Maya, Sam · In Lisbon" (the only output with names). Own words are set smaller when long. On a short screen or with large text the card scrolls instead of cutting text off: it is a labelled region the keyboard can reach, centred only while it fits (`outputs.spec.ts` opens it at 740 by 360 and at 200% text). While it shows, the arrows say "Previous" and "Next", and the tap zones are not drawn over it. Focus never falls to the page: arriving at the card from a tap zone puts focus on the card, and leaving it (a key or the timer) puts focus on the footer's Next or Previous. Space on a card with more to read scrolls it (otherwise it pauses and plays, as elsewhere). The card stays for the photo time (5.6 s) and 15 ms for every character, up to 8 s, at the speed set (`cardDurationMs`), and does not move on while it has focus or has been scrolled; Play lets go of a scrolled card. Where the player moved focus to the card itself, it waits only if the focus ring shows (keyboard use), so a click or tap through the photos does not stop the show there. Same pacing, controls, keys and focus trap; the progress bar gets a step "Go to the last card". | No card, no step: exactly as before. |
+| Carousel images | A last image, `NN-title-day.png`: the date band, the title, the own words as large as they fit, and the line "Felt good · In Lisbon". The zip's `manifest.json` counts it in `slideCount`, gives `photoCount` for the photos alone, and marks it `kind: "day-card"`. The Share row says "One image per photo, and one about your day" when there is a card. | No extra image. |
+| Poster | The line "Felt good · In Lisbon" under "3 photos · Romantic" in the day-coloured header, and the own words in a block under the photos (a 2 px rule, then the text), above the quote. | No line, no block, no gap: the poster lays out to the pixel as it did (`day-layout.test.ts` compares it with the old arithmetic). |
+| Video | The last frame (date and title on the day's colour) also carries the own words and the line "Felt good · In Lisbon". It stays 2 s, and with own words 15 ms more for every character, up to 6 s. | The last frame is the date and title alone. |
+
+Rules, held by the unit tests:
+
+- **Shared files leave out people's names.** The poster, the carousel images (the day card too), the video and the web page never carry a name from
+  the People field, and never a count ("With 3 people"); feeling, places and own words stay. It is a fixed rule with no setting, in `withoutPeople`:
+  the web page is rendered from that copy of the memoir, and `sharedFileDetails`, the only reader the three drawn files use, reads through it
+  (`day-outputs.test.ts` checks that by reading their source; `outputs.spec.ts` downloads the web page). A memoir whose only field is people gets no
+  card and no poster line, and the same web page as one with none of the fields. The print view (on a phone too, where it is handed over as an HTML
+  file), the Month book and the backup files (with the `memoir.html` inside a `.memoir` file) are the person's own copies and still list every
+  name. Names typed into the title, captions or own words are text and stay as written.
+- **In the slideshow, people are counted past three**: "With Mum, Sam, Jo and 4 more". One name over the limit is named, not counted ("and 1 more" says less). Twenty
+  names stay one short line. A line of names is wrapped to two lines at most and ends in "…" if it still does not fit; a break on " · " takes the dot.
+- **Own words are kept as typed.** Line breaks stay line breaks (blank lines are dropped on an image). The words are set in the largest size that shows
+  all of them; only when the smallest does not fit are they cut, with "…" on the last line. A word wider than a line is broken between characters,
+  never inside one (an accented letter, a flag or a joined emoji is one).
+- **Right to left**: text whose first letter is Hebrew, Arabic or another right to left script is set from the right edge on the canvas
+  (`direction = "rtl"`), and is `dir="auto"` in the slideshow.
+- **The poster's photos keep a minimum height** (110 px). If the grid would get shorter, the quote loses lines first, then the line under the
+  title (to one line), then the own words (down to two lines), and last the quote goes altogether. That holds up to about 18 photos with the credit
+  and a long quote (about 21 without the credit, 24 with no fields at all). Past that the cells get smaller than 110 px rather than drop a photo: the poster
+  is every photo on one image. The app makes memoirs of a handful of photos, but an imported `.memoir` file has no cap (`day-layout.test.ts`, 20 and 200 photos).
+- **Sealed memoirs**: every output refuses a sealed memoir (`MEMOIR_SEALED`), and the readers (`dayDetails`) give nothing back for one that is
+  still sealed. A test (`test-support/stored-field-reads.ts`) checks that no output module reads `ownWords`, `feeling`, `people` or `places` from a memoir itself, by property, by brackets or by destructuring, or calls the sealed-aware readers; only `day-details.ts` does.
+- **Nothing leaves the device**: the fields go into the file or the screen the person asked for. They are not sent to the AI (docs/19, own words), and
+  the web page already carries them (without the names), and print preview and Month book with the names.
+
+Pictures of each output are made by `MEMOIR_E2E_SHOTS=<folder> npm run e2e:run -- e2e/outputs.spec.ts`; nothing is written without that.
+
 ## Not part of this
 
-The new fields (people, feeling, own words) in the slideshow, poster, video and slides are the next part of the epic. Their screens and
-the Share dialog's finished-file state should get axe scans when they change.
+Nothing is deferred: the Share dialog's finished states (images, poster, video) are scanned in `outputs.spec.ts`.
