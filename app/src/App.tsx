@@ -85,7 +85,7 @@ import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
 import { PartialArchiveClearError, readApiBase, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
 import { clearArchiveStorage, getLibraryFacade, updateArchive, type ArchiveView } from './memoir/library-facade.ts'
 import { scheduleLibraryMaintenance } from './memoir/library-maintenance.ts'
-import { describeStorageRefusal } from './memoir/library-facade-copy.ts'
+import { describeNoticeRefusal, describeStorageRefusal } from './memoir/library-facade-copy.ts'
 import { StorageGateScreen, StorageNotices } from './memoir/ui/StorageNotices.tsx'
 import {
   describeSharedStatus,
@@ -1718,7 +1718,9 @@ function App() {
     try {
       await answer()
     } catch (error) {
-      showToast(describeStorageRefusal(error) ?? "Couldn't do that. Try again.", true)
+      // A refusal because a Delete all has not finished puts up its own screen ("Delete all not finished", with Try again): not also a toast.
+      if (library.state().clear !== null) return
+      showToast(describeNoticeRefusal(error) ?? "Couldn't do that. Try again.", true)
     } finally {
       setStorageBusy(false)
     }

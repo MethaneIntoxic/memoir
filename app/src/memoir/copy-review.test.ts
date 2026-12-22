@@ -30,6 +30,7 @@ import {
   describeOldHeld,
   describeOldRemoved,
   describeReadOnly,
+  describeNoticeRefusal,
   describeStorageRefusal,
   LIBRARY_NOT_FOUND,
   LOCAL_KEYS_LEFT_NOTICE,
@@ -37,6 +38,7 @@ import {
   OLD_DELETE_ALL_BODY,
   OLD_DELETE_ALL_TITLE,
 } from './library-facade-copy.ts'
+import { ImportsAnswerSkippedError } from './library-imports.ts'
 import { LibraryClearedBaseError, LibraryClearedDuringRestoreError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError } from './library-store.ts'
 import { describeSaveFailureLine, describeSaveProblem, BACKUP_NUDGE_MESSAGE } from './save-problem.ts'
@@ -143,6 +145,14 @@ test('5a: the gate screens follow the wording rules', () => {
   }
 })
 
+test('the refusals of an answer to a notice follow the wording rules', () => {
+  for (const reason of ['newer-format', 'unreadable-meta', 'unavailable', 'old-clear-pending', 'not-authoritative', 'damaged', 'clear-pending'] as const) {
+    const line = describeNoticeRefusal(new ImportsAnswerSkippedError(reason))
+    assert.notEqual(line, null, reason)
+    assertPlainCopy(line as string)
+  }
+})
+
 test('5a: what a refusal says follows the wording rules, and names no memoir', () => {
   const errors = [
     new LibraryClearPendingError(),
@@ -155,10 +165,11 @@ test('5a: what a refusal says follows the wording rules, and names no memoir', (
     new LibraryOpenError('newer-version', 'x'),
   ]
   for (const error of errors) {
-    const line = describeStorageRefusal(error)
-    assert.notEqual(line, null, error.name)
-    assertPlainCopy(line as string)
-    assert.doesNotMatch(line as string, /\bm1\b/, 'the id of a record is not shown')
+    for (const line of [describeStorageRefusal(error), describeNoticeRefusal(error)]) {
+      assert.notEqual(line, null, error.name)
+      assertPlainCopy(line as string)
+      assert.doesNotMatch(line as string, /\bm1\b/, 'the id of a record is not shown')
+    }
   }
 })
 

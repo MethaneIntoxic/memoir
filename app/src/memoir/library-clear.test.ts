@@ -1149,6 +1149,36 @@ test('Remove all runs the new Delete all: everything goes, the v1 marker too, an
   assert.ok(fake.view(CLIENT, ARCHIVE).get(LIVE))
 })
 
+test('Keep while a Delete all is pending is refused with LibraryClearPendingError and touches nothing; Remove all finishes that Delete all', async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  oldDeleteAll(fake)
+  const notice = async () => ((metaValue(fake, 'notices') ?? []) as Notice[]).filter(({ kind }) => kind === 'old-delete-all').map((one) => (one as { state: string }).state)
+  assert.equal((await page(browser).clear.open()).raised, true)
+  // A new Delete all that stopped after its first commit: the intent is in, nothing else has happened.
+  fake.crashAfterCommit(1)
+  assert.equal((await fake.runUntilCrash(page(browser).clear.deleteAll())).crashed, true)
+  fake.restart()
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY))
+  const before = JSON.stringify([metaValue(fake, 'library'), metaValue(fake, 'notices'), fake.view(CLIENT, ARCHIVE).keys()])
+
+  // Keep is not an answer to give while everything is about to be removed: the typed refusal, so the facade can word it.
+  const refused = await page(browser).clear.keepAfterOldDeleteAll().then(() => null, (error: unknown) => error)
+  assert.ok(refused instanceof LibraryClearPendingError, String(refused))
+  assert.equal(refused.name, 'LibraryClearPendingError')
+  assert.equal(JSON.stringify([metaValue(fake, 'library'), metaValue(fake, 'notices'), fake.view(CLIENT, ARCHIVE).keys()]), before, 'nothing was written')
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY), 'the Delete all is still waiting for its replay')
+  assert.deepEqual(await notice(), ['open'], 'the notice was not marked kept')
+  assert.equal(fake.view(CLIENT, ARCHIVE).get(LIVE), undefined, 'and no sentinel went over the old record')
+
+  // Remove all is a Delete all: it does not refuse, it finishes the one that was begun.
+  const result = await page(browser).clear.removeAfterOldDeleteAll()
+  assert.equal(result.resumed, true)
+  await assertCleared(browser, 'authoritative')
+
+  // After the replay the notice is gone with everything else, so there is nothing for Keep to answer.
+  assert.deepEqual(await notice(), [])
+})
+
 // ---------------------------------------------------------------------------------------------------
 // The watermark (3.6)
 

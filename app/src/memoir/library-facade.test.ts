@@ -4,15 +4,17 @@ import assert from 'node:assert/strict'
 import test, { afterEach, mock } from 'node:test'
 import { createFakeBrowser } from '../test-support/fake-idb.ts'
 import { installFakeNavigator } from '../test-support/fake-navigator.ts'
+import { ImportsAnswerSkippedError } from './library-imports.ts'
 import { createLibraryFacade, getLibraryFacade, GATE_DAYS, MIGRATE, type FacadeOptions, type LibraryFacade } from './library-facade.ts'
 import { buildSentinel, isSentinel } from './library-clear.ts'
 import { runLibraryBackup, runLibraryRestore, sealedClashKind } from './backup-flow.ts'
 import { runLibraryBackup as runLibraryBackupBefore5b, runLibraryRestore as runLibraryRestoreBefore5b } from './old-builds/pre5b/backup-flow.ts'
-import { describeStorageRefusal } from './library-facade-copy.ts'
+import { describeNoticeRefusal, describeStorageRefusal } from './library-facade-copy.ts'
 import { createLibrary, LibraryNotAuthoritativeError, LibraryRecordError, mergeProgressOf } from './library-ops.ts'
 import {
   CLEAR_INTENT_KEY,
   createLibraryStore,
+  LibraryClearPendingError,
   LIBRARY_DB_NAME,
   LIBRARY_PENDING_CLEAR_KEY,
   STORE_ASSETS,
@@ -728,6 +730,92 @@ test('the notices: an older build cleared its copy (old-delete-all); Keep clears
   assert.deepEqual(ids(await facade.read()), ['a'], 'Keep leaves the memoirs where they are')
 })
 
+test('the answers to a notice, tapped while a Delete all is pending (another tab began one): refused in words, the gate shows, Try again finishes it', async () => {
+  // Seed 24092 of the migration fuzz: an older build's Delete all raised the notice, then a new Delete all stopped after its first commit.
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  install(browser)
+  const sentinelAt = '2026-05-01T00:00:00.000Z'
+  const meta = browser.idb.view(LIBRARY_DB_NAME, STORE_META)
+  meta.set('library', { ...(meta.get('library') as LibraryMeta), sentinelAt })
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [] }] })
+  const facade = tab(browser)
+  await facade.start()
+  await facade.whenIdle()
+  assert.ok(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), 'the question is asked')
+  assert.equal(facade.state().clear, null)
+
+  // The other tab's Delete all: its intent is in, nothing else has happened yet.
+  meta.set(CLEAR_INTENT_KEY, { marker: `v2:${newId()}`, at: '2026-06-01T10:00:00.000Z', mode: 'authoritative' })
+  const answers = {
+    keep: () => facade.keepAfterOldDeleteAll(),
+    'held-remove': () => facade.answerOldHeld('remove'),
+    'removed-remove': () => facade.answerOldRemoved('remove'),
+  }
+  for (const [name, answer] of Object.entries(answers)) {
+    const error = await answer().then(() => null, (thrown: unknown) => thrown)
+    assert.ok(error instanceof LibraryClearPendingError, `${name}: ${String(error)}`)
+    const words = describeNoticeRefusal(error) ?? ''
+    assert.match(words, /Delete all hasn't finished/, name)
+    assert.match(words, /can't be answered yet/, name)
+    assert.equal(facade.state().clear?.kind, 'unfinished', `${name}: the person is shown "Delete all not finished" with Try again`)
+  }
+  assert.equal(browser.idb.view(CLIENT, ARCHIVE).get(LIVE), undefined, 'no sentinel was put over the old record')
+
+  // Try again replays the Delete all: it finishes, and the question is gone with everything else.
+  const done = await facade.retryClear()
+  assert.equal(done.clearPending, undefined)
+  assert.equal(facade.state().clear, null)
+  assert.deepEqual(ids(done), [])
+  assert.equal(facade.state().notices.some(({ kind }) => kind === 'old-delete-all'), false)
+})
+
+test('the answers to a notice are refused in words for every reason the imports skip them (not swallowed), and "already answered" is silent', async () => {
+  const meta = (browser: Browser) => browser.idb.view(LIBRARY_DB_NAME, STORE_META)
+  const started = async (prepare?: (browser: Browser) => void) => {
+    const browser = createFakeBrowser()
+    await seedV4(browser, [memoir('a')])
+    // A migrated library has its import bookkeeping (a seeded one has none, which the imports call damage).
+    meta(browser).set('imports', { preV4: 'done', source: {}, seen: {}, renamed: [], held: [], scrub: [] })
+    prepare?.(browser)
+    install(browser)
+    const facade = tab(browser)
+    await facade.start()
+    await facade.whenIdle()
+    return { browser, facade }
+  }
+  const refusal = async (facade: LibraryFacade) => {
+    const errors: unknown[] = []
+    for (const answer of [() => facade.answerOldHeld('remove'), () => facade.answerOldRemoved('keep')]) errors.push(await answer().then(() => null, (thrown: unknown) => thrown))
+    return errors
+  }
+
+  // Nothing to answer: the person already did, in another window. Silent.
+  const idle = await started()
+  assert.deepEqual(await refusal(idle.facade), [null, null])
+
+  // A library that is no longer the person's copy (another tab recreated it), one it cannot read, one made by a newer build, damaged bookkeeping.
+  const cases: Array<[string, (browser: Browser) => void, RegExp | null, ImportsAnswerSkippedError['reason']]> = [
+    ['not-authoritative', (browser) => meta(browser).set('library', { ...(meta(browser).get('library') as LibraryMeta), authoritative: false }), /still tidying/, 'not-authoritative'],
+    ['damaged', (browser) => meta(browser).delete('imports'), /part of its own notes/, 'damaged'],
+    ['newer-format', (browser) => meta(browser).set('library', { ...(meta(browser).get('library') as LibraryMeta), format: 99 }), /newer Memoir/, 'newer-format'],
+    ['unreadable-meta', (browser) => meta(browser).set('library', 'junk'), /safely/, 'unreadable-meta'],
+    ['old-clear-pending', (browser) => browser.localStorage.data.set('memoir.archive.pending-clear', 'v1:6f1c2a52-6f3e-4d0c-9b53-0d9f6f1d2a11'), /older version of Memoir has a Delete all waiting/, 'old-clear-pending'],
+  ]
+  for (const [name, change, words, reason] of cases) {
+    const { browser, facade } = await started()
+    change(browser)
+    for (const error of await refusal(facade)) {
+      assert.ok(error instanceof ImportsAnswerSkippedError, `${name}: ${String(error)}`)
+      assert.equal(error.reason, reason, name)
+      assert.match(describeNoticeRefusal(error) ?? '', words as RegExp, name)
+    }
+    if (name === 'newer-format' || name === 'unreadable-meta') assert.equal(facade.state().readOnly, name, `${name}: the gate shows`)
+  }
+  // And the reasons that mean "try again": the caller's own generic line says so.
+  for (const reason of ['superseded', 'sentinel-changed', 'cleared-meanwhile'] as const) assert.equal(describeNoticeRefusal(new ImportsAnswerSkippedError(reason)), null, reason)
+})
+
 test('subscribers hear about changes; state() is stable between them', async () => {
   const browser = createFakeBrowser()
   defineOldRecord(browser, [memoir('a')])
@@ -1130,6 +1218,45 @@ test('sentinel-changed says nothing and the imports run once more a moment later
     await new Promise<void>((resolve) => setTimeout(resolve, 25))
   }
   assert.ok(ids(await facade.read()).includes('older'), 'the retry collected what the older build saved')
+})
+
+test('a Delete all that finishes in the middle of a run is not "Delete all not finished": the run says nothing and is made once more (cleared-meanwhile)', async () => {
+  const browser = createFakeBrowser()
+  await seedV4(browser, [memoir('a')])
+  browser.idb.defineDatabase({ name: CLIENT, version: 1, stores: [{ name: ARCHIVE, records: [{ key: LIVE, value: buildSentinel({ at: SEEDED_AT, migrationId: 'm1' }) }] }] })
+  browser.idb.view(LIBRARY_DB_NAME, STORE_META).set('imports', { preV4: 'none', source: {}, seen: {}, renamed: [], held: [], scrub: [] })
+  browser.localStorage.data.set('memoir.archive.v2', JSON.stringify({ version: 2, updatedAt: '2026-05-20T00:00:00.000Z', fallbackRevision: 'r9', memoirs: [memoir('ls')] }))
+  install(browser)
+  const real = browser.localStorage
+  let fired = false
+  const trap = new Proxy(real, {
+    get(target, property) {
+      const value = Reflect.get(target, property) as unknown
+      if (property !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return (key: string) => {
+        const text = target.getItem(key)
+        if (key === 'memoir.archive.v2' && text !== null && !fired) {
+          fired = true
+          // Another tab's Delete all finishes: a fresh sentinel, and the fallback it removed.
+          browser.idb.view(CLIENT, ARCHIVE).set(LIVE, buildSentinel({ at: '2026-06-03T00:00:00.000Z', migrationId: 'm1' }))
+          target.removeItem('memoir.archive.v2')
+        }
+        return text
+      }
+    },
+  }) as unknown as Storage
+  const runs: string[] = []
+  const facade = tab(browser, { localStorage: trap, retryAfterMs: 10, trace: (step) => runs.push(step) })
+  await facade.start()
+  await facade.whenIdle()
+  assert.equal(fired, true)
+  assert.equal(facade.state().clear, null, 'no Delete all is pending, so no gate')
+  assert.deepEqual(facade.state().notices, [])
+  for (let waited = 0; waited < 40 && runs.filter((step) => step === 'imports.run').length < 2; waited += 1) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 25))
+  }
+  assert.ok(runs.filter((step) => step === 'imports.run').length >= 2, 'the imports were run once more')
+  assert.equal(facade.state().clear, null)
 })
 
 // ---------------------------------------------------------------------------------------------------

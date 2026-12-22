@@ -11,6 +11,7 @@ import {
   describeOldHeld,
   describeOldRemoved,
   describeReadOnly,
+  describeNoticeRefusal,
   describeStorageRefusal,
   LIBRARY_NOT_FOUND,
   LOCAL_KEYS_LEFT_NOTICE,
@@ -18,6 +19,7 @@ import {
   OLD_DELETE_ALL_BODY,
   OLD_DELETE_ALL_TITLE,
 } from './library-facade-copy.ts'
+import { ImportsAnswerSkippedError } from './library-imports.ts'
 import { LibraryClearedBaseError, LibraryNotAuthoritativeError, LibraryRecordError } from './library-ops.ts'
 import { LibraryClearPendingError, LibraryOpenError, LibraryReadOnlyError } from './library-store.ts'
 
@@ -94,4 +96,23 @@ test('a refusal is worded by what refused it, and an unknown error is left to th
   }
   assert.equal(describeStorageRefusal(new Error('boom')), null)
   assert.equal(describeStorageRefusal(new LibraryReadOnlyError({ writable: false, reason: 'newer-format' } as never)) !== null, true)
+})
+
+test('an answer to a notice that a pending Delete all refused is worded as "not answered yet", not as "cannot save"', () => {
+  const words = describeNoticeRefusal(new LibraryClearPendingError()) ?? ''
+  assert.match(words, /Delete all/)
+  assert.match(words, /can't be answered yet/)
+  assert.doesNotMatch(words, /saved/)
+  assert.notEqual(words, describeStorageRefusal(new LibraryClearPendingError()), 'the save line is not reused for an answer')
+  // Every other refusal keeps the words it had, and an unknown error is still left to the caller.
+  assert.equal(describeNoticeRefusal(new LibraryNotAuthoritativeError()), describeStorageRefusal(new LibraryNotAuthoritativeError()))
+  assert.equal(describeNoticeRefusal(new LibraryClearIncompleteError('begun')), describeStorageRefusal(new LibraryClearIncompleteError('begun')))
+  assert.equal(describeNoticeRefusal(new Error('The old Delete all marker could not be removed.')), null)
+})
+
+test('an answer a Delete all that finished, another window or a changed library stopped is the caller\'s generic "try again"; the rest have their own words', () => {
+  for (const reason of ['superseded', 'sentinel-changed', 'cleared-meanwhile'] as const) assert.equal(describeNoticeRefusal(new ImportsAnswerSkippedError(reason)), null, reason)
+  const lines = (['newer-format', 'unreadable-meta', 'unavailable', 'old-clear-pending', 'not-authoritative', 'damaged', 'clear-pending'] as const).map((reason) => describeNoticeRefusal(new ImportsAnswerSkippedError(reason)))
+  for (const line of lines) assert.equal(typeof line, 'string')
+  assert.equal(new Set(lines).size >= 6, true, 'each reason says what is wrong, not one line for all')
 })

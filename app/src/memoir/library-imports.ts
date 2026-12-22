@@ -98,6 +98,27 @@ export type ImportsSkipReason =
    * It means "try again" (4c review).
    */
   | 'sentinel-changed'
+  /**
+   * A Delete all has finished since this operation looked (a fresh sentinel is in the old record, or `clearedAt` moved): no Delete all
+   * is pending, and the operation wrote nothing that the person had cleared. It means "try again": the next run finds the library as the
+   * Delete all left it. Not `clear-pending`, which is a Delete all that has begun and not finished (the "Delete all not finished" screen).
+   */
+  | 'cleared-meanwhile'
+
+/**
+ * An answer to a notice that the imports did not give: the operation was `skipped` for `reason` (anything but `no-notice`, which is
+ * "already answered"). Nothing was changed. The facade throws this so the person is told, in words that fit the reason
+ * (`describeNoticeRefusal`), instead of a button that does nothing.
+ */
+export class ImportsAnswerSkippedError extends Error {
+  readonly reason: ImportsSkipReason
+
+  constructor(reason: ImportsSkipReason) {
+    super(`The answer was not given: ${reason}.`)
+    this.name = 'ImportsAnswerSkippedError'
+    this.reason = reason
+  }
+}
 
 export type ImportTotals = {
   added: number
@@ -815,12 +836,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   async function assertNotCleared(records: IDBObjectStore): Promise<void> {
     if (!seen) return
     if (isOldPendingClearMarker(marker(OLD_LAYOUT.pendingClearKey))) throw new ImportsStop('old-clear-pending')
-    if (marker(LIBRARY_PENDING_CLEAR_KEY) !== seen.marker) throw new ImportsStop('clear-pending')
+    const pending = marker(LIBRARY_PENDING_CLEAR_KEY)
+    // A marker that is there now is a Delete all that has begun; one that was there and is gone is a Delete all that has finished.
+    if (pending !== seen.marker) throw new ImportsStop(pending !== null ? 'clear-pending' : 'cleared-meanwhile')
     const live = (await idbRequest(records.get(LIVE))) as unknown
     const at = sentinelTime(live)
     if (at === seen.at) return
-    // A fresh sentinel is a Delete all's (or another run's retire); a record that is no sentinel any more is an older build's write.
-    throw new ImportsStop(at !== null ? 'clear-pending' : 'sentinel-changed')
+    // A fresh sentinel is a Delete all's that has finished (or another run's retire); a record that is no sentinel any more is an older build's write.
+    throw new ImportsStop(at !== null ? 'cleared-meanwhile' : 'sentinel-changed')
   }
 
   /**
@@ -1373,7 +1396,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       // The plan was made from a read: if a record is not as it was, plan again.
       // With no Web Lock a Delete all can finish between the plan and this write: what was planned against the old watermark is
       // planned again against the new one (items older than the clear are then held, not added).
-      if (plan.answeredAt && lib.clearedAt !== plan.answeredAt.clearedAt) throw new ImportsStop('clear-pending')
+      if (plan.answeredAt && lib.clearedAt !== plan.answeredAt.clearedAt) throw new ImportsStop('cleared-meanwhile')
       if (lib.clearedAt !== plan.clearedAt) throw new Replan()
       for (const op of plan.ops) {
         const there: unknown = await idbRequest(memoirs.get(op.id))
@@ -1475,7 +1498,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const metas = tx.objectStore(STORE_META)
       const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
       if (!lib.authoritative) throw new ImportsStop('not-authoritative')
-      if (answeredAt && lib.clearedAt !== answeredAt.clearedAt) throw new ImportsStop('clear-pending')
+      if (answeredAt && lib.clearedAt !== answeredAt.clearedAt) throw new ImportsStop('cleared-meanwhile')
       const imports = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
       if (!imports) throw new ImportsStop('damaged')
       const before = noticesOf(await idbRequest(metas.get(NOTICES_KEY)))
@@ -1491,6 +1514,15 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         next = { ...next, preV4: 'done', ...(fingerprint ? { preV4Fingerprint: fingerprint } : {}) }
       }
       if (revision !== undefined && next.lastFallbackRevision !== revision) next = { ...next, lastFallbackRevision: revision }
+      // A copy that stays in `memoir.client` (a held snapshot, whole; `pre-v4`, which is never deleted) keeps every memoir it holds, the removed
+      // ones too: this import skips them by their tombstone, but the key still has their text. The next scrub takes them out, so their ids go
+      // on the list now (3.6 "Privacy of deleted memoirs": by id, whenever the copy was made, not only the ids that were listed at delete time).
+      if (heldNow > 0 || snapshot.source === 'pre-v4') {
+        const tombs = tx.objectStore(STORE_TOMBSTONES)
+        const buried: string[] = []
+        for (const id of split.ids) if (!next.scrub.includes(id) && (await idbRequest(tombs.get(id))) !== undefined) buried.push(id)
+        if (buried.length > 0) next = { ...next, scrub: [...next.scrub, ...buried] }
+      }
       notices = withRemovedNotice(notices, await candidatesOf(tx, next, split))
       if (next !== imports) metas.put(next, IMPORTS_KEY)
       if (notices !== before) metas.put(notices, NOTICES_KEY)
@@ -1785,7 +1817,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         return doomed.size
       })
 
+      // The first retire is still owed (the migration committed, then stopped before the retire, and nothing has run it since): the live
+      // record is an older build's write that holds these ids, and the retire is about to copy it whole into `pre-v4`, which this scrub
+      // has not seen. The ids stay on the lists, and the scrub that follows that retire takes them out of the copy. (The salvage and
+      // held snapshots above were scrubbed as usual; a repeat finds nothing more to do there.)
+      const view = await peekClient(true)
+      const preV4Owed = view.live !== undefined && !isSentinel(view.live) && !view.hasPreV4 && gate.imports.preV4 === 'none'
       // Done: these ids are off the lists (what stays is the tombstone, the long memory). An id added meanwhile stays.
+      if (preV4Owed) return { result: 'done', ...outcome }
       await handle.write([], async (tx) => {
         await fence?.(tx, 'scrub')
         const metas = tx.objectStore(STORE_META)
