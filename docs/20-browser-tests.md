@@ -22,6 +22,8 @@ From the repository root, `npm run e2e` does the same.
 - Playwright is pinned to **1.63.0** in `app/package.json`; its Chromium must be the one for that version
   (`npx playwright install chromium` on a new machine; CI installs it with `--with-deps`). On a machine that has a Chromium binary but not
   Playwright's own browser folder, set `MEMOIR_E2E_CHROMIUM` to the binary's path.
+- They run in Chromium by default. CI also runs all of them in Firefox and WebKit; `MEMOIR_E2E_BROWSERS=firefox,webkit` picks the engines
+  where Playwright has them installed.
 - Traces, screenshots and video are off. A failed test leaves its page snapshot in `app/node_modules/.tmp/e2e-results/`.
 - Every test gets a fresh browser profile, so tests can run side by side. A test that restores a backup opens a second, empty profile with
   the `newProfile` fixture; it is set up and watched exactly like the first.
@@ -82,7 +84,8 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
 - The browser's own `confirm()` boxes (delete one memoir, open a sealed memoir early, discard unsaved changes) are not Memoir's dialogs and
   are not scanned or trapped.
 - Not covered: the print preview; a
-  screen reader itself (axe checks rules, not what a person hears); Windows high-contrast mode; Firefox and Safari (Chromium only).
+  screen reader itself (axe checks rules, not what a person hears); Windows high-contrast mode; Safari itself, on a Mac or an iPhone (WebKit on
+  Linux stands in for it, and has no video recorder, share sheet or Apple media).
 
 ## Dialogs
 

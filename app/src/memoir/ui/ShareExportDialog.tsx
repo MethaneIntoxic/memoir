@@ -52,6 +52,9 @@ function friendlyExportError(error: unknown): string {
   if (message === 'cinema-reel-unsupported') {
     return 'This browser cannot make a video. Try the poster or carousel images instead.'
   }
+  if (message === 'cinema-reel-record-failed') {
+    return 'The video could not be finished. Try again, or use the poster or carousel images.'
+  }
   if (message === 'print-preview-blocked') {
     return 'Your browser blocked the print window. Allow pop-ups for this site and try again.'
   }

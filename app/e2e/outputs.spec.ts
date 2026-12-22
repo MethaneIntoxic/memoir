@@ -520,11 +520,19 @@ test('the slideshow card waits when the keyboard takes the person to it', async 
   await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
 })
 
-test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {
+test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page, browserName }) => {
   test.setTimeout(150_000)
   await recordCanvasText(page)
   await openApp(page)
   await seedFullMemoir(page)
+  // Playwright's WebKit on Linux has no recorder (Safari has). What a person without one gets: the reason, and what to use instead.
+  if (browserName === 'webkit' && await page.evaluate(() => typeof MediaRecorder === 'undefined')) {
+    await page.getByRole('button', { name: 'Share' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: /Video/ }).click()
+    await expect(page.getByText('This browser cannot make a video. Try the poster or carousel images instead.')).toBeVisible()
+    await expectNoViolations(page, 'Share dialog, no video', { within: '[role=dialog]' })
+    return
+  }
   await makeFile(page, /Video/, /^Video ready$/)
 
   const drawn = await drawnTexts(page, VIDEO_SIZE)
