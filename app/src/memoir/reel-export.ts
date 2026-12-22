@@ -175,12 +175,19 @@ async function attachAudioTrackForRecording(
       // Not awaited: it may stay pending for as long as the browser does not let the page play sound.
       void ctx.resume().catch(() => null)
     }
+    // Firefox starts the clock seconds late unless something is playing, so silence plays first.
+    const destination = ctx.createMediaStreamDestination()
+    const silence = ctx.createGain()
+    silence.gain.value = 0
+    const starter = ctx.createOscillator()
+    starter.connect(silence)
+    silence.connect(destination)
+    starter.start()
     if (!(await audioClockRuns(ctx))) {
       void ctx.close().catch(() => {})
       return null
     }
     const decoded = await ctx.decodeAudioData(buffer)
-    const destination = ctx.createMediaStreamDestination()
     const source = ctx.createBufferSource()
     source.buffer = decoded
     source.loop = true
