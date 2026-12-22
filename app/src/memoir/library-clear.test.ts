@@ -154,7 +154,9 @@ async function seeded(options: SeedOptions = {}) {
   })
   const fake = browser.idb
   const one = page(browser)
-  await one.library.ensure({ origin: authoritative ? 'migrated' : 'fresh', authoritative, ...(authoritative ? { migrationId: 'm1' } : {}) })
+  // Saves refuse a library that is not authoritative (4c review), so the partial copy of the other mode is made authoritative first
+  // and turned back below.
+  await one.library.ensure({ origin: authoritative ? 'migrated' : 'fresh', authoritative: true, ...(authoritative ? { migrationId: 'm1' } : {}) })
   await one.library.save({ draft: memoir('a'), base: null })
   await one.library.save({ draft: memoir('b'), base: null })
   const listed = await one.library.list()
@@ -164,7 +166,7 @@ async function seeded(options: SeedOptions = {}) {
   await one.library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'bad', raw: { id: 'bad', title: 'Secret title' } }])
   const meta = fake.view(LIBRARY_DB_NAME, STORE_META)
   const current = meta.get('library') as LibraryMeta
-  meta.set('library', { ...current, ...(authoritative && sentinelAt ? { sentinelAt: SEEDED_AT } : {}) })
+  meta.set('library', { ...current, authoritative, ...(authoritative && sentinelAt ? { sentinelAt: SEEDED_AT } : {}) })
   meta.set('imports', { preV4: 'pending', source: { a: SEEDED_AT }, seen: {}, renamed: [], held: [{ inboxKey: 'x', reason: 'older-than-clear', count: 2 }], scrub: ['b'] })
   meta.set('notices', [{ kind: 'quota', at: SEEDED_AT, level: 'amber' }, { kind: 'old-held', at: SEEDED_AT, count: 2, state: 'open' }])
   meta.set('restored-copies', [{ oldId: 'z', updatedAt: SEEDED_AT, key: 'k', newId: 'z2' }])

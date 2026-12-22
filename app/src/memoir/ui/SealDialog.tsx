@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { describeSealProblem, tomorrowDay } from '../capsule.ts'
 import { XIcon } from './icons.tsx'
+import { keepTabInside } from './modal-focus.ts'
 
 type SealDialogProps = {
   /** The device's local day. The earliest day to choose is the day after. */
@@ -51,6 +52,7 @@ export function SealDialog({ today, hasUnsavedChanges = false, onSeal, onCancel 
         event.preventDefault()
         cancel.current()
       }}
+      onKeyDown={(event) => { keepTabInside(event.nativeEvent, event.currentTarget) }}
     >
       <form onSubmit={submit}>
         <button type="button" className="icon-btn dialog-close" onClick={onCancel} aria-label="Cancel">

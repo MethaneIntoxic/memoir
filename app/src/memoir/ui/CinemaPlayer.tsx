@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { MemoirSlide } from '../../../../packages/memoir-core/index.mjs'
+import { hasSystemModifier, isComposingKey, isDismissKey, isNamedKey, letterOf } from '../keys.ts'
 import type { Memoir } from '../types.ts'
 import {
   ArrowLeftIcon,
@@ -79,9 +80,11 @@ export function CinemaPlayer({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      // A key that belongs to an input method, or to the browser (Alt + Left is Back, Ctrl + Tab changes tab), is not ours.
+      if (isComposingKey(event) || hasSystemModifier(event)) return
+      if (isDismissKey(event)) {
         onClose()
-      } else if (event.key === 'Tab') {
+      } else if (isNamedKey(event, 'Tab')) {
         // The app behind is inert; keep Tab inside the overlay as a backstop.
         const focusable = Array.from(
           overlayRef.current?.querySelectorAll<HTMLElement>('button:not([disabled])') ?? [],
@@ -102,20 +105,20 @@ export function CinemaPlayer({
           event.preventDefault()
           first.focus()
         }
-      } else if (event.key === ' ') {
+      } else if (isNamedKey(event, 'Space')) {
         // A focused control handles Space itself (Close, Play, speed, ...).
         if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea')) {
           return
         }
         event.preventDefault()
         setIsPlaying((playing) => !playing)
-      } else if (event.key === 'ArrowRight') {
+      } else if (isNamedKey(event, 'ArrowRight')) {
         setElapsedRatio(0)
         setCurrentIndex((idx) => (idx + 1) % slides.length)
-      } else if (event.key === 'ArrowLeft') {
+      } else if (isNamedKey(event, 'ArrowLeft')) {
         setElapsedRatio(0)
         setCurrentIndex((idx) => (idx - 1 + slides.length) % slides.length)
-      } else if (event.key.toLowerCase() === 'm') {
+      } else if (letterOf(event) === 'm') {
         onToggleSound()
       }
     }
@@ -166,7 +169,7 @@ export function CinemaPlayer({
   const content = (
     <div ref={overlayRef} className="cinema-overlay" role="dialog" aria-modal="true" aria-label={`Slideshow for ${memoir.title}`}>
       <header className="cinema-hud-top">
-        <div className="cinema-progress-segments" aria-label="Slideshow progress">
+        <div className="cinema-progress-segments" role="group" aria-label="Slideshow progress">
           {slides.map((slide, idx) => {
             const scale = idx < currentIndex ? 1 : idx === currentIndex ? elapsedRatio : 0
             return (
@@ -254,7 +257,7 @@ export function CinemaPlayer({
           type="button"
           className="cinema-btn"
           onClick={() => setSpeedIdx((idx) => (idx + 1) % SPEED_OPTIONS.length)}
-          aria-label="Change speed"
+          aria-label={`Change speed, now ${speed}×`}
         >
           <span>{speed}×</span>
         </button>

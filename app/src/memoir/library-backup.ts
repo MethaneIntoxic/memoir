@@ -547,13 +547,25 @@ function defaultDecodedBudget(fileSize: number): number {
   return Math.ceil(fileSize * 1.5) + 65_536
 }
 
+/** What `createLibraryBackup` packs: a list, or a stream that gives one memoir at a time (`Library.each`, docs/19 4.2). */
+export type BackupMemoirs = readonly Memoir[] | AsyncIterable<Memoir>
+
+function isMemoirStream(value: unknown): value is AsyncIterable<Memoir> {
+  return typeof value === 'object' && value !== null && typeof (value as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function'
+}
+
 /**
  * Packs the library into one ZIP Blob. A memoir that cannot be packed is left out and reported by
  * title; the rest are still backed up. Throws if the library is empty of usable memoirs, or if the
  * whole archive would break a ZIP32 limit.
+ *
+ * `memoirs` may be an async iterable (docs/19 4.2): each memoir is packed into its own Blob as it arrives and
+ * is let go before the next one is asked for, so a library of any size is held one memoir at a time (plus the
+ * finished file, which the browser may keep outside the page's memory). A stream that throws ends the backup with
+ * that error; nothing is returned. The file is the same bytes whether the memoirs come as a list or a stream.
  */
 export async function createLibraryBackup(
-  memoirs: readonly Memoir[],
+  memoirs: BackupMemoirs,
   now: Date | string | number = new Date(),
   limits?: LibraryBackupLimits,
 ): Promise<LibraryBackupResult> {
@@ -562,7 +574,7 @@ export async function createLibraryBackup(
   if (!backupDate) {
     throw new Error('Backup time must be a valid date.')
   }
-  if (!Array.isArray(memoirs)) {
+  if (!Array.isArray(memoirs) && !isMemoirStream(memoirs)) {
     throw new Error('Memoirs list is invalid.')
   }
 
@@ -579,9 +591,12 @@ export async function createLibraryBackup(
   const skipped: SkippedMemoir[] = []
   let decodedCost = 0
   let holdsSealed = false
+  let considered = 0
 
-  for (let index = 0; index < memoirs.length; index += 1) {
-    const raw: unknown = memoirs[index]
+  for await (const item of memoirs as AsyncIterable<Memoir> | readonly Memoir[]) {
+    const raw: unknown = item
+    const index = considered
+    considered += 1
     // A memoir that is sealed is named by its seal, never by its title. A record whose seal cannot be read is not named at all.
     let title = memoirTitle(raw, index)
     if (SEAL_AWARE ? carriesUnreadableSeal(raw) : carriesSeal(raw)) title = `Memoir ${index + 1}`
@@ -621,7 +636,7 @@ export async function createLibraryBackup(
     await yieldToBrowser()
   }
 
-  if (memoirs.length > 0 && manifestMemoirs.length === 0) {
+  if (considered > 0 && manifestMemoirs.length === 0) {
     const shown = skipped.slice(0, 3).map((item) => `"${item.title}": ${item.reason}`).join(' ')
     const more = skipped.length > 3 ? ` And ${skipped.length - 3} more.` : ''
     throw new Error(`None of your memoirs could be backed up. ${shown}${more}`)

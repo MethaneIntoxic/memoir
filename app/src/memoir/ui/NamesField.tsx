@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
+import { isComposingKey, isNamedKey } from '../keys.ts'
 import { MAX_NAME_COUNT, MAX_NAME_LENGTH, nameKey } from '../people-places.ts'
 
 type NamesFieldProps = {
@@ -56,7 +57,7 @@ export function NamesField({ label, names, suggestions, onAdd, onRemove }: Names
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     // Enter that confirms an IME choice is not an Add.
-    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return
+    if (!isNamedKey(event.nativeEvent, 'Enter') || isComposingKey(event.nativeEvent)) return
     event.preventDefault()
     add()
   }

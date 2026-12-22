@@ -1,6 +1,8 @@
-import { useState, type ChangeEvent, type ReactNode } from 'react'
+import { useRef, useState, type ChangeEvent, type ReactNode, type RefObject } from 'react'
 import { getReminderBridge, getReminderStorage } from '../../platform/reminder-adapter.ts'
 import type { HealthState } from './health.ts'
+import { describeSpaceWarning } from '../storage-health-copy.ts'
+import { useFocusBackWhenDone } from './modal-focus.ts'
 import { ReminderSection } from './ReminderSection.tsx'
 
 /** What the last backup or restore did. It stays on screen until the next one, so the counts can be read. */
@@ -27,6 +29,14 @@ export type SettingsScreenProps = {
   onRequestClearArchive: () => void
   usageSlot?: ReactNode
   lastBackupLabel?: string
+  /** "You last shared a backup 12 days ago", on its own line under "Last backed up ..." (which always stays). Only when a share sheet was used after the last backup. */
+  sharedBackupLine?: string | null
+  /** "About 41 MB used. About 2.1 GB of space left." Nothing when the size is not known (docs/19, 3.12). */
+  storageLine?: string | null
+  /** Low room: the line under the size, in the error colour for `red`. Always shown while it applies; it is a status, not a prompt. */
+  spaceLevel?: 'amber' | 'red' | null
+  /** Under "Last backed up ...": the library changed since, and a backup keeps it safe. Shown while the reminder is due, whatever was dismissed (3.13). */
+  reminderLine?: string | null
   isBackingUp?: boolean
   isRestoringBackup?: boolean
   backupNotice?: BackupNotice | null
@@ -49,10 +59,12 @@ function RestoreBackupButton({
   onRestoreBackup,
   disabled,
   isRestoring,
+  inputRef,
 }: {
   onRestoreBackup?: SettingsScreenProps['onRestoreBackup']
   disabled: boolean
   isRestoring: boolean
+  inputRef: RefObject<HTMLInputElement | null>
 }) {
   return (
     <label
@@ -61,6 +73,7 @@ function RestoreBackupButton({
     >
       <span>{isRestoring ? 'Restoring…' : 'Restore backup'}</span>
       <input
+        ref={inputRef}
         type="file"
         accept=".zip,.memoir-library,.memoir-locked,application/zip,application/vnd.memoir-library+zip,application/vnd.memoir+zip"
         onChange={onRestoreBackup}
@@ -86,6 +99,10 @@ export function SettingsScreen({
   onRequestClearArchive,
   usageSlot,
   lastBackupLabel = 'Not backed up',
+  sharedBackupLine = null,
+  storageLine = null,
+  spaceLevel = null,
+  reminderLine = null,
   isBackingUp = false,
   isRestoringBackup = false,
   backupNotice = null,
@@ -93,6 +110,9 @@ export function SettingsScreen({
   onRestoreBackup,
 }: SettingsScreenProps) {
   const backupStatus = lastBackupLabel.trim() || 'Not backed up'
+  // The Restore backup button switches itself off while a restore runs, which takes focus off it; when the restore ends focus goes back.
+  const restoreInput = useRef<HTMLInputElement>(null)
+  useFocusBackWhenDone(restoreInput, isRestoringBackup)
   // The reminder is for the Android and iOS apps only; elsewhere there is no bridge and nothing is shown.
   const reminderBridge = getReminderBridge()
   // The password is only held here while the fields are on screen, and is emptied as soon as it is used.
@@ -136,6 +156,14 @@ export function SettingsScreen({
         <div className="settings-meta">
           <p className="settings-description">{memoirCount} {memoirCount === 1 ? 'memoir' : 'memoirs'} saved {isEdgeAi ? 'in this browser' : 'on this device'}</p>
           <p className="settings-backup-status">{backupStatus}</p>
+          {sharedBackupLine ? <p className="settings-backup-status settings-shared">{sharedBackupLine}</p> : null}
+          {reminderLine ? <p className="settings-backup-status settings-reminder">{reminderLine}</p> : null}
+          {storageLine ? <p className="settings-backup-status settings-storage">{storageLine}</p> : null}
+          {spaceLevel ? (
+            <p className={spaceLevel === 'red' ? 'settings-space is-warning' : 'settings-space'}>
+              <strong>{describeSpaceWarning(spaceLevel).title}</strong> {describeSpaceWarning(spaceLevel).body}
+            </p>
+          ) : null}
         </div>
         <label className="settings-protect">
           <input
@@ -192,6 +220,7 @@ export function SettingsScreen({
             onRestoreBackup={onRestoreBackup}
             disabled={isRestoringBackup || !onRestoreBackup}
             isRestoring={isRestoringBackup}
+            inputRef={restoreInput}
           />
           <ImportButton onImport={onImport} />
           <button type="button" className="btn btn-secondary" onClick={onOpenSampleRoll}>Open the example</button>

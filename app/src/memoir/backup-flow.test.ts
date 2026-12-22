@@ -240,6 +240,66 @@ test('a restore that cannot be written changes nothing and says so', async () =>
   assert.deepEqual(live.map((entry) => entry.id), ['a'])
 })
 
+test('a restore that stopped part way through the new layout says how far it got, never "nothing was changed"', async () => {
+  const live = [memoir('a')]
+  const outcome = await runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b'), memoir('c'), memoir('d')] }),
+    update: async (transform) => {
+      transform(live)
+      const error = new Error('quota')
+      Object.defineProperty(error, 'mergeProgress', { value: { added: 2, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }, enumerable: false })
+      throw error
+    },
+  })
+  assert.equal(outcome.ok, false)
+  const message = describeRestoreOutcome(outcome).message
+  assert.match(message, /2 memoirs were saved/)
+  assert.match(message, /Run it again/)
+  assert.doesNotMatch(message, /Nothing was changed/)
+})
+
+test('a restore that stopped part way says why: no room says to free space, a memoir that cannot be read says running it again will not help', async () => {
+  const live = [memoir('a')]
+  const progress = { added: 1, updated: 1, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
+  const outcomeFor = async (failure: Error) => runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    update: async (transform) => {
+      transform(live)
+      Object.defineProperty(failure, 'mergeProgress', { value: progress, enumerable: false })
+      throw failure
+    },
+  })
+  const quota = await outcomeFor(new DOMException('full', 'QuotaExceededError'))
+  assert.equal(quota.ok, false)
+  const quotaMessage = describeRestoreOutcome(quota).message
+  assert.match(quotaMessage, /2 memoirs were saved/)
+  assert.match(quotaMessage, /enough room/)
+  assert.match(quotaMessage, /Free some space, then run it again/)
+
+  const { LibraryRecordError } = await import('./library-ops.ts')
+  const unreadable = await outcomeFor(new LibraryRecordError('unreadable', 'x'))
+  const unreadableMessage = describeRestoreOutcome(unreadable).message
+  assert.match(unreadableMessage, /2 memoirs were saved/)
+  assert.match(unreadableMessage, /can't be read/)
+  assert.doesNotMatch(unreadableMessage, /run it again/i)
+  assert.doesNotMatch(unreadableMessage, /out of storage space/)
+})
+
+test('a restore refused before anything was written says why in the words of the refusal, not "storage space"', async () => {
+  const { LibraryRecordError } = await import('./library-ops.ts')
+  const outcome = await runLibraryRestore({
+    file: new Blob(['x']),
+    read: async () => ({ ok: true, createdAt: NOW.toISOString(), memoirs: [memoir('b')] }),
+    update: async () => { throw new LibraryRecordError('unreadable', 'b') },
+  })
+  assert.equal(outcome.ok, false)
+  const message = describeRestoreOutcome(outcome).message
+  assert.match(message, /can't be read/)
+  assert.doesNotMatch(message, /out of storage space/)
+})
+
 test('a restore already committed succeeds even if Delete all starts before it returns', async () => {
   const guard = createRestoreGuard()
   const signal = guard.start()
@@ -515,4 +575,66 @@ test('a restore leaves a stored sealed memoir alone when the backup holds an ope
     "2 sealed memoirs in this backup couldn't be read, so they were left out.",
   ])
   assert.equal(JSON.stringify(message).includes('Open copy'), false)
+})
+
+test('a backup handed to the share sheet records the attempt and not a backup time; a download records the backup and not an attempt', async () => {
+  const calls: string[] = []
+  const run = (delivery: 'share-sheet' | 'download') => runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => delivery,
+    recordBackup: (at) => { calls.push(`backup ${at.toISOString()}`); return at.toISOString() },
+    recordAttempt: (at) => { calls.push(`attempt ${at.toISOString()}`); return at.toISOString() },
+  })
+  const shared = await run('share-sheet')
+  assert.deepEqual(calls, [`attempt ${NOW.toISOString()}`], 'only the attempt: "Last backed up" must not claim a save the phone could not confirm')
+  assert.ok(shared.ok)
+  assert.equal(shared.recordedAt, null)
+  assert.equal(shared.attemptedAt, NOW.toISOString())
+  assert.equal(shared.shareSheet, true)
+
+  calls.length = 0
+  const downloaded = await run('download')
+  assert.deepEqual(calls, [`backup ${NOW.toISOString()}`])
+  assert.ok(downloaded.ok)
+  assert.equal(downloaded.recordedAt, NOW.toISOString())
+  assert.equal('attemptedAt' in downloaded, false, 'a download has no attempt to report')
+})
+
+test('a file that never left records neither a backup nor an attempt', async () => {
+  const calls: string[] = []
+  const outcome = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => { throw new Error('the share sheet failed') },
+    recordBackup: () => { calls.push('backup'); return null },
+    recordAttempt: () => { calls.push('attempt'); return null },
+  })
+  assert.equal(outcome.ok, false)
+  assert.deepEqual(calls, [])
+})
+
+test('the attempt is optional, and a time that cannot be kept is still a delivered backup', async () => {
+  const withoutHook = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => 'share-sheet' as const,
+    recordBackup: () => assert.fail('a share sheet is never recorded as a backup'),
+  })
+  assert.ok(withoutHook.ok)
+  assert.equal(withoutHook.attemptedAt, null)
+  const refused = await runLibraryBackup({
+    now: NOW,
+    readArchive: async () => ({ memoirs: [memoir('a')], unreadable: [] }),
+    create: fakeBackup(),
+    deliver: async () => 'share-sheet' as const,
+    recordBackup: () => null,
+    recordAttempt: () => null,
+  })
+  assert.ok(refused.ok)
+  assert.equal(refused.attemptedAt, null)
+  assert.equal(describeBackupOutcome(refused).message, SHARE_SHEET_FILE_NOTE, 'the words of the share sheet, whatever was or was not kept')
 })

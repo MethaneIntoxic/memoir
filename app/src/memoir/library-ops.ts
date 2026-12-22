@@ -58,9 +58,9 @@ import type { Asset, Memoir } from './types.ts'
  * library store of 3a (4.1, 4.2, 4.3), with the statistics and `lastWrite` of 3.2 and 3.12. Phase 3c adds `merge`
  * (restore, 4.2), `each` (backup, 4.2 and 4.3) and the salvage store (3.2, 3.4).
  *
- * Nothing in the app uses this yet. `storage.ts` and `App.tsx` are untouched and the migration switch is off;
+ * The app reaches it only through the facade (`library-facade.ts`, 5a), and the migration switch is off;
  * Delete all (`library-clear.ts`, phase D) is a separate module; while its intent is pending every write here is
- * refused (`LibraryClearPendingError`, from `handle.write`). 5a puts a facade in front.
+ * refused (`LibraryClearPendingError`, from `handle.write`). The facade is in front.
  *
  * Every operation takes the Web Lock `memoir.archive` (not reentrant: an operation never calls another locked
  * one) and, for a write, one `readwrite` transaction through `handle.write`, which reads `meta['library']` first
@@ -174,6 +174,12 @@ export type LibraryMergeOptions = MergeOptions & {
    *   memoirs they deleted since to be there again; refusing would turn a restore into a recovery that loses data.
    */
   tombstones?: 'respect' | 'ignore'
+  /**
+   * `meta['library'].clearedAt` as the caller saw it when it checked that no Delete all was pending (`null`: never cleared). Every
+   * step compares it with what is stored, so a Delete all that finished after that look and before the first step ends the restore
+   * too (`LibraryClearedDuringRestoreError`). Without it the first step takes its own baseline.
+   */
+  expectedClearedAt?: string | null
 }
 
 /**
@@ -238,6 +244,10 @@ const UNREADABLE_SALVAGE: ReadonlySet<SalvageRecord['kind']> = new Set(['unreada
 /** A value to keep verbatim, and where it came from. */
 export type SalvageInput = Pick<SalvageRecord, 'kind' | 'source' | 'reason'> & { raw: unknown }
 
+export type SalvageOptions = {
+  inTransaction?: (tx: IDBTransaction) => Promise<void> | void
+}
+
 export type SalvageResult = {
   /** The key of each distinct input, in order (`<kind>:<sha-256 of the canonical raw JSON>`). */
   keys: string[]
@@ -245,6 +255,15 @@ export type SalvageResult = {
   written: number
   /** Keys that were already there; the stored record is left as it is. */
   kept: number
+}
+
+/**
+ * The seam of `remove`, like `SalvageOptions`: `inTransaction` runs first inside the removal's transaction with it, before
+ * anything is read or written; throw to abort. 4c's lease fence goes here (the imports' `answerOldRemoved` removes through
+ * this, and a stale run must not).
+ */
+export type RemoveOptions = {
+  inTransaction?: (tx: IDBTransaction) => Promise<void> | void
 }
 
 /** A salvage record without its `raw`, which can be large. */
@@ -277,6 +296,31 @@ export class LibraryClearedBaseError extends Error {
     super(`The memoir ${id} was removed by Delete all, so this copy of it is not saved.`)
     this.name = 'LibraryClearedBaseError'
     this.id = id
+  }
+}
+
+/**
+ * A restore that stopped because a Delete all finished while it was running (3.11, 5b): `meta['clearedAt']` is not what it
+ * was when the restore began. The memoirs it had written before are gone with everything else, and writing the rest into the
+ * cleared library would bring part of a deleted diary back after the person asked for all of it to go. Nothing more is
+ * written; `mergeProgress` on the error says what was written before the clear (it is not in the library any more).
+ */
+export class LibraryClearedDuringRestoreError extends Error {
+  constructor() {
+    super('A Delete all finished while this restore was running, so the restore stopped.')
+    this.name = 'LibraryClearedDuringRestoreError'
+  }
+}
+
+/**
+ * A save or a restore refused because the library is not the authoritative copy yet (a migration is still copying, or it
+ * stopped): the person's memoirs are in the old layout until the migration commits, so a write here would be a second,
+ * diverging copy. Nothing was written. Saves, restore and merge stay on the old layout until then (5a).
+ */
+export class LibraryNotAuthoritativeError extends Error {
+  constructor() {
+    super('The library is not the authoritative copy yet, so nothing is written to it.')
+    this.name = 'LibraryNotAuthoritativeError'
   }
 }
 
@@ -319,7 +363,7 @@ export type Library = {
    * Refuses (`changed`) unless the record still has the `updatedAt` and `rev` the person looked at
    * (`MemoirSummary.rev`, `loadResult().rev`). `rev` is there because two saves can share an `updatedAt`.
    */
-  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal): Promise<RemoveResult>
+  remove(id: string, expectedUpdatedAt: string, expectedRev: number, signal?: AbortSignal, options?: RemoveOptions): Promise<RemoveResult>
   /**
    * Restore (4.2). `incoming` is what `readLibraryBackup` returned: every memoir is validated first (one that
    * `parseMemoir` refuses throws before anything is written), then each one is decided and written in its own
@@ -369,9 +413,10 @@ export type Library = {
    * transaction. The summary of each record goes into `meta['salvage-index']` in the same transaction, which is
    * all `list` and `listSalvage` read, so a large `raw` is never read by them. A value that has no canonical JSON
    * form (a Blob, a cycle) gets a random key and is kept once per call. Callers pass modest batches: the whole
-   * call is one transaction.
+   * call is one transaction. `options.inTransaction` runs first inside that transaction, with it (4a: the migration
+   * checks that it is still the run that owns the copy and asks the lease there; a throw aborts the transaction).
    */
-  salvage(items: readonly SalvageInput[], signal?: AbortSignal): Promise<SalvageResult>
+  salvage(items: readonly SalvageInput[], signal?: AbortSignal, options?: SalvageOptions): Promise<SalvageResult>
   /** The salvage records without their `raw`, by key. Reads the index in `meta`, not the salvage store. */
   listSalvage(): Promise<SalvageSummary[]>
   /** One salvage record, `raw` included. */
@@ -446,8 +491,8 @@ function textLength(record: unknown): number {
   }
 }
 
-/** What a stored record adds to the library's statistics. */
-function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
+/** What a stored record adds to the library's statistics. Exported for the migration (4a), which must write the same totals. */
+export function footprint(record: unknown): { photoBytes: number; audioBytes: number; textBytes: number } {
   const seen = new Set<string>()
   let photoBytes = 0
   let audioBytes = 0
@@ -467,7 +512,7 @@ function footprint(record: unknown): { photoBytes: number; audioBytes: number; t
  * to zero rather than refused: the numbers are our own accounting (3.12), and a drifted one must not block a
  * save. 4a (migration) must write the right totals when it copies, since nothing here repairs them.
  */
-function nextStats(
+export function nextStats(
   stats: LibraryMeta['stats'],
   before: ReturnType<typeof footprint> | null,
   after: ReturnType<typeof footprint> | null,
@@ -927,6 +972,8 @@ export function createLibrary(options: LibraryOptions): Library {
     origin: Map<string, boolean>
     makeId: () => string
     tombstones: 'respect' | 'ignore'
+    /** `meta['clearedAt']` as the first step of this restore found it (`null`: never cleared); undefined until then. A Delete all that moves it ends the restore. */
+    clearedAt: string | null | undefined
   }
 
   /** `meta['restored-copies']` */
@@ -995,6 +1042,12 @@ export function createLibrary(options: LibraryOptions): Library {
     const metas = tx.objectStore(STORE_META)
     const tombstones = tx.objectStore(STORE_TOMBSTONES)
     const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+    if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
+    // A Delete all that finished since the restore began ends it (see `LibraryClearedDuringRestoreError`). The first step takes the
+    // baseline; a step that is run again after a dropped connection reads the same one.
+    const clearedAt = typeof meta.clearedAt === 'string' ? meta.clearedAt : null
+    if (state.clearedAt === undefined) state.clearedAt = clearedAt
+    else if (state.clearedAt !== clearedAt) throw new LibraryClearedDuringRestoreError()
     const stored: unknown = await idbRequest(tx.objectStore(STORE_MEMOIRS).get(candidate.id))
 
     let current: { record: MemoirRecord; memoir: Memoir } | null = null
@@ -1142,6 +1195,7 @@ export function createLibrary(options: LibraryOptions): Library {
         const built = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
           const metas = tx.objectStore(STORE_META)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
+          if (!meta.authoritative) throw new LibraryNotAuthoritativeError()
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const stored: unknown = await idbRequest(memoirs.get(input.draft.id))
           signal?.throwIfAborted()
@@ -1186,9 +1240,10 @@ export function createLibrary(options: LibraryOptions): Library {
       }, signal)
     },
 
-    async remove(id, expectedUpdatedAt, expectedRev, signal) {
+    async remove(id, expectedUpdatedAt, expectedRev, signal, removeOptions) {
       return locked(async (handle) => {
         const outcome = await handle.write([STORE_META, STORE_MEMOIRS, STORE_ASSETS, STORE_TOMBSTONES], async (tx) => {
+          await removeOptions?.inTransaction?.(tx)
           const metas = tx.objectStore(STORE_META)
           const memoirs = tx.objectStore(STORE_MEMOIRS)
           const meta = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
@@ -1234,6 +1289,7 @@ export function createLibrary(options: LibraryOptions): Library {
         origin: new Map(),
         makeId: mergeOptions?.createId ?? createId,
         tombstones: mergeOptions?.tombstones ?? 'respect',
+        clearedAt: mergeOptions?.expectedClearedAt,
       }
       const outcome: MergeProgress = { added: 0, updated: 0, unchanged: 0, renamed: [], keptSealed: 0, hiddenSealed: 0, skippedDeleted: 0, restoredDeleted: 0 }
       try {
@@ -1311,7 +1367,7 @@ export function createLibrary(options: LibraryOptions): Library {
       return run()
     },
 
-    async salvage(items, signal) {
+    async salvage(items, signal, options) {
       signal?.throwIfAborted()
       // The keys are SHA-256 of the canonical JSON: asynchronous, so computed before the transaction.
       const prepared = new Map<string, SalvageRecord>()
@@ -1326,6 +1382,7 @@ export function createLibrary(options: LibraryOptions): Library {
       }
       signal?.throwIfAborted()
       return locked((handle) => handle.write([STORE_SALVAGE], async (tx) => {
+        await options?.inTransaction?.(tx)
         const store = tx.objectStore(STORE_SALVAGE)
         const metas = tx.objectStore(STORE_META)
         const stored: unknown = await idbRequest(metas.get(SALVAGE_INDEX_KEY))

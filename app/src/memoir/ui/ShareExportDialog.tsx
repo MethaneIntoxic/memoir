@@ -9,6 +9,7 @@ import {
 } from '../../platform/export-adapter.ts'
 import { SHARE_SHEET_FILE_NOTE } from '../backup-flow.ts'
 import { ArrowLeftIcon, XIcon } from './icons.tsx'
+import { useModalFocus } from './modal-focus.ts'
 
 type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'slides-zip' | 'poster' | 'reel'
 
@@ -74,6 +75,7 @@ export function ShareExportDialog({
   onPreparePoster,
   onPrepareReel,
 }: ShareExportDialogProps) {
+  const dialog = useRef<HTMLElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const [busyAction, setBusyAction] = useState<ShareAction | null>(null)
   const [reelPct, setReelPct] = useState(0)
@@ -108,14 +110,8 @@ export function ShareExportDialog({
 
   const supportsNativeShareSheet = useMemo(() => canWebShareFiles(trayFiles), [trayFiles])
 
-  useEffect(() => {
-    closeButton.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busyAction) onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [busyAction, onClose])
+  // Escape waits while a file is being made, as the Close button does.
+  useModalFocus(dialog, { onDismiss: onClose, canDismiss: !busyAction, initialFocus: closeButton })
 
   async function runDirectAction(action: ShareAction, callback: () => void | Promise<void>) {
     setBusyAction(action)
@@ -242,6 +238,7 @@ export function ShareExportDialog({
   return (
     <div className="dialog-backdrop">
       <section
+        ref={dialog}
         className="dialog share-dialog"
         role="dialog"
         aria-modal="true"
