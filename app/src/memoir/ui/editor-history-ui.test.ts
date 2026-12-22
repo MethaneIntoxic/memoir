@@ -37,7 +37,7 @@ function render(history: HistoryState, hasUnsavedChanges = false) {
     onMusicTrackChange: noop,
     onSectionChange: noop,
     onRewriteSection: noop,
-    onMoveSection: noop,
+    onMoveSection: noop, onDeleteSection: noop,
     onSave: noop,
     onDiagnostics: noop,
   }))

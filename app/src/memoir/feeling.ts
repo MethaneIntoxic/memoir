@@ -1,7 +1,7 @@
 import { feelings, parseFeeling, todayDay } from '../../../packages/memoir-core/index.mjs'
 import { isSealed } from './capsule.ts'
-import { ownWordsMatchText } from './own-words.ts'
-import { filterByName, nameMatchesText, type NameFilter } from './people-places.ts'
+import { matchesSearch, searchWords, type Searchable } from './library-search.ts'
+import { filterByName, type NameFilter } from './people-places.ts'
 import type { Feeling, Memoir } from './types.ts'
 
 export { feelings }
@@ -36,30 +36,21 @@ export function filterByFeeling<T extends Pick<Memoir, 'feeling' | 'sealedUntil'
 }
 
 /**
- * The memoirs whose title, summary, note, people, places or own words contain the text (ignoring case). Blank text
- * keeps them all. A sealed memoir never matches text: its words and names are hidden until it opens.
+ * The memoirs that hold every word of the text (library-search.ts says where and how it looks). Blank text keeps them all. A sealed memoir
+ * never matches text: its words and names are hidden until it opens.
  */
-export function filterBySearch<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places' | 'ownWords'>>>(
+export function filterBySearch<T extends Searchable>(
   memoirs: ReadonlyArray<T>,
   query: string,
   today: string = todayDay(),
 ): T[] {
-  const needle = query.trim().toLowerCase()
-  if (!needle) return [...memoirs]
-  // Names fold the raw text themselves (lower-casing first would turn "İ" into two characters).
-  const rawQuery = query.trim()
-  return memoirs.filter((memoir) =>
-    !isSealed(memoir, today)
-    && (memoir.title.toLowerCase().includes(needle)
-      || memoir.summary.toLowerCase().includes(needle)
-      || memoir.notes.toLowerCase().includes(needle)
-      || nameMatchesText(memoir, rawQuery, today)
-      || ownWordsMatchText(memoir, needle, today)),
-  )
+  const words = searchWords(query)
+  if (words.length === 0) return [...memoirs]
+  return memoirs.filter((memoir) => !isSealed(memoir, today) && matchesSearch(memoir, words, today))
 }
 
 /** The Library list: search, feeling filter and person or place filter together. */
-export function filterLibrary<T extends Pick<Memoir, 'title' | 'summary' | 'notes' | 'feeling' | 'sealedUntil'> & Partial<Pick<Memoir, 'people' | 'places' | 'ownWords'>>>(
+export function filterLibrary<T extends Searchable & Pick<Memoir, 'feeling'>>(
   memoirs: ReadonlyArray<T>,
   query: string,
   feeling: string,

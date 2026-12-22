@@ -49,6 +49,7 @@ From the repository root, `npm run e2e` does the same.
 | `a11y.spec.ts` | axe-core on: Library (empty, with memoirs, with the low-storage bar, with the reminder, with a sealed memoir, year view), New memoir (empty and with photos and details), Reader (not saved, saved, sealed), Editor, Settings (also with the password fields and after a backup), and every dialog (Share, slideshow, Seal also with its error, Delete all, a day with two memoirs, Month book, the backup password question also with a wrong password). Also in dark colours and on a 390 px wide screen. |
 | `dialogs.spec.ts` | Focus traps, see below. |
 | `outputs.spec.ts` | The own words, feeling, people and places in every output, for a memoir that has all of them: the slideshow's last card (steps, keys, focus and axe as before; it keeps the names), the carousel's last image (the tray says 4 images; the zip's manifest marks it `day-card`; no names), the poster (six people typed and none drawn, no count; long words shown whole, Hebrew set from the right), the video (its closing frame; no names), a memoir whose only field is people (no card and no line in the files, a card in the slideshow), and the Share dialog's finished state for images, poster and video under axe. A memoir with none of the fields makes the same three images and no card. A sealed memoir offers no output and shows none of its words. The canvas outputs cannot be read from the page, so the page is told to write down every `fillText` call (`support/canvas.ts`) and the tests read what was drawn. |
+| `everyday.spec.ts` | The "Skip to content" link. Ctrl + S in the Reader and while typing in the Editor. Switching the backup reminder off. Deleting a chapter (focus, undo, down to the last one, save, reload). In a library of 24 (put there by `support/seed.ts`): search by story, by name and by date, and coming back from a memoir to the same search, place and row. |
 | `keyboard.spec.ts` | A memoir made and saved with the keyboard alone (the system file chooser aside). Every Tab stop on each main screen shows a focus ring. Undo and redo on QWERTY, AZERTY, Dvorak and Russian layouts, not inside a text field, not while an input method composes. The slideshow's keys (Space, arrows, M). |
 
 ## Accessibility check (axe)
@@ -78,8 +79,6 @@ off and axe's whole-page rules (one main landmark, a level-one heading) would th
 - axe cannot decide the contrast of three things, and they are not failures. The big date numerals on a day's colour (white on the day
   colour, about 5.5:1 for the example row; every day colour is held to AA by `day-colour.test.ts`), the selected voice on New memoir
   (black on white), and the slideshow's subtitles, which sit over a photo. `MEMOIR_AXE_INCOMPLETE=1` lists these.
-- No "skip to content" link. The page has a banner, a navigation and one main landmark, which meets WCAG 2.4.1 (Bypass Blocks); a visible
-  link would be a change to the look of every screen.
 - The browser's own `confirm()` boxes (delete one memoir, open a sealed memoir early, discard unsaved changes) are not Memoir's dialogs and
   are not scanned or trapped.
 - Not covered: the print preview; a

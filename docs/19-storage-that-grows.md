@@ -1577,7 +1577,8 @@ Rule: show a calm reminder when the library has changed since the last backup an
 `now - max(lastBackupAt, lastBackupAttemptAt, library.createdAt) >= 30 days` (14 days when persistence was
 denied). Settings shows it as a line under "Last backed up ...". The Library screen shows a dismissible chip;
 dismissing snoozes 7 days (`memoir.backup-snooze.v1` in localStorage). It is never a dialog and never
-blocks. Two details found in the code:
+blocks. "Remind me to back up" in Settings switches the reminder and the large-library suggestion off
+(`memoir.backup-reminders.v1` = `off`); the low-room line and the line in Settings stay. Two details found in the code:
 
 - On phones the share sheet cannot confirm a save, so `runLibraryBackup` in `backup-flow.ts` does not call
   `recordBackup` when `shareSheet` is true, and "Last backed up" stays "Not backed up" forever. Record

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useRef, type ReactNode } from 'react'
 import { GearIcon, PlusIcon } from './icons.tsx'
 import { StatusLine } from './StatusLine.tsx'
 
@@ -23,6 +23,7 @@ export function MemoirShell({
   onSettings,
   children,
 }: MemoirShellProps) {
+  const mainRef = useRef<HTMLElement>(null)
   const inLibrary = view === 'archive' || view === 'reader' || view === 'editor'
 
   return (
@@ -31,6 +32,17 @@ export function MemoirShell({
       inert={isModalOpen ? true : undefined}
       aria-hidden={isModalOpen ? true : undefined}
     >
+      {/* The address after # belongs to the app's screens, so the link moves the focus itself and leaves the address alone. */}
+      <a
+        className="skip-link"
+        href="#main"
+        onClick={(event) => {
+          event.preventDefault()
+          mainRef.current?.focus()
+        }}
+      >
+        Skip to content
+      </a>
       <header className="app-header">
         <div className="app-header-inner">
           <button type="button" className="wordmark" onClick={onLibrary} aria-label="Memoir — go to your library">
@@ -68,7 +80,7 @@ export function MemoirShell({
 
       <StatusLine stage={stage} />
 
-      <main className="app-main" id="main">
+      <main className="app-main" id="main" ref={mainRef} tabIndex={-1}>
         {children}
       </main>
     </div>

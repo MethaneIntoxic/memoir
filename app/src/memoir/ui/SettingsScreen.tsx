@@ -37,6 +37,9 @@ export type SettingsScreenProps = {
   spaceLevel?: 'amber' | 'red' | null
   /** Under "Last backed up ...": the library changed since, and a backup keeps it safe. Shown while the reminder is due, whatever was dismissed (3.13). */
   reminderLine?: string | null
+  /** "Remind me to back up". The switch is left out without `onRemindersChange`. */
+  remindersOn?: boolean
+  onRemindersChange?: (on: boolean) => void
   isBackingUp?: boolean
   isRestoringBackup?: boolean
   backupNotice?: BackupNotice | null
@@ -103,6 +106,8 @@ export function SettingsScreen({
   storageLine = null,
   spaceLevel = null,
   reminderLine = null,
+  remindersOn = true,
+  onRemindersChange,
   isBackingUp = false,
   isRestoringBackup = false,
   backupNotice = null,
@@ -165,6 +170,12 @@ export function SettingsScreen({
             </p>
           ) : null}
         </div>
+        {onRemindersChange ? (
+          <label className="settings-protect">
+            <input type="checkbox" checked={remindersOn} onChange={(event) => onRemindersChange(event.target.checked)} />
+            <span>Remind me to back up</span>
+          </label>
+        ) : null}
         <label className="settings-protect">
           <input
             type="checkbox"

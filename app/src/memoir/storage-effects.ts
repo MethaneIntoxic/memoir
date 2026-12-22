@@ -3,6 +3,7 @@ import {
   ensureReminderSince,
   isPersistenceDenied,
   planStorageUi,
+  readBackupRemindersOff,
   readBackupSnoozedAt,
   readLastBackupAt,
   readLastBackupAttemptAt,
@@ -11,6 +12,7 @@ import {
   readSpaceStatus,
   readStorageHealth,
   requestPersistentStorage,
+  writeBackupRemindersOff,
   writeBackupSnoozedAt,
   writeLastBackupAttemptAt,
   writeSpaceSnooze,
@@ -112,6 +114,8 @@ export type ReminderMarks = {
   lastAttemptAt: string | null
   backupSnoozedAt: string | null
   spaceSnooze: SpaceSnooze | null
+  /** "Remind me to back up" is switched off in Settings. */
+  remindersOff: boolean
 }
 
 export function readReminderMarks(storage?: Storage, now?: Date | string | number): ReminderMarks {
@@ -120,7 +124,14 @@ export function readReminderMarks(storage?: Storage, now?: Date | string | numbe
     lastAttemptAt: readLastBackupAttemptAt(storage, now),
     backupSnoozedAt: readBackupSnoozedAt(storage, now),
     spaceSnooze: readSpaceSnooze(storage, now),
+    remindersOff: readBackupRemindersOff(storage),
   }
+}
+
+/** The switch in Settings. A choice that cannot be kept still holds for this visit. The returned function is pure. */
+export function switchReminders(on: boolean, storage?: Storage): (marks: ReminderMarks) => ReminderMarks {
+  writeBackupRemindersOff(!on, storage)
+  return (marks) => ({ ...marks, remindersOff: !on })
 }
 
 export type BackupOutcomeTimes = { ok: boolean; recordedAt?: string | null; attemptedAt?: string | null }

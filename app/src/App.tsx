@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
 import './styles/index.css'
 import {
   MAX_CLIENT_ASSETS,
@@ -12,6 +12,7 @@ import {
   hasUnsavedComposeWork,
   isDraftUnsaved,
   mergeDraftForSave,
+  deleteMemoirSection,
   moveMemoirSection,
   resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
@@ -103,6 +104,7 @@ import {
   forgetReminderSinceAfterDeleteAll,
   makeAttemptRecorder,
   planStorageUiFromStore,
+  switchReminders,
   readPersistenceOnLaunch,
   readReminderMarks,
   recordBackupOutcome,
@@ -134,6 +136,7 @@ import { formatSealDate, isSealed, memoirName, sealDay } from './memoir/capsule.
 import { describeBlock, describeUsage, usageStore, usesHostedUsage, useUsage } from './memoir/usage.ts'
 import { normalizeApiBase, parseRewriteText } from './memoir/validation.ts'
 import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
+import { isSaveShortcut } from './memoir/keys.ts'
 import { startReminderService } from './platform/reminder-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
@@ -323,7 +326,7 @@ function App() {
   // Room on the device and the backup reminder (docs/19, 3.12, 3.13). Read from localStorage and `navigator.storage` only: nothing here opens a database.
   // The time of the last backup, of the last share-sheet attempt, and what was dismissed: one value, changed by the functions of `storage-effects.ts`.
   const [marks, setMarks] = useState(() => readReminderMarks())
-  const { lastBackupAt, lastAttemptAt, backupSnoozedAt, spaceSnooze } = marks
+  const { lastBackupAt, lastAttemptAt, backupSnoozedAt, spaceSnooze, remindersOff } = marks
   const [spaceStatus, setSpaceStatus] = useState<SpaceStatus>({ level: 'unknown', usedBytes: null, freeBytes: null, quotaBytes: null })
   // True when the browser does not keep the library for sure (`persisted()` is false, or it said no when asked), which brings the reminder forward.
   const [persistenceDenied, setPersistenceDenied] = useState(false)
@@ -426,9 +429,19 @@ function App() {
     }, isError ? 5200 : 2600)
   }, [])
 
-  // Each screen starts at the top.
-  useEffect(() => {
-    window.scrollTo({ top: 0 })
+  // Each screen starts at the top, except the Library after a memoir: it is where the person left it. The position is noted while the Library
+  // is on screen, because by the time the screen has changed the page is a different height.
+  const libraryScrollRef = useRef(0)
+  const lastViewRef = useRef(view)
+  useLayoutEffect(() => {
+    const cameFrom = lastViewRef.current
+    lastViewRef.current = view
+    const back = view === 'archive' && (cameFrom === 'reader' || cameFrom === 'editor')
+    window.scrollTo({ top: back ? libraryScrollRef.current : 0, behavior: 'instant' })
+    if (view !== 'archive') return
+    const note = () => { libraryScrollRef.current = window.scrollY }
+    window.addEventListener('scroll', note, { passive: true })
+    return () => window.removeEventListener('scroll', note)
   }, [view])
 
   useEffect(() => {
@@ -1042,6 +1055,12 @@ function App() {
     editDraft((live) => moveMemoirSection(live, sectionId, direction))
   }
 
+  const deleteSection = useCallback((sectionId: string) => {
+    const before = draftRef.current
+    setDraft((live) => (live ? deleteMemoirSection(live, sectionId) : live), null, {})
+    if (draftRef.current !== before) showToast('Chapter deleted. Undo brings it back.')
+  }, [setDraft, showToast])
+
   function moveThroughHistory(move: (live: Memoir | null) => Memoir | null) {
     const next = move(draftRef.current)
     if (!next) return
@@ -1549,6 +1568,18 @@ function App() {
     openFromReminderRef.current = openFromReminder
   })
 
+  // Ctrl or Cmd + S saves the open memoir, in a text field too. On these screens it never opens the browser's own "save page".
+  const saveByKey = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || !isSaveShortcut(event)) return
+    if (!draft || draftSealed || (view !== 'reader' && view !== 'editor')) return
+    event.preventDefault()
+    if (hasUnsavedDraft && !event.repeat && modal === null && !cinemaOpen) void persistMemoir()
+  })
+  useEffect(() => {
+    document.addEventListener('keydown', saveByKey)
+    return () => document.removeEventListener('keydown', saveByKey)
+  }, [])
+
   // The evening reminder: phone apps only; elsewhere this does nothing.
   useEffect(() => startReminderService(() => openFromReminderRef.current()), [])
 
@@ -1755,6 +1786,7 @@ function App() {
     space: spaceStatus.level,
     spaceSnooze,
     backupSnoozedAt,
+    remindersOff,
     largeLibrary: shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }),
   })
   const { bar: libraryBar, reminder: backupReminder, spaceLevel } = storageUi
@@ -1958,6 +1990,7 @@ function App() {
                 editDraft((live) => updateMemoirSection(live, sectionId, field, value), { key: `${sectionId}:${field}` })}
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
+              onDeleteSection={deleteSection}
               onSave={persistMemoir}
               onDiagnostics={downloadDiagnostics}
             />
@@ -2004,6 +2037,8 @@ function App() {
               storageLine={memoirs.length > 0 ? describeStorageUse(spaceShown) : null}
               spaceLevel={spaceLevel}
               reminderLine={backupReminder.due ? describeReminderLine({ basis: backupReminder.basis, denied: persistenceDenied }) : null}
+              remindersOn={!remindersOff}
+              onRemindersChange={(on) => setMarks(switchReminders(on))}
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}

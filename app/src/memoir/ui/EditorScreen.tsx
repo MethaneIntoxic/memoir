@@ -1,4 +1,4 @@
-import { memo, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
@@ -10,7 +10,7 @@ import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { NamesField } from './NamesField.tsx'
-import { ArrowDownIcon, ArrowUpIcon, BackIcon, XIcon } from './icons.tsx'
+import { ArrowDownIcon, ArrowUpIcon, BackIcon, TrashIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
 
 type EditorScreenProps = {
@@ -51,13 +51,14 @@ type EditorScreenProps = {
   onSectionChange: (sectionId: string, field: SectionField, value: string) => void
   onRewriteSection: (sectionId: string, field: SectionField) => void
   onMoveSection: (sectionId: string, direction: -1 | 1) => void
+  onDeleteSection: (sectionId: string) => void
   onSave: () => void
   onDiagnostics: () => void
 }
 
 const ChapterFields = memo(function ChapterFields({
-  sectionCount, asset, section, index, isBusy, rewriteDisabled, onSectionChange, onRewriteSection, onMoveSection,
-}: Pick<EditorScreenProps, 'onSectionChange' | 'onRewriteSection' | 'onMoveSection'> & {
+  sectionCount, asset, section, index, isBusy, rewriteDisabled, onSectionChange, onRewriteSection, onMoveSection, onDeleteSection,
+}: Pick<EditorScreenProps, 'onSectionChange' | 'onRewriteSection' | 'onMoveSection' | 'onDeleteSection'> & {
   isBusy: boolean
   rewriteDisabled: boolean
   sectionCount: number
@@ -99,6 +100,12 @@ const ChapterFields = memo(function ChapterFields({
             <button type="button" className="icon-btn" onClick={() => onMoveSection(section.id, 1)} disabled={index === sectionCount - 1} aria-label={`Move chapter ${index + 1} down`}>
               <ArrowDownIcon aria-hidden="true" />
             </button>
+            {/* The only chapter cannot go, so it has no button. */}
+            {sectionCount > 1 ? (
+              <button type="button" className="icon-btn is-danger" data-delete-chapter="" onClick={() => onDeleteSection(section.id)} aria-label={`Delete chapter ${index + 1}`}>
+                <TrashIcon aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         </div>
       </div>
@@ -110,7 +117,7 @@ export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
   history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
-  onSectionChange, onRewriteSection, onMoveSection, onSave, onDiagnostics,
+  onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
   const [audioError, setAudioError] = useState('')
@@ -196,6 +203,24 @@ export function EditorScreen({
     if (next) historyButtons.current[next]?.focus()
   })
 
+  // Deleting a chapter takes the button that was pressed with it. The focus goes to the chapter that moved into its place (the last one when the
+  // last was deleted), or to that chapter's text when it is the only one left and so has no delete button.
+  const chaptersRef = useRef<HTMLOListElement | null>(null)
+  const deletedChapter = useRef<number | null>(null)
+  const deleteChapter = useCallback((sectionId: string) => {
+    deletedChapter.current = [...(chaptersRef.current?.children ?? [])].findIndex((item) => item.contains(document.activeElement))
+    onDeleteSection(sectionId)
+  }, [onDeleteSection])
+  useLayoutEffect(() => {
+    const index = deletedChapter.current
+    deletedChapter.current = null
+    if (index === null || index < 0) return
+    const items = chaptersRef.current?.children
+    const item = items?.[Math.min(index, items.length - 1)]
+    const next = item?.querySelector<HTMLElement>('[data-delete-chapter]') ?? item?.querySelector<HTMLElement>('textarea')
+    next?.focus()
+  }, [draft.sections])
+
   // Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z, Ctrl + Y. Inside a text field the browser's own undo is left alone.
   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
     if (event.defaultPrevented) return
@@ -249,7 +274,7 @@ export function EditorScreen({
           </button>
           <span className="sr-only" role="status"><span key={historyNote.count}>{historyNote.text}</span></span>
         </div>
-        <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} onClick={onSave}>
+        <button type="button" className="btn btn-primary btn-sm" disabled={!hasUnsavedChanges} aria-keyshortcuts="Control+S Meta+S" onClick={onSave}>
           Save
         </button>
       </div>
@@ -305,13 +330,13 @@ export function EditorScreen({
         {rewriteBlockedNote || rewriteSiteNote ? (
           <p className="editor-rewrite-note" role="status">{rewriteBlockedNote ?? rewriteSiteNote}</p>
         ) : null}
-        <ol className="editor-chapter-list" role="list">
+        <ol className="editor-chapter-list" role="list" ref={chaptersRef}>
           {draft.sections.map((section, index) => {
             const { busy, disabled } = rewriteButtonState(draft.id, section.id, busyRewrite, rewriteBlockedNote !== null)
             return (
               <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
                 section={section} index={index} isBusy={busy} rewriteDisabled={disabled} onSectionChange={onSectionChange}
-                onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} />
+                onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} onDeleteSection={deleteChapter} />
             )
           })}
         </ol>

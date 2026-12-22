@@ -80,6 +80,12 @@ export function letterOf(event: KeyEventLike): string | null {
   return physical ? physical[1].toLowerCase() : null
 }
 
+/** Ctrl or Cmd + S. The letter is read by `letterOf`, so it is S on every layout. With Shift or Alt it is the browser's own (Save as). */
+export function isSaveShortcut(event: KeyEventLike): boolean {
+  if (isComposingKey(event) || event.shiftKey === true || event.altKey === true) return false
+  return (event.ctrlKey === true || event.metaKey === true) && letterOf(event) === 's'
+}
+
 /**
  * Escape, for a dialog or a slideshow: Escape on its own (no Ctrl, Cmd or Alt), not while an input method is composing, and not when
  * something closer to the key has already used it (`defaultPrevented`, e.g. a menu that closed itself).

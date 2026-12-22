@@ -704,6 +704,9 @@ test('which bar the Library shows: low room, then a large library, then the remi
   assert.equal(pickLibraryBar({ ...quiet, space: 'red', spaceSnoozed: true, reminderDue: true }), 'reminder')
   assert.equal(pickLibraryBar({ ...quiet, space: 'red', spaceSnoozed: true }), null)
   assert.equal(pickLibraryBar({ ...quiet, space: 'unknown', reminderDue: false }), null)
+  // Switched off in Settings: no reminder and no suggestion, but low room still says that saving may stop working.
+  assert.equal(pickLibraryBar({ ...quiet, remindersOff: true, largeLibrary: true, reminderDue: true }), null)
+  assert.equal(pickLibraryBar({ ...quiet, remindersOff: true, space: 'red', reminderDue: true }), 'space-red')
   // Nothing to back up: nothing is shown, however full the device.
   assert.equal(pickLibraryBar({ ...quiet, memoirCount: 0, space: 'red', largeLibrary: true, reminderDue: true }), null)
 })

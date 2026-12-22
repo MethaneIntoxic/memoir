@@ -19,9 +19,11 @@ import {
   readPersistenceOnLaunch,
   refreshSpaceStatus,
   restoreFocusAfterBarCleared,
+  switchReminders,
   syncReminderSince,
 } from './storage-effects.ts'
 import {
+  BACKUP_REMINDERS_STORAGE_KEY,
   BACKUP_SNOOZE_STORAGE_KEY,
   LAST_BACKUP_ATTEMPT_STORAGE_KEY,
   LAST_BACKUP_STORAGE_KEY,
@@ -186,11 +188,12 @@ const MARKS: ReminderMarks = {
   lastAttemptAt: daysBefore(30),
   backupSnoozedAt: null,
   spaceSnooze: null,
+  remindersOff: false,
 }
 
 test('the marks are read from the store, each from its own key', () => {
   const storage = memoryStorage()
-  assert.deepEqual(readReminderMarks(storage, NOW), { lastBackupAt: null, lastAttemptAt: null, backupSnoozedAt: null, spaceSnooze: null })
+  assert.deepEqual(readReminderMarks(storage, NOW), { lastBackupAt: null, lastAttemptAt: null, backupSnoozedAt: null, spaceSnooze: null, remindersOff: false })
   storage.setItem(LAST_BACKUP_STORAGE_KEY, daysBefore(5))
   storage.setItem(LAST_BACKUP_ATTEMPT_STORAGE_KEY, daysBefore(4))
   storage.setItem(BACKUP_SNOOZE_STORAGE_KEY, daysBefore(3))
@@ -200,6 +203,7 @@ test('the marks are read from the store, each from its own key', () => {
     lastAttemptAt: daysBefore(4),
     backupSnoozedAt: daysBefore(3),
     spaceSnooze: { level: 'red', at: daysBefore(2) },
+    remindersOff: false,
   })
 })
 
@@ -372,4 +376,15 @@ test('with the page handed over, the heading is found by its id, and focus goes 
   assert.equal(calls.length, 2)
   // A page with no heading (another screen): nothing happens and nothing throws.
   assert.equal(releaseFocusFromBar(bar, { activeElement: inside, body: {}, getElementById: () => null }), false)
+})
+
+test('the reminder switch is kept, comes back on a later visit, and holds for this visit when it cannot be kept', () => {
+  const storage = memoryStorage()
+  assert.equal(switchReminders(false, storage)(MARKS).remindersOff, true)
+  assert.equal(storage.data.get(BACKUP_REMINDERS_STORAGE_KEY), 'off')
+  assert.equal(readReminderMarks(storage, NOW).remindersOff, true)
+  assert.equal(switchReminders(true, storage)(MARKS).remindersOff, false)
+  assert.equal(readReminderMarks(storage, NOW).remindersOff, false)
+  assert.equal(switchReminders(false, memoryStorage({ refuse: true }))(MARKS).remindersOff, true)
+  assert.equal(readReminderMarks(null, NOW).remindersOff, false, 'storage that cannot be read reminds')
 })
