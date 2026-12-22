@@ -140,6 +140,7 @@ jobs:
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=virtual
           pactl set-default-sink virtual
+          pactl info; ls -la "${XDG_RUNTIME_DIR:-none}/pulse" || true
       - name: Build and run the browser tests
         env:
           MEMOIR_E2E_BROWSERS: ${{ matrix.browser }}
