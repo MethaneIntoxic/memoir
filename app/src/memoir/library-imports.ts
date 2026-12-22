@@ -1137,9 +1137,11 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     const storage = local()
     if (!storage) return 0
     let collected = 0
-    const drop = (key: string) => {
+    // Only the value that was read: a step 1 tab writes this key without the Web Lock, so a newer save may have replaced it since. That one
+    // stays for the next round or run.
+    const drop = (key: string, raw: string) => {
       try {
-        storage.removeItem(key)
+        if (storage.getItem(key) === raw) storage.removeItem(key)
       } catch {
         // Removed by the next run (or collected again, to the same inbox key).
       }
@@ -1161,14 +1163,14 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const revision = fallbackRevisionOf(value)
       const state = await readState(handle)
       if (revision !== undefined && state.imports?.lastFallbackRevision === revision) {
-        drop(key)
+        drop(key, raw)
         continue
       }
       const target = (await inboxCandidates('ls', `${key}\n${raw}`))[0]
       const verdict = await judgeFallback(state, value, revision)
       if (verdict === 'applied') {
         // That revision is what the old record (or the sentinel that replaced it) already carries: nothing to collect.
-        drop(key)
+        drop(key, raw)
         continue
       }
       if (verdict === 'stale') {
@@ -1187,7 +1189,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
           const unreadable = splitSnapshot(value, 'inbox').salvage
           if (unreadable.length > 0) await library.salvage(unreadable, undefined, { inTransaction: (tx) => fence?.(tx, 'import') })
         }
-        drop(key)
+        drop(key, raw)
         continue
       }
       const wrote = await writeClient(async (records) => {
@@ -1198,7 +1200,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         return true
       })
       if (!wrote) return collected
-      drop(key)
+      drop(key, raw)
       collected += 1
     }
     return collected

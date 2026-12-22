@@ -2491,6 +2491,41 @@ test('4c review: without Web Locks collect-local does not accept the fresh senti
   void one
 })
 
+test('a fallback an older tab replaces while the run is collecting the one before it is not removed: both are imported (PR 6 review)', async () => {
+  // The step 1 build writes localStorage without the Web Lock, so holding it does not keep the key still.
+  for (const way of ['collect', 'stale', 'applied'] as const) {
+    const browser = createFakeBrowser()
+    await retired(browser, STANDARD())
+    const read = way === 'stale'
+      ? JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('ls1')] })
+      : fallback([memoir('ls1', { updatedAt: LATER })], 'r9')
+    if (way === 'applied') clientView(browser.idb).set(LIVE, { ...(clientView(browser.idb).get(LIVE) as object), fallbackRevision: 'r9' })
+    const newer = fallback([memoir('ls1', { updatedAt: LATER }), memoir('ls2', { updatedAt: LATER })], 'r10')
+    browser.localStorage.data.set(LS_V2, read)
+    let fired = false
+    const trap = new Proxy(browser.localStorage, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop) as unknown
+        if (prop !== 'getItem') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+        return (key: string) => {
+          const text = target.getItem(key)
+          if (key === LS_V2 && text === read && !fired) {
+            fired = true
+            target.data.set(LS_V2, newer)
+          }
+          return text
+        }
+      },
+    }) as unknown as Storage
+    const one = page(browser, { imports: { localStorage: trap } })
+    done(await one.imports.run())
+    done(await one.imports.run())
+    assert.equal(fired, true, way)
+    assert.equal(libraryIds(browser.idb).includes('ls2'), true, `${way}: the newer save was not lost`)
+    assert.equal(browser.localStorage.data.has(LS_V2), false, `${way}: and its key went once it was collected`)
+  }
+})
+
 test('4c review: an older build that overwrites the sentinel in the middle of a run stops the write with its own reason, sentinel-changed (try again), not clear-pending; the next run collects the new record', async () => {
   const browser = noLocksBrowser()
   await retired(browser, STANDARD())
