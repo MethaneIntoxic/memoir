@@ -1520,6 +1520,9 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const record: unknown = await idbRequest(memoirs.get(id))
       if (!isRecord(record) || typeof record.updatedAt !== 'string') continue
       if (after(record.updatedAt, imports.source[id])) continue
+      // A sealed memoir was an envelope in the source. An old build that cannot read one never had it in its list, and after the
+      // retire it finds no record to carry it over from: its absence is not a deletion.
+      if (isRecord(record.body) && record.body.sealedUntil !== undefined) continue
       if (declined.has(declinedKey(id, record.updatedAt))) continue
       if ((await idbRequest(tombs.get(id))) !== undefined) continue
       found.push(id)

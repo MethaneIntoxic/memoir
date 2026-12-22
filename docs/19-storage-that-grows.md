@@ -836,6 +836,8 @@ memoir, which would block the whole import forever. The decision rules are reuse
    - **The base is never replaced by a snapshot** (no `base := snapshot`). `imports.source` is written once.
    - **Candidates** are source ids that are missing from the snapshot, still present here with
      `updatedAt <=` the source's, and **not tombstoned and not in `imports.scrub`** (already deleted here).
+     **A memoir with a seal is never one:** a build from before seals cannot read its envelope, so its list
+     never had it (found by the 5.4 rehearsal). A sealed memoir deleted in an old tab therefore stays here.
    - Candidates open the notice `old-removed`: "An older version of Memoir no longer lists N memoirs.
      Remove them here too?" with Keep as the default and the titles listed (never the title of a sealed
      memoir). Remove writes tombstones for exactly the listed ids.
@@ -2775,19 +2777,17 @@ a Chromium binary where Playwright has none of its own.
 - *Covered.* Step 4: A leaves the old record byte for byte, and `indexedDB.databases()` lists no `memoir.library` after the
   launch, an edit and Delete all. Steps 5 to 8: B migrates, the sentinel is written, A after B reads, adds and edits, B again
   has it all, and a save by step 2 with P1a is collected with no `old-removed` notice (N1 case a). Step 9: a step 1 tab that
-  deletes one memoir gives a notice that lists it alone, and nothing goes until Remove (N1 case b, on a library with no sealed
-  memoir; see below). Step 10, in part: Delete all leaves no memoir in either database, and the stale tab's next save is only
+  deletes one memoir gives a notice that lists it alone, and nothing goes until Remove (N1 case b), also when the library
+  has a sealed memoir that the tab cannot read. Step 10, in part: Delete all leaves no memoir in either database, and the stale tab's next save is only
   held (`old-held`). Also: the per-device gate holds B back 13 days after a write without the build tag and lets it migrate
   later; and the whole browser killed (`SIGKILL`, so Linux or macOS) at four places in the migration (first batch, second
   batch, commit, sentinel) loses nothing on the next launch.
 - *Not covered.* Firefox, Safari, both WebViews, Electron and phones. A low quota (step 12). The pass-through against step 2
   without P1a (step 2 of the list) and P1a against a sealed envelope (step 3). `rollback:web` (step 6). A kill in the middle
   of Delete all (step 10). An old tab that keeps editing while B migrates (step 11). The migration's progress banner.
-- *Known fault, found by this rehearsal and not fixed.* The library has a sealed memoir, and a step 1 tab that loaded it
-  cannot read the envelope. After the migration that tab's save writes a list without it (the envelope is no longer in the old
-  record for it to carry over), so the `old-removed` notice also lists "A sealed memoir", and Remove deletes it.
-  `candidatesOf` in `library-imports.ts` takes every source id that the snapshot lacks. The test of this is marked
-  `test.fail`; take the mark off with the fix.
+- *Fault it found, now fixed.* The library has a sealed memoir, and a step 1 tab that loaded it cannot read the envelope.
+  After the migration that tab's save writes a list without it (the old record no longer has the envelope to carry over), and
+  the `old-removed` notice listed the sealed memoir too, so Remove deleted it. A sealed memoir is now never a candidate (3.6).
 
 ## 6. Risks
 

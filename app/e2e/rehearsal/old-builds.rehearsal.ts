@@ -72,19 +72,19 @@ test('a save by a build below the floor is collected, and a stale tab\'s deletio
   expect(await libraryOf(asked)).toEqual(withNew.filter((memoir) => memoir.id !== 'seed-5'))
 })
 
-// A known product fault, not yet fixed (docs/19 "As built (5.4)"): after the migration the old record is the sentinel, so a stale
-// build that cannot read the sealed envelope writes a list without it, and the notice offers the sealed memoir for removal
-// too. `test.fail` turns this red the day it is fixed, so the mark is removed then.
+// The stale build cannot read the sealed envelope, and the sentinel has nothing to carry it over from, so its list lacks the sealed
+// memoir too. That is not a deletion.
 test('a stale tab\'s deletion does not offer a sealed memoir it never read', async ({ rig }) => {
   await seedLibrary(rig)
   const stale = await openStaleTab(rig)
   await (await openMigrated(rig)).close()
   await deleteInStaleTab(rig, stale, titleOf(5))
   const asked = await rig.open('b')
-  await expect(removedNotice(asked).getByRole('listitem').first()).toBeVisible()
-  // Marked only here: a failure before this line is a real one.
-  test.fail()
-  await expect(removedNotice(asked).getByRole('listitem')).toHaveText([titleOf(5)], { timeout: 2_000 })
+  await expect(removedNotice(asked).getByRole('listitem')).toHaveText([titleOf(5)])
+  await removedNotice(asked).getByRole('button', { name: 'Remove' }).click()
+  await expect(removedNotice(asked)).toHaveCount(0)
+  // Only that one went: 30 with the sealed memoir, which still has its row.
+  await expect(memoirRows(asked)).toHaveCount(29)
 })
 
 test('Delete all in B empties both databases, and a stale tab cannot bring anything back by itself', async ({ rig }) => {
