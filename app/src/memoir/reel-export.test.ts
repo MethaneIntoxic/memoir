@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { nextReelFrame, pickReelFormat, withinLimit } from './reel-export.ts'
+import { audioClockRuns, nextReelFrame, pickReelFormat, withinLimit } from './reel-export.ts'
 
 const FPS = 24
 const TOTAL = 240
@@ -51,4 +51,10 @@ test('a sound codec is asked for only when there is a song: Firefox never finish
   assert.deepEqual(pickReelFormat(false, () => true), { mimeType: 'video/mp4;codecs=avc1', extension: 'mp4' })
   assert.deepEqual(pickReelFormat(true, () => true), { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', extension: 'mp4' })
   assert.deepEqual(pickReelFormat(true, () => false), { mimeType: '', extension: 'webm' })
+})
+
+test('a song whose clock stands still is noticed, so the video is made without it', async () => {
+  assert.equal(await audioClockRuns({ currentTime: 0 }, 100), false)
+  let reads = 0
+  assert.equal(await audioClockRuns({ get currentTime() { return reads++ } }, 100), true)
 })

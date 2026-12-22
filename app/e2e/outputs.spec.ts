@@ -567,9 +567,16 @@ function toneWav(): Buffer {
   return wav
 }
 
-test('a video with a song finishes too, and plays', async ({ page, browserName }) => {
+test('a video with a song finishes too, with its sound, and plays', async ({ page, browserName }) => {
   test.skip(browserName === 'webkit', 'WebKit on Linux has no video recorder')
   test.setTimeout(150_000)
+  await page.addInitScript(() => {
+    const start = MediaRecorder.prototype.start
+    MediaRecorder.prototype.start = function (this: MediaRecorder, ...args: [number?]) {
+      document.documentElement.dataset.recordedSound = String(this.stream.getAudioTracks().length)
+      return start.apply(this, args)
+    }
+  })
   await recordCanvasText(page)
   await openApp(page)
   await writeMemoir(page)
@@ -582,6 +589,8 @@ test('a video with a song finishes too, and plays', async ({ page, browserName }
   await makeFile(page, /Video/, /^Video ready$/)
   const video = page.locator('.proof-single-preview video')
   await expect.poll(() => video.evaluate((element: HTMLVideoElement) => [element.videoWidth, element.error?.message ?? null])).toEqual([720, null])
+  // Needs a machine with a sound output, real or virtual (CI gives Firefox one).
+  expect(await page.evaluate(() => document.documentElement.dataset.recordedSound)).toBe('1')
 })
 
 test('a memoir whose only field is people makes no card and no line in the files, but the slideshow still shows them', async ({ page }) => {

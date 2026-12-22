@@ -146,6 +146,19 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   })
 }
 
+/**
+ * Whether the audio clock runs. Without a sound output it stands still in some browsers, the song's track then never has anything, and
+ * a recorder that was given it never finishes.
+ */
+export async function audioClockRuns(ctx: Pick<AudioContext, 'currentTime'>, limitMs = 1500): Promise<boolean> {
+  const from = ctx.currentTime
+  for (let waited = 0; waited < limitMs; waited += 50) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    if (ctx.currentTime > from) return true
+  }
+  return false
+}
+
 async function attachAudioTrackForRecording(
   dataUrl: string,
   durationSec: number,
@@ -159,7 +172,12 @@ async function attachAudioTrackForRecording(
     const buffer = await response.arrayBuffer()
     const ctx = new AudioCtor()
     if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => null)
+      // Not awaited: it may stay pending for as long as the browser does not let the page play sound.
+      void ctx.resume().catch(() => null)
+    }
+    if (!(await audioClockRuns(ctx))) {
+      void ctx.close().catch(() => {})
+      return null
     }
     const decoded = await ctx.decodeAudioData(buffer)
     const destination = ctx.createMediaStreamDestination()

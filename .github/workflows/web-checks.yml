@@ -132,6 +132,14 @@ jobs:
       - name: Install the browser
         working-directory: app
         run: npx playwright install --with-deps ${{ matrix.browser }}
+      # Firefox's audio clock stands still without a sound output, and the video with a song needs it.
+      - name: Give Firefox a virtual sound output
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=virtual
+          pactl set-default-sink virtual
       - name: Build and run the browser tests
         env:
           MEMOIR_E2E_BROWSERS: ${{ matrix.browser }}
