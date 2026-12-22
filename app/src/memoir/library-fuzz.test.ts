@@ -92,9 +92,10 @@ test('the scrub of a removed memoir whose renamed survivor was edited since is n
 // fix of that counted every killed copy, so seed 90740 (a Delete all, then Add on the held memoirs) failed in turn: only a copy removed one at a time counts.
 // Seed 110566 (no stories) was a real bug again: a stale localStorage copy that is held for the person's answer did not put the removed memoir it holds on the scrub list.
 // Seed 400202 (restores) was a gap of the oracle: Add brings a held, edited notice memoir back under its library id, and only its old id was revived.
-test('the sweep after 5d: seeds 30632 (restores), 21830, 22558 and 110566 (no stories), 71085, 90740 and 400202 (restores) pass in both lock modes', { timeout: 120000 }, async () => {
+// Seed 300744 (default generator) was the same gap the other way round: an edit of the notice older than the removal of its library copy is kept out by that copy's tombstone.
+test('the sweep after 5d: seeds 30632 (restores), 21830, 22558 and 110566 (no stories), 71085, 300744, 90740 and 400202 (restores) pass in both lock modes', { timeout: 120000 }, async () => {
   for (const lockMode of ['locks', 'lease'] as const) {
-    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }], [110566, { stories: false }], [71085, {}], [90740, { restore: true }], [400202, { restore: true }]] as const) {
+    for (const [seed, options] of [[30632, { restore: true }], [21830, { stories: false }], [22558, { stories: false }], [110566, { stories: false }], [71085, {}], [300744, {}], [90740, { restore: true }], [400202, { restore: true }]] as const) {
       const outcome = await runSeed(seed, lockMode, (value) => genScenario(value, options))
       assert.ok(outcome.ok, outcome.ok ? '' : `seed ${seed} (${lockMode})\n${formatFailure(outcome.failure)}`)
     }

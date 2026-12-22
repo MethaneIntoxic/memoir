@@ -866,6 +866,13 @@ moment while the app is open, then daily) removes it:
   scrub rewrites the key. Without this a stale tab that writes a list again after the memoir was removed (and after the first scrub
   released the id) leaves the removed memoir's text in a held inbox key for good. The "retire still owed" guard of the scrub (see
   "Fuzz sweep after 5d") stays: a retire that is verified against the migration is not imported, so nothing would list the ids.
+  The same holds for a copy that is held without being imported (a stale localStorage copy, a stale inbox key or an ignored `pre-v4`,
+  reason `stale-source`): its ids go on the list in the transaction that holds it (`withBuried`, the one place for the rule).
+- **A removed renamed copy counts too.** An old copy has it under its old id, which the keeper still uses, so it is the copy's library id
+  that goes on the list, and the scrub finds the record through its `renamed` entry: by its fingerprint, or by its time when an older
+  build dropped a field it did not know (the import knows it the same way). Not by time when an entry that stays has the same time. The
+  edited notice memoir is found by the id its copy has in the library, whatever the edit. *Limit:* once the first scrub has deleted the verbatim
+  original from salvage, a copy that differs from the keeper only in a field this build does not know cannot be told apart, and stays.
 
 **Where `remove` puts the id (3b).** `meta['imports']` is written by 4a at migration (`source` once, `preV4`),
 so `remove` never creates it. If `imports` exists, the id is appended to `imports.scrub`. If it does not, the
@@ -2687,6 +2694,21 @@ product, one is the oracle:
     to 90999 (2,000 runs, 60,488 actions, 1,510 crashes). The first pass found 71085 (default) and, after its first oracle fix, 90740
     (`--restore`), both described above; the others passed. With the held-snapshot rule switched off, 3,000 default seeds from 70000
     fail only on 71085, so the fuzz does not reach the reviewer's state by itself; the unit test fails without the rule.
+- **Review round 2 of this sweep: seed 110566 (`--no-stories`), `scrub` (product bug, a privacy gap).** The person removed `m2` and the
+  scrub released its id; a stale localStorage copy with `m2` was then collected and held for an answer. `importSnapshot` lists the removed
+  ids of a copy it keeps, but `collectLocal` and `holdStale` hold a copy without importing it, so `m2` stayed in the held key for good.
+  `addHeld` now lists them. Reading the code for the same gap found two more: a removed renamed copy (and one an older build wrote again without
+  a field), and a removed copy of the edited notice memoir, neither of which any path put back on the list (rules in 3.6). The final check of the fuzz
+  now also fails a held copy with a removed renamed copy that is not listed. Tests: six in `library-imports.test.ts` for the three
+  ways a copy is held, the crash in between, the keeper that stays and the ambiguous time; each part switched off fails at least one of them.
+  - *Two oracle gaps, no product change, both also in the build before this round.* An edited notice memoir is one memoir with two ids (the
+    notice's in old copies, one made from its `createdAt` in the library). Seed 400202 (`--restore`): Add brought a held one back and the oracle
+    revived only the old id. Seed 300744 (default): an edit older than the removal of the library copy is kept out by that copy's tombstone, and the
+    oracle looked for a tombstone under the old id. `libraryId` in `library-fuzz.ts` now gives the id the library uses. All three seeds are pinned.
+  - *Seeds run* (both lock modes). First pass, with the product fix: `--no-stories` 110000 to 111499 all pass; default 300000 to 301199 fail only on 300744;
+    `--restore` 400000 to 400999 fail only on 400202. With the final oracle: default 300600 to 301299, `--no-stories` 110200 to 110999 and
+    `--restore` 400000 to 400699 (4,400 runs, 118,962 actions, 2,638 crashes) all pass. With the renamed rule switched off, 1,000 `--no-stories` seeds
+    from 110000 and 350 default seeds from 200000 still pass, so the fuzz does not reach that state by itself; the unit tests are the proof.
 - *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
   actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
   `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed

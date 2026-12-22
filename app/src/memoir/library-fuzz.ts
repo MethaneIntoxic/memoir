@@ -23,12 +23,13 @@
 //  * the migration's own oracle (5.3): with a live source, the old loader's readable memoirs equal the library's, raw against raw.
 //  * Delete all leaves nothing; settling converges; a further run of everything changes nothing.
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks'
+import { createHash } from 'node:crypto'
 import { createFakeBrowser, installFakeNavigator } from '../test-support/fake-idb.ts'
 import type { FakeIdb } from '../test-support/fake-idb.ts'
 import { createLibraryClear, buildSentinel, isSentinel } from './library-clear.ts'
 import { createLibraryImports, STEP1_FIELDS } from './library-imports.ts'
 import { createLibraryLease } from './library-lease.ts'
-import { createLibraryMigration, sameRaw } from './library-migrate.ts'
+import { createLibraryMigration, sameRaw, uuidFromHash } from './library-migrate.ts'
 import type { MigrationOutcome } from './library-migrate.ts'
 import { createLibrary } from './library-ops.ts'
 import {
@@ -172,6 +173,12 @@ function factOf(tier: 'L' | 'O', where: string, stored: unknown): Fact | null {
   const { id: _id, ...content } = item.memoir
   void _id
   return { tier, where, id: item.memoir.id, updatedAt: item.memoir.updatedAt, raw, key: canon(content), notice: item.memoir.id === NOTICE_MEMOIR_ID && isUnchangedNotice(raw), sealed: sealedAt(raw) }
+}
+
+/** The id the library knows `fact` by: its own, or for an edited notice memoir the one the imports make from its `createdAt` (3.6, `noticeCopyId`). */
+function libraryId(fact: Fact): string {
+  if (fact.id !== NOTICE_MEMOIR_ID) return fact.id
+  return uuidFromHash(createHash('sha256').update(`${NOTICE_MEMOIR_ID}\n${String(fact.raw.createdAt)}\n0`).digest('hex'))
 }
 
 function containerFacts(tier: 'L' | 'O', where: string, value: unknown, facts: Fact[], junk: Junk[]): void {
@@ -1138,14 +1145,14 @@ function checkCustody(ctx: Context): void {
   const exemptAll = ctx.deleteAllStarted
   const custodyBefore = before.facts.filter((fact) => (before.authoritative ? true : fact.tier === 'O') && !fact.notice && !fact.redundant)
   const afterAll = after.facts.filter((fact) => !fact.notice)
-  const tombstoned = (fact: Fact) => after.tombstones.some((tomb) => tomb.id === fact.id && newerOrSame(tomb.updatedAt, fact.updatedAt))
+  const tombstoned = (fact: Fact) => after.tombstones.some((tomb) => tomb.id === libraryId(fact) && newerOrSame(tomb.updatedAt, fact.updatedAt))
   const heldRemoved = new Set(ctx.heldRemoved.map((fact) => `${fact.id}@${fact.updatedAt}`))
   for (const fact of custodyBefore) {
     if (exemptAll || ledger.isDead(fact) || tombstoned(fact)) continue
     if (heldRemoved.has(`${fact.id}@${fact.updatedAt}`)) continue
     // The scrub removes an id the person removed from every old copy, held snapshots included, whatever the version (3.6 privacy; judgment call in 19 as built 4d).
     // (The facts of `pre-v4` are labelled 'pre-v4', not by the key: comparing with the key made this branch dead for it.)
-    if (op === 'scrub' && fact.tier === 'O' && (before.held.has(fact.where) || fact.where === 'pre-v4') && ledger.removedIds.has(fact.id)) continue
+    if (op === 'scrub' && fact.tier === 'O' && (before.held.has(fact.where) || fact.where === 'pre-v4') && ledger.removedIds.has(libraryId(fact))) continue
     if (oldOp) {
       // An old build changes what it owns (the old record, the localStorage keys). The library is not its to change.
       if (fact.tier !== 'L') continue
@@ -1473,8 +1480,8 @@ async function stepChecks(world: World, action: Action, info: StepInfo, before: 
   if (op === 'answerHeld' && action.answer === 'add') for (const fact of heldBefore) {
     ledger.revive(fact)
     // An edited notice memoir comes back under the id its copy has in the library. One the person removed one at a time stays removed (its tombstone).
-    if (fact.id !== NOTICE_MEMOIR_ID) continue
-    for (const [copy, from] of ledger.renamed) if (from === fact.id && !before.tombstones.some((tomb) => tomb.id === copy)) ledger.revive({ ...fact, id: copy })
+    const id = libraryId(fact)
+    if (id !== fact.id && !before.tombstones.some((tomb) => tomb.id === id)) ledger.revive({ ...fact, id })
   }
   // A stale tab writing to the old layout while that layout is the library is the person's own write.
   if (oldOp && !before.authoritative) for (const fact of after.facts) if (fact.tier === 'O') ledger.revive(fact)
@@ -1639,7 +1646,7 @@ async function finalChecks(world: World, after: Snapshot): Promise<void> {
   const waiting = new Set(after.imports?.scrub ?? [])
   for (const fact of after.facts) {
     if (fact.tier !== 'O' || !after.held.has(fact.where) || fact.notice) continue
-    if (after.tombstones.some((tomb) => tomb.id === fact.id) && !waiting.has(fact.id)) violate('scrub', `${describeFact(fact)} is in the held copy ${fact.where}, its id has a tombstone and is not on the scrub list: nothing will take it out`)
+    if (after.tombstones.some((tomb) => tomb.id === libraryId(fact)) && !waiting.has(libraryId(fact))) violate('scrub', `${describeFact(fact)} is in the held copy ${fact.where}, its id has a tombstone and is not on the scrub list: nothing will take it out`)
     // A removed renamed copy sits there under its old id, which is not tombstoned (the keeper has it): the copy's own id must be on the list.
     // Not when an entry that stays has the same time, or the keeper the same content: nothing tells the two apart then, and the scrub leaves both.
     for (const entry of after.imports?.renamed ?? []) {
