@@ -77,6 +77,33 @@ export function layoutReelOutro(ctx: LayoutContext, title: string, details: DayD
   return { dateTop, cardTop: dateTop + REEL_DATE_BLOCK, card }
 }
 
+/** How long the recorder may take to hand over the file after the last frame. After that the video has failed, and Share is free again. */
+export const REEL_STOP_LIMIT_MS = 30_000
+
+/**
+ * The frame to draw after `frame`, `elapsedMs` into the recording. The recorder keeps real time, so a device that draws slowly has to
+ * leave frames out, or the video runs long and out of step with its song. It never leaves out more than a second at once (after the tab
+ * was asleep, say), so no photo is lost, and never the last frame.
+ */
+export function nextReelFrame(frame: number, elapsedMs: number, fps: number, totalFrames: number): number {
+  if (frame >= totalFrames - 1) return totalFrames
+  const due = Math.min(Math.floor((elapsedMs * fps) / 1000), frame + fps)
+  return Math.min(Math.max(frame + 1, due), totalFrames - 1)
+}
+
+/** Settles as `promise` does, or fails with `message` after `limitMs`. */
+export async function withinLimit<T>(promise: Promise<T>, limitMs: number, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), limitMs)
+  })
+  try {
+    return await Promise.race([promise, late])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 export function isCinemaReelSupported(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return false
@@ -85,7 +112,11 @@ export function isCinemaReelSupported(): boolean {
   return typeof MediaRecorder === 'function' && typeof canvas.captureStream === 'function'
 }
 
-function pickSupportedMimeType(): { mimeType: string; extension: 'mp4' | 'webm' } {
+/**
+ * The format to record in. A sound codec is named only when there is a sound track: Firefox waits for one that was named, so a video
+ * without a song never finished there.
+ */
+export function pickReelFormat(hasAudio: boolean, isSupported: (mime: string) => boolean): { mimeType: string; extension: 'mp4' | 'webm' } {
   // Prefer MP4/H.264 first so iOS Photos, Instagram Reels, TikTok, and WhatsApp accept exports natively
   const candidates: Array<{ mime: string; ext: 'mp4' | 'webm' }> = [
     { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
@@ -98,7 +129,8 @@ function pickSupportedMimeType(): { mimeType: string; extension: 'mp4' | 'webm' 
     { mime: 'video/webm', ext: 'webm' },
   ]
   for (const candidate of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate.mime)) {
+    if (!hasAudio && /opus|mp4a/.test(candidate.mime)) continue
+    if (isSupported(candidate.mime)) {
       return { mimeType: candidate.mime, extension: candidate.ext }
     }
   }
@@ -114,6 +146,20 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
   })
 }
 
+/**
+ * Whether the audio clock runs. Without a sound output it stands still in some browsers, the song's track then never has anything, and
+ * a recorder that was given it never finishes. The limit is long because the first sound of a page can take Firefox seconds to start
+ * (about two on a CI machine), and giving up means a video without its song.
+ */
+export async function audioClockRuns(ctx: Pick<AudioContext, 'currentTime'>, limitMs = 10_000): Promise<boolean> {
+  const from = ctx.currentTime
+  for (let waited = 0; waited < limitMs; waited += 50) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 50))
+    if (ctx.currentTime > from) return true
+  }
+  return false
+}
+
 async function attachAudioTrackForRecording(
   dataUrl: string,
   durationSec: number,
@@ -127,7 +173,12 @@ async function attachAudioTrackForRecording(
     const buffer = await response.arrayBuffer()
     const ctx = new AudioCtor()
     if (ctx.state === 'suspended') {
-      await ctx.resume().catch(() => null)
+      // Not awaited: it may stay pending for as long as the browser does not let the page play sound.
+      void ctx.resume().catch(() => null)
+    }
+    if (!(await audioClockRuns(ctx))) {
+      void ctx.close().catch(() => {})
+      return null
     }
     const decoded = await ctx.decodeAudioData(buffer)
     const destination = ctx.createMediaStreamDestination()
@@ -278,7 +329,7 @@ export async function renderCinemaReelMedia(
   const combinedTracks = [...videoStream.getVideoTracks(), ...(audioAttach ? [audioAttach.track] : [])]
   const recordingStream = new MediaStream(combinedTracks)
 
-  const { mimeType, extension } = pickSupportedMimeType()
+  const { mimeType, extension } = pickReelFormat(audioAttach !== null, (mime) => MediaRecorder.isTypeSupported(mime))
   const recorder = new MediaRecorder(recordingStream, {
     ...(mimeType ? { mimeType } : {}),
     videoBitsPerSecond: 3_600_000,
@@ -311,7 +362,10 @@ export async function renderCinemaReelMedia(
   recorder.start()
 
   try {
-    for (let frame = 0; frame < totalFrames; frame += 1) {
+    // Moved on after a long stall, so the frames that follow keep their own pace.
+    let startedAt = performance.now()
+    let frame = 0
+    while (frame < totalFrames) {
       const slideSlot = Math.floor(frame / framesPerSlide)
       if (slideSlot < slides.length) {
         const copy = chapterCopy[slideSlot]
@@ -384,15 +438,17 @@ export async function renderCinemaReelMedia(
         ctx.restore()
       }
 
-      if (frame % 4 === 0 || frame === totalFrames - 1) {
-        onProgress?.(Math.min(99, Math.round(((frame + 1) / totalFrames) * 100)))
-      }
+      onProgress?.(Math.min(99, Math.round(((frame + 1) / totalFrames) * 100)))
 
-      await new Promise<void>((resolve) => window.setTimeout(resolve, msPerFrame))
+      const wait = startedAt + (frame + 1) * msPerFrame - performance.now()
+      await new Promise<void>((resolve) => window.setTimeout(resolve, Math.max(frame === totalFrames - 1 ? msPerFrame : 0, wait)))
+      const now = performance.now()
+      frame = nextReelFrame(frame, now - startedAt, fps, totalFrames)
+      startedAt = Math.max(startedAt, now - (frame + 1) * msPerFrame)
     }
 
     recorder.stop()
-    const output = await stopped
+    const output = await withinLimit(stopped, REEL_STOP_LIMIT_MS, 'cinema-reel-record-failed')
     onProgress?.(100)
     return output
   } finally {

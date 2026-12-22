@@ -40,6 +40,29 @@
   border: 0;
 }
 
+/* The first stop of the Tab key: out of sight until it has the focus. */
+.skip-link {
+  position: fixed;
+  top: var(--space-2);
+  left: var(--space-2);
+  z-index: 1000;
+  padding: var(--space-2) var(--space-3);
+  background: var(--ink);
+  color: var(--paper);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.skip-link:not(:focus) {
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+/* Takes the focus from the link above, not from the Tab key; a ring round the whole page would say nothing. */
+.app-main:focus {
+  outline: none;
+}
+
 /* ---------- Layout helpers ---------- */
 
 .stack {
@@ -287,6 +310,12 @@
   outline: none;
   border-color: var(--ink);
   box-shadow: 0 0 0 1px var(--ink);
+}
+
+/* Safari drops a shadow from a native select, so its focus is an outline. */
+select.input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
 }
 
 /* ---------- Choices ---------- */

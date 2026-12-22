@@ -80,6 +80,7 @@ construction (tested in `day-colour.test.ts`). Hooks: `useDayColour(assets, pref
 
 ## Layout
 
+- The first Tab on every screen shows a "Skip to content" link, black on the top left corner. It is out of sight until then.
 - Header: 56px, 2px heavy rule underneath. Left: "Memoir" wordmark. Right: "Library", "Settings" (icon on
   mobile), and the primary "New memoir" button.
 - Content max widths: 1200px (library), 760px (compose, settings, editor), 960px (reader).
@@ -105,6 +106,9 @@ With memoirs: h1 "Library" + count, optional search (6+), then **rows**, newest 
   up to 4 small square thumbnails under the text.
 - Row actions (Play, Delete) as small icon buttons at the row end; visible on hover/focus, always on
   touch. The row opens the memoir.
+- Search finds a memoir that holds every word typed, in any order: its title, summary, quote, chapters, note, own words, people, places or
+  date ("june 2025", "14 June", "Saturday"). Case and accents do not matter. While filtering, the count reads "3 of 24 memoirs".
+- Coming back from a memoir, the Library is as it was left: the same search and filters, the same place, focus on the same row.
 - When the library spans more than one month, a small month/year label starts each month.
 
 ### New memoir (`view: compose`)
@@ -136,8 +140,10 @@ Same chrome: ruled sections, black controls, condensed headings. Edit fields loo
 "Undo" and "Redo", a text button "Restore first draft" (the memoir as the editor opened it; it is an undoable
 step, so it asks nothing), and the one primary "Save". The history lives in memory for that visit to the
 editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
-the browser's own undo is left alone. Share lists formats as ruled rows (name + 2–4 word
-description). Settings: ruled sections, privacy sentence, delete-all. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
+the browser's own undo is left alone. Ctrl or Cmd + S saves in the Reader and the Editor, in a
+field too. Each chapter can be deleted, with its photo; it asks nothing, because Undo brings it back, and the only chapter left has no Delete. Share lists formats as ruled rows (name + 2–4 word
+description). Settings: ruled sections, privacy sentence, delete-all, and a "Remind me to back up" tick box (on by default) for the
+Library's backup bars; the low-storage bar is not a reminder and stays. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
 
 ## Exports
 

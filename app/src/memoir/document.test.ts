@@ -4,6 +4,7 @@ import { createSerialQueue } from './backup-flow.ts'
 import {
   applySectionRewrite,
   createMemoirDraft,
+  deleteMemoirSection,
   isDraftUnsaved,
   mergeDraftForSave,
   moveMemoirSection,
@@ -246,4 +247,33 @@ test('settleCapsule drops the seal, keeps the day as capsuleOpenedOn and changes
   assert.equal(settleCapsule({ ...sealed, capsuleOpenedOn: '1999-05-05' }).capsuleOpenedOn, '1999-05-05')
   const plain = parseMemoir(createSampleMemoir())!
   assert.equal(settleCapsule(plain), plain)
+})
+
+test('deleting a chapter takes its photo, keeps one another chapter shows, and never leaves a memoir without chapters', () => {
+  const memoir = createSampleMemoir()
+  const [first, second, third] = memoir.sections
+  const next = deleteMemoirSection(memoir, second!.id)
+  assert.deepEqual(next.sections, [first, third])
+  assert.deepEqual(next.assets.map(({ id }) => id), [first!.assetId, third!.assetId])
+  assert.ok(parseMemoir(next))
+  assert.equal(memoir.sections.length, 3, 'the original is not changed: undo goes back to it')
+
+  const shared = { ...memoir, sections: [first!, { ...second!, assetId: first!.assetId }, third!] }
+  assert.deepEqual(deleteMemoirSection(shared, first!.id).assets, shared.assets)
+
+  assert.equal(deleteMemoirSection(memoir, 'nothing'), memoir)
+  const one = deleteMemoirSection(next, first!.id)
+  assert.equal(one.sections.length, 1)
+  assert.equal(deleteMemoirSection(one, third!.id), one)
+})
+
+test('a deleted chapter stays deleted through a save that merges an edit from another tab, and a rewrite of it has nowhere to land', () => {
+  const base = createSampleMemoir()
+  const gone = base.sections[1]!
+  const draft = deleteMemoirSection(base, gone.id)
+  const saved = mergeDraftForSave(draft, base, { ...structuredClone(base), title: 'From the other tab' })
+  assert.equal(saved.title, 'From the other tab')
+  assert.deepEqual(saved.sections.map(({ id }) => id), draft.sections.map(({ id }) => id))
+  assert.deepEqual(saved.assets.map(({ id }) => id), draft.assets.map(({ id }) => id))
+  assert.equal(applySectionRewrite(draft, { memoirId: draft.id, sectionId: gone.id, field: 'body', original: gone.body }, 'Late'), null)
 })

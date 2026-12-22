@@ -836,6 +836,8 @@ memoir, which would block the whole import forever. The decision rules are reuse
    - **The base is never replaced by a snapshot** (no `base := snapshot`). `imports.source` is written once.
    - **Candidates** are source ids that are missing from the snapshot, still present here with
      `updatedAt <=` the source's, and **not tombstoned and not in `imports.scrub`** (already deleted here).
+     **A memoir with a seal is never one:** a build from before seals cannot read its envelope, so its list
+     never had it (found by the 5.4 rehearsal). A sealed memoir deleted in an old tab therefore stays here.
    - Candidates open the notice `old-removed`: "An older version of Memoir no longer lists N memoirs.
      Remove them here too?" with Keep as the default and the titles listed (never the title of a sealed
      memoir). Remove writes tombstones for exactly the listed ids.
@@ -1577,7 +1579,8 @@ Rule: show a calm reminder when the library has changed since the last backup an
 `now - max(lastBackupAt, lastBackupAttemptAt, library.createdAt) >= 30 days` (14 days when persistence was
 denied). Settings shows it as a line under "Last backed up ...". The Library screen shows a dismissible chip;
 dismissing snoozes 7 days (`memoir.backup-snooze.v1` in localStorage). It is never a dialog and never
-blocks. Two details found in the code:
+blocks. "Remind me to back up" in Settings switches the reminder and the large-library suggestion off
+(`memoir.backup-reminders.v1` = `off`); the low-room line and the line in Settings stay. Two details found in the code:
 
 - On phones the share sheet cannot confirm a save, so `runLibraryBackup` in `backup-flow.ts` does not call
   `recordBackup` when `shareSheet` is true, and "Last backed up" stays "Not backed up" forever. Record
@@ -2757,6 +2760,34 @@ served on the **same origin and port one after another** (IndexedDB is per origi
 
 Repeat 5 and 6 in the Electron build (packaged, so `file://`), the Android emulator and the iOS Simulator
 WebViews (docs 15 acceptance), each with their own origin.
+
+**As built (5.4)** (`app/e2e/rehearsal/`, `app/playwright.rehearsal.config.ts`). The rehearsal is a Playwright suite of its
+own, in Chromium only. `npm run rehearse` in `app/` builds and runs it; `npm run e2e` does not. Set `MEMOIR_E2E_CHROMIUM` to
+a Chromium binary where Playwright has none of its own.
+
+- *Builds.* All are made into `node_modules/.tmp/rehearsal`. A is today's source as it is. B is the same source built with
+  `e2e/rehearsal/vite.migrate.config.ts`, which reads `MIGRATE = false` as `true` while it builds; no product file changes.
+  The old ones come from git history (`git archive` into a temporary folder, built with today's `node_modules`): step 1
+  (`fb40176`), step 2 with P1a (`4816db7`) and the feature batch (`5dbdf4c`). A checkout without those commits cannot run it
+  (`git fetch origin master deploy/step-1`), so it is not in CI.
+- *How.* Each scenario has one browser profile with real IndexedDB and one server whose build is switched, so the origin and
+  port never change, and a tab that is already open stays on its old build. The library is 30 memoirs with two photos each,
+  some with people, places, a feeling and own words, restored from a backup file into the feature batch and one of them
+  sealed there. "The same library" means that this build's own backup of it reads back equal, field by field.
+- *Covered.* Step 4: A leaves the old record byte for byte, and `indexedDB.databases()` lists no `memoir.library` after the
+  launch, an edit and Delete all. Steps 5 to 8: B migrates, the sentinel is written, A after B reads, adds and edits, B again
+  has it all, and a save by step 2 with P1a is collected with no `old-removed` notice (N1 case a). Step 9: a step 1 tab that
+  deletes one memoir gives a notice that lists it alone, and nothing goes until Remove (N1 case b), also when the library
+  has a sealed memoir that the tab cannot read. Step 10, in part: Delete all leaves no memoir in either database, and the stale tab's next save is only
+  held (`old-held`). Also: the per-device gate holds B back 13 days after a write without the build tag and lets it migrate
+  later; and the whole browser killed (`SIGKILL`, so Linux or macOS) at four places in the migration (first batch, second
+  batch, commit, sentinel) loses nothing on the next launch.
+- *Not covered.* Firefox, Safari, both WebViews, Electron and phones. A low quota (step 12). The pass-through against step 2
+  without P1a (step 2 of the list) and P1a against a sealed envelope (step 3). `rollback:web` (step 6). A kill in the middle
+  of Delete all (step 10). An old tab that keeps editing while B migrates (step 11). The migration's progress banner.
+- *Fault it found, now fixed.* The library has a sealed memoir, and a step 1 tab that loaded it cannot read the envelope.
+  After the migration that tab's save writes a list without it (the old record no longer has the envelope to carry over), and
+  the `old-removed` notice listed the sealed memoir too, so Remove deleted it. A sealed memoir is now never a candidate (3.6).
 
 ## 6. Risks
 

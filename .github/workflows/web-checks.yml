@@ -109,6 +109,53 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # The same tests in the engines behind Firefox and Safari. WebKit on Linux is close to Safari but is not Safari: it has no Apple media
+  # or share sheet, so a real iPhone or Mac is still worth a look before a release (docs/20).
+  app-other-browsers:
+    name: App browser tests (${{ matrix.browser }})
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [firefox, webkit]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install app dependencies
+        run: npm ci --prefix app
+      - name: Install the browser
+        working-directory: app
+        run: npx playwright install --with-deps ${{ matrix.browser }}
+      # Firefox's audio clock stands still without a sound output, and the video with a song needs it.
+      - name: Give Firefox a virtual sound output
+        if: matrix.browser == 'firefox'
+        run: |
+          sudo apt-get install -y pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=virtual
+          pactl set-default-sink virtual
+      - name: Build and run the browser tests
+        env:
+          MEMOIR_E2E_BROWSERS: ${{ matrix.browser }}
+        run: npm --prefix app run e2e
+      - name: Show what was on the page when a test failed
+        if: failure()
+        run: find app/node_modules/.tmp/e2e-results -name error-context.md -exec tail -n +1 {} + | head -c 60000
+      - name: Keep the report when a test fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-test-report-${{ matrix.browser }}
+          path: app/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
+
   root-tests:
     name: Root tests
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

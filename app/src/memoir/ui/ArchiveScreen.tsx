@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type Ref } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode, type Ref } from 'react'
 import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, NEUTRAL_DAY, type DayColour } from '../day-colour.ts'
 import {
@@ -63,6 +63,9 @@ const EMPTY_MEMOIRS: Memoir[] = []
 let rememberedViewMode: LibraryViewMode | undefined
 let rememberedYear: number | null = null
 let returnDay: string | null = null
+// What the Library was filtered by, and the memoir opened from its list, so that coming back from a memoir finds the same list. In memory only.
+let rememberedFilters: { query: string; feeling: FeelingFilter; name: NameFilter | null } = { query: '', feeling: '', name: null }
+let returnMemoirId: string | null = null
 
 function rememberYear(year: number, day: string | null = null) {
   rememberedYear = year
@@ -341,9 +344,10 @@ export function ArchiveScreen({
   initialNameFilter = null,
   onInitialNameFilterTaken,
 }: ArchiveScreenProps) {
-  const [query, setQuery] = useState('')
-  const [feelingFilter, setFeelingFilter] = useState<FeelingFilter>('')
-  const [nameFilter, setNameFilter] = useState<NameFilter | null>(initialNameFilter)
+  const [query, setQuery] = useState(() => (initialNameFilter ? '' : rememberedFilters.query))
+  // A name picked in the Reader starts a search of its own: it is not added to the last one.
+  const [feelingFilter, setFeelingFilter] = useState<FeelingFilter>(() => (initialNameFilter ? '' : rememberedFilters.feeling))
+  const [nameFilter, setNameFilter] = useState<NameFilter | null>(() => initialNameFilter ?? rememberedFilters.name)
   useEffect(() => {
     if (initialNameFilter) onInitialNameFilterTaken?.()
     // Once, when the Library opens.
@@ -396,6 +400,25 @@ export function ArchiveScreen({
   const onThisDayMemoirs = useMemo(() => entriesOnThisDay(memoirs, today), [memoirs, today])
   const showMonths = groups.length > 1
 
+  useEffect(() => {
+    rememberedFilters = { query: activeQuery, feeling: activeFeeling, name: shownName }
+  }, [activeQuery, activeFeeling, shownName])
+
+  // Back from a memoir: the focus goes to the row it was opened from, so the keyboard carries on from there.
+  const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (!archiveReady) return
+    const id = returnMemoirId
+    returnMemoirId = null
+    if (id === null || viewMode !== 'list' || (document.activeElement && document.activeElement !== document.body)) return
+    const row = [...(listRef.current?.querySelectorAll<HTMLElement>('[data-memoir-id]') ?? [])].find((item) => item.dataset.memoirId === id)
+    row?.querySelector<HTMLElement>('.diary-open')?.focus({ preventScroll: true })
+  }, [archiveReady, viewMode])
+
+  const openFromList = useCallback((memoir: Memoir) => {
+    if (onOpen(memoir) !== false) returnMemoirId = memoir.id
+  }, [onOpen])
+
   function selectViewMode(next: LibraryViewMode) {
     setViewMode(next)
     writeLibraryViewMode(next)
@@ -414,7 +437,9 @@ export function ArchiveScreen({
       <header className="library-header">
         <div className="library-heading">
           <h1 id={LIBRARY_HEADING_ID} className="screen-title" tabIndex={-1}>Library</h1>
-          <p className="library-count">{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}</p>
+          <p className="library-count" role="status">
+            {isFiltering && viewMode === 'list' ? `${visibleMemoirs.length} of ` : ''}{memoirs.length} {memoirs.length === 1 ? 'memoir' : 'memoirs'}
+          </p>
         </div>
         <div className="library-controls">
           <div className="library-view-switch" role="group" aria-label="Library view">
@@ -488,7 +513,7 @@ export function ArchiveScreen({
                       colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
                       today={today}
                       showYear
-                      onOpen={onOpen}
+                      onOpen={openFromList}
                       onPlayCinema={onPlayCinema}
                       onDeleteMemoir={onDeleteMemoir}
                     />
@@ -508,18 +533,18 @@ export function ArchiveScreen({
               </button>
             </div>
           ) : (
-            <div className="diary">
+            <div className="diary" ref={listRef}>
               {groups.map((group) => (
                 <section key={group.key} className="diary-group" aria-label={showMonths ? group.label : undefined}>
                   {showMonths ? <h2 className="diary-month-label">{group.label}</h2> : null}
                   <ul className="diary-rows">
                     {group.memoirs.map((memoir) => (
-                      <li key={memoir.id}>
+                      <li key={memoir.id} data-memoir-id={memoir.id}>
                         <MemoirRow
                           memoir={memoir}
                           colour={colours.get(memoir.id) ?? NEUTRAL_DAY}
                           today={today}
-                          onOpen={onOpen}
+                          onOpen={openFromList}
                           onPlayCinema={onPlayCinema}
                           onDeleteMemoir={onDeleteMemoir}
                         />

@@ -26,7 +26,8 @@ export type ExpectedFailure = { path: RegExp; status: number }
 const MOCK_FAILURES: ExpectedFailure[] = [{ path: /\/generation-jobs$/, status: 404 }]
 
 function isLocal(url: URL): boolean {
-  return url.hostname === LOCAL_HOST
+  // A blob: or data: address is something the page made itself. (WebKit passes these through the routes; the others do not.)
+  return url.protocol === 'blob:' || url.protocol === 'data:' || url.hostname === LOCAL_HOST
 }
 
 function isExpected(expected: readonly ExpectedFailure[], url: URL, status: number): boolean {
@@ -82,20 +83,22 @@ async function blockOutsideWorld(context: BrowserContext, problems: string[]): P
 }
 
 /** Everything a context needs before its first page: nothing leaves the machine, the API is mocked, the clock stands still. */
-async function prepareContext(context: BrowserContext, problems: string[]): Promise<void> {
+export async function prepareContext(context: BrowserContext, problems: string[]): Promise<void> {
   await blockOutsideWorld(context, problems)
   await mockWritingApi(context, problems)
   await context.clock.setFixedTime(FIXED_NOW)
 }
 
 /** Writes down everything a page complains about. The console's line for a failed request is let through only for an expected failure. */
-function watchPage(page: Page, problems: string[], expected: readonly ExpectedFailure[]): void {
+export function watchPage(page: Page, problems: string[], expected: readonly ExpectedFailure[]): void {
   page.on('pageerror', (error) => problems.push(`page error: ${error.message}`))
   page.on('response', (response) => {
     const url = new URL(response.url())
     if (response.status() >= 400 && !isExpected(expected, url, response.status())) problems.push(`${response.status()} for ${response.url()}`)
   })
   page.on('requestfailed', (request) => {
+    // A file the page made and was still reading when the screen (or the test) closed. A missing one fails with another error.
+    if (request.url().startsWith('blob:') && request.failure()?.errorText === 'net::ERR_ABORTED') return
     // A request to another host was already reported where it was refused.
     if (isLocal(new URL(request.url()))) {
       problems.push(`request failed: ${request.method()} ${request.url()} (${request.failure()?.errorText ?? 'unknown'})`)
@@ -180,7 +183,8 @@ export async function writeMemoir(page: Page, memoir: NewMemoir = {}): Promise<v
 /** Pretends the browser reports this much room (bytes) through `navigator.storage.estimate()`. Call before opening the app. */
 export async function mockStorageEstimate(page: Page, usage: number, quota: number): Promise<void> {
   await page.addInitScript(([used, total]) => {
-    Object.defineProperty(navigator.storage, 'estimate', {
+    // On the prototype: WebKit can hand out a new `navigator.storage` object later.
+    Object.defineProperty(StorageManager.prototype, 'estimate', {
       configurable: true,
       value: () => Promise.resolve({ usage: used, quota: total }),
     })

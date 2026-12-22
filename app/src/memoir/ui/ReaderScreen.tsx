@@ -198,7 +198,7 @@ function OpenReader({
         <button type="button" className="btn btn-quiet btn-sm" onClick={onEdit}>Edit</button>
         <button type="button" className="btn btn-secondary btn-sm" onClick={onShare}>Share</button>
         <button type="button" className="btn btn-quiet btn-sm" ref={sealOpenerRef} aria-haspopup="dialog" onClick={() => setSealing(true)}>Seal until a date</button>
-        <button type="button" className={`btn btn-sm ${isSaved ? 'btn-quiet' : 'btn-primary'}`} aria-disabled={isSaved || undefined} onClick={isSaved ? undefined : onSave}>
+        <button type="button" className={`btn btn-sm ${isSaved ? 'btn-quiet' : 'btn-primary'}`} aria-disabled={isSaved || undefined} aria-keyshortcuts="Control+S Meta+S" onClick={isSaved ? undefined : onSave}>
           {isSaved ? <CheckIcon aria-hidden="true" /> : null}<span>{isSaved ? 'Saved' : 'Save'}</span>
         </button>
       </div>

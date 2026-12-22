@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { historyShortcut } from './edit-history.ts'
-import { hasSystemModifier, isComposingKey, isDismissKey, isNamedKey, letterOf, type KeyEventLike } from './keys.ts'
+import { hasSystemModifier, isComposingKey, isDismissKey, isSaveShortcut, isNamedKey, letterOf, type KeyEventLike } from './keys.ts'
 
 const press = (key: string, code: string, extra: Partial<KeyEventLike> = {}): KeyEventLike => ({ key, code, ...extra })
 const body = { tagName: 'BODY' }
@@ -93,4 +93,16 @@ test('undo and redo wait while an input method is composing, and in text fields'
   assert.equal(historyShortcut(command('Process', 'KeyZ', { keyCode: 229 }), body), null)
   assert.equal(historyShortcut(command('z', 'KeyZ'), { tagName: 'TEXTAREA' }), null)
   assert.equal(historyShortcut(command('я', 'KeyZ'), { tagName: 'INPUT', type: 'text' }), null)
+})
+
+test('Ctrl or Cmd + S saves, by the letter on the key, and leaves Save as and composing alone', () => {
+  assert.equal(isSaveShortcut(press('s', 'KeyS', { ctrlKey: true })), true)
+  assert.equal(isSaveShortcut(press('s', 'KeyS', { metaKey: true })), true)
+  assert.equal(isSaveShortcut(press('s', 'Semicolon', { ctrlKey: true })), true, 'Dvorak')
+  assert.equal(isSaveShortcut(press('ы', 'KeyS', { ctrlKey: true })), true, 'Russian')
+  assert.equal(isSaveShortcut(press('o', 'KeyS', { ctrlKey: true })), false, 'Dvorak: the QWERTY S key says O')
+  assert.equal(isSaveShortcut(press('s', 'KeyS')), false)
+  assert.equal(isSaveShortcut(press('S', 'KeyS', { ctrlKey: true, shiftKey: true })), false)
+  assert.equal(isSaveShortcut(press('s', 'KeyS', { ctrlKey: true, altKey: true })), false, 'AltGr + S types a letter on some layouts')
+  assert.equal(isSaveShortcut(press('s', 'KeyS', { ctrlKey: true, isComposing: true })), false)
 })

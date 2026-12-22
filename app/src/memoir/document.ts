@@ -256,6 +256,21 @@ export function moveMemoirSection(memoir: Memoir, sectionId: string, direction: 
 }
 
 /**
+ * Deletes a chapter and its photo. A photo that another chapter also shows stays. The last chapter cannot be deleted (a memoir
+ * without one is not a memoir): the same memoir comes back, as it does for a chapter that is not there.
+ */
+export function deleteMemoirSection(memoir: Memoir, sectionId: string): Memoir {
+  const target = memoir.sections.find((section) => section.id === sectionId)
+  if (!target || memoir.sections.length < 2) return memoir
+  const sections = memoir.sections.filter((section) => section !== target)
+  const shown = sections.some((section) => section.assetId === target.assetId)
+  return updateMemoir(memoir, {
+    sections,
+    ...(shown ? {} : { assets: memoir.assets.filter((asset) => asset.id !== target.assetId) }),
+  })
+}
+
+/**
  * Decides what the open draft becomes once a save has finished writing.
  *
  * `liveDraft` is the draft as it is *now* (after the write), `savedFrom` is the

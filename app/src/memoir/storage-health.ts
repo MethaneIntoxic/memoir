@@ -1,4 +1,6 @@
 export const LAST_BACKUP_STORAGE_KEY = 'memoir.last-backup.v1'
+/** "off" when the person switched "Remind me to back up" off in Settings. */
+export const BACKUP_REMINDERS_STORAGE_KEY = 'memoir.backup-reminders.v1'
 /** When the person last dismissed a backup reminder. Shared by every backup reminder. */
 export const BACKUP_SNOOZE_STORAGE_KEY = 'memoir.backup-snooze.v1'
 /** When a backup was last handed to a phone's share sheet, which cannot say whether it was saved (docs/19, 3.13). */
@@ -226,6 +228,29 @@ export function writeBackupSnoozedAt(
   storage?: KeyValueStorageLike | null,
 ): string | null {
   return writeStoredTime(BACKUP_SNOOZE_STORAGE_KEY, at, storage)
+}
+
+/** Whether the person switched the backup reminders off in Settings. On unless it says "off", so storage that cannot be read reminds. */
+export function readBackupRemindersOff(storage?: KeyValueStorageLike | null): boolean {
+  const store = storage !== undefined ? storage : getLocalStorage()
+  try {
+    return store?.getItem(BACKUP_REMINDERS_STORAGE_KEY) === 'off'
+  } catch {
+    return false
+  }
+}
+
+/** Keeps the choice. Returns false when it could not be kept (it then holds for this visit only). */
+export function writeBackupRemindersOff(off: boolean, storage?: KeyValueStorageLike | null): boolean {
+  const store = storage !== undefined ? storage : getLocalStorage()
+  if (!store) return false
+  try {
+    if (off) store.setItem(BACKUP_REMINDERS_STORAGE_KEY, 'off')
+    else store.removeItem(BACKUP_REMINDERS_STORAGE_KEY)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /** When a backup was last handed to a share sheet (which cannot confirm a save), or null. */
@@ -692,7 +717,8 @@ export type LibraryBar = 'space-red' | 'space-amber' | 'large' | 'reminder'
 
 /**
  * At most one backup bar at a time on the Library screen, so they never pile up: low room first (it carries the same Back up button), then
- * the large-library nudge (P1b), then the reminder. Each input already includes its own dismissal. No bar for an empty library.
+ * the large-library nudge (P1b), then the reminder. Each input already includes its own dismissal. No bar for an empty library. With the
+ * reminders switched off only low room is left: it says that saving may stop working, which is not a reminder.
  */
 export function pickLibraryBar(input: {
   memoirCount: number
@@ -701,12 +727,16 @@ export function pickLibraryBar(input: {
   largeLibrary: boolean
   reminderDue: boolean
   reminderSnoozed: boolean
+  remindersOff?: boolean
 }): LibraryBar | null {
   if (input.memoirCount <= 0) {
     return null
   }
   if ((input.space === 'red' || input.space === 'amber') && !input.spaceSnoozed) {
     return input.space === 'red' ? 'space-red' : 'space-amber'
+  }
+  if (input.remindersOff) {
+    return null
   }
   if (input.largeLibrary) {
     return 'large'
@@ -739,6 +769,8 @@ export function planStorageUi(input: {
   backupSnoozedAt: string | null
   /** `shouldNudgeBackup`'s answer, which already includes its own quiet period. */
   largeLibrary: boolean
+  /** The switch in Settings. It stops the bars, not the line in Settings (a status, like the low-room one). */
+  remindersOff?: boolean
   now?: Date | string | number
 }): { bar: LibraryBar | null; reminder: BackupReminder; spaceLevel: 'amber' | 'red' | null } {
   const now = input.now ?? new Date()
@@ -759,6 +791,7 @@ export function planStorageUi(input: {
         largeLibrary: input.largeLibrary,
         reminderDue: reminder.due,
         reminderSnoozed: isWithinSnooze(input.backupSnoozedAt, now),
+        remindersOff: input.remindersOff,
       })
     : null
   const spaceLevel = input.memoirCount > 0 && (input.space === 'amber' || input.space === 'red') ? input.space : null

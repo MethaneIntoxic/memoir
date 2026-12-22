@@ -508,18 +508,31 @@ test('the slideshow card waits when the keyboard takes the person to it', async 
   await page.getByRole('button', { name: 'Play', exact: true }).click()
   const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
   await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
-  await slideshow.locator('.cinema-tap-zones button').nth(1).focus()
+  // With real Tab presses: focus put there by a script after a click is not keyboard use to every browser, and shows no ring.
+  const next = slideshow.locator('.cinema-tap-zones button').nth(1)
+  await expect(async () => {
+    await page.keyboard.press('Tab')
+    await expect(next).toBeFocused({ timeout: 50 })
+  }).toPass({ intervals: [0], timeout: 5000 })
   await page.keyboard.press('Enter')
   await expect(slideshow.locator('.cinema-card')).toBeFocused()
   await page.waitForTimeout(7000)
   await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
 })
 
-test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {
+test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page, browserName }) => {
   test.setTimeout(150_000)
   await recordCanvasText(page)
   await openApp(page)
   await seedFullMemoir(page)
+  // Playwright's WebKit on Linux has no recorder (Safari has). What a person without one gets: the reason, and what to use instead.
+  if (browserName === 'webkit' && await page.evaluate(() => typeof MediaRecorder === 'undefined')) {
+    await page.getByRole('button', { name: 'Share' }).click()
+    await page.getByRole('dialog').getByRole('button', { name: /Video/ }).click()
+    await expect(page.getByText('This browser cannot make a video. Try the poster or carousel images instead.')).toBeVisible()
+    await expectNoViolations(page, 'Share dialog, no video', { within: '[role=dialog]' })
+    return
+  }
   await makeFile(page, /Video/, /^Video ready$/)
 
   const drawn = await drawnTexts(page, VIDEO_SIZE)
@@ -531,6 +544,67 @@ test('the video shows the own words, the feeling and the places, without the peo
   await expect(page.locator('.proof-single-preview video')).toBeVisible()
   await saveVideoEnd(page, 'video-last-frame.png')
   await expectNoViolations(page, 'Share dialog, video ready', { within: '[role=dialog]' })
+})
+
+/** Two seconds of a quiet tone, as a WAV file. */
+function toneWav(): Buffer {
+  const rate = 8000
+  const samples = rate * 2
+  const wav = Buffer.alloc(44 + samples * 2)
+  wav.write('RIFF', 0)
+  wav.writeUInt32LE(36 + samples * 2, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(rate, 24)
+  wav.writeUInt32LE(rate * 2, 28)
+  wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36)
+  wav.writeUInt32LE(samples * 2, 40)
+  for (let index = 0; index < samples; index += 1) wav.writeInt16LE(Math.round(6000 * Math.sin((index / rate) * 440 * 2 * Math.PI)), 44 + index * 2)
+  return wav
+}
+
+test('a video with a song finishes too, with its sound, and plays', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'WebKit on Linux has no video recorder')
+  test.setTimeout(150_000)
+  await page.addInitScript(() => {
+    // How long the first audio clock took to start, for the message when the sound is missing.
+    const Original = window.AudioContext
+    window.AudioContext = class extends Original {
+      constructor(options?: AudioContextOptions) {
+        super(options)
+        const from = performance.now()
+        const timer = setInterval(() => {
+          document.documentElement.dataset.audioClock = `${this.state}, ${this.currentTime > 0 ? 'running' : 'still'} after ${Math.round(performance.now() - from)} ms`
+          if (this.currentTime > 0) clearInterval(timer)
+        }, 50)
+      }
+    }
+    const start = MediaRecorder.prototype.start
+    MediaRecorder.prototype.start = function (this: MediaRecorder, ...args: [number?]) {
+      document.documentElement.dataset.recordedSound = String(this.stream.getAudioTracks().length)
+      return start.apply(this, args)
+    }
+  })
+  await recordCanvasText(page)
+  await openApp(page)
+  await writeMemoir(page)
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await page.getByLabel('Attach audio file').setInputFiles({ name: 'tone.wav', mimeType: 'audio/wav', buffer: toneWav() })
+  await expect(page.getByRole('button', { name: 'Remove attached audio' })).toBeVisible()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByText('All changes saved')).toBeVisible()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await makeFile(page, /Video/, /^Video ready$/)
+  const video = page.locator('.proof-single-preview video')
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => [element.videoWidth, element.error?.message ?? null])).toEqual([720, null])
+  // Needs a machine with a sound output, real or virtual (CI gives Firefox one).
+  const { recordedSound, audioClock } = await page.evaluate(() => ({ ...document.documentElement.dataset }))
+  console.log(`audio clock: ${audioClock}`)
+  expect(recordedSound, `audio clock: ${audioClock}`).toBe('1')
 })
 
 test('a memoir whose only field is people makes no card and no line in the files, but the slideshow still shows them', async ({ page }) => {

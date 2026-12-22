@@ -27,7 +27,7 @@ import type { ImportsState, LibraryMeta, MemoirRecord, Notice } from './library-
 import * as step1 from './old-builds/step1/storage.ts'
 import * as step2 from './old-builds/step2/storage.ts'
 import { OLD_LAYOUT, readArchiveWithReport, updateArchive, updateArchiveLockHeld } from './storage.ts'
-import { BUILD, KNOWN_MEMOIR_FIELDS, NOTICE_MEMOIR_ID } from './stored-records.ts'
+import { BUILD, KNOWN_MEMOIR_FIELDS, NOTICE_MEMOIR_ID, wrapStoredBody } from './stored-records.ts'
 import { createSampleMemoir } from './test-fixtures.ts'
 import type { Memoir } from './types.ts'
 
@@ -886,6 +886,36 @@ test('N1 (b): a stale step-1 tab that still holds the 30-memoir list deletes D a
   assert.equal(libraryIds(browser.idb).length, 30)
   assert.deepEqual(tombstones(browser.idb).map(({ id }) => id), ['m07'])
   assert.equal(noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed')?.state, 'removed')
+})
+
+test('N1: a sealed memoir is never a candidate: a stale step 1 tab could not read its envelope, so its list says nothing about it', async () => {
+  const browser = createFakeBrowser()
+  const memoirs = thirty()
+  const sealed = wrapStoredBody({ ...memoirs[3]!, sealedUntil: '2999-01-01' })
+  assert.ok(sealed)
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord(memoirs.map((one, index) => (index === 3 ? sealed : one))) }])
+  installWindow(browser)
+  const stale = await step1Load(browser)
+  assert.equal(stale.length, 29, 'step 1 does not show the sealed one')
+  const one = page(browser)
+  committed(await one.migration.migrate())
+  await step1Write(browser, stale.filter(({ id }) => id !== 'm07'))
+  done(await one.imports.run())
+  const notice = noticesOf(browser.idb).find((entry) => entry.kind === 'old-removed')
+  assert.deepEqual(notice?.kind === 'old-removed' ? notice.ids : null, ['m07'])
+  await one.imports.answerOldRemoved('remove')
+  assert.equal(libraryIds(browser.idb).includes(memoirs[3]!.id), true, 'the sealed memoir is still here')
+
+  // Its deletion alone asks nothing.
+  const other = createFakeBrowser()
+  seedClient(other.idb, [{ key: LIVE, value: oldRecord(memoirs.map((entry, index) => (index === 3 ? sealed : entry))) }])
+  installWindow(other)
+  const list = await step1Load(other)
+  const two = page(other)
+  committed(await two.migration.migrate())
+  await step1Write(other, list)
+  done(await two.imports.run())
+  assert.equal(noticesOf(other.idb).some((entry) => entry.kind === 'old-removed'), false)
 })
 
 test('N1: Keep is remembered: the same absence in the next snapshot is not proposed again', async () => {
