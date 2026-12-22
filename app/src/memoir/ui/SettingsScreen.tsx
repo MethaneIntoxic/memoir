@@ -28,6 +28,8 @@ export type SettingsScreenProps = {
   onExportDiagnostics: () => void
   onRequestClearArchive: () => void
   usageSlot?: ReactNode
+  /** Recently deleted, or nothing. */
+  deletedSlot?: ReactNode
   lastBackupLabel?: string
   /** "You last shared a backup 12 days ago", on its own line under "Last backed up ..." (which always stays). Only when a share sheet was used after the last backup. */
   sharedBackupLine?: string | null
@@ -101,6 +103,7 @@ export function SettingsScreen({
   onExportDiagnostics,
   onRequestClearArchive,
   usageSlot,
+  deletedSlot,
   lastBackupLabel = 'Not backed up',
   sharedBackupLine = null,
   storageLine = null,
@@ -257,6 +260,8 @@ export function SettingsScreen({
       </section>
 
       {reminderBridge ? <ReminderSection bridge={reminderBridge} storage={getReminderStorage()} /> : null}
+
+      {deletedSlot}
 
       <section className="settings-section settings-danger-zone" aria-labelledby="settings-delete-title">
         <h2 id="settings-delete-title">Delete everything</h2>

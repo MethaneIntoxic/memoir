@@ -20,6 +20,7 @@ import {
   type SectionRewrite,
   type SectionField,
   addMemoirName,
+  bringBackVersion,
   cleanOwnWordsForSave,
   removeMemoirName,
   updateMemoir,
@@ -139,11 +140,15 @@ import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
 import { isSaveShortcut } from './memoir/keys.ts'
 import { startReminderService } from './platform/reminder-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
+import { getExtras, replacedCopies, sameContent, TRASH_DAYS, type ComposeWork, type DeletedMemoir, type UnfinishedWork } from './memoir/extras.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
 import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
+import { EarlierVersions } from './memoir/ui/EarlierVersions.tsx'
+import { RecentlyDeleted } from './memoir/ui/RecentlyDeleted.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
+import { useUnfinishedWork } from './memoir/ui/useUnfinishedWork.ts'
 import { useToday } from './memoir/ui/useToday.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
@@ -156,7 +161,10 @@ const UnlockBackupDialog = lazy(() => import('./memoir/ui/UnlockBackupDialog.tsx
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
 const DEFAULT_THEME: Theme = 'soft-archive'
+const EMPTY_COMPOSE: ComposeWork = { assets: [], tone: 'romantic', notes: '', ownWords: '', musicCue: '', musicTrack: null, typedDay: null }
 const CHECKING_HEALTH = 'Checking the writing model…'
+type ToastAction = { label: string; run: () => void }
+
 const EXPORT_STAMP_PREF_KEY = 'memoir.pref.export-stamp'
 
 function readExportStampPref(): boolean {
@@ -242,8 +250,11 @@ function App() {
   const [memoirs, setMemoirs] = useState<Memoir[]>([])
   const [damagedCount, setDamagedCount] = useState(0)
   const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
-  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
+  // Unsaved work, earlier versions and deleted memoirs, in a database of their own (docs/21). None of it can stop a save.
+  const extras = useMemo(() => getExtras(), [])
+  const [deleted, setDeleted] = useState<DeletedMemoir[]>([])
+  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount + deleted.length > 0
   // The storage facade (docs/19, 5a) chooses the layout and reports what the person has to be asked or told.
   const library = useMemo(() => getLibraryFacade(), [])
   const libraryState = useSyncExternalStore(library.subscribe, library.state)
@@ -339,7 +350,7 @@ function App() {
   const [queueArchive] = useState(() => createSerialQueue())
   const [restoreGuard] = useState(createRestoreGuard)
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
-  const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null)
+  const [toast, setToast] = useState<{ message: string; isError: boolean; action?: ToastAction } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const generationRunId = useRef(0)
   const generationAbort = useRef<AbortController | null>(null)
@@ -360,6 +371,18 @@ function App() {
     draft, assets, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride,
   })
 
+  // The example, as it was opened: nothing of the person's is in it, so there is nothing to keep.
+  const [untouchedExample, setUntouchedExample] = useState<Memoir | null>(null)
+  const composeWork = useMemo<ComposeWork | null>(
+    () => (hasUnsavedCompose ? { assets, tone, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride } : null),
+    [hasUnsavedCompose, assets, tone, notes, ownWords, musicCue, musicTrack, dayDateOverride],
+  )
+  const { noteTaken } = useUnfinishedWork(extras, {
+    draft: hasUnsavedDraft && draft !== untouchedExample ? draft : null,
+    compose: composeWork,
+    draftBase: () => draftSessionRef.current.base,
+  })
+
   // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
   const memoirsRef = useRef<Memoir[]>([])
   const archiveWrittenRef = useRef(false)
@@ -374,7 +397,7 @@ function App() {
   const pendingRouteRef = useRef<NavLocation | null>(null)
   const archiveLoadFailedRef = useRef(false)
   const handlePopRef = useRef<() => void>(() => {})
-  const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
+  const openRememberedMemoirRef = useRef<(stored: Memoir[], unfinished?: UnfinishedWork | null) => void>(() => {})
   const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
@@ -418,15 +441,15 @@ function App() {
   const rewriteUsage = usage ? describeUsage(usage, 'rewrites') : null
   const rewriteSiteNote = rewriteUsage?.state === 'site-closed' ? rewriteUsage.text : null
 
-  const showToast = useCallback((message: string, isError = false) => {
-    setToast({ message, isError })
+  const showToast = useCallback((message: string, isError = false, action?: ToastAction) => {
+    setToast({ message, isError, action })
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current)
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null)
       toastTimerRef.current = null
-    }, isError ? 5200 : 2600)
+    }, action ? 8000 : isError ? 5200 : 2600)
   }, [])
 
   // Each screen starts at the top, except the Library after a memoir: it is where the person left it. The position is noted while the Library
@@ -488,20 +511,10 @@ function App() {
   }, [editorDraftId, editHistory])
 
   useEffect(() => {
-    if (!hasUnsavedDraft && !hasUnsavedCompose) return
-    const guardUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-      event.returnValue = ''
-    }
-    window.addEventListener('beforeunload', guardUnload)
-    return () => window.removeEventListener('beforeunload', guardUnload)
-  }, [hasUnsavedCompose, hasUnsavedDraft])
-
-  useEffect(() => {
     let cancelled = false
 
     void library.start()
-      .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
+      .then(async ({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable, clearPending, readOnly }) => {
         if (cancelled) {
           return
         }
@@ -513,7 +526,22 @@ function App() {
           setArchiveCountUnknown(indexedDbUnavailable === true)
         }
         setArchiveReady(true)
-        openRememberedMemoirRef.current(memoirsRef.current)
+
+        // Work an earlier page left without saving it. One that says nothing the library does not already hold has nothing to offer, and
+        // a memoir sealed since then stays shut.
+        const unfinished = clearPending || readOnly ? null : await extras.takeUnfinished((memoir) => {
+          const saved = memoirsRef.current.find(({ id }) => id === memoir.id)
+          return saved !== undefined && (isSealed(saved, todayDay()) || sameContent(saved, memoir))
+        }).catch(() => null)
+        if (cancelled) return
+        openRememberedMemoirRef.current(memoirsRef.current, unfinished)
+
+        // Only a library that was read whole says which memoirs are gone.
+        if (!clearPending && !readOnly && !unreadable.length && !indexedDbUnavailable) {
+          await extras.tidy(memoirsRef.current.map(({ id }) => id)).catch(() => undefined)
+        }
+        const trash = await extras.listTrash().catch(() => [])
+        if (!cancelled) setDeleted(trash)
       })
       .catch(() => {
         if (cancelled) {
@@ -529,7 +557,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [library])
+  }, [library, extras])
 
   // The library changed under the app (an older tab's writes were imported, or the migration committed): list it again.
   const seenRevisionRef = useRef(libraryState.revision)
@@ -804,8 +832,19 @@ function App() {
     signal?: AbortSignal,
     derivedFrom: 'edit' | 'replace' = 'edit',
   ): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
+    let replaced: Memoir[] = []
+    const write = () => updateArchive((current, context) => {
+      const next = transform(current, context)
+      replaced = replacedCopies(current, next)
+      return next
+    }, signal, { derivedFrom })
+    const { memoirs: stored, unreadable } = await write().catch(async (error: unknown) => {
+      // No room: what the person is saving now matters more than what it said before.
+      if (classifySaveError(error) !== 'quota' || !await extras.dropVersions().catch(() => false)) throw error
+      return write()
+    })
     applyArchive(stored, unreadable, false)
+    void extras.addVersions(replaced).catch(() => undefined)
     return stored
   }
 
@@ -1002,11 +1041,47 @@ function App() {
     }
 
     const sample = createSampleFilmRollMemoir()
+    setUntouchedExample(sample)
     setDraft(sample)
     setGenerationProgress(createIdleGenerationProgress())
     navigateTo('reader', sample.id)
     setStage('Example memoir opened')
   }
+
+  async function refreshDeleted() {
+    setDeleted(await extras.listTrash().catch(() => []))
+  }
+
+  /** Puts a deleted memoir back in the library, as it was. */
+  async function putBack(memoirId: string) {
+    setToast(null)
+    try {
+      const memoir = (await extras.listTrash()).find((item) => item.memoir.id === memoirId)?.memoir
+      if (!memoir) throw new Error('Not in the trash')
+      await queueArchive(() => commitArchive((current) => (current.some(({ id }) => id === memoirId) ? current : [memoir, ...current]), undefined, 'replace'))
+      await extras.leaveTrash(memoirId).catch(() => undefined)
+      await refreshDeleted()
+      const name = isSealed(memoir, todayDay()) ? 'the sealed memoir' : `“${memoir.title}”`
+      setStage('Memoir put back')
+      showToast(`Put back ${name}`)
+    } catch (error) {
+      setStage("Couldn't put it back")
+      showToast(describeStorageRefusal(error) ?? "Couldn't put that memoir back. Try again.", true)
+    }
+  }
+
+  async function deleteForGood(memoirId: string) {
+    if (!window.confirm("Delete it now? This can't be undone.")) return
+    try {
+      await extras.forget([memoirId])
+      setStage('Memoir deleted for good')
+    } catch {
+      showToast("Couldn't delete that memoir. Try again.", true)
+    }
+    await refreshDeleted()
+  }
+
+  const loadVersions = useCallback((memoirId: string) => extras.listVersions(memoirId), [extras])
 
   async function deleteMemoir(memoirId: string) {
     const target = memoirs.find((entry) => entry.id === memoirId)
@@ -1015,8 +1090,8 @@ function App() {
     }
     const sealedNow = isSealed(target, todayDay())
     const askText = sealedNow
-      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))} from this device?`
-      : `Delete "${target.title}" from this device?`
+      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))}? You can put it back for ${TRASH_DAYS} days.`
+      : `Delete "${target.title}"? You can put it back for ${TRASH_DAYS} days.`
     if (!window.confirm(askText)) {
       return
     }
@@ -1024,14 +1099,25 @@ function App() {
     try {
       const stored = await queueArchive(async () => {
         const before = memoirsRef.current
+        // Its copy first: a crash in between leaves the memoir in both places, never in neither.
+        const canPutBack = await extras.putInTrash(target).then(() => true, () => false)
+        if (!canPutBack && !window.confirm("There's no room to keep it for later. Delete it for good?")) return null
         const next = await commitArchive((current) =>
           current.filter((entry) => entry.id !== memoirId || entry.updatedAt !== target.updatedAt),
-        )
+        ).catch(async (error: unknown) => {
+          await extras.leaveTrash(memoirId).catch(() => undefined)
+          throw error
+        })
         if (!next.some(({ id }) => id === memoirId)) {
           closeDeletedDraft(before, target)
+          if (!canPutBack) await extras.forget([memoirId]).catch(() => undefined)
+        } else {
+          await extras.leaveTrash(memoirId).catch(() => undefined)
         }
+        await refreshDeleted()
         return next
       })
+      if (!stored) return
       if (stored.some(({ id }) => id === memoirId)) {
         const message = 'This memoir changed. Review it before deleting.'
         setStage(message)
@@ -1039,7 +1125,7 @@ function App() {
         return
       }
       setStage('Memoir deleted')
-      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
+      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`, false, { label: 'Undo', run: () => void putBack(memoirId) })
     } catch (error) {
       setStage('Delete failed')
       showToast(describeStorageRefusal(error) ?? "Couldn't delete that memoir. Try again.", true)
@@ -1068,6 +1154,27 @@ function App() {
     renderDraft(next)
   }
 
+  function fillCompose(work: ComposeWork) {
+    setAssets(work.assets)
+    setNotes(work.notes)
+    setOwnWords(work.ownWords)
+    setMusicCue(work.musicCue)
+    setMusicTrack(work.musicTrack)
+    setDayDateOverride(work.typedDay)
+    setTone(work.tone)
+  }
+
+  /** Lets go of the unsaved work the bar on the Library names. */
+  function discardUnsaved() {
+    const question = draft ? `Discard the unsaved changes to “${memoirName(draft, today)}”?` : 'Discard your new memoir?'
+    if (!window.confirm(question)) return
+    if (isGenerating) cancelGeneration()
+    if (draft) setDraft(null)
+    else fillCompose(EMPTY_COMPOSE)
+    setGenerationProgress(createIdleGenerationProgress())
+    setStage('Discarded')
+  }
+
   function startNewMemoir() {
     if ((hasUnsavedCompose || hasUnsavedDraft)
       && !window.confirm('Discard unsaved changes and start a new memoir?')) {
@@ -1077,13 +1184,7 @@ function App() {
       cancelGeneration()
     }
 
-    setAssets([])
-    setNotes('')
-    setOwnWords('')
-    setMusicCue('')
-    setMusicTrack(null)
-    setDayDateOverride(null)
-    setTone('romantic')
+    fillCompose(EMPTY_COMPOSE)
     setDraft(null)
     setGenerationProgress(createIdleGenerationProgress())
     setStage('Idle')
@@ -1146,6 +1247,9 @@ function App() {
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
     const deletion = queueArchive(async () => {
+      // First, so that a Delete all that stops half way never leaves copies of memoirs the Library no longer shows.
+      await extras.clear().catch((error: unknown) => { if (typeof indexedDB !== 'undefined') throw error })
+      setDeleted([])
       const { localKeysLeft } = await clearArchiveStorage()
       // The next library starts its own count towards a backup reminder.
       forgetReminderSinceAfterDeleteAll()
@@ -1527,16 +1631,45 @@ function App() {
     }
   }
 
+  /** Work left by a page that closed or crashed is open again, unsaved, as it was. The Library's bar leads to it unless the address already does. */
+  function takeUpUnfinished(router: HistoryRouter, unfinished: UnfinishedWork, asked: NavLocation | null) {
+    if (unfinished.kind === 'compose') {
+      noteTaken({ compose: unfinished.work })
+      fillCompose(unfinished.work)
+      if (asked) router.replace(LIBRARY)
+      setStage('Your unsaved work is back')
+      return
+    }
+    const { memoir, base } = unfinished
+    // Changes are saved onto the stored copy they were made on, so an edit made since then in another tab is merged, not lost.
+    const saved = memoirsRef.current.find(({ id }) => id === memoir.id)
+    noteTaken({ draft: memoir })
+    setDraft(memoir, saved && base?.updatedAt === saved.updatedAt ? saved : base)
+    if (asked?.memoirId === memoir.id) {
+      setView(asked.view)
+    } else if (asked || liveStateRef.current.view === 'compose') {
+      router.replace(LIBRARY)
+      setView('archive')
+    }
+    setStage('Your unsaved work is back')
+  }
+
   // Reload, or a link: the address names a saved memoir. Open it once the library is in; otherwise show the Library.
-  function openRememberedMemoir(stored: Memoir[]) {
+  function openRememberedMemoir(stored: Memoir[], unfinished: UnfinishedWork | null = null) {
     const router = routerRef.current
     const asked = pendingRouteRef.current
-    if (!router || !asked) return
+    if (!router) return
     pendingRouteRef.current = null
 
     const live = liveStateRef.current
+    const busy = live.draftId !== null || live.hasUnsavedCompose
+    if (unfinished && !busy) {
+      takeUpUnfinished(router, unfinished, asked)
+      return
+    }
+    if (!asked) return
     // The person already started something while the library loaded: leave it, and make the address say so.
-    if (live.draftId !== null || live.hasUnsavedCompose || live.view !== 'archive') {
+    if (busy || live.view !== 'archive') {
       router.replace({ view: live.view, memoirId: live.draftId })
       return
     }
@@ -1891,9 +2024,23 @@ function App() {
             <p>
               <strong>{memoirName(draft, today)}</strong> isn't saved yet.
             </p>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
-              Go back to it
-            </button>
+            <div className="row">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
+                Go back to it
+              </button>
+              <button type="button" className="btn btn-quiet btn-sm" onClick={discardUnsaved}>Discard</button>
+            </div>
+          </div>
+        ) : null}
+        {hasUnsavedCompose && (view === 'archive' || view === 'settings') ? (
+          <div className="resume-bar" role="region" aria-label="Unfinished memoir">
+            <p>Your new memoir isn't finished yet.</p>
+            <div className="row">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('compose')}>
+                Go back to it
+              </button>
+              <button type="button" className="btn btn-quiet btn-sm" onClick={discardUnsaved}>Discard</button>
+            </div>
           </div>
         ) : null}
         {view === 'archive' ? (
@@ -1993,6 +2140,17 @@ function App() {
               onDeleteSection={deleteSection}
               onSave={persistMemoir}
               onDiagnostics={downloadDiagnostics}
+              versionsSlot={(
+                <EarlierVersions
+                  memoirId={draft.id}
+                  savedCount={hasUnsavedDraft ? '' : draft.updatedAt}
+                  onLoad={loadVersions}
+                  onBringBack={(version) => {
+                    editDraft((live) => bringBackVersion(live, version))
+                    showToast('Earlier version brought back. Save to keep it.')
+                  }}
+                />
+              )}
             />
           </Suspense>
         ) : null}
@@ -2049,6 +2207,14 @@ function App() {
               onOpenSampleRoll={openSampleRoll}
               onExportDiagnostics={downloadDiagnostics}
               onRequestClearArchive={requestClearArchive}
+              deletedSlot={(
+                <RecentlyDeleted
+                  deleted={deleted}
+                  busy={clearing}
+                  onPutBack={(memoirId) => void putBack(memoirId)}
+                  onDeleteNow={(memoirId) => void deleteForGood(memoirId)}
+                />
+              )}
             />
           </Suspense>
         ) : null}
@@ -2100,6 +2266,7 @@ function App() {
       {toast ? (
         <div className={toast.isError ? 'toast is-error' : 'toast'} role={toast.isError ? 'alert' : 'status'} aria-live="polite">
           {toast.message}
+          {toast.action ? <button type="button" onClick={toast.action.run}>{toast.action.label}</button> : null}
         </div>
       ) : null}
     </>

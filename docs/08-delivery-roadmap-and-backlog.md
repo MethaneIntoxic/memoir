@@ -25,7 +25,7 @@ The old phase 0–9 labels described prototype milestones; they are not release 
 
 - Encrypted durable archive/media storage and an opt-in backup design.
 - Dedicated native PDF renderer and destination-specific export QA.
-- Undo/redo, revision history, block duplicate/delete, and provenance controls.
+- Block duplicate and provenance controls. (Undo and redo, chapter delete and earlier versions are built: docs/21.)
 - Voice-note transcription with the same local/privacy boundary.
 - Expanded supported-device/browser matrix, crash policy, and accessibility/usability studies.
 

@@ -35,6 +35,7 @@
 ## Archive and export
 
 - Saved memoirs live in IndexedDB/WebView app data. This is local but not encrypted-at-rest vault storage.
+- Beside them, on the same device: unsaved work, earlier versions of a memoir, and deleted memoirs for 30 days (docs/21). "Delete now" and "Delete all memoirs" remove them; none of it goes into a backup or leaves the device.
 - Archive clearing removes the app’s records but is not a forensic secure erase of OS/browser caches or prior exports.
 - Export filenames, MIME types, decoded sizes, and canonical destinations are allowlisted. Native exports are written only to bounded app-private temporary directories and shared through scoped platform mechanisms.
 - Exported files leave the app-private boundary and become user-managed.

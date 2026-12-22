@@ -906,7 +906,7 @@ function mimeOf(data: string): string {
  * only has to tell different data apart inside one memoir (the key also carries the length), and it cannot
  * be `crypto.subtle`, which is asynchronous and may not be awaited while a transaction is open.
  */
-function contentHash(text: string): string {
+export function contentHash(text: string): string {
   let a = 0x811c9dc5
   let b = 0xcbf29ce4
   for (let index = 0; index < text.length; index += 1) {

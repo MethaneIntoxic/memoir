@@ -284,3 +284,60 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+/* ---------- Earlier versions ---------- */
+
+.editor-versions {
+  margin-top: var(--space-7);
+}
+
+.editor-versions > ol {
+  margin-top: var(--space-4);
+  border-top: 2px solid var(--rule-heavy);
+}
+
+.editor-versions > ol > li {
+  border-bottom: 1px solid var(--rule);
+}
+
+.editor-versions summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  padding-block: var(--space-3);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.editor-versions time {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.editor-version {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
+
+.editor-version li {
+  display: flex;
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+}
+
+.editor-version li .photo {
+  flex: none;
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+}
+
+.editor-version strong {
+  color: var(--ink);
+}

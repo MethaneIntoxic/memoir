@@ -124,6 +124,24 @@ export function cleanOwnWordsForSave(memoir: Memoir): Memoir {
   return { ...rest, ...(clean ? { ownWords: clean } : {}) }
 }
 
+/**
+ * The open memoir with everything an earlier version said and showed. It stays the same memoir: its id, when it was made and its seal are
+ * its own. The change is an ordinary edit, so Undo takes it back and nothing is stored until it is saved.
+ */
+export function bringBackVersion(memoir: Memoir, version: Memoir): Memoir {
+  const content = { ...version }
+  delete content.sealedUntil
+  delete content.capsuleOpenedOn
+  return {
+    ...content,
+    id: memoir.id,
+    createdAt: memoir.createdAt,
+    updatedAt: nowIso(),
+    ...(memoir.sealedUntil ? { sealedUntil: memoir.sealedUntil } : {}),
+    ...(memoir.capsuleOpenedOn ? { capsuleOpenedOn: memoir.capsuleOpenedOn } : {}),
+  }
+}
+
 /** Sets one list of names, leaving the field out (not empty) when there are none. */
 function withNames(memoir: Memoir, kind: NameKind, names: string[]): Memoir {
   const rest = { ...memoir }

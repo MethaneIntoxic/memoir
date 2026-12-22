@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
+import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
 import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
@@ -54,6 +54,8 @@ type EditorScreenProps = {
   onDeleteSection: (sectionId: string) => void
   onSave: () => void
   onDiagnostics: () => void
+  /** Earlier versions, or nothing. */
+  versionsSlot?: ReactNode
 }
 
 const ChapterFields = memo(function ChapterFields({
@@ -117,7 +119,7 @@ export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
   history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
-  onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onSave, onDiagnostics,
+  onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onSave, onDiagnostics, versionsSlot,
 }: EditorScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
   const [audioError, setAudioError] = useState('')
@@ -375,6 +377,8 @@ export function EditorScreen({
           ) : null}
         </div>
       </section>
+
+      {versionsSlot}
 
       {showDebugUi ? (
         <details className="debug-panel">
