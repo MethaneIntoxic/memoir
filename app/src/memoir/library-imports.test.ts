@@ -1183,6 +1183,150 @@ test('a tombstoned memoir that a later snapshot carries into a held inbox key is
   assert.deepEqual(importsOf(browser.idb).scrub, [])
 })
 
+/** What the text of `memoir.client` still says of a memoir. */
+function clientHas(browser: Browser, words: string): boolean {
+  return JSON.stringify(clientView(browser.idb).values()).includes(words)
+}
+
+test('a removed memoir in a stale localStorage copy that is held is scrubbed from it (seed 110566)', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  const c = await summaryOf(one, 'c')
+  await one.library.remove('c', c.updatedAt, c.rev)
+  assert.equal((await one.imports.scrub()).result, 'done')
+  assert.deepEqual(importsOf(browser.idb).scrub, [], 'the first scrub released the id')
+
+  // An older copy (stale: before the migrated record) that has `c` and one memoir the library never saw, so it waits for the person.
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('a'), memoir('c', { title: 'removed words' }), memoir('d')] }))
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held.map(({ reason, count }) => ({ reason, count })), [{ reason: 'stale-source', count: 1 }])
+  assert.deepEqual(importsOf(browser.idb).scrub, ['c'], 'back on the list, in the write that holds the copy; `a` is not')
+  assert.equal(clientHas(browser, 'removed words'), true, 'until the scrub')
+
+  assert.deepEqual(await one.imports.scrub(), { result: 'done', ids: ['c'], preV4: false, held: 1, salvage: 0 })
+  assert.equal(clientHas(browser, 'removed words'), false)
+  assert.deepEqual(importsOf(browser.idb).held.map(({ count }) => count), [1], '`d` still waits for its answer')
+  assert.deepEqual(importsOf(browser.idb).scrub, [])
+  await one.imports.answerOldHeld('add')
+  assert.deepEqual(libraryIds(browser.idb), ['a', 'b', 'd'])
+})
+
+test('a copy that was held before a crash gets its removed memoirs listed when it is collected again', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  const stale = JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('c', { title: 'removed words' }), memoir('d')] })
+  browser.localStorage.data.set(LS_V2, stale)
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).scrub, [], 'nothing was removed yet')
+  const c = await summaryOf(one, 'c')
+  await one.library.remove('c', c.updatedAt, c.rev)
+  // The state of a run that was cut after the copy was held and before its localStorage key went, on a library whose list was released since.
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...importsOf(browser.idb), scrub: [] })
+  browser.localStorage.data.set(LS_V2, stale)
+  done(await one.imports.run())
+  assert.equal(importsOf(browser.idb).held.length, 1, 'the entry is not doubled')
+  assert.deepEqual(importsOf(browser.idb).scrub, ['c'])
+  await one.imports.scrub()
+  assert.equal(clientHas(browser, 'removed words'), false)
+})
+
+test('a removed memoir in a stale inbox key that is held before the first sentinel is scrubbed from it', async () => {
+  const browser = createFakeBrowser()
+  // A fresh library (nothing was migrated) that has no sentinel yet, and an inbox key from an earlier life of the origin.
+  seedClient(browser.idb, [{ key: `${INBOX}x1`, value: oldRecord([memoir('gone', { title: 'removed words' }), memoir('d')]) }])
+  installWindow(browser)
+  const one = page(browser, { hook: false })
+  await one.migration.migrate()
+  await one.library.save({ draft: memoir('gone', { title: 'removed words' }), base: null })
+  const gone = await summaryOf(one, 'gone')
+  await one.library.remove('gone', gone.updatedAt, gone.rev)
+  // The id has been released: the scrub that followed the delete ran and is done.
+  const imports = importsOf(browser.idb)
+  if (imports) view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('imports', { ...imports, scrub: [] })
+  view(browser.idb, LIBRARY_DB_NAME, STORE_META).delete('scrub')
+
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).held, [{ inboxKey: `${INBOX}x1`, reason: 'stale-source', count: 2 }])
+  assert.deepEqual(importsOf(browser.idb).scrub, ['gone'])
+  await one.imports.scrub()
+  assert.equal(clientHas(browser, 'removed words'), false)
+  assert.deepEqual(importsOf(browser.idb).held.map(({ count }) => count), [1])
+})
+
+test('a removed renamed copy is scrubbed from a copy that is held after the delete, also when an older build dropped a field of it; the keeper stays', async () => {
+  for (const strip of [false, true]) {
+    for (const route of ['localStorage', 'inbox'] as const) {
+      const label = `${route}, ${strip ? 'a field dropped' : 'as it was'}`
+      const browser = createFakeBrowser()
+      const first = memoir('dup', { title: 'First of dup' })
+      const second = memoir('dup', { title: 'Second of dup', feeling: 'good', updatedAt: '2026-04-26T12:00:00.000Z', assets: [photo('asset-1', 'otherphoto')] })
+      const one = await retired(browser, [first, second, memoir('z')])
+      const moved = importsOf(browser.idb).renamed.find((entry) => entry.newId !== null)?.newId as string
+      const copy = await summaryOf(one, moved)
+      await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+      assert.equal((await one.imports.scrub()).result, 'done')
+      assert.equal(clientHas(browser, 'Second of dup'), false, label)
+      assert.deepEqual(importsOf(browser.idb).scrub, [], label)
+
+      const without: Memoir = { ...second }
+      delete without.feeling
+      const again = [first, strip ? without : second, memoir('d')]
+      if (route === 'localStorage') {
+        browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: again }))
+      } else {
+        // Held by the watermark: `d` is older than a Delete all that the library remembers.
+        view(browser.idb, LIBRARY_DB_NAME, STORE_META).set('library', { ...libraryOf(browser.idb), clearedAt: '2026-04-25T18:00:00.000Z' })
+        writeLive(browser, again)
+      }
+      done(await one.imports.run())
+      assert.equal(importsOf(browser.idb).held.length, 1, label)
+      assert.deepEqual(importsOf(browser.idb).scrub, [moved], `${label}: the copy's own id, not the one the keeper uses`)
+      assert.equal(clientHas(browser, 'Second of dup'), true, label)
+
+      assert.equal((await one.imports.scrub()).result, 'done')
+      assert.equal(clientHas(browser, 'Second of dup'), false, label)
+      const held = clientView(browser.idb).get(importsOf(browser.idb).held[0].inboxKey) as { memoirs: Memoir[] }
+      assert.deepEqual(held.memoirs.map(({ title }) => title), ['First of dup', 'Title of d'], `${label}: the keeper's copy and what waits stay`)
+      assert.equal(libraryIds(browser.idb).includes('dup'), true, label)
+    }
+  }
+})
+
+test('a scrub does not guess by the time alone when an entry that stays has the same time', async () => {
+  const browser = createFakeBrowser()
+  // Two copies of one id with one time: only their content tells them apart, and an older build dropped a field of what it wrote.
+  const one = await retired(browser, [memoir('dup', { title: 'First of dup', feeling: 'good' }), memoir('dup', { title: 'Second of dup', feeling: 'good' }), memoir('z')])
+  const moved = importsOf(browser.idb).renamed.find((entry) => entry.newId !== null)?.newId as string
+  const copy = await summaryOf(one, moved)
+  await one.library.remove(copy.id, copy.updatedAt, copy.rev)
+  await one.imports.scrub()
+  const kept = body(browser.idb, 'dup').title as string
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [memoir('dup', { title: kept }), memoir('d')] }))
+  done(await one.imports.run())
+  await one.imports.scrub()
+  const held = clientView(browser.idb).get(importsOf(browser.idb).held[0].inboxKey) as { memoirs: Memoir[] }
+  assert.deepEqual(held.memoirs.map(({ id }) => id), ['dup', 'd'])
+})
+
+test('a removed copy of the edited notice memoir is scrubbed from a copy that is held after the delete, whatever the edit', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  writeLive(browser, [noticeEdit('first private words', LATER)])
+  done(await one.imports.run())
+  const copyId = libraryIds(browser.idb).find((id) => !['a', 'b', 'c'].includes(id)) as string
+  const copy = await summaryOf(one, copyId)
+  await one.library.remove(copyId, copy.updatedAt, copy.rev)
+  await one.imports.scrub()
+  assert.deepEqual(importsOf(browser.idb).scrub, [])
+
+  browser.localStorage.data.set(LS_V2, JSON.stringify({ version: 2, updatedAt: '2026-04-01T00:00:00.000Z', memoirs: [noticeEdit('other private words', '2026-06-02T00:00:00.000Z'), memoir('d')] }))
+  done(await one.imports.run())
+  assert.deepEqual(importsOf(browser.idb).scrub, [copyId])
+  await one.imports.scrub()
+  assert.equal(clientHas(browser, 'private words'), false)
+  assert.deepEqual(importsOf(browser.idb).held.map(({ count }) => count), [1])
+})
+
 test('scrub moves a held snapshot to a new key without the ids (never edited in place), and updates the notice\'s count', async () => {
   const browser = createFakeBrowser()
   const one = await retired(browser, STANDARD())

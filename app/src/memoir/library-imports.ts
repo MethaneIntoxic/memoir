@@ -479,20 +479,61 @@ type RenamedScope = {
  * have the same one: when salvage holds the old copy verbatim, only a record equal to it, key by key, goes; with no
  * verbatim copy the fingerprint decides, unless the keeper's own fingerprint is the same (then nothing can tell them apart,
  * and the keeper's copy is not touched).
+ *
+ * A build that does not know a field writes the old copy again without it, so its fingerprint is another one. The import knows that copy
+ * by its time (`planBatch`), and so does this, unless an entry that is not being removed has the same time or fingerprint. The edited
+ * notice memoir has the notice's id in every old copy and an id made from its `createdAt` in the library, whatever the edit.
  */
 function withoutIds(value: unknown, ids: ReadonlySet<string>, scope: RenamedScope): Promise<unknown> {
   return withoutWhere(value, async (id, memoir, raw) => {
     if (id === null) return false
     if (ids.has(id)) return true
     if (!memoir) return false
+    if (id === NOTICE_MEMOIR_ID && !noticeUnchanged(memoir) && ids.has(await noticeCopyId(memoir))) return true
     const entries = scope.doomed.filter((entry) => entry.oldId === id)
     if (entries.length === 0) return false
     const key = await memoirKey(memoir)
-    if (!entries.some((entry) => entry.key === key)) return false
+    if (!entries.some((entry) => entry.key === key)) {
+      if (!entries.some((entry) => sameTime(entry.updatedAt, memoir.updatedAt))) return false
+      return !scope.all.some((entry) => entry.oldId === id && !scope.doomed.includes(entry) && (entry.key === key || sameTime(entry.updatedAt, memoir.updatedAt)))
+    }
     const copies = scope.verbatim.filter((copy) => copy.oldId === id && copy.key === key)
     if (copies.length > 0) return copies.some((copy) => sameRaw(copy.raw, raw))
     return !scope.all.some((entry) => entry.oldId === id && entry.newId === null && entry.key === key)
   })
+}
+
+/** Fresh id candidates are the ones the migration derives (3.5), so a second device agrees. */
+async function derivedId(oldId: string, key: string, bump: number): Promise<string> {
+  return uuidFromHash(await sha256Hex(`${oldId}\n${key}\n${bump}`))
+}
+
+/** The library's id for an edited notice memoir: from the notice's own lineage (its `createdAt`), so every edit of it is the same memoir. */
+function noticeCopyId(memoir: Memoir): Promise<string> {
+  return derivedId(NOTICE_MEMOIR_ID, memoir.createdAt, 0)
+}
+
+/** The ids a copy of `value` holds, as the library knows them: each record's own, and the one an edited notice memoir has there. */
+async function idsHeldIn(split: Split): Promise<Set<string>> {
+  const ids = new Set(split.ids)
+  for (const { memoir } of split.items) if (memoir.id === NOTICE_MEMOIR_ID && !noticeUnchanged(memoir)) ids.add(await noticeCopyId(memoir))
+  return ids
+}
+
+/**
+ * `imports` with every removed memoir a kept copy holds on the scrub list, or `imports` itself when they are there already. A copy that
+ * stays in `memoir.client` (a held snapshot, whole; `pre-v4`, which is never deleted) keeps the text of the removed ones too, and the
+ * scrub that followed the delete may be long done, so their ids go (back) on the list whenever a copy is kept (3.6 "Privacy of deleted
+ * memoirs"). A removed renamed memoir is in old copies under its old id, which the keeper still uses: its library id is what goes on the
+ * list, and the scrub finds the copy through the `renamed` entry. Awaits only requests of `tx`, which must cover the tombstones.
+ */
+async function withBuried(tx: IDBTransaction, imports: ImportsState, ids: ReadonlySet<string>): Promise<ImportsState> {
+  const tombs = tx.objectStore(STORE_TOMBSTONES)
+  const asked = new Set(ids)
+  for (const entry of imports.renamed) if (entry.newId !== null && ids.has(entry.oldId)) asked.add(entry.newId)
+  const buried: string[] = []
+  for (const id of asked) if (!imports.scrub.includes(id) && (await idbRequest(tombs.getKey(id))) !== undefined) buried.push(id)
+  return buried.length > 0 ? { ...imports, scrub: [...imports.scrub, ...buried] } : imports
 }
 
 /** Every memoir but the notice memoir as the sentinel put it there: an edited one holds the person's own words. */
@@ -549,6 +590,8 @@ type Plan = {
   /** Records that could not be built as a library record: kept verbatim. */
   lateSalvage: SalvageInput[]
 }
+
+type MetaChange = { library?: LibraryMeta; imports?: ImportsState; notices?: Notice[] }
 
 type RenamedEntry = ImportsState['renamed'][number]
 
@@ -725,13 +768,17 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     })
   }
 
-  /** One small write on `meta`: `change` gets the current records and returns what to put (or nothing). */
+  /**
+   * One small write on `meta`: `change` gets the current records and returns what to put (or nothing). It may read the stores named in
+   * `also` through `tx`, and must await nothing but requests of it.
+   */
   async function writeMeta(
     handle: LibraryHandle,
     stepName: 'retire' | 'import' | 'scrub' | 'answer',
-    change: (current: { library: LibraryMeta; imports: ImportsState; notices: Notice[] }) => { library?: LibraryMeta; imports?: ImportsState; notices?: Notice[] } | null,
+    change: (current: { library: LibraryMeta; imports: ImportsState; notices: Notice[] }, tx: IDBTransaction) => MetaChange | null | Promise<MetaChange | null>,
+    also: LibraryStoreName[] = [],
   ): Promise<void> {
-    await handle.write([STORE_META], async (tx) => {
+    await handle.write([STORE_META, ...also], async (tx) => {
       await fence?.(tx, stepName)
       const metas = tx.objectStore(STORE_META)
       const lib = (await idbRequest(metas.get(LIBRARY_META_KEY))) as LibraryMeta
@@ -739,7 +786,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
       const imports = importsOf(await idbRequest(metas.get(IMPORTS_KEY)))
       if (!imports) throw new ImportsStop('damaged')
       const notices = noticesOf(await idbRequest(metas.get(NOTICES_KEY)))
-      const next = change({ library: lib, imports, notices })
+      const next = await change({ library: lib, imports, notices }, tx)
       if (!next) return
       if (next.imports) metas.put(next.imports, IMPORTS_KEY)
       if (next.notices) metas.put(next.notices, NOTICES_KEY)
@@ -931,23 +978,30 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
 
   async function holdStale(handle: LibraryHandle, keys: readonly string[]): Promise<void> {
     const entries: ImportsState['held'] = []
+    const ids = new Set<string>()
     for (const key of keys) {
-      const count = memoirCount(await readClientKey(key))
-      if (count > 0) entries.push({ inboxKey: key, reason: 'stale-source', count })
+      const value = await readClientKey(key)
+      const count = memoirCount(value)
+      if (count === 0) continue
+      entries.push({ inboxKey: key, reason: 'stale-source', count })
+      for (const id of await idsHeldIn(splitSnapshot(value, 'inbox'))) ids.add(id)
     }
-    await addHeld(handle, entries)
+    await addHeld(handle, entries, ids)
   }
 
-  /** Adds held entries (the ones already there stay as they are) and the notice that asks about them. */
-  async function addHeld(handle: LibraryHandle, entries: ImportsState['held']): Promise<void> {
+  /**
+   * Adds held entries (the ones already there stay as they are) and the notice that asks about them, and puts the removed memoirs the copies
+   * hold (`ids`: what is in them) on the scrub list, in the same transaction.
+   */
+  async function addHeld(handle: LibraryHandle, entries: ImportsState['held'], ids: ReadonlySet<string>): Promise<void> {
     if (entries.length === 0) return
-    await writeMeta(handle, 'retire', ({ imports, notices }) => {
-      const held = [...imports.held]
-      for (const entry of entries) if (!held.some((other) => other.inboxKey === entry.inboxKey)) held.push(entry)
-      if (held.length === imports.held.length) return null
-      const next = { ...imports, held }
+    await writeMeta(handle, 'retire', async ({ imports, notices }, tx) => {
+      const added = entries.filter((entry) => !imports.held.some((other) => other.inboxKey === entry.inboxKey))
+      const listed = await withBuried(tx, imports, ids)
+      if (added.length === 0) return listed === imports ? null : { imports: listed }
+      const next = { ...listed, held: [...imports.held, ...added] }
       return { imports: next, notices: withHeldNotice(notices, next) }
-    })
+    }, [STORE_TOMBSTONES])
   }
 
   /** `sentinelAt`, set whenever the sentinel was written (3.11, as built). It is the sentinel's own time. */
@@ -1124,7 +1178,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         // person lacks is dropped, its unreadable values kept in salvage.
         const count = state.imports ? await waitingCount(handle, value, state.imports) : memoirCount(value)
         if (count > 0) {
-          await addHeld(handle, [{ inboxKey: target, reason: 'stale-source', count }])
+          await addHeld(handle, [{ inboxKey: target, reason: 'stale-source', count }], await idsHeldIn(splitSnapshot(value, 'inbox')))
           await writeClient(async (records) => {
             if ((await idbRequest(records.getKey(target))) === undefined) records.put(value, target)
           })
@@ -1182,11 +1236,6 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
   // --- the import engine (3.6 "Import rules")
 
   type Ctx = { snapshot: Snapshot; ignoreWatermark: boolean; answeredAt: { clearedAt: string | undefined } | null; totals: ImportTotals }
-
-  /** Fresh id candidates are the ones the migration derives (3.5), so a second device agrees. */
-  async function derivedId(oldId: string, key: string, bump: number): Promise<string> {
-    return uuidFromHash(await sha256Hex(`${oldId}\n${key}\n${bump}`))
-  }
 
   /**
    * The memoir to write over `base`: X's own fields, and for a top-level field that X does not have but `base` does, the
@@ -1253,7 +1302,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         continue
       }
       if (noticeUnchanged(original.memoir)) continue
-      const copyId = await derivedId(NOTICE_MEMOIR_ID, original.memoir.createdAt, 0)
+      const copyId = await noticeCopyId(original.memoir)
       items.push({
         ...original,
         raw: withId(original.raw, copyId),
@@ -1490,6 +1539,7 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
     for (const batch of chunk(split.items, batchMemoirs, batchBytes)) await runBatch(handle, batch, ctx)
     addTotals(totals, ctx.totals)
     const heldNow = ctx.totals.held
+    const keptIds = await idsHeldIn(split)
 
     // Progress is marked in the last transaction: the state of `pre-v4`, the revision applied, the held snapshot, the notices.
     const revision = fallbackRevisionOf(snapshot.value)
@@ -1514,15 +1564,8 @@ export function createLibraryImports(options: LibraryImportsOptions): LibraryImp
         next = { ...next, preV4: 'done', ...(fingerprint ? { preV4Fingerprint: fingerprint } : {}) }
       }
       if (revision !== undefined && next.lastFallbackRevision !== revision) next = { ...next, lastFallbackRevision: revision }
-      // A copy that stays in `memoir.client` (a held snapshot, whole; `pre-v4`, which is never deleted) keeps every memoir it holds, the removed
-      // ones too: this import skips them by their tombstone, but the key still has their text. The next scrub takes them out, so their ids go
-      // on the list now (3.6 "Privacy of deleted memoirs": by id, whenever the copy was made, not only the ids that were listed at delete time).
-      if (heldNow > 0 || snapshot.source === 'pre-v4') {
-        const tombs = tx.objectStore(STORE_TOMBSTONES)
-        const buried: string[] = []
-        for (const id of split.ids) if (!next.scrub.includes(id) && (await idbRequest(tombs.get(id))) !== undefined) buried.push(id)
-        if (buried.length > 0) next = { ...next, scrub: [...next.scrub, ...buried] }
-      }
+      // This import skips the removed memoirs by their tombstone, but a copy that stays still has their text.
+      if (heldNow > 0 || snapshot.source === 'pre-v4') next = await withBuried(tx, next, keptIds)
       notices = withRemovedNotice(notices, await candidatesOf(tx, next, split))
       if (next !== imports) metas.put(next, IMPORTS_KEY)
       if (notices !== before) metas.put(notices, NOTICES_KEY)

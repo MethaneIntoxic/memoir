@@ -414,6 +414,11 @@ class Ledger {
     if (this.twins.has(fact.id) || this.renamed.has(fact.id)) for (const dead of [...this.deadKeys]) if (dead.endsWith(`\u0000${fact.key}`)) this.deadKeys.delete(dead)
   }
 
+  /** Whether `fact` (an old copy's record) is what the person removed as `copy`, one at a time: its content, or its time (see `isDead`). */
+  isRemovedCopy(copy: string, fact: Fact): boolean {
+    return this.removedIds.has(copy) && (this.deadKeys.has(this.keyOf(copy, fact.key)) || this.deadPairs.has(this.pair(copy, fact.updatedAt)))
+  }
+
   isDead(fact: Fact): boolean {
     if (this.deadPairs.has(this.pair(fact.id, fact.updatedAt)) || this.deadKeys.has(this.keyOf(fact.id, fact.key))) return true
     const origin = this.renamed.get(fact.id)
@@ -1465,7 +1470,12 @@ async function stepChecks(world: World, action: Action, info: StepInfo, before: 
   for (const tomb of after.tombstones) ledger.killId(tomb.id, tomb.updatedAt)
   // An answer of Add brings the held memoirs back on purpose.
   const heldBefore = before.facts.filter((fact) => fact.tier === 'O' && before.held.has(fact.where))
-  if (op === 'answerHeld' && action.answer === 'add') for (const fact of heldBefore) ledger.revive(fact)
+  if (op === 'answerHeld' && action.answer === 'add') for (const fact of heldBefore) {
+    ledger.revive(fact)
+    // An edited notice memoir comes back under the id its copy has in the library. One the person removed one at a time stays removed (its tombstone).
+    if (fact.id !== NOTICE_MEMOIR_ID) continue
+    for (const [copy, from] of ledger.renamed) if (from === fact.id && !before.tombstones.some((tomb) => tomb.id === copy)) ledger.revive({ ...fact, id: copy })
+  }
   // A stale tab writing to the old layout while that layout is the library is the person's own write.
   if (oldOp && !before.authoritative) for (const fact of after.facts) if (fact.tier === 'O') ledger.revive(fact)
   const heldRemoved = op === 'answerHeld' && action.answer === 'remove' ? heldBefore : []
@@ -1630,6 +1640,16 @@ async function finalChecks(world: World, after: Snapshot): Promise<void> {
   for (const fact of after.facts) {
     if (fact.tier !== 'O' || !after.held.has(fact.where) || fact.notice) continue
     if (after.tombstones.some((tomb) => tomb.id === fact.id) && !waiting.has(fact.id)) violate('scrub', `${describeFact(fact)} is in the held copy ${fact.where}, its id has a tombstone and is not on the scrub list: nothing will take it out`)
+    // A removed renamed copy sits there under its old id, which is not tombstoned (the keeper has it): the copy's own id must be on the list.
+    // Not when an entry that stays has the same time, or the keeper the same content: nothing tells the two apart then, and the scrub leaves both.
+    for (const entry of after.imports?.renamed ?? []) {
+      const copy = entry.newId
+      if (copy === null || entry.oldId !== fact.id || waiting.has(copy) || !after.tombstones.some((tomb) => tomb.id === copy)) continue
+      if (!ledger.isRemovedCopy(copy, fact)) continue
+      const stays = after.imports?.renamed.some((other) => other.oldId === fact.id && atMs(other.updatedAt) === atMs(fact.updatedAt) && !after.tombstones.some((tomb) => tomb.id === other.newId))
+      if (stays || after.facts.some((other) => other.tier === 'L' && other.id === fact.id && other.key === fact.key)) continue
+      violate('scrub', `${describeFact(fact)} is in the held copy ${fact.where}, it is the removed copy ${copy} and that is not on the scrub list: nothing will take it out`)
+    }
   }
   for (const fact of after.facts) {
     if (fact.tier !== 'O' || after.held.has(fact.where) || fact.where === 'live' || fact.where.startsWith(LS_V2) || fact.where.startsWith(INBOX)) continue
