@@ -148,9 +148,10 @@ function loadImage(dataUrl: string): Promise<HTMLImageElement> {
 
 /**
  * Whether the audio clock runs. Without a sound output it stands still in some browsers, the song's track then never has anything, and
- * a recorder that was given it never finishes.
+ * a recorder that was given it never finishes. The limit is long because the first sound of a page can take Firefox seconds to start
+ * (about two on a CI machine), and giving up means a video without its song.
  */
-export async function audioClockRuns(ctx: Pick<AudioContext, 'currentTime'>, limitMs = 1500): Promise<boolean> {
+export async function audioClockRuns(ctx: Pick<AudioContext, 'currentTime'>, limitMs = 10_000): Promise<boolean> {
   const from = ctx.currentTime
   for (let waited = 0; waited < limitMs; waited += 50) {
     await new Promise<void>((resolve) => setTimeout(resolve, 50))
@@ -175,19 +176,12 @@ async function attachAudioTrackForRecording(
       // Not awaited: it may stay pending for as long as the browser does not let the page play sound.
       void ctx.resume().catch(() => null)
     }
-    // Firefox starts the clock seconds late unless something is playing, so silence plays first.
-    const destination = ctx.createMediaStreamDestination()
-    const silence = ctx.createGain()
-    silence.gain.value = 0
-    const starter = ctx.createOscillator()
-    starter.connect(silence)
-    silence.connect(destination)
-    starter.start()
     if (!(await audioClockRuns(ctx))) {
       void ctx.close().catch(() => {})
       return null
     }
     const decoded = await ctx.decodeAudioData(buffer)
+    const destination = ctx.createMediaStreamDestination()
     const source = ctx.createBufferSource()
     source.buffer = decoded
     source.loop = true

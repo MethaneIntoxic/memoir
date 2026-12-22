@@ -571,6 +571,18 @@ test('a video with a song finishes too, with its sound, and plays', async ({ pag
   test.skip(browserName === 'webkit', 'WebKit on Linux has no video recorder')
   test.setTimeout(150_000)
   await page.addInitScript(() => {
+    // How long the first audio clock took to start, for the message when the sound is missing.
+    const Original = window.AudioContext
+    window.AudioContext = class extends Original {
+      constructor(options?: AudioContextOptions) {
+        super(options)
+        const from = performance.now()
+        const timer = setInterval(() => {
+          document.documentElement.dataset.audioClock = `${this.state}, ${this.currentTime > 0 ? 'running' : 'still'} after ${Math.round(performance.now() - from)} ms`
+          if (this.currentTime > 0) clearInterval(timer)
+        }, 50)
+      }
+    }
     const start = MediaRecorder.prototype.start
     MediaRecorder.prototype.start = function (this: MediaRecorder, ...args: [number?]) {
       document.documentElement.dataset.recordedSound = String(this.stream.getAudioTracks().length)
@@ -590,7 +602,9 @@ test('a video with a song finishes too, with its sound, and plays', async ({ pag
   const video = page.locator('.proof-single-preview video')
   await expect.poll(() => video.evaluate((element: HTMLVideoElement) => [element.videoWidth, element.error?.message ?? null])).toEqual([720, null])
   // Needs a machine with a sound output, real or virtual (CI gives Firefox one).
-  expect(await page.evaluate(() => document.documentElement.dataset.recordedSound)).toBe('1')
+  const { recordedSound, audioClock } = await page.evaluate(() => ({ ...document.documentElement.dataset }))
+  console.log(`audio clock: ${audioClock}`)
+  expect(recordedSound, `audio clock: ${audioClock}`).toBe('1')
 })
 
 test('a memoir whose only field is people makes no card and no line in the files, but the slideshow still shows them', async ({ page }) => {
