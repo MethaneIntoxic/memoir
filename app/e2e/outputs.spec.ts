@@ -438,6 +438,56 @@ test('the slideshow card stays long enough to read, and waits while it is focuse
   await card.evaluate((element) => { element.scrollTop = 40 })
   await page.waitForTimeout(7000)
   await expect(onCard).toBeVisible()
+  // Pause and Play let go of it: the show is never left saying it is playing with no way to make it move.
+  await slideshow.getByRole('button', { name: 'Pause' }).click()
+  await slideshow.getByRole('button', { name: 'Play', exact: true }).click()
+  await expect(first).toBeVisible({ timeout: 9000 })
+})
+
+// The player puts focus on the card when the tap zone that had it goes away. After a click there is no ring, so holding the card then would
+// stop the show for no reason the person can see.
+test('the slideshow card moves on after it is reached with the pointer, and Space still pauses it', async ({ page }) => {
+  await openApp(page)
+  await seedFullMemoir(page)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  const card = slideshow.locator('.cinema-card')
+  const nextZone = slideshow.locator('.cinema-tap-zones button').nth(1)
+  const first = slideshow.getByText(/· 1 of 4/)
+
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await nextZone.click()
+  await expect(card).toBeFocused()
+  await expect(first).toBeVisible({ timeout: 9000 })
+
+  // With nothing to scroll, Space on the card pauses and plays, as it does everywhere else.
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await nextZone.click()
+  await expect(card).toBeFocused()
+  await page.keyboard.press('Space')
+  await expect(slideshow.getByRole('button', { name: 'Play', exact: true })).toBeVisible()
+  await page.keyboard.press('Space')
+  await expect(slideshow.getByRole('button', { name: 'Pause' })).toBeVisible()
+
+  // A click on the card itself is the person asking to read it: it waits.
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await nextZone.click()
+  await card.click()
+  await page.waitForTimeout(7000)
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
+})
+
+test('the slideshow card waits when the keyboard takes the person to it', async ({ page }) => {
+  await openApp(page)
+  await seedFullMemoir(page)
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
+  await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
+  await slideshow.locator('.cinema-tap-zones button').nth(1).focus()
+  await page.keyboard.press('Enter')
+  await expect(slideshow.locator('.cinema-card')).toBeFocused()
+  await page.waitForTimeout(7000)
+  await expect(slideshow.getByText(/· 4 of 4/)).toBeVisible()
 })
 
 test('the video shows the own words, the feeling and the places, without the people, and its finished state passes axe', async ({ page }) => {

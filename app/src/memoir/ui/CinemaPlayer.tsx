@@ -55,6 +55,8 @@ export function CinemaPlayer({
   const nextButtonRef = useRef<HTMLButtonElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
   const previousIndexRef = useRef(currentIndex)
+  // True while the player itself is putting focus on the card, which is not the same as the person doing it.
+  const movingFocusRef = useRef(false)
   // The step the card was focused or scrolled at: while the person is reading it, it does not move on by itself.
   const [focusedAt, setFocusedAt] = useState<number | null>(null)
   const [scrolledAt, setScrolledAt] = useState<number | null>(null)
@@ -63,12 +65,18 @@ export function CinemaPlayer({
   // Past the last photo is the card (when there is one), which stays longer when it has words to read.
   const activeSlide = slides[currentIndex]
   const onCard = hasCard && currentIndex === slides.length
-  const slideDurationMs = onCard ? cardDurationMs(details?.ownWords ?? '', speed) : Math.round(SLIDE_BASE_MS / speed)
+  const slideDurationMs = onCard && details ? cardDurationMs(details.ownWords, speed) : Math.round(SLIDE_BASE_MS / speed)
   const heldForReading = onCard && (focusedAt === currentIndex || scrolledAt === currentIndex)
 
   const goToIndex = (nextIndex: number) => {
     setElapsedRatio(0)
     setCurrentIndex(nextIndex)
+  }
+
+  // Play also lets go of a card that was held for having been scrolled, so it can never leave the show stuck.
+  const togglePlaying = () => {
+    setScrolledAt(null)
+    setIsPlaying((playing) => !playing)
   }
 
   useEffect(() => {
@@ -129,12 +137,13 @@ export function CinemaPlayer({
           first.focus()
         }
       } else if (isNamedKey(event, 'Space')) {
-        // A focused control handles Space itself (Close, Play, speed, ...), and the card scrolls with it.
-        if (event.target instanceof Element && event.target.closest('button, a, input, select, textarea, .cinema-card')) {
-          return
-        }
+        // A focused control handles Space itself (Close, Play, speed, ...), and a card with more to read scrolls with it.
+        const target = event.target instanceof Element ? event.target : null
+        if (target?.closest('button, a, input, select, textarea')) return
+        const card = target?.closest('.cinema-card')
+        if (card && card.scrollHeight > card.clientHeight) return
         event.preventDefault()
-        setIsPlaying((playing) => !playing)
+        togglePlaying()
       } else if (isNamedKey(event, 'ArrowRight')) {
         setElapsedRatio(0)
         setCurrentIndex((idx) => (idx + 1) % total)
@@ -171,7 +180,9 @@ export function CinemaPlayer({
     const active = document.activeElement
     if (active && active !== document.body) return
     if (currentIndex === slides.length) {
+      movingFocusRef.current = true
       cardRef.current?.focus()
+      movingFocusRef.current = false
     } else if (before === slides.length) {
       ;(currentIndex === before - 1 ? previousButtonRef : nextButtonRef).current?.focus()
     }
@@ -294,7 +305,12 @@ export function CinemaPlayer({
             role="region"
             aria-label="About this day"
             tabIndex={0}
-            onFocus={() => setFocusedAt(currentIndex)}
+            // Focus the player moved here holds the card only where its ring shows (keyboard use). After a click or a tap it would
+            // stop the show for no reason the person can see.
+            onFocus={(event) => {
+              if (!movingFocusRef.current || event.currentTarget.matches(':focus-visible')) setFocusedAt(currentIndex)
+            }}
+            onPointerDown={() => setFocusedAt(currentIndex)}
             onBlur={() => setFocusedAt(null)}
             onScroll={() => setScrolledAt(currentIndex)}
           >
@@ -323,7 +339,7 @@ export function CinemaPlayer({
         <button
           type="button"
           className="cinema-btn"
-          onClick={() => setIsPlaying((playing) => !playing)}
+          onClick={togglePlaying}
           aria-label={isPlaying ? 'Pause' : 'Play'}
         >
           {isPlaying ? <PauseIcon aria-hidden="true" /> : <PlayIcon aria-hidden="true" />}
