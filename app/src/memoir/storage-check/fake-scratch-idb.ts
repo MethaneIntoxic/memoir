@@ -10,10 +10,12 @@ type FakeDb = { stores: Map<string, { def: StoreDef; data: StoreData }>; version
 
 export type FakeIdb = IDBFactoryLike & {
   log: string[]
-  databases: Map<string, FakeDb>
+  dbs: Map<string, FakeDb>
   opened: () => string[]
   deleted: () => string[]
   failPutsOver: number
+  /** Every value handed to a put, in order (the value itself, not a copy). */
+  puts: unknown[]
   failEveryPut: boolean
   /** Names whose deleteDatabase is blocked (another tab holds them) until unblock(name) is called. */
   blocked: Set<string>
@@ -81,6 +83,7 @@ export function createFakeIdb(): FakeIdb {
         const key = (value: unknown, explicit: unknown) => (store.def.keyPath ? (value as Record<string, unknown>)[store.def.keyPath] : explicit)
         return {
           put(value: unknown, explicit?: unknown) {
+            fake.puts.push(value)
             if (fake.failEveryPut) throw domError('UnknownError', 'put failed')
             if (sizeOf(value) > fake.failPutsOver) {
               return request(() => { throw domError('UnknownError', `Failed to write blob. max=${fake.failPutsOver} bytes`) }, tx)
@@ -103,8 +106,9 @@ export function createFakeIdb(): FakeIdb {
 
   const fake: FakeIdb = {
     log,
-    databases,
+    dbs: databases,
     failPutsOver: Infinity,
+    puts: [],
     failEveryPut: false,
     blocked: new Set<string>(),
     unblock(name: string) {

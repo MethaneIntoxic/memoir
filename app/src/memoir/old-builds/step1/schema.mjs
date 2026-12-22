@@ -1,0 +1,329 @@
+// VENDORED, DO NOT EDIT. The storage module of the step-1 build (deploy/step-1, fb40176), kept verbatim so the
+// tests can drive the real old code against memoir.client. Only the import paths were changed.
+import { normalizeStoredDay } from './dates.mjs'
+
+const tones = ['romantic', 'playful', 'diary', 'editorial']
+const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
+const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
+const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
+// Link text is checked before and after URL normalisation, which can turn one character into nine
+// ("é" becomes "%C3%A9" and a three-byte character becomes nine characters). The same limit on both
+// sides means a link that loads once loads again, and every link of 600 characters or fewer that was
+// accepted before is still accepted.
+const MAX_LINK_LENGTH = 600 * 9
+
+function isRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function readString(value) {
+  return typeof value === 'string' ? value : null
+}
+
+function readNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function readBoolean(value) {
+  return typeof value === 'boolean' ? value : null
+}
+
+function notNull(value) {
+  return value !== null
+}
+
+function parseTone(value) {
+  return typeof value === 'string' && tones.includes(value) ? value : null
+}
+
+function parseTheme(value) {
+  return typeof value === 'string' && themes.includes(value) ? value : null
+}
+
+function parseHexColor(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return /^#[0-9a-fA-F]{6}$/.test(trimmed) ? trimmed.toLowerCase() : null
+}
+
+function parseSafeHttpUrl(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || trimmed.length > MAX_LINK_LENGTH) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      const normalized = parsed.toString()
+      return normalized.length > MAX_LINK_LENGTH ? null : normalized
+    }
+  } catch {
+    return null
+  }
+  return null
+}
+
+function parseMusicTrack(value) {
+  if (!isRecord(value)) return null
+  const kind = readString(value.kind)
+  const name = readString(value.name)?.trim().slice(0, 140) || ''
+  if (kind === 'audio') {
+    const dataUrl = readString(value.dataUrl)?.trim() || ''
+    if (!dataUrl || dataUrl.length > MAX_AUDIO_DATA_URL_LENGTH) return null
+    if (!/^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+$/i.test(dataUrl)) return null
+    return {
+      kind: 'audio',
+      name: name || 'Attached audio',
+      dataUrl,
+    }
+  }
+  if (kind === 'link') {
+    const url = parseSafeHttpUrl(value.url)
+    if (!url) return null
+    const rawProvider = readString(value.provider)?.toLowerCase() || 'web'
+    const provider = musicProviders.has(rawProvider) ? rawProvider : 'web'
+    return {
+      kind: 'link',
+      name: name || 'Soundtrack link',
+      url,
+      provider,
+    }
+  }
+  return null
+}
+
+function parseAsset(value) {
+  if (!isRecord(value)) {
+    return null
+  }
+
+  const id = readString(value.id)
+  const name = readString(value.name)
+  const dataUrl = readString(value.dataUrl)
+  const width = readNumber(value.width)
+  const height = readNumber(value.height)
+
+  if (!id || !name || !dataUrl || width === null || height === null) {
+    return null
+  }
+
+  // An unusable capture date is dropped; the photo itself stays.
+  const takenAt = normalizeStoredDay(value.takenAt)
+
+  return { id, name, dataUrl, width, height, ...(takenAt ? { takenAt } : {}) }
+}
+
+function parseSection(value) {
+  if (!isRecord(value)) {
+    return null
+  }
+
+  const id = readString(value.id)
+  const assetId = readString(value.assetId)
+  const caption = readString(value.caption)
+  const body = readString(value.body)
+
+  if (!id || !assetId || caption === null || body === null) {
+    return null
+  }
+
+  return { id, assetId, caption, body }
+}
+
+function parseStringList(value) {
+  if (!Array.isArray(value)) {
+    return null
+  }
+
+  const strings = value.filter((entry) => typeof entry === 'string' && entry.length > 0)
+  return strings.length ? strings : null
+}
+
+function parseDiagnostics(value) {
+  if (!isRecord(value)) {
+    return {
+      backend: 'local-prototype',
+      model: 'unknown',
+      reason: 'Diagnostics unavailable',
+    }
+  }
+
+  const backend = readString(value.backend) ?? 'local-prototype'
+  const model = readString(value.model) ?? 'unknown'
+  const reason = readString(value.reason) ?? 'Diagnostics unavailable'
+  const runtime = readString(value.runtime)
+  const stage = readString(value.stage)
+  const generatedAt = readString(value.generatedAt)
+  const available = readBoolean(value.available)
+  const modelInstalled = readBoolean(value.modelInstalled)
+  const assetCount = readNumber(value.assetCount)
+  const inputWarnings = parseStringList(value.inputWarnings)
+  const storyQualityWarnings = parseStringList(value.storyQualityWarnings)
+
+  return {
+    backend,
+    model,
+    reason,
+    ...(runtime ? { runtime } : {}),
+    ...(stage ? { stage } : {}),
+    ...(generatedAt ? { generatedAt } : {}),
+    ...(available === null ? {} : { available }),
+    ...(modelInstalled === null ? {} : { modelInstalled }),
+    ...(assetCount === null ? {} : { assetCount }),
+    ...(inputWarnings ? { inputWarnings } : {}),
+    ...(storyQualityWarnings ? { storyQualityWarnings } : {}),
+  }
+}
+
+function parseSectionList(value) {
+  if (!Array.isArray(value)) {
+    return null
+  }
+
+  const sections = value.map(parseSection)
+  return sections.every(notNull) ? sections : null
+}
+
+function parseAssetList(value) {
+  if (!Array.isArray(value)) {
+    return null
+  }
+
+  const assets = value.map(parseAsset)
+  return assets.every(notNull) ? assets : null
+}
+
+function parseMemoir(value) {
+  if (!isRecord(value)) {
+    return null
+  }
+
+  const id = readString(value.id)
+  const createdAt = readString(value.createdAt)
+  const updatedAt = readString(value.updatedAt)
+  const title = readString(value.title)
+  const summary = readString(value.summary)
+  const quote = readString(value.quote)
+  const tone = parseTone(value.tone)
+  const theme = parseTheme(value.theme)
+  const notes = readString(value.notes)
+  const musicCue = readString(value.musicCue)
+  const assets = parseAssetList(value.assets)
+  const sections = parseSectionList(value.sections)
+  const accentColor = parseHexColor(value.accentColor)
+  const musicTrack = parseMusicTrack(value.musicTrack)
+  // An unusable day is dropped; the memoir falls back to the local day it was created.
+  const dayDate = normalizeStoredDay(value.dayDate)
+
+  if (
+    !id ||
+    !createdAt ||
+    !updatedAt ||
+    title === null ||
+    summary === null ||
+    quote === null ||
+    !tone ||
+    !theme ||
+    notes === null ||
+    musicCue === null ||
+    !assets ||
+    !sections
+  ) {
+    return null
+  }
+
+  const assetIds = new Set(assets.map((asset) => asset.id))
+  const repairedSections = sections
+    .map((section, index) =>
+      assetIds.has(section.assetId)
+        ? section
+        : {
+            ...section,
+            assetId: assets[index]?.id ?? assets[0]?.id ?? section.assetId,
+          },
+    )
+    .filter((section) => assetIds.has(section.assetId))
+
+  if (!assets.length || !repairedSections.length) {
+    return null
+  }
+
+  return {
+    id,
+    createdAt,
+    updatedAt,
+    ...(dayDate ? { dayDate } : {}),
+    title,
+    summary,
+    quote,
+    tone,
+    theme,
+    notes,
+    musicCue,
+    ...(accentColor ? { accentColor } : {}),
+    ...(musicTrack ? { musicTrack } : {}),
+    assets,
+    sections: repairedSections,
+    diagnostics: parseDiagnostics(value.diagnostics),
+  }
+}
+
+function parseMemoirList(value) {
+  if (!Array.isArray(value)) {
+    return []
+  }
+
+  return value.map(parseMemoir).filter(notNull)
+}
+
+function parseGenerateMemoirPayload(value) {
+  if (!isRecord(value)) {
+    return null
+  }
+
+  const title = readString(value.title)
+  const summary = readString(value.summary)
+  const quote = readString(value.quote)
+  const sections = parseSectionList(value.sections)
+
+  if (title === null || summary === null || quote === null || !sections) {
+    return null
+  }
+
+  return {
+    title,
+    summary,
+    quote,
+    sections,
+    diagnostics: parseDiagnostics(value.diagnostics),
+  }
+}
+
+function parseRewriteText(value) {
+  if (!isRecord(value)) {
+    return null
+  }
+
+  const text = readString(value.text)
+  return text && text.trim() ? text : null
+}
+
+function normalizeApiBase(value) {
+  const trimmed = String(value || '').trim()
+  const normalized = trimmed.replace(/\/+$/, '')
+  return normalized || '/api'
+}
+
+export {
+  isRecord,
+  normalizeApiBase,
+  parseAsset,
+  parseDiagnostics,
+  parseGenerateMemoirPayload,
+  parseMemoir,
+  parseMemoirList,
+  parseMusicTrack,
+  parseRewriteText,
+  parseSection,
+  themes,
+  tones,
+}

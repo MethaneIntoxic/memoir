@@ -71,6 +71,32 @@ export function estimateArchiveBytes(memoirs: readonly Memoir[]): number {
   return bytes
 }
 
+/**
+ * The bytes of photos and audio that saving `memoir` adds to what is stored: the assets that neither the stored copy (`stored`, what the
+ * library holds now) nor the copy the editing session started from (`base`) has, and a recording neither holds. Both are looked at because
+ * `base` can be null for a memoir that is already stored (a session opened another way), and then a typo fix on a memoir with 80 MB of photos
+ * would count them all as new. Text is not counted (a few KB), so an edit with nothing new is 0. With neither copy (a new memoir) everything
+ * is new. It feeds the advisory room check (docs/19, 3.12); no save waits on it.
+ */
+export function estimateNewAssetBytes(
+  memoir: Memoir,
+  base: Memoir | null | undefined,
+  stored?: Memoir | null,
+): number {
+  const known = new Set([...(base?.assets ?? []), ...(stored?.assets ?? [])].map((asset) => asset.id))
+  let bytes = 0
+  for (const asset of memoir.assets ?? []) {
+    if (!known.has(asset.id)) bytes += dataUrlLength((asset as { dataUrl?: unknown }).dataUrl)
+  }
+  const track = memoir.musicTrack as { dataUrl?: unknown } | null | undefined
+  const heldTracks = [base, stored].flatMap((copy) => {
+    const held = copy?.musicTrack as { dataUrl?: unknown } | null | undefined
+    return held ? [held.dataUrl] : []
+  })
+  if (track && !heldTracks.includes(track.dataUrl)) bytes += dataUrlLength(track.dataUrl)
+  return bytes
+}
+
 /** The library with `memoir` in it (replacing its stored copy), for judging how big a save would be. */
 export function estimateArchiveBytesWith(memoirs: readonly Memoir[], memoir: Memoir): number {
   return estimateArchiveBytes([memoir, ...memoirs.filter(({ id }) => id !== memoir.id)])

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ChangeEvent } from 'react'
 import './styles/index.css'
 import {
   MAX_CLIENT_ASSETS,
@@ -56,7 +56,7 @@ import {
   describeBackupOutcome,
   describeFileExport,
   describeRestoreOutcome,
-  readArchiveWithUnsavedMemoir,
+  backupSourceWithUnsavedMemoir,
   describeKeptSealed,
   describeSealedSkipped,
   sealedClashKind,
@@ -66,6 +66,7 @@ import {
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
 import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
+import { hasDayDetails, sharedFileDetails } from './memoir/day-details.ts'
 import {
   applyPop,
   createHistoryRouter,
@@ -82,17 +83,37 @@ import {
 } from './memoir/navigation.ts'
 import { describePrivacyNote } from './memoir/privacy.ts'
 import { createSampleFilmRollMemoir } from './memoir/sample-roll.ts'
-import { clearArchiveStorage, PartialArchiveClearError, readApiBase, readArchiveWithReport, updateArchive, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { PartialArchiveClearError, readApiBase, writeApiBase, type ArchiveTransform } from './memoir/storage.ts'
+import { clearArchiveStorage, getLibraryFacade, updateArchive, type ArchiveView } from './memoir/library-facade.ts'
+import { scheduleLibraryMaintenance } from './memoir/library-maintenance.ts'
+import { describeNoticeRefusal, describeStorageRefusal } from './memoir/library-facade-copy.ts'
+import { StorageGateScreen, StorageNotices } from './memoir/ui/StorageNotices.tsx'
 import {
+  describeSharedStatus,
   formatLastBackup,
-  readBackupSnoozedAt,
-  readLastBackupAt,
-  requestPersistentStorage,
-  writeBackupSnoozedAt,
+  judgeSpace,
+  latestChange,
   writeLastBackupAt,
+  type SpaceStatus,
 } from './memoir/storage-health.ts'
 import {
-  BACKUP_NUDGE_MESSAGE,
+  askBrowserToKeepLibrary,
+  dismissBar,
+  focusIsInBar,
+  forgetReminderSinceAfterDeleteAll,
+  makeAttemptRecorder,
+  planStorageUiFromStore,
+  readPersistenceOnLaunch,
+  readReminderMarks,
+  recordBackupOutcome,
+  refreshSpaceStatus,
+  releaseFocusFromBar,
+  returnFocusToLibrary,
+  syncReminderSince,
+} from './memoir/storage-effects.ts'
+import { describeBackupReminder, describeReminderLine, describeStorageUse } from './memoir/storage-health-copy.ts'
+import { LibraryBackupBar } from './memoir/ui/LibraryBackupBar.tsx'
+import {
   chooseMemoirToKeep,
   followDraftAfterEdit,
   isFailureForOpenDraft,
@@ -220,6 +241,10 @@ function App() {
   const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
   const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
+  // The storage facade (docs/19, 5a) chooses the layout and reports what the person has to be asked or told.
+  const library = useMemo(() => getLibraryFacade(), [])
+  const libraryState = useSyncExternalStore(library.subscribe, library.state)
+  const [storageBusy, setStorageBusy] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
@@ -284,7 +309,6 @@ function App() {
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
   const previousModalRef = useRef<typeof modal>(null)
-  const [lastBackupAt, setLastBackupAt] = useState<string | null>(() => readLastBackupAt())
   const [isBackingUp, setIsBackingUp] = useState(false)
   const [isRestoringBackup, setIsRestoringBackup] = useState(false)
   const [backupNotice, setBackupNotice] = useState<BackupNotice | null>(null)
@@ -295,8 +319,18 @@ function App() {
   const saveProblemTokenRef = useRef(0)
   const doneButtonRef = useRef<HTMLButtonElement | null>(null)
   const backingUpRef = useRef(false)
-  const [backupSnoozedAt, setBackupSnoozedAt] = useState<string | null>(() => readBackupSnoozedAt())
   const libraryBytes = useMemo(() => estimateArchiveBytes(memoirs), [memoirs])
+  // Room on the device and the backup reminder (docs/19, 3.12, 3.13). Read from localStorage and `navigator.storage` only: nothing here opens a database.
+  // The time of the last backup, of the last share-sheet attempt, and what was dismissed: one value, changed by the functions of `storage-effects.ts`.
+  const [marks, setMarks] = useState(() => readReminderMarks())
+  const { lastBackupAt, lastAttemptAt, backupSnoozedAt, spaceSnooze } = marks
+  const [spaceStatus, setSpaceStatus] = useState<SpaceStatus>({ level: 'unknown', usedBytes: null, freeBytes: null, quotaBytes: null })
+  // True when the browser does not keep the library for sure (`persisted()` is false, or it said no when asked), which brings the reminder forward.
+  const [persistenceDenied, setPersistenceDenied] = useState(false)
+  // Where the focus was when "Back up" was pressed on the Library's bar, and the bar itself, so a bar that goes away does not take the focus with it.
+  const libraryBarRef = useRef<HTMLDivElement | null>(null)
+  const barHadFocusRef = useRef(false)
+  const latestMemoirChange = useMemo(() => latestChange(memoirs), [memoirs])
   const [passwordPrompt, setPasswordPrompt] = useState<{ retry: boolean; answer: (password: string | null) => void } | null>(null)
   // Keep this tab's storage operations and their screen updates in the same order.
   const [queueArchive] = useState(() => createSerialQueue())
@@ -340,6 +374,28 @@ function App() {
   const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
   const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
+
+  // What the browser already says about keeping the library (a returning person asked on an earlier visit).
+  useEffect(() => {
+    let cancelled = false
+    void readPersistenceOnLaunch({ isCancelled: () => cancelled, setDenied: setPersistenceDenied })
+    return () => { cancelled = true }
+  }, [])
+
+  // The first time this device sees a library with memoirs is where the reminder counts from when there is no backup. A library seen empty
+  // forgets it (an older build's Delete all, a clear that finished at launch, the last memoir removed). Not while the empty list may be wrong.
+  useEffect(() => {
+    syncReminderSince({ archiveReady, memoirs, archiveCountUnknown, damagedCount, loadFailedRef: archiveLoadFailedRef, libraryState })
+  }, [archiveReady, memoirs, archiveCountUnknown, damagedCount, libraryState])
+
+  // Room left, read when the Library or Settings is shown and again after the library changes. A read that is out of date is dropped.
+  const showsStorage = view === 'archive' || view === 'settings'
+  useEffect(() => {
+    if (!archiveReady || !showsStorage) return
+    let cancelled = false
+    void refreshSpaceStatus({ libraryBytes, isCancelled: () => cancelled, setSpaceStatus })
+    return () => { cancelled = true }
+  }, [archiveReady, showsStorage, libraryBytes])
 
   const healthState = readHealthState(health)
 
@@ -431,7 +487,7 @@ function App() {
   useEffect(() => {
     let cancelled = false
 
-    void readArchiveWithReport({ migrateLegacy: true })
+    void library.start()
       .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
         if (cancelled) {
           return
@@ -460,7 +516,24 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [library])
+
+  // The library changed under the app (an older tab's writes were imported, or the migration committed): list it again.
+  const seenRevisionRef = useRef(libraryState.revision)
+  useEffect(() => {
+    if (!archiveReady || libraryState.revision === seenRevisionRef.current) return
+    seenRevisionRef.current = libraryState.revision
+    void queueArchive(async () => {
+      const view = await library.read()
+      if (view.clearPending || view.readOnly) return
+      applyArchive(view.memoirs, view.unreadable, view.indexedDbUnavailable === true)
+    }).catch(() => undefined)
+    // `applyArchive` only reads refs and state setters.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [archiveReady, libraryState.revision, library, queueArchive])
+
+  // On launch, on coming back to the tab and when idle: what the imports and the migration owe (3.6), and the scrub of deleted memoirs.
+  useEffect(() => scheduleLibraryMaintenance(library), [library])
 
   // The router follows the browser's own history: one entry per screen, open memoir, dialog or slideshow.
   useEffect(() => {
@@ -719,18 +792,23 @@ function App() {
     derivedFrom: 'edit' | 'replace' = 'edit',
   ): Promise<Memoir[]> {
     const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
+    applyArchive(stored, unreadable, false)
+    return stored
+  }
+
+  /** What the screen shows after the library was read or written: the list, the damaged count, and the open draft followed. */
+  function applyArchive(stored: Memoir[], unreadable: ArchiveView['unreadable'], countUnknown: boolean) {
     const before = memoirsRef.current
     memoirsRef.current = stored
     archiveWrittenRef.current = true
     archiveLoadFailedRef.current = false
     setMemoirs(stored)
     setDamagedCount(unreadable.length)
-    setArchiveCountUnknown(false)
+    setArchiveCountUnknown(countUnknown)
     setArchiveReady(true)
     const live = draftRef.current
     const next = resolveDraftAfterArchiveUpdate(live, before, stored)
     if (next !== live) setDraft(next, next)
-    return stored
   }
 
   // A failed save belongs to the memoir it was for. Once that one is no longer open, the notice goes.
@@ -802,7 +880,8 @@ function App() {
   function askForPersistentStorage() {
     if (persistenceAskedRef.current) return
     persistenceAskedRef.current = true
-    void requestPersistentStorage()
+    // An answer of no brings the backup reminder forward (docs/19, 3.12).
+    void askBrowserToKeepLibrary({ setDenied: setPersistenceDenied })
   }
 
   function persistMemoir() {
@@ -830,6 +909,7 @@ function App() {
 
     try {
       await queueArchive(async () => {
+        // No room check here: the write is tried and the browser decides. Its own QuotaExceededError keeps the draft and says so (docs/19, As built (5c)).
         const stored = await commitArchive((current) => {
           const live = current.find(({ id }) => id === nextSavedDraft.id)
           return upsertMemoirInArchive(current, mergeDraftForSave(nextSavedDraft, session.base, live))
@@ -852,8 +932,11 @@ function App() {
       return true
     } catch (error) {
       setStage('Save failed')
-      const kind = classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, nextSavedDraft) })
-      if (kind === 'other') {
+      const refusal = describeStorageRefusal(error)
+      const kind = refusal ? 'other' : classifySaveError(error, { libraryBytes: estimateArchiveBytesWith(memoirsRef.current, nextSavedDraft) })
+      if (refusal) {
+        showToast(refusal, true)
+      } else if (kind === 'other') {
         showToast("Couldn't save. Your browser may be out of storage space.", true)
       } else {
         // The edit is still on screen. Offer a way to keep it that does not depend on this storage.
@@ -944,9 +1027,9 @@ function App() {
       }
       setStage('Memoir deleted')
       showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
-    } catch {
+    } catch (error) {
       setStage('Delete failed')
-      showToast("Couldn't delete that memoir. Try again.", true)
+      showToast(describeStorageRefusal(error) ?? "Couldn't delete that memoir. Try again.", true)
     }
   }
 
@@ -1044,7 +1127,9 @@ function App() {
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
     const deletion = queueArchive(async () => {
-      await clearArchiveStorage()
+      const { localKeysLeft } = await clearArchiveStorage()
+      // The next library starts its own count towards a backup reminder.
+      forgetReminderSinceAfterDeleteAll()
       const before = memoirsRef.current
       memoirsRef.current = []
       archiveWrittenRef.current = true
@@ -1055,19 +1140,21 @@ function App() {
       setArchiveReady(true)
       closeOverlay(entry)
       closeDeletedDraft(before)
+      return localKeysLeft
     })
     restoreGuard.invalidate(deletion.then(() => true, () => false))
     try {
       await deletion
       const message = 'All memoirs deleted'
       setStage(message)
+      // Delete all is finished; copies that could not be removed are named in the bar that stays until it is closed (once, not here too).
       showToast(message)
     } catch (error) {
       closeOverlay(entry)
       setStage('Delete failed')
-      showToast(error instanceof PartialArchiveClearError
+      showToast(describeStorageRefusal(error) ?? (error instanceof PartialArchiveClearError
         ? "Couldn't finish deleting your memoirs. Some may remain. Try again."
-        : "Couldn't delete your memoirs. Try again.", true)
+        : "Couldn't delete your memoirs. Try again."), true)
     } finally {
       setClearing(false)
     }
@@ -1477,19 +1564,16 @@ function App() {
       const kept = memoirToKeep()
       const outcome = await runLibraryBackup({
         password: options.password,
-        ...(kept ? { readArchive: readArchiveWithUnsavedMemoir(kept) } : {}),
+        ...(kept ? { source: backupSourceWithUnsavedMemoir(kept) } : {}),
         deliver: deliverBinaryFile,
         recordBackup: (at) => writeLastBackupAt(at),
+        recordAttempt: makeAttemptRecorder(),
       })
-      if (outcome.ok && outcome.recordedAt) {
-        setLastBackupAt(outcome.recordedAt)
-      }
+      // A phone's share sheet can't confirm a save, so it makes an attempt time and no backup time. Both quiet the bars for a while.
+      const marked = recordBackupOutcome(outcome)
+      if (marked) setMarks(marked)
       if (outcome.ok && kept && failedSaveRef.current) {
         failedSaveRef.current = keepAfterNotice(failedSaveRef.current, draftRef.current)
-      }
-      if (outcome.ok) {
-        // A phone's share sheet can't confirm a save, so there is no backup time. Quiet the reminders anyway.
-        setBackupSnoozedAt(writeBackupSnoozedAt() ?? new Date().toISOString())
       }
       const message = describeBackupOutcome(outcome)
       setStage(message.message)
@@ -1538,10 +1622,17 @@ function App() {
     if (message) showToast(message.message, message.isError)
   }
 
-  function dismissBackupNudge() {
-    const at = writeBackupSnoozedAt()
-    // If the time can't be kept, hide it for this visit only.
-    setBackupSnoozedAt(at ?? new Date().toISOString())
+  /** "Not now" on the Library's backup bar. Focus inside the bar moves to the Library heading first, so it is not lost when the bar goes. */
+  function dismissLibraryBar() {
+    releaseFocusFromBar(libraryBarRef.current, document)
+    const dismissed = dismissBar(storageUi)
+    if (dismissed) setMarks(dismissed)
+  }
+
+  /** "Back up" on the Library's bar. If the bar goes when the backup is done, the focus it held goes to the Library heading. */
+  function backUpFromLibraryBar() {
+    barHadFocusRef.current = focusIsInBar(libraryBarRef.current, document)
+    void backupFromNudge()
   }
 
   async function handleRestoreBackup(event: ChangeEvent<HTMLInputElement>) {
@@ -1571,7 +1662,13 @@ function App() {
           signal.addEventListener('abort', onAbort, { once: true })
           setPasswordPrompt({ retry, answer })
         }),
-        update: (transform) => queueArchive(() => commitArchive(transform, signal, 'replace')),
+        // The facade merges the copies into the library one memoir at a time, or on the old layout runs the old restore as before.
+        restore: (incoming, legacy) => queueArchive(async () => {
+          const run = await library.restore(incoming, legacy, signal)
+          const view = run.view
+          if (view && !view.clearPending && !view.readOnly) applyArchive(view.memoirs, view.unreadable, false)
+          return run
+        }),
       })
       const message = describeRestoreOutcome(outcome)
       if (!outcome.ok && outcome.cancelled) {
@@ -1616,6 +1713,90 @@ function App() {
   })
   const goToLibrary = () => navigateTo('archive')
 
+  /** One answer of a storage notice. The buttons wait while it runs; a refusal is said in words. */
+  async function answerStorageNotice(answer: () => Promise<void>) {
+    setStorageBusy(true)
+    try {
+      await answer()
+    } catch (error) {
+      // A refusal because a Delete all has not finished puts up its own screen ("Delete all not finished", with Try again): not also a toast.
+      if (library.state().clear !== null) return
+      showToast(describeNoticeRefusal(error) ?? "Couldn't do that. Try again.", true)
+    } finally {
+      setStorageBusy(false)
+    }
+  }
+
+  /** "Remove all" of an older version's Delete all is the new Delete all, behind the same question. */
+  function removeAllAfterOldDeleteAll() {
+    rememberModalOpener('.notice-bar button.btn-danger')
+    routerRef.current?.openOverlay('clear')
+    setOverlay('clear')
+  }
+
+  function retryStorage() {
+    setStorageBusy(true)
+    void queueArchive(async () => {
+      const view = await library.retryClear()
+      if (!view.clearPending && !view.readOnly) applyArchive(view.memoirs, view.unreadable, view.indexedDbUnavailable === true)
+    }).catch(() => showToast("Couldn't open your library yet. Try again in a moment.", true)).finally(() => setStorageBusy(false))
+  }
+
+  // The backup reminder and the low-room line (docs/19, 3.12, 3.13). One backup bar at a time on the Library, and the same facts in Settings.
+  const storageUi = planStorageUiFromStore({
+    view,
+    archiveReady,
+    saveProblem: saveProblem !== null,
+    memoirCount: memoirs.length,
+    changedAt: latestMemoirChange,
+    lastBackupAt,
+    lastAttemptAt,
+    persistenceDenied,
+    space: spaceStatus.level,
+    spaceSnooze,
+    backupSnoozedAt,
+    largeLibrary: shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }),
+  })
+  const { bar: libraryBar, reminder: backupReminder, spaceLevel } = storageUi
+  const reminderText = backupReminder.due
+    ? describeBackupReminder({ basis: backupReminder.basis, lastAt: backupReminder.lastAt, denied: persistenceDenied })
+    : ''
+  // When a backup run from the bar clears it, the focus that was on its button goes to the Library heading, not to nothing.
+  useEffect(() => {
+    if (isBackingUp || !barHadFocusRef.current) return
+    barHadFocusRef.current = false
+    if (libraryBar === null) {
+      returnFocusToLibrary(true, document)
+    }
+  }, [isBackingUp, libraryBar])
+  // With no estimate the library's own count stands in, so Settings can still say how big it is.
+  const spaceShown = spaceStatus.level === 'unknown' ? judgeSpace({ usageBytes: null, quotaBytes: null, libraryBytes }) : spaceStatus
+
+  // A Delete all that has not finished, or a library this build cannot open, is shown in place of the Library (3.11, 3.7).
+  const storageGate = libraryState.clear !== null || libraryState.readOnly !== null
+
+  if (storageGate) {
+    return (
+      <>
+        <MemoirShell
+          view={view}
+          stage={stage}
+          isModalOpen={modal !== null}
+          onLibrary={goToLibrary}
+          onCreate={startNewMemoir}
+          onSettings={() => navigateTo('settings')}
+        >
+          <StorageGateScreen clear={libraryState.clear} readOnly={libraryState.readOnly} busy={storageBusy} onRetry={retryStorage} />
+        </MemoirShell>
+        {toast ? (
+          <div className={toast.isError ? 'toast is-error' : 'toast'} role={toast.isError ? 'alert' : 'status'} aria-live="polite">
+            {toast.message}
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
   return (
     <>
       <MemoirShell
@@ -1647,22 +1828,31 @@ function App() {
             {saveProblem.result ? saveProblem.result.message : describeSaveProblem(saveProblem.kind).body}
           </NoticeBar>
         ) : null}
-        {view === 'archive' && archiveReady && !saveProblem && shouldNudgeBackup({ libraryBytes, lastBackupAt, snoozedAt: backupSnoozedAt }) ? (
-          <NoticeBar
-            label="Backup suggestion"
-            actions={
-              <>
-                <button type="button" className="btn btn-secondary btn-sm" disabled={isBackingUp || isRestoringBackup} onClick={() => void backupFromNudge()}>
-                  Back up
-                </button>
-                <button type="button" className="btn btn-quiet btn-sm" onClick={dismissBackupNudge}>
-                  Not now
-                </button>
-              </>
-            }
-          >
-            {BACKUP_NUDGE_MESSAGE}
-          </NoticeBar>
+        {view === 'archive' || view === 'settings' ? (
+          <StorageNotices
+            notices={libraryState.notices}
+            migration={libraryState.migration}
+            localKeysLeft={libraryState.localKeysLeft}
+            busy={storageBusy || isBackingUp || isRestoringBackup}
+            onKeepAfterOldDeleteAll={() => void answerStorageNotice(() => library.keepAfterOldDeleteAll())}
+            onBackUpFirst={() => void backupFromNudge()}
+            onRemoveAll={removeAllAfterOldDeleteAll}
+            onOldRemoved={(answer) => void answerStorageNotice(() => library.answerOldRemoved(answer))}
+            onOldHeld={(answer) => void answerStorageNotice(() => library.answerOldHeld(answer))}
+            onDismiss={library.dismiss}
+            onRetryMigration={() => void answerStorageNotice(() => library.retryMigration())}
+          />
+        ) : null}
+        {libraryBar ? (
+          <div ref={libraryBarRef} className="library-backup-bar">
+            <LibraryBackupBar
+              bar={libraryBar}
+              reminderText={reminderText}
+              busy={isBackingUp || isRestoringBackup}
+              onBackUp={backUpFromLibraryBar}
+              onNotNow={dismissLibraryBar}
+            />
+          </div>
         ) : null}
         {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
@@ -1810,6 +2000,10 @@ function App() {
               hasDraft={draft !== null}
               usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
               lastBackupLabel={formatLastBackup(lastBackupAt)}
+              sharedBackupLine={describeSharedStatus(lastBackupAt, lastAttemptAt)}
+              storageLine={memoirs.length > 0 ? describeStorageUse(spaceShown) : null}
+              spaceLevel={spaceLevel}
+              reminderLine={backupReminder.due ? describeReminderLine({ basis: backupReminder.basis, denied: persistenceDenied }) : null}
               isBackingUp={isBackingUp}
               isRestoringBackup={isRestoringBackup}
               backupNotice={backupNotice}
@@ -1829,6 +2023,7 @@ function App() {
         <Suspense fallback={null}>
           <ShareExportDialog
             memoirTitle={draft.title}
+            hasDayCard={hasDayDetails(sharedFileDetails(draft))}
             includeExportStamp={includeExportStamp}
             onToggleExportStamp={toggleExportStamp}
             onClose={closeCurrentOverlay}

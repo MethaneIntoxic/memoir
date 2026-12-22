@@ -17,6 +17,7 @@ import {
   LIBRARY_PENDING_CLEAR_KEY,
   libraryGate,
   LibraryOpenError,
+  LibraryClearPendingError,
   LibraryReadOnlyError,
   MIGRATION_KEY,
   newLibraryMeta,
@@ -44,8 +45,8 @@ import { NOTICE_MEMOIR_ID } from './stored-records.ts'
  * Phase D of docs/19 (storage that grows), 3.11: Delete all and the pending-clear marker, the replay of one that
  * did not finish, the detection of an older build's Delete all, and the two answers its notice will call.
  *
- * The storage layer only. Nothing in the app calls this yet: the facade (5a) wires it, runs `open()` before the
- * first read or write, and shows the notice. Every operation here takes the Web Lock `memoir.archive` once and
+ * The storage layer only. The facade (`library-facade.ts`, 5a) wires it, runs `open()` before the
+ * first read or write, and the app shows the notice. Every operation here takes the Web Lock `memoir.archive` once and
  * uses lock-free steps inside (Web Locks are not reentrant), so it is the one place that touches `memoir.client`
  * and `memoir.library` under one lock.
  *
@@ -95,7 +96,7 @@ const PLACEHOLDER_PHOTO = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAA
  * library is safe and an update is needed (3.7), under the reserved id, with no seal and no text of the person's.
  * `v4` is what tells a later run that this is a sentinel. Delete all and 4b both write it, so it lives here once.
  */
-export function buildSentinel({ at, migrationId }: { at: string; migrationId: string }) {
+export function buildSentinel({ at, migrationId, fallbackRevision }: { at: string; migrationId: string; fallbackRevision?: string }) {
   return {
     version: 3 as const,
     updatedAt: at,
@@ -119,8 +120,23 @@ export function buildSentinel({ at, migrationId }: { at: string; migrationId: st
       }],
       diagnostics: { backend: 'local-prototype', model: 'unknown', reason: 'Update notice' },
     }],
+    // The revision of the localStorage fallback the old record had applied: an older build compares it with the key it
+    // finds in localStorage, and must not prefer a stale fallback over the sentinel (3.6 step 4, 3.4).
+    ...(fallbackRevision === undefined ? {} : { fallbackRevision }),
     v4: { migrationId, at },
   }
+}
+
+/**
+ * Whether an old-layout live record is a sentinel: version 3, `v4.migrationId`, and the notice memoir as its only
+ * memoir (3.6, "Peek at the live record"). An older build that saves over a sentinel drops `v4` (its `parseMemoir`
+ * path rewrites the envelope), so what it leaves is not one: that is a snapshot for 4b to collect. The migration (4a)
+ * and the retire step (4b) both ask, so it lives next to `buildSentinel`.
+ */
+export function isSentinel(value: unknown): boolean {
+  if (!isRecord(value) || value.version !== 3 || !isRecord(value.v4) || typeof value.v4.migrationId !== 'string') return false
+  const memoirs = value.memoirs
+  return Array.isArray(memoirs) && memoirs.length === 1 && isRecord(memoirs[0]) && memoirs[0].id === NOTICE_MEMOIR_ID
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -128,7 +144,10 @@ export function buildSentinel({ at, migrationId }: { at: string; migrationId: st
 
 export type LibraryClearOptions = {
   store: LibraryStore
-  /** `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. */
+  /**
+   * `navigator.locks` or a stand-in; `null` runs without a lock. Default: the global one, when there is one. Without Web Locks Delete
+   * all takes no lease either (4c): its intent is what stops a migration or an import run that is in the middle of its work.
+   */
   locks?: LockRequester | null
   /** Where `memoir.client` is. Default: the global `indexedDB`, when there is one. */
   indexedDB?: IDBFactory | null
@@ -203,9 +222,16 @@ export type LibraryClear = {
    * library is then still closed to writes, and calling it again retries.
    */
   open(): Promise<LibraryClearOpenResult>
-  /** The notice's Keep: remove the v1 marker, put the sentinel back (when nothing else is in the old record), mark the notice `kept`. */
+  /**
+   * The notice's Keep: remove the v1 marker, put the sentinel back (when nothing else is in the old record), mark the notice `kept`.
+   * Rejects with `LibraryClearPendingError`, touching nothing, while a Delete all of this layout is unfinished: that Delete all removes
+   * everything, so "keep" would be a false answer. `open()` finishes it.
+   */
   keepAfterOldDeleteAll(): Promise<void>
-  /** The notice's Remove all: the new Delete all, which also removes the v1 marker and every notice. */
+  /**
+   * The notice's Remove all: the new Delete all, which also removes the v1 marker and every notice. With a Delete all already unfinished
+   * it does not refuse: it finishes that one, which is what the answer asks for.
+   */
   removeAfterOldDeleteAll(): Promise<DeleteAllResult>
 }
 
@@ -303,7 +329,7 @@ function openClient(factory: IDBFactory, timeoutMs: number): Promise<ClientOpen>
 }
 
 /** One `memoir.client` transaction. `run` may await only requests of it. */
-async function withClient<T>(
+export async function withClient<T>(
   factory: IDBFactory,
   timeoutMs: number,
   mode: IDBTransactionMode,
@@ -714,9 +740,9 @@ export function createLibraryClear(options: LibraryClearOptions): LibraryClear {
 
     keepAfterOldDeleteAll() {
       return locked(async (handle) => {
-        if ((await readMetaKey(handle, CLEAR_INTENT_KEY)) !== undefined) {
-          throw new Error('A Delete all has not finished yet; finish it with open() first.')
-        }
+        // A Delete all that has begun will remove everything, the notice with it, so "Keep" cannot be answered until it has finished
+        // (`open()` replays it). Typed, so the facade can say so; nothing is touched.
+        if ((await readMetaKey(handle, CLEAR_INTENT_KEY)) !== undefined) throw new LibraryClearPendingError()
         // The v1 marker first: until it is gone an older build that is started again would replay it. Each step can
         // be repeated, and the notice stays open until the last one has been done.
         try {

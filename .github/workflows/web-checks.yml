@@ -77,6 +77,38 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
         run: npx --yes wrangler@4.170.0 deploy --dry-run
 
+  # The browser tests (docs/20-browser-tests.md): the built web app in Chromium, with an accessibility check on every screen and
+  # dialog. A job of its own, apart from the unit tests, because it needs a browser and takes longer. The writing service is
+  # answered by the tests themselves, so nothing here needs a model, a secret or the network beyond the browser download.
+  app-browser-tests:
+    name: App browser tests (Chromium)
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install app dependencies
+        run: npm ci --prefix app
+      # Downloads the Chromium that matches the pinned Playwright, with the system libraries it needs.
+      - name: Install Chromium
+        working-directory: app
+        run: npx playwright install --with-deps chromium
+      - name: Build and run the browser tests
+        run: npm --prefix app run e2e
+      - name: Keep the report when a test fails
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-test-report
+          path: app/playwright-report
+          retention-days: 7
+          if-no-files-found: ignore
+
   root-tests:
     name: Root tests
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository

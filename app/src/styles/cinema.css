@@ -170,6 +170,68 @@
   color: rgba(255, 255, 255, 0.88);
 }
 
+/* The card after the last photo: the day's own words, feeling and people, on the day's colour. On a short screen, or with
+   large text, it is taller than the stage: it scrolls (and takes the keyboard), and centres only while it fits, so
+   neither end is ever cut off. It sits above the tap zones, which are not drawn while it shows. */
+.cinema-card {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: safe center;
+  gap: var(--space-4);
+  padding: var(--space-6) var(--space-5);
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--day-fill, #1a1a1a);
+  color: var(--day-on-fill, #ffffff);
+  animation: rise-in 460ms var(--ease) both;
+}
+
+.cinema-card:focus-visible {
+  outline: 2px solid var(--day-on-fill, #ffffff);
+  outline-offset: -4px;
+}
+
+.cinema-card-label {
+  font-family: var(--font);
+  font-size: var(--text-sm);
+  font-weight: 650;
+  letter-spacing: 0.02em;
+}
+
+.cinema-card-words {
+  font-family: var(--font);
+  font-stretch: 100%;
+  font-weight: 400;
+  line-height: 1.35;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.cinema-card-words.is-short {
+  font-size: 1.75rem;
+}
+
+.cinema-card-words.is-medium {
+  font-size: 1.375rem;
+}
+
+.cinema-card-words.is-long {
+  font-size: 1.125rem;
+  line-height: 1.45;
+}
+
+.cinema-card-line {
+  font-family: var(--font);
+  font-size: var(--text-md);
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .cinema-controls {
   display: flex;
   flex-wrap: wrap;

@@ -4,9 +4,10 @@ import type { Memoir } from './types.ts'
 
 /**
  * The person's own words: one optional line, "What do you want to remember about this day?", kept
- * exactly as typed. It is never sent to the AI (not in compose, not in rewrite) and it is left out of
- * slides, the poster and the video. While a memoir is sealed (time capsule) it reads as empty, so it
- * never reaches a search or a screen.
+ * exactly as typed. It is never sent to the AI (not in compose, not in rewrite). It goes into the files the
+ * person asks for (the web page, the slideshow's last card, the carousel's last image, the poster and the video's
+ * closing frame; see day-details.ts). While a memoir is sealed (time capsule) it reads as empty, so it
+ * never reaches a search, a screen or a file.
  */
 
 export { MAX_OWN_WORDS_LENGTH, parseOwnWords }

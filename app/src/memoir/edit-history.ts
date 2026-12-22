@@ -13,6 +13,7 @@
  * `COALESCE_GAP_MS` are one step. A different field, a non-typing edit (no key), or a pause starts
  * a new step. Undo, redo and restore also end a burst.
  */
+import { isComposingKey, letterOf, type KeyEventLike } from './keys.ts'
 
 /** A pause longer than this ends a burst of typing. */
 export const COALESCE_GAP_MS = 1000
@@ -231,8 +232,7 @@ export function rewriteMayLand(startedAt: number, currentEpoch: number): boolean
   return startedAt === currentEpoch
 }
 
-export type ShortcutEvent = {
-  key: string
+export type ShortcutEvent = KeyEventLike & {
   ctrlKey: boolean
   metaKey: boolean
   shiftKey: boolean
@@ -261,13 +261,14 @@ export function isTextEntryTarget(target: ShortcutTarget): boolean {
  * Ctrl or Cmd + Z is undo, with Shift it is redo, Ctrl + Y is redo. While focus is in a text field the
  * browser's own undo handles it (it works per field and keeps the caret), so this returns null there.
  * Whatever the browser does to a field arrives as an ordinary edit and joins the history.
+ * The letter is read by `letterOf` (keys.ts): the printed letter on Latin layouts, the physical Z or Y key on layouts without one.
  */
 export function historyShortcut(event: ShortcutEvent, target: ShortcutTarget): 'undo' | 'redo' | null {
-  if (event.altKey || isTextEntryTarget(target)) return null
-  const key = event.key.toLowerCase()
+  if (event.altKey || isTextEntryTarget(target) || isComposingKey(event)) return null
+  const letter = letterOf(event)
   const command = event.ctrlKey || event.metaKey
   if (!command) return null
-  if (key === 'z') return event.shiftKey ? 'redo' : 'undo'
-  if (key === 'y' && event.ctrlKey && !event.metaKey && !event.shiftKey) return 'redo'
+  if (letter === 'z') return event.shiftKey ? 'redo' : 'undo'
+  if (letter === 'y' && event.ctrlKey && !event.metaKey && !event.shiftKey) return 'redo'
   return null
 }

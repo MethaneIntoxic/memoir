@@ -7,6 +7,7 @@ import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
+import { dayDetails } from '../day-details.ts'
 import { ownWordsOf } from '../own-words.ts'
 import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
@@ -140,6 +141,7 @@ function OpenReader({
     : musicCue)
   const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
   const ownWords = ownWordsOf(draft, today)
+  const details = useMemo(() => dayDetails(draft, today), [draft, today])
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
   useEffect(() => {
@@ -325,7 +327,16 @@ function OpenReader({
 
       {cinemaOpen ? (
         <Suspense fallback={<p className="hint" role="status">Opening slideshow…</p>}>
-          <CinemaPlayer memoir={draft} slides={slides} initialIndex={0} soundOn={soundOn} onToggleSound={toggleSound} onClose={onCloseCinema} />
+          <CinemaPlayer
+            memoir={draft}
+            slides={slides}
+            initialIndex={0}
+            soundOn={soundOn}
+            onToggleSound={toggleSound}
+            onClose={onCloseCinema}
+            details={details}
+            dayStyle={dayColourVars(colour) as CSSProperties}
+          />
         </Suspense>
       ) : null}
     </section>

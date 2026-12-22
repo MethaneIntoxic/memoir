@@ -131,7 +131,7 @@ The wall is 133,169,152 bytes (127 MiB) for one value. Where it lands:
 | 3 | 0.33 MB | about 400 |
 
 I measured Chrome only. Electron and Android WebView use the same engine, so expect the same wall. iOS
-WKWebView was not measured (the in-app debug page in phase 5d exists to measure it). Structured clone of
+WKWebView was not measured (the in-app debug page of phase 5d exists to measure it; it has been built and run on Chrome only, see Results (Chrome headless)). Structured clone of
 the library costs about as much as the put itself (260 ms at 120 memoirs), and every save also holds the old
 and new copies in memory.
 
@@ -345,9 +345,9 @@ harm. A newer `format` than the build knows (3.7) disables migration, retire and
 | New library | Old live record | Source |
 |---|---|---|
 | authoritative | anything | none (not a migration: go to 3.6) |
-| not authoritative | a normal library | the live record |
+| not authoritative | a normal library | the live record. If `memoir.archive.pre-v4` or inbox keys exist as well (an old build saved over a sentinel, so the live record is only what that build wrote since), **one source**: `pre-v4`, then the inbox keys oldest first, then the live record, and the newest version of each id wins (a tie goes to the later one, the loser is kept in salvage). The notice `library-rebuilt` is raised, dated by the `pre-v4` copy (or the newest data when only inbox keys were merged). Otherwise a library that is authoritative on the first launch would be visibly incomplete until the import of 3.6 ran. |
 | not authoritative | a **sentinel** | `memoir.archive.pre-v4` plus every `memoir.archive.inbox.*` key. **Never the sentinel.** This is the "new database was lost, old retire was kept" case; copying the sentinel would commit an empty authoritative library and leave the real data orphaned for C to delete. If the library is rebuilt from them, show the notice "Your library was rebuilt from the copy of <date of the copy>; later changes may be missing." (`library-rebuilt`). If neither exists, start empty and show "Your library wasn't found on this device. You can restore a backup." (`library-not-found`). |
-| not authoritative | missing | empty library (fresh install in a B build; it writes a sentinel at creation) |
+| not authoritative | missing | empty library (fresh install in a B build; it writes a sentinel at creation). **`pre-v4` and the inbox are not a source here**, even if they exist: with no live record the usual cause is an old build's Delete all replay (it removes the live and spare-copy keys only), and the memoirs the person deleted must not come back. `imports.preV4` is then `ignored`. |
 
 Preconditions: IndexedDB opens, the format gate passes, the quota pre-flight passes where `estimate()`
 exists, and the attempt counter allows it (below). Everything runs under the Web Lock `memoir.archive`.
@@ -417,6 +417,330 @@ So a run that stalled (a backgrounded tab) cannot write after another run took o
 | A B tab migrates while an A or older B tab has the library open | That tab's next operation reads `meta['library']` first (inside its lock) and switches to the new database. Its in-memory list is replaced by the result of the operation, the same refresh a save from another tab causes today. |
 | A **pre-A** tab (today's app, step 1, step 2) is open during or after the migration | It never looks at `memoir.library`. Before the commit it keeps writing the old record, and the retire step picks that up. After the retire step it sees an empty library and writes only what it saves (3.7). Step-1 builds take no lock, so the migration never assumes the old record stood still while it copied: the retire/import step is the safety net, not the lock. |
 | A tab loses the Web Lock mid-save (browser quirk) | Each save is one transaction on `memoirs`/`assets` keyed by id; the worst case is last writer wins on one memoir, resolved by `mergeDraftForSave` against the stored record as today. |
+
+**As built (4a)** (`library-migrate.ts`, `library-migrate.test.ts`; clarifications, the places where the build
+chose, and what 4b, 4c and 5a pick up). Steps 1 to 5 above exist. Step 6 (retire) and the lease do not.
+
+- *Shape.* `createLibraryMigration({store, locks, indexedDB, IDBKeyRange, localStorage, estimate, ...})` gives
+  `migrate({retry?, signal?})` and `status()`. `migrate` resolves with `committed`, `skipped` (reasons:
+  `authoritative`, `clear-pending`, `old-clear-pending`, `newer-format`, `unreadable-meta`, `unavailable`,
+  `superseded`), `waiting {attempts, retryAfter}` or `blocked {reason, attempts, detail?}`. It rejects for what
+  is not expected (a read that fails, a connection that keeps dropping); that run stays counted as unfinished.
+- *One lock, no reentry.* `memoir.archive` is not reentrant, and today's `updateArchive` takes it. The run takes
+  it once (`withLibraryLock`) and everything inside uses lock-held forms: `storage.ts` now exports
+  `updateArchiveLockHeld` (the body `updateArchive` ran, which `updateArchive` still wraps in the lock) and
+  `readArchiveWithReportLockHeld`; the old layout is read by the migration itself with plain, non-creating
+  reads (a missing `memoir.client` is not created by looking); salvage goes through an internal
+  `createLibrary({locks: null})`. A test installs the fake navigator as the page's own and asserts exactly one
+  grant for a run with a reconcile pass in it. 4b must do the same: its retire runs from `onCommitted`, under
+  this lock, or takes the lock itself after the migration returned, never inside.
+- *The commit writes everything that is "after the commit" for the library, in the one transaction:*
+  `meta['imports']` (so there is no moment where a library is authoritative and `imports` is missing; 4b treats
+  a missing `imports` on an authoritative library as damage, never as `preV4: 'none'`), the
+  `library-rebuilt` or `library-not-found` notice, `meta['library']` (`authoritative: true`, `origin`
+  `migrated` or, for a missing source, `fresh`; `migrationId`; the stats) and `meta['migration'] = committed`.
+  `meta['scrub']` (ids `remove` left while there was no `imports`) is merged into `imports.scrub` and deleted in
+  that transaction. `imports.preV4` is `done`, with `preV4Fingerprint` (`fingerprintOldRecord` of the `pre-v4` record),
+  when `memoir.archive.pre-v4` was part of the source (a sentinel source, or a live record with `pre-v4` beside it): it
+  was read, copied and verified, so nothing of it is left to import. It is `ignored` when `pre-v4` exists but was not a
+  source (no live record, see the table) and `none` when it does not exist; the retire step (4b) makes `pre-v4` later
+  and sets it. 4a never writes `pending`.
+- *No sentinel here.* 4a does not write the sentinel and does not set `sentinelAt`; `meta['library']` has neither
+  after 4a. The seam is `onCommitted({migrationId, source, sourceKind, origin})`, called under the same lock
+  after the mirrors are removed; an error in it is swallowed because the commit is durable, and the result says so:
+  `retired: false` and `retireError` (the error's name) when the hook threw, `retired: true` when it finished, and
+  `retired: false` with no error when there was no hook. 4b's retire (which must write the sentinel and `sentinelAt`
+  in the order 3.11 gives) hangs there. **4b must also run at launch on any authoritative library with no
+  `sentinelAt`, and be idempotent when the live record is already a sentinel**: the hook is not always reached (it
+  failed, or the page was killed after the commit; a connection dropped under the commit step is handled, the
+  repeated step finds the library authoritative with this run's `migrationId` and the run finishes as committed
+  and calls it, but a library another run committed gives `skipped: 'authoritative'` and no call). `onProgress` and
+  `onCommitted` run under the library lock and must not call anything that takes it. `fingerprintOldRecord(value,
+  corrupt?)` is exported for 4b's re-check of the live record at retire time. The migration's reported `source` (in
+  the result, in `CommittedInfo` and in `meta['migration']`) is that value for the live record and its spare copy
+  (`memoir.archive.corrupt`: each value counts as unreadable and adds a `corrupt@<hash>` line to the `ids` hash, so a
+  spare copy that changed is a change), even when `pre-v4` or inbox keys were part of the source; the `source` kept
+  while the copy is under way (`meta['migration']` in `copying`) is of everything read, so a change of any container
+  discards a half-made copy.
+- *Fresh install.* A missing `memoir.archive` commits an empty authoritative library with `origin: 'fresh'` and
+  creates nothing in `memoir.client`. Writing the sentinel at creation (the table above) is 4b's.
+- *Source selection as built.* Reads `meta['library']`, the clear intent and receipt, and `meta['migration']`
+  first, in one transaction, and writes nothing until the gates pass (an old build's v1 marker is the one
+  exception: the empty, not authoritative `meta['library']` record the gate needs may be created). Gates, in
+  order: a clear intent, or a v2 marker in localStorage without its receipt, gives `clear-pending`; a newer
+  `format` or an unreadable record gives `newer-format` or `unreadable-meta`; an authoritative library gives
+  `authoritative` (and removes the localStorage mirrors); an old build's unreplayed v1 marker gives
+  `old-clear-pending`. A live record that is a sentinel is never the source: the source is `pre-v4` plus the
+  inbox keys, and `library-rebuilt` carries the copy's date (`from`). `imports` emptied by Delete all is not a
+  source and not a reason to skip: an authoritative library is `authoritative` before any of this, and a library
+  lost after Delete all finds a sentinel with nothing behind it and says `library-not-found`.
+- *Notice memoir.* A record with `NOTICE_MEMOIR_ID` is never copied, from any container (merge and each refuse it
+  too). It stays in the fingerprint (`count`, `ids`), so an old build editing it shows up at the retire re-check.
+- *Duplicate ids* (the rule step 2 only named). The first record of an id keeps it. A later record that is
+  byte-identical (same canonical JSON) needs nothing. A later, different one gets a fresh id derived from the
+  migration source (a deterministic uuid-shaped id, so a resume after a crash finds its own copy and a second
+  device migrating the same file names it the same), is recorded in `imports.renamed` (`{oldId, newId, updatedAt,
+  key}`; the keeper has `newId: null`). The keeper stays in the library under the id; the later records (the identical
+  copy and the different one) are kept verbatim in `salvage` as `duplicate-id`. **Across containers** (pre-v4, inbox
+  keys and live) the newer `updatedAt` of an id wins and an older copy is simply dropped; on a **tie** with
+  different content the later container wins and the other version is kept verbatim in salvage as `duplicate-id`.
+  A tie with identical content needs nothing.
+- *Assets.* Photos use the entry's own id as the key. If the same id appears with different data in one memoir,
+  every such entry gets a content key `<id>#<hash>:<length>`; identical data under one id is one record. Audio is
+  always `audio:<memoirId>#<hash>:<length>`. Rerunning a batch writes the same keys, so there are no duplicates.
+- *Salvage.* Unreadable records, the spare-copy values (`memoir.archive.corrupt`) and the originals above go
+  through the 3c `salvage()` with their `source` (`idb:memoir.archive`, `pre-v4`, an inbox key). A record that
+  carries a seal never shows a title in the index. Raw values are written verbatim and checked by
+  `readSalvage`. A record that turned unreadable only inside a batch (a sealed envelope this build cannot open)
+  is salvaged late, and the accounting equation (`readable = notice memoirs + identical copies + superseded copies + copied + late salvage`)
+  is checked before the commit.
+- *Verification.* Per batch: write transaction (with the guard that aborts if the library became authoritative
+  or the migration id is not ours), then a short read-only transaction that rebuilds each memoir from the
+  stored body and its assets and compares it **raw against raw** with the source (sealed memoirs through
+  `oldFormatRecord`, so the exact envelope is rebuilt), then the batch's source slots are released. Final: id
+  list, asset keys and salvage keys against the plan. Nothing awaits `crypto.subtle` or `estimate()` inside a
+  transaction (they settle in later tasks).
+- *Stats.* A copied memoir's numbers are `footprint()` (now exported from `library-ops.ts`), the same function
+  saves use, so the first save after a migration moves exact numbers, not estimates. Salvage is not in the stats.
+- *Attempts and back-off as built.* `startAttempt` first writes the localStorage mirror
+  `memoir.migration.attempts.v1` (`{"v":1,"attempts":n,"at":iso,"id":migrationId}`; a bare number is read too), then
+  one meta transaction sets `copying` with `attempts` and `lastAttemptAt`. The count used is the larger of the
+  state and the mirror, so a lost `meta['migration']` still backs off. A run that finds `copying` resumes the same
+  migration id. 2 unfinished attempts wait 1 day and 3 wait 3 days (counted from `lastAttemptAt`;
+  `BACKOFF_DAYS`), and 4 or more is `blocked: 'memory'`, which also keeps the count in the mirror. A run
+  that only waits, or skips, counts nothing. `retry: true` ("Try again") removes both mirrors and starts a new
+  count. A source whose fingerprint changed between attempts discards the earlier copy in one transaction;
+  nothing of it is mixed in. **What counts.** Only a run that was cut off mid-copy (the crash, the kill), or that
+  failed for a storage reason (a transaction error, a lease that is not ours, a dropped connection that stays
+  dropped), stays counted. A **caller abort** (`signal`) and a **`ClientTimeoutError`** (`memoir.client` did not
+  answer in time) take their attempt back, in the mirror and in `meta['migration']` (best effort; if the
+  write-back fails the attempt simply stays counted): neither says the run was killed, so neither moves the person
+  toward `blocked: 'memory'`, and the copy so far stays for the next run. The time of the attempt goes back as well
+  (`lastAttemptAt` and the mirror's `at` return to the previous attempt's), otherwise an abort would still cost a
+  full back-off wait. **The accounting check** (every readable
+  record placed, or counted as identical, older or the notice) is a different case: it can only fail when the data
+  contradicts its own plan, and a second run reads the same data, so it does not count at all. It blocks at once
+  with `reason: 'error'` and a `detail`, clears the copy, and "Try again" starts a new run (after an app update, say).
+  The three `MigrationInconsistentError` throws (a record that read as a memoir and no longer does, a source slot
+  released before it was copied, and the accounting) take that path.
+- *Quota as built.* The pre-flight needs `quota - usage >= 2.2 x` the bytes of the plan (`QUOTA_FACTOR`);
+  with no `estimate()` it is skipped. A short pre-flight, or a `QuotaExceededError` anywhere in the run, goes
+  to one block routine: write the localStorage flag `memoir.migration.blocked.v1` first (`{"v":1,"reason":"quota",
+  "at":iso}`), then one transaction that, only if the library is still not authoritative, clears `memoirs`,
+  `assets`, `salvage`, `salvage-index`, `restored-copies` and sets `blocked: 'quota'`. If that transaction
+  itself fails (a full disk), the flag stands: the next run finds it, clears the copy and blocks without trying
+  to copy again, until the person presses Try again. A copy that became authoritative meanwhile is reported as
+  `authoritative` and is never cleared. **Resumed runs.** The check counts only what is still to be written: a run
+  that resumes a copy of the same plan (same fingerprint) subtracts the bytes of the entries already copied
+  (`meta['migration'].copied`, a high-water mark that a cut-short attempt does not lower) and of the verbatim copies,
+  because `usage` already holds them. Without it a resume could fail the check on its own earlier work, and the block
+  would clear that work. A copy of a source that has **changed** since is stale: it is cleared (one guarded
+  transaction) before the check, because it is in `usage` and would otherwise count against the room the new copy
+  will really have. **A stale run.** The block-and-clear checks, inside its transaction, that
+  `meta['migration']` still names the run that is blocking (a run that was replaced gets `skipped: 'superseded'` and
+  writes nothing) and calls `fence(tx, 'block')`; a throw from `fence` is not "no room", it rejects the run.
+- *`fence` (for 4c).* `fence(tx, 'start' | 'batch' | 'commit' | 'block')` is called inside the start, every batch
+  and every salvage write (as `'batch'`; the salvage write is the 3c `salvage()` with a new optional
+  `{inTransaction}` hook, which runs the migration's guard first in the same transaction), the block-and-clear
+  (`'block'`) and the commit transaction; a throw aborts the transaction and counts as an unfinished attempt. A lease check reads
+  `meta['lease']` there. With `locks: null` the run is unlocked and relies on `fence` and on the guard in each
+  transaction (`authoritative`, migration id). 4c adds the lease itself and the `renew`.
+- *Tests.* 77 tests on the fake IndexedDB: the cases above, and crash sweeps that cut every commit (before and
+  after) and every localStorage write of a live source with junk, sealed, duplicate and audio records, a small
+  single-batch source, the M3 sentinel source, a missing source, a localStorage fallback with reconcile, and a live
+  record with `pre-v4`, inbox keys, a tie and a spare copy, plus every commit of a retry after a quota block. After every cut the old record is unchanged and an old build's own
+  `readArchiveWithReport` reads it as before, an authoritative library is a whole one, and the rerun ends in the
+  state of an uninterrupted run (and a second run writes nothing). The number of cut points is pinned per
+  scenario. Every test page's reconcile pass is a
+  test-only wrapper that records the fake's `epoch` before it calls `updateArchiveLockHeld` and, if the epoch moved
+  when the call ends (a crash and a restart both move it), never returns: the pass swallows every error on purpose, so
+  a dead page would otherwise carry on into the restarted browser. `storage.ts` needed no change, and the sweep of
+  the localStorage-fallback scenario fails without the wrapper.
+  A connection dropped under the commit step after the commit landed cannot be made in the fake (it cannot drop a
+  connection after a commit completed and before the page hears of it); the repeated step finds the library
+  authoritative with this run's `migrationId`, which the commit step treats as this run's own commit (the hook runs,
+  the mirrors go, the result is `committed`), and tests set that state by hand.
+
+*Open questions and notes for later phases.*
+
+- *4b, `preV4` and the inbox.* When `pre-v4` was part of the source 4a sets `done` and `preV4Fingerprint`; 4b imports
+  nothing from it. The inbox keys that were part of the source are still there and 4b will find them: importing one
+  must be a no-op by the `source` and `seen` rules (the same `id` and `updatedAt` is already in the library), and
+  its tests should say so. `ignored` (no live record, `pre-v4` exists) means the person's Delete all removed the
+  live record and `pre-v4` must not be imported; the inbox keys in that case are **not** touched by 4a, and 4b must
+  treat them as stale too (the suggested way is the `held` / `old-held` path of 3.6, so the person decides, or
+  removing them with the rest of the old keys at the old-removed step).
+- *4b, the edited notice memoir.* If an old build saved over the sentinel and the notice memoir was edited, 4a
+  neither copies nor renames it; the retire re-check sees the changed fingerprint and 4b decides.
+- *Memory.* The whole source is read in one `get` of the live key, as the plan says; a sentinel source has up to
+  three containers (pre-v4 and inbox keys), and a live source with them one more, in memory at once before release
+  begins. What is not copied (an older version of an id, the notice memoir) is released as soon as the plan is made,
+  the spare-copy list is emptied once the plan holds its values, and each verbatim copy and each batch is released
+  as it is written. The `memory` block exists for iOS kills, but the peak itself is one copy of the source; 5d's
+  measurements should say whether it matters.
+- *5a.* `clear.open()` (the replay of a Delete all) must run before `migrate()` on every launch, and nothing may
+  open `memoir.client` before it; a pending clear is only refused by the migration, never finished by it. The
+  facade also needs to decide what `blocked` and `waiting` show (the Settings lines are in 3.5; Try again is
+  `migrate({retry: true})`), and `status()` is the read for it, with no lock.
+- *4c.* The no-lock path has no mutual exclusion beyond `fence` and the per-transaction guard until the lease
+  exists; `superseded` is what a run reports when another run changed its state under it.
+
+**As built (4c)** (`library-lease.ts`; tests in `library-lease.test.ts` and, for the migration and the imports, at the end of
+`library-migrate.test.ts` and `library-imports.test.ts`, plus no-locks variants of the crash sweeps in both). The lease of
+the paragraph above, with fencing and renewal, wired in as the default `fence` of the migration and the imports when
+`navigator.locks` is missing. Nothing changes where the Web Lock exists.
+
+- *Which exclusion.* `selectExclusion({store, locks, lease})` is the one place that decides, and every module that takes
+  the lock asks it: the Web Lock when there is a lock manager (`locks` given, or `navigator.locks`), else the lease. The
+  migration and the imports decide when they are built, from `locks` (an option, or the global `navigator.locks`).
+  **`locks: null` is "the caller excludes others already" and gets neither a lock nor a lease** (the imports' own
+  internal library, a test that drives one step); only a missing lock manager means the lease. `lease` is an option for a
+  test (its own clock) or `null` for none, and it is ignored when there is a lock manager. A `fence` option still wins
+  over the lease's fence (the tests of 4a and 4b that pass their own are unchanged).
+- *The record* is `meta['lease'] = {holder, token, until}`. `holder` is a fresh id per run (`crypto.randomUUID()`),
+  `token` an integer that only goes up, `until` a millisecond time. `readLease` accepts only a whole record; anything else
+  (a string, a missing holder, `until` that is NaN) is "no lease" and is taken over, with its `token` still counted when it
+  is a number.
+- *Taking it* is a compare-and-set in one `readwrite` transaction of `memoir.library`: read the record, refuse when it is
+  live and another holder's (`LibraryLeaseBusyError`), else write `{holder: this run, token: stored token + 1, until:
+  now + 2 minutes}`. A run takes it **twice at most, in two places**: `lease.run(fn)` claims it before `fn` reads anything
+  (so two runs that start together are told apart at once, and the loser has read and planned nothing), and `fence`
+  claims it inside the first write transaction when the run has none yet (a library that did not exist when the run began:
+  the early claim cannot write a record to a library with no `meta['library']`, so it leaves that to the run's own gates;
+  a Delete all that is pending, a newer format, no IndexedDB: the same). Any failure of the early claim except "busy" is
+  therefore not an error of `run`.
+- *Fencing* is `lease.fence(tx, step)`, called inside every transaction a run writes with: it reads the lease in that
+  transaction and throws `LibraryLeaseLostError` unless holder and token are this run's, which aborts the transaction.
+  It deliberately does **not** compare `until` with the clock: nobody has taken over, so nothing was lost, and a clock
+  that moved must not stop the run that still is the holder. The migration's `guard` calls it after its own checks
+  (`authoritative`, migration id) in every start, batch and commit transaction; the block-and-clear and the take-back of
+  an attempt (new here, see below) call it too; the imports call it in every transaction that writes the library, as in 4b.
+- *Renewal* is the same call: a fence that passes pushes `until` to the clock plus two minutes in the same transaction
+  (it refuses a record that is released, `until: 0`: a straggler write of a finished run does not bring the lease back, and
+  the run stops counting as the holder, `held()` is null, *before* the release is written),
+  so the batches and steps of a run keep it alive and cost no extra commit. A stretch of a run with no transaction (building
+  the plan of a very large source, hashing) is covered only by those 2 minutes; the next fence of a run that was taken
+  over meanwhile aborts it, and a run that was not taken over just renews. (5d's device numbers should say whether any
+  plan on a phone takes that long.)
+- *Release* is one more small transaction at the end of `run`, with `{clearing: true}` so that a Delete all that began
+  meanwhile does not keep the lease: it sets `until: 0` and **keeps the record**, so a token is never reused; and only when
+  the record is still this run's (a run that was taken over from leaves the new holder's record alone). A crash leaves
+  the lease where it was; it expires, and the next run takes it over with the next token.
+- *The clock, and the cap.* The lease is compared with the device clock, which every tab of the profile shares. An
+  honest lease is never more than 2 minutes ahead of its writer's clock, so one further ahead than
+  `LEASE_MAX_AHEAD_MS` (**2 minutes 30 seconds**) can only come from a clock that has been set back since, or from damage,
+  and **counts as expired**: a lease must not lock the library for a day (or for ever, `until: 1e18`) because the clock
+  moved. A clock that moves forward makes a live lease look expired early; the takeover that follows is safe, because the
+  old holder is fenced at its next transaction. So the clock decides only who may *try* to take over; fencing is what keeps
+  two runs from writing. A lease that is exactly `LEASE_MAX_AHEAD_MS` ahead is live, one millisecond more is not.
+- *Not reentrant, and one lease per page.* `lease.run` queues behind another `run` of the same page, as the Web Lock does
+  (an abort of the signal while queued leaves the queue as it was), so calling an operation from inside another one waits for
+  it for ever: the lock-held forms are the way in. Every module built over one database shares one lease
+  (`libraryLeaseFor(store)`: it is kept per IndexedDB factory, `store.database()`, not per `LibraryStore` object, so the
+  migration and the imports share it even if 5a builds them over two store objects; a store without `database()`, a test's
+  stand-in, is told apart by itself), which is what lets the imports' `onCommitted` (the retire, called from the migration's own
+  run) use the migration's lease with no lease of its own and no second claim: a migration with its retire is one run, one
+  token. A test pins it, and one pins that a `migrate()` and an `imports.run()` started together on a page run one after the
+  other.
+- *Outcomes.* A run that finds another holder, or is taken over from, returns **`{result: 'skipped', reason: 'superseded'}`**
+  (a new `ImportsSkipReason`, an old `MigrationSkipReason`); the loser of two runs that started together sees `superseded`,
+  or `authoritative` when the winner had already committed. A stale run's attempt stays counted (it did not finish). A
+  Delete all that begins in the middle of a run (it cannot with the Web Lock, which makes it wait) ends the run as
+  `skipped: 'clear-pending'` instead of rejecting with `LibraryClearPendingError`. **`imports.onCommitted()` returns its
+  outcome** (`{result: 'done'}` or `{result: 'skipped', reason}`, `ImportsHookOutcome`), and the migration reads it: a retire
+  that was stopped (the lease went to another run: `superseded`; a Delete all began: `clear-pending`) is `retired: false`
+  with the reason as `retireError`, not `retired: true` as before (the hook used to swallow the stop). A hook that returns
+  nothing is finished, as it was (`CommittedHookResult`).
+- *`library.remove` is fenced.* It takes a new optional fifth argument `{inTransaction(tx)}` (`RemoveOptions`), run first inside
+  the removal's transaction like `salvage`'s; `answerOldRemoved` passes the imports' fence (`'answer'`). With that, every
+  write of the migration and the imports to `memoir.library` is fenced; the ones that are not are `ensureMeta` at the very
+  start of a migration (it only ever creates the record, idempotently) and the localStorage mirrors. `forgiveAttempt`'s write was
+  unfenced and now calls the fence (a stale run cannot take back an attempt; the call is best effort and its failure is swallowed).
+  **A stale run no longer leaves the localStorage quota flag behind** (4a wrote it before the guarded transaction found the run
+  was superseded, and the next run took it for its own and blocked): the flag now carries a random nonce of the run that set it
+  (`{v: 1, reason, at, id}`; not the migration id, because a run that takes over continues the same migration), and a run takes
+  back **only a flag that still carries its own nonce** (and puts back the one it replaced, a flag an earlier run left): a live
+  run that set its own flag in between keeps it. A bare flag with no id (an older build's) is no run's to take back.
+- *What is not leased, and how it is ordered against a run (decided here: the spec is silent).* Ordinary saves, restores
+  (`merge`), Delete all and the old layout take no lease; without Web Locks they take nothing, as before. The safe option is to
+  **not make saves wait for a run**: a save is one transaction keyed by id, a run's batch re-reads each record it is about to
+  replace or add inside its own transaction and plans again if it moved (`Replan`), so a save between two batches is neither
+  lost nor stopped (a test saves between two batches of a run and checks both, the statistics included), and a save never
+  fails with "busy" because some other tab is tidying up. Delete all is ordered the same way, by its intent: from the intent
+  until the replay has finished every write transaction of the library refuses (`LibraryClearPendingError`), which now ends a
+  run as `clear-pending`. The one gap that left, **a Delete all that finishes between a batch's plan and its write**, is
+  closed here: a batch's plan records `clearedAt` and the write plans again when it moved (the old memoirs are then held by the
+  watermark, 3.6, and the person is asked). **The same stop for Add:** the answer to a held snapshot ignores the watermark on
+  purpose (the person said Add), but only for the watermark the answer began with: when `clearedAt` has moved since (a Delete
+  all in the middle of it), the run stops as `clear-pending` instead of planning again, so memoirs the person has just deleted
+  are not added to the cleared library.
+  **The old layout's writes are guarded, not fenced** (the review of 4c found that without it a Delete all could be undone):
+  they are in `memoir.client`, a database the lease cannot be read in, so every transaction that writes there (the retire's
+  sentinel and inbox keys, the collect of a localStorage fallback and its `fallbackRevision`, the deletion of an inbox key, the
+  scrub of `pre-v4` and of a held snapshot, `dropHeldFromPreV4`) first checks, **in the same transaction**, that the live record
+  is still the sentinel the operation saw when it began (its `v4.at`; a Delete all writes a fresh one), that the `v2:`
+  pending-clear marker in localStorage is still what it was then (a Delete all that began since has set a new one), and that
+  the older build's pending-clear marker is not there; otherwise the operation stops as `clear-pending` (a fresh sentinel, or a new
+  marker: a Delete all), `old-clear-pending` (the older build's marker) or **`sentinel-changed`** (the live record is no sentinel
+  any more) and writes nothing. The operation's own sentinel writes update what it expects. The scrub of a held
+  snapshot also checks in the transaction that its source key still holds what it read, so it cannot write a key a Delete all
+  removed under a new name. An older build's overwrite of the sentinel (or its Delete all wiping the key) counts as a change too, with its own reason: **5a
+  must show `sentinel-changed` as "try again" (run again soon, say nothing to the person), never as "Delete all pending"**; the
+  next run retires the new record as usual. What is still unguarded: **the migration's reconcile pass**
+  (`updateArchiveLockHeld`, 3.5 step 1) is one more old-layout write that no check can sit in, because it is `storage.ts`'s own
+  transaction (it asks `assertNoClearPending` before it, not in it). A Delete all in the one transaction's lifetime could be
+  undone by it with a record it rewrote from a localStorage fallback; the window is a single transaction, and the next
+  Delete all or the retire's collect finds the record as a sentinel or an older build's write and handles it as any other.
+  It stays unfixed here (judgment call: moving the check into `storage.ts` is a change to the live save path).
+  **A precondition for 5a: saves, restore and merge stay on the old layout until the migration commits.** The library is
+  not the person's copy before that. `library.save` and `library.merge` now refuse a library that is not authoritative
+  (`LibraryNotAuthoritativeError`, nothing written), so a facade that routes a save to the library early fails loudly
+  instead of writing a second copy that the commit would not know about.
+  **For 5b (restore): a restore must stay on the old layout until the commit.** Before it, `library.merge` refuses with
+  `LibraryNotAuthoritativeError`, with nothing written (the check is in each step's transaction). Done in 5b (see As built (5b)).
+- *The cost.* A run takes and releases the lease even when it finds nothing to do (a launch-time `imports.run()`): two small
+  commits. It could not know before reading, and a run that read first and claimed at its first write could plan against a
+  state that a run that finished in between had already changed. Where the library does not exist yet the claim is part of the
+  first write, so the run costs one commit more than with the lock instead of two.
+- *Tests.* 11 new in the two review rounds (1179 before, 1190 after, in the app suite; the 73 of the first round included): the review items below, and `seeded()` in `library-clear.test.ts` now makes its not-authoritative copy authoritative while it saves and turns it back (saves refuse the other kind). `library-lease.test.ts` (21): take, renew, release, token,
+  expiry, the cap and its edges, a damaged record, fence after takeover (the transaction is aborted and nothing it wrote stays),
+  release leaving a new holder's record alone, a released lease not coming back through a late fence, the queue (order, abort
+  while queued with an explicit "first started" wait instead of a timer, a run asked from inside one), the
+  one-lease-per-database sharing, and `selectExclusion` / `withExclusion` in all combinations. Migration (16 more, with no
+  `navigator.locks`): two runs together (one commits, the other is `superseded`, or `authoritative` when it looked late), a stale run
+  whose lease expired mid-run and was taken over (stops before its next batch writes, the rival's token stays), renewal keeping a
+  run of 90 seconds a batch alive for several leases (a rival is told `superseded` at every batch), a crash that leaves the
+  lease (refused while live, taken over once expired, next token), clock skew (a table: expired, a lease ahead, at the allowance,
+  past it, a day, a thousand years, released), a damaged record, tokens going up across killed runs, the block-and-clear and the
+  take-back of a stale run, a Delete all in the middle of a run, a save beside a live lease, "locks present: no lease record
+  at all", the quota flag carrying a nonce of its run, two real runs of one migration id (the stale one leaves the live one's flag alone), and a replaced flag being put back. Imports (16): two runs together, a stale run (fenced out after the rival took over, finished by the next run from
+  the key that was left), `remove` and `answerOldRemoved` fenced (a fence that throws leaves the memoir, the notice and the
+  tombstones as they were; also through a real lease held by another page), a save between two batches, Delete all in the
+  middle of a run, Delete all finishing between a plan and its write, the migration and the retire sharing one token, and a
+  migrate and an imports run on one page queueing, and the review's five: a scrub whose held snapshot a Delete all took
+  (refused in its own transaction; nothing is left after the Delete all), the collect-local variant (a fresh sentinel is not
+  accepted), the same refusal for a pending-clear marker that appeared meanwhile, Add stopping when the watermark moved, and
+  `onCommitted` reporting a lost lease as `retired: false` / `superseded`, and `sentinel-changed` for an older build's overwrite. `library-ops.test.ts` has one more: save and merge
+  refusing a library that is not authoritative. **Sweeps with the lease:** four migration scenarios (junk/sealed/duplicate/audio
+  in batches of 2, one batch, the sentinel source, the localStorage fallback with its reconcile) and seven import scenarios (the
+  launch-time retire, inbox keys with replace/add/notice/junk, held snapshots, the localStorage fallback, the scrub, old-held Add,
+  old-removed Remove) are cut before and after every commit and every localStorage write exactly as with the lock. The lease adds
+  commits (+1 for the migration scenarios, whose library does not exist yet, +2 for the imports ones: the claim and the
+  release), pinned per scenario; a cut that leaves the lease held is taken over after the test clock passes it; the end state is
+  compared **without `meta['lease']`** (its token counts the runs, not what they wrote), and the final state still has the lease
+  released. A page that has died with the browser must not carry on into the restarted one (the library's `step` repeats a step
+  once on a dropped connection, which would claim a lease there): the test pages of these sweeps get an IndexedDB factory that
+  opens nothing after the epoch that made them has moved. The 77 + 93 earlier migration and import tests, sweeps included, pass with their
+  expectations unchanged (only the `page()` and `everything()` helpers of the two files were extended). Mutation checks: a fence that does not throw fails seven tests, `remove` without its hook two, the `clearedAt` guard one, the
+  old-layout check three, the Add stop one, and the flag's nonce check two and its put-back one.
+- *Open questions, for 5a and 5d.* (1) The lease is not renewed in a stretch of a run that has no transaction (see Renewal); 5d
+  should say whether any plan or hash on a device takes longer than a lease. (2) `selectExclusion` is decided when a module is built;
+  the facade builds them once, so a `navigator.locks` that appears later is not seen (it never does). (3) The packaged desktop
+  app on `file://` (risks) may take this path for every run: check `navigator.locks` there in 5d. (4) A facade that wants
+  Delete all to *win* over a run instead of waiting for its next write would have to steal the lease (not built: the intent
+  already stops every write, and a steal would make `open()`, which runs at every launch, take a lease from a run in another tab).
+  (5) `status()` still reads without a lease: a banner can show a migration that another tab is running; `superseded` is what
+  a second tab's `migrate()` says, and 5a should not show it as a problem.
 
 ### 3.6 Retire, inbox and imports
 
@@ -536,6 +860,19 @@ moment while the app is open, then daily) removes it:
   are never overwritten, so the scrub never edits one.
 - Pending inbox keys are not scrubbed. They are imported first; the tombstone keeps the deleted id out, and
   the key is then deleted.
+- **Held snapshots are scrubbed for the tombstoned ids they contain, not only for the ids that were on the list when the memoir was
+  deleted.** When an import keeps a copy in `memoir.client` (a snapshot held whole, or `pre-v4`, which is never deleted), every id
+  in it that has a tombstone in the library is put on `imports.scrub` in the transaction that marks the snapshot done, so the next
+  scrub rewrites the key. Without this a stale tab that writes a list again after the memoir was removed (and after the first scrub
+  released the id) leaves the removed memoir's text in a held inbox key for good. The "retire still owed" guard of the scrub (see
+  "Fuzz sweep after 5d") stays: a retire that is verified against the migration is not imported, so nothing would list the ids.
+  The same holds for a copy that is held without being imported (a stale localStorage copy, a stale inbox key or an ignored `pre-v4`,
+  reason `stale-source`): its ids go on the list in the transaction that holds it (`withBuried`, the one place for the rule).
+- **A removed renamed copy counts too.** An old copy has it under its old id, which the keeper still uses, so it is the copy's library id
+  that goes on the list, and the scrub finds the record through its `renamed` entry: by its fingerprint, or by its time when an older
+  build dropped a field it did not know (the import knows it the same way). Not by time when an entry that stays has the same time. The
+  edited notice memoir is found by the id its copy has in the library, whatever the edit. *Limit:* once the first scrub has deleted the verbatim
+  original from salvage, a copy that differs from the keeper only in a field this build does not know cannot be told apart, and stays.
 
 **Where `remove` puts the id (3b).** `meta['imports']` is written by 4a at migration (`source` once, `preV4`),
 so `remove` never creates it. If `imports` exists, the id is appended to `imports.scrub`. If it does not, the
@@ -561,6 +898,159 @@ keeps collecting inbox snapshots forever (one tiny read per run); it only stops 
 migration's `SourceFingerprint`. Equal means nothing was written since the migration read it, so the import
 of `pre-v4` has nothing new and is verified rather than repeated; not equal means it is a real snapshot and
 is imported normally.
+
+**As built (4b)** (`library-imports.ts`, `library-imports.test.ts`, the vendored builds under `old-builds/`;
+clarifications, the places where the build chose, and what 4c, 4d and 5a pick up). Storage layer only: no
+notice is shown and nothing calls this yet.
+
+- *Shape.* `createLibraryImports({store, locks, indexedDB, IDBKeyRange, localStorage, now, today, build, fence,
+  ...})` gives `run({signal?})`, `onCommitted()`, `scrub()`, `answerOldHeld('add' | 'remove')`,
+  `answerOldRemoved('keep' | 'remove')` and `contentCheck()`. `run` resolves `done {retire, snapshots,
+  localCollected, totals}` or `skipped {reason}` (the migration's reasons, plus `damaged`). The gates are the ones
+  of 3.5 and 3.11: a newer format, a clear intent or a v2 marker without its receipt, a v1 marker (`old-clear-pending`:
+  a sentinel written now would be wiped by the replay), a library that is not authoritative, and a missing `imports`
+  record, which on a migrated library is `damaged` and touches nothing. On a fresh-origin library that no migration
+  ever committed (the facade's `ensure`) the first run creates `imports`, merging `meta['scrub']`.
+- *Retire is `onCommitted` plus a launch-time check.* `onCommitted()` is the migration's seam: the first look at the
+  live record, under the migration's lock, taking none, importing nothing. Whatever it leaves (no hook wired, the
+  hook threw, the page died) `run()` does at launch for any authoritative library without `sentinelAt`; both are
+  idempotent. A live sentinel without `sentinelAt` (the page died between the two databases) is repaired from the
+  sentinel's own `v4.at`, which is why `sentinelAt` is that value and not the clock. Order, which is the crash
+  contract: one `memoir.client` transaction (the copy to `pre-v4`, or to an inbox key when `pre-v4` is taken,
+  and the sentinel with the copied `fallbackRevision`), then one library transaction (`sentinelAt`, the state of
+  `pre-v4`). No live record and no sentinel yet installs the sentinel; no live record after one was written is
+  an older build's Delete all, which is 3.11's, so nothing is put back. `run` looks at the live record *before* it
+  imports anything (collect, then finish what is pending), so the stale keys of a library whose hook never ran are
+  held before any import can see them. The copy goes to `pre-v4` only while `imports.preV4` is `none`: once it is
+  `done`, `ignored` or `pending`, a later write of an older build (after its own Delete all wiped the key, say) is an
+  inbox key like any other and is imported.
+- *Verified, and what "verified" means.* If the fingerprint of the live record at retire equals the committed
+  `migration.source`, `pre-v4` is `done` without an import, after a check that every `id@updatedAt` of it is in the
+  library (`covered`). Otherwise `pre-v4` is `pending` and imported like any snapshot (M2). `preV4Fingerprint` is the
+  fingerprint of `pre-v4` as it was when it was marked done; a scrub rewrites `pre-v4` afterwards, so that field
+  describes the key at that time, not now.
+- *Pending is the presence of a key.* `pre-v4` with `imports.preV4` none or pending, and every inbox key not in
+  `imports.held`. Inbox keys are `uuidFromHash(sha256(label, text, counter))` with candidates 0 to 3 and the first
+  free one taken inside the transaction; a taken key is never reused, a second identical snapshot gets the next
+  one. Fresh ids are the migration's formula (`oldId, key, bump`), notice copies use `derivedId(NOTICE_ID, createdAt,
+  0)`: two devices agree. No hashing happens inside a transaction: plan from a read, hash, write with a guard,
+  `Replan` when the record's `rev` or absence moved.
+- *Stale keys at the first sentinel.* An inbox key that is there when the library has no live record (or `preV4` is
+  `ignored`) is not an older build's write since the migration: it is held with the new reason `stale-source`,
+  written before the sentinel, so a crash cannot import it. So is an `ignored` `pre-v4` itself (the migration found
+  no live record: an older build's Delete all): it is held under the key `memoir.archive.pre-v4`, so the person
+  answers for it the same way (Add or Remove), and Release C never deletes a copy nobody was asked about. The hold
+  happens only in the retire (while `sentinelAt` is unset), so a `pre-v4` that became `ignored` by a Remove is not
+  asked about again.
+- *Import rules as built.* Per memoir X of a snapshot, in this order:
+  1. The watermark: X older than `clearedAt` is held, not imported; the other memoirs of that snapshot are imported
+     at once and the snapshot is kept (`held` entry with `older-than-clear` and the count) until the answer.
+  2. The notice memoir is ignored while unchanged (`createdAt === updatedAt` and the content equals the template).
+     Once edited it is an ordinary memoir of the person's under the id of its copy, `derivedId(NOTICE_ID, createdAt)`:
+     the id comes from the notice's lineage, not from its content, so a second edit is the same memoir (replaced by
+     the newer one), and a copy the person deleted stays deleted (the tombstone applies) until a newer edit. The
+     watermark applies to it too, and the copy is recorded in `imports.renamed` (`oldId` the notice id).
+  3. A renamed id matches on `id` plus `updatedAt`, then on the fingerprint (`memoirKey`); no match is a new
+     memoir under a fresh id with a new `renamed` entry. Nothing of a renamed id is ever replaced.
+  4. A tombstone with `updatedAt >= X.updatedAt` keeps X out (and puts the id in `imports.scrub`); a newer X is added
+     back and clears the tombstone, as a save does.
+  5. An existing E: X not newer is unchanged; X newer replaces through `recordFromEdit(effectiveMemoir, loadedE,
+     {rev + 1, today: ''})`, the P1a recursion with E as the stored record, so unknown keys (top level and
+     nested) of E survive and X-only unknown top-level keys are carried over. An E that cannot be read: X is
+     added under a fresh id.
+  `effectiveMemoir` deletes a top-level field that X lacks and E has only when X's `_w.fields` lists it, or X has no
+  stamp, the field is in `imports.seen[id]` and in `STEP1_FIELDS` (exported; the fields the step 1 build can represent).
+  `seen[id]` is the field names of the version just imported, set after an add or a replace. An untouched record
+  keeps its old stamp; a replaced one is stamped by this build.
+- *N1 (deletion detection) as built.* Candidates are source ids (`imports.source`) missing from a snapshot, with
+  three guards: a snapshot that has the notice id yields none (it is the base, not a list the person kept), a snapshot
+  that shares no id with `source` yields none (another lineage), and an unreadable record counts as present. A
+  candidate must still be in the library with `updatedAt <= source`, not tombstoned, not in `imports.scrub`, and not
+  in the new `imports.declined`. The `old-removed` notice unions open ids and replaces an answered notice. Remove
+  tombstones exactly the listed ids, and skips (counted in `skipped`) one that was edited since. Keep writes
+  `<id>@<updatedAt of the library's copy>` to `declined`: that version is not asked about again, a different one
+  (edited or restored since, still not newer than the source) is a new question. The base is never replaced by a
+  snapshot.
+- *`imports.held` and the answers.* A held entry is `{inboxKey, reason: 'older-than-clear' | 'stale-source', count}`.
+  A snapshot that was only partly held keeps its key and its entry; Add imports it with the watermark ignored and
+  deletes the key, then drops the entry, then marks the notice, so a crash leaves an entry for a key that is gone,
+  which the next run drops (and the notice follows its count). A held `pre-v4` is not deleted by an answer: Add imports
+  it; Remove rewrites it in place without the memoirs the entry waits on (the ones the watermark kept out; ones that
+  were imported at once stay), so no title or text of what the person removed stays on disk, and marks
+  `preV4: 'ignored'` when it was still owed. The key itself waits for C. `contentCheck` (b) and (b2) look at `pre-v4`
+  in every state: an `ignored` one is covered after Add (imported) or Remove (rewritten without the memoirs), and
+  blocks (a) until then. An edited notice memoir counts as a memoir of the person's everywhere a held count or a
+  Remove looks (an edited one holds their own words; the unchanged one never counts). A new Delete all (3.11) clears
+  held entries and their notice; the held key goes with the stores that D already wipes.
+- *localStorage keys.* `memoir.archive.v2` and `.v1`: one `memoir.client` transaction puts the inbox key (skipped if
+  present) and rewrites the sentinel with `fallbackRevision`, and only if the live record is a sentinel; the local key
+  is removed after that commit. A crash in between collects it again to the same key. `imports.lastFallbackRevision`
+  records an applied revision, and an already-applied one is only removed, as is one whose revision the sentinel or
+  `pre-v4` already carries (3.6 step 4). `storage.ts`'s own rule decides what is stale: an unmarked v2 (its revision
+  is `local-v2:<updatedAt>`) that is not newer than the migrated record's `updatedAt` is a copy the old record
+  already superseded. It is held as `stale-source` (written before its key exists, never imported, never a base
+  for deletion proposals), and the person may still Add it. Only the memoirs the library does not already have at
+  that version or a newer one (or a tombstone, or a renamed match) are counted; a copy with none is dropped without a
+  notice, its unreadable values kept in salvage. A scrub recounts a held stale snapshot the same way. A marked one is a fallback by its revision alone. A
+  value that is not JSON is kept as text and salvaged by the import.
+- *Scrub.* Not called by `run`. Ids are `imports.scrub` plus `meta['scrub']`. `pre-v4` is rewritten in place (one
+  put); a held snapshot is moved to a new key without the ids (meta entry first, then put and delete in one client
+  transaction, then the old entry removed), never edited in place; salvage records and their `meta['salvage-index']`
+  entries go in one library transaction (an index that lists fewer records than the store holds is checked
+  against the store); processed ids then leave both lists. The list is a work queue and the tombstone is the long
+  memory. A pending inbox key is not scrubbed: its import will keep the id out. A held entry's count is the number
+  of memoirs that still wait in the key (the watermark's, or all of a stale one), not the ones that were imported at
+  once, and follows what the key holds, so a run cut after the rewrite brings it right; a snapshot scrubbed to
+  nothing ends its notice. A deleted renamed memoir (a duplicate id kept under a fresh one) is scrubbed through
+  `imports.renamed`. The entry's `key` is a fingerprint of what the app can see, so two old copies that differ only in
+  a field it does not know share it. The old copy in `pre-v4` and in held snapshots is therefore the record that is
+  equal, key by key, to the `duplicate-id` salvage record the migration kept of it (matched to the entry by `oldId`
+  and fingerprint); with no such salvage record (an entry made by an import) the fingerprint decides, unless the
+  keeper's own entry has the same one, in which case nothing is removed. The salvage record goes in the one salvage
+  transaction that also removes its index entry.
+- *Old builds.* The sentinel is read by the P1a build (the current `storage.ts`), by step 2 (master, 00d11b2, no
+  P1a) and by step 1 (`deploy/step-1`, fb40176; the last two are vendored verbatim under `old-builds/` with their
+  headers, only to be driven in tests). Tests pin, for each, that after the retire it reads one notice memoir, writes
+  nothing to `memoir.library`, and that its first save is imported with no loss, no stripping and no resurrection.
+- *Crash sweeps.* Sixteen scenarios (retire with no hook, a changed live record with several batches, inbox keys with
+  replace, add, notice copy and junk, held, localStorage, a stale localStorage fallback, scrub of the stores, scrub of
+  held snapshots, scrub of a deleted renamed memoir, no hook with stale inbox keys, a save after an older build's
+  Delete all, both answers of old-held, the stale-source answer, both answers of old-removed). Each cut point count is pinned, each cut is
+  followed by a read in all three old builds (the old record or the notice memoir, nothing else), the rerun ends equal
+  to an uninterrupted run, and a further run writes nothing. The sweeps found one bug (a scrub cut after the
+  in-place rewrite left a stale count), fixed above. Round 1 of the review found ten more, each now a test:
+  stale inbox keys imported when the hook did not run, a save after an older build's Delete all never imported,
+  Remove on a held `pre-v4` leaving the text on disk, the edited notice memoir's copy coming back and ignoring the
+  watermark, stale localStorage fallbacks collected, a deleted duplicate-id memoir surviving in `pre-v4` and salvage,
+  held counts drifting, `declined` never expiring, and two documentation items.
+- *`contentCheck()`* is Release C's (a), (b) and (b2). (c) (the backup times) and (d) (the clock) are C's: it does
+  not have those inputs.
+- *Judgment calls.* `declined` and the `stale-source` reason are new fields of `ImportsState` (no new store, no
+  format change: an older value without them reads as empty). The retire is not held by the watermark (it moves
+  data between two keys; the import decides).
+- *The lease (done in 4c, see "As built (4c)" in 3.5).* Every library write of this module calls `options.fence(tx, step)`
+  first, and the salvage writes and `answerOldRemoved`'s removals pass it to the 3c library as `inTransaction`. Without Web Locks
+  the default `fence` is the lease's; a `superseded` skip is what a second run or a stale one reports, and a Delete all that
+  begins mid-run ends it as `clear-pending`. The writes to `memoir.client` are not fenced but guarded in their own transaction
+  (the live sentinel and the pending-clear markers are what they were when the operation began, as above).
+- *For 4d.* `run` is idempotent and cut-safe at every commit; the fuzz can call it after any old-build write.
+- *For 5a.* **Saves, restore and merge stay on the old layout until the migration commits** (`library.save` and `merge` refuse a
+  library that is not authoritative). Build the migration and the imports over one `LibraryStore` if you can; a second store over the
+  same database still shares the lease. Call `imports.run()` on every launch, after the migration (and `clear.open()`), and wire
+  `migration.onCommitted` to `imports.onCommitted()`. Call `scrub()` when idle, never inside `run`. The two
+  answers are the buttons of `old-held` and `old-removed` (Add or Remove; Keep or Remove); an answer to a notice
+  that is not open returns `skipped: 'no-notice'`. Nothing here shows a notice or a count: it is the
+  notices record plus the `totals` of `run`. **Wording of `old-removed`.** The candidates are memoirs that a snapshot
+  of an older build no longer lists; that is not the same as the person deleting them (an older build may have lost
+  them, or never had them), so the copy must not say "you deleted". Say something like "these are no longer in an
+  older version's copy" and offer Keep (the default) and Remove. **Wording of `old-held` for a stale fallback.** A
+  stale localStorage fallback is held only when it has a memoir the library lacks, so the copy for `stale-source`
+  can say "an old copy holds N memoirs that are not in your library" (Add or Remove); there is no notice at all for
+  a copy the library already covers.
+- *Open questions.* (1) A held snapshot has no age limit; should an unanswered `old-held` expire (and who deletes
+  its key)? (2) An inbox that is never drained because the library is not authoritative keeps old writes forever;
+  5a's copy should say so. (3) `run` takes at most 8 rounds of collect-and-import per call; an old tab that writes
+  without pause is picked up by the next launch.
 
 ### 3.7 Old builds and rollback
 
@@ -1032,6 +1522,10 @@ change to the order above):
   snapshot for 4b to collect; a sentinel over it would destroy it), then sets `sentinelAt` and the notice's state
   to `kept`. The notice stays `open` until the last step, so a crash in between is repeated by pressing Keep
   again. *Remove all* is `deleteAll()`; it removes every notice and the v1 marker with everything else.
+  **While a Delete all of this layout is pending** (`meta['clear-intent']`), Keep is refused with `LibraryClearPendingError`
+  and touches nothing (it was a plain `Error` until the sweep after 5d): that Delete all removes everything, the notice
+  included, so "your memoirs are still here" would be false. Remove all does not refuse in that state; `deleteAll()` resumes
+  the pending Delete all and finishes it, which is what the answer asks for. See "Fuzz sweep after 5d" in 5.3.
 - *For 5a: reads of the old layout are not withheld.* `loadArchive` and `readArchive` (the legacy path) still
   return the old record while a clear is pending; that is kept. 5a must call `peekClearState` before it shows
   the old list and, when it says a clear is pending (`intent`, or a v2 marker with no receipt), show "Delete all
@@ -1073,6 +1567,9 @@ change to the order above):
   it ships.
 - **Persistence.** `requestPersistentStorage()` stays after the first successful save. If the result is
   `denied`, the reminder below starts earlier.
+- *Built in 5c, with the places where it differs: see As built (5c).* The main one: **a save is never refused before writing** (the bullet
+  "Before a save" above is deferred until 5d shows `estimate()` can be trusted, and then only for the library layout); the browser's own
+  `QuotaExceededError` does that job, with the notice that already existed.
 
 ### 3.13 Backup reminder
 
@@ -1203,6 +1700,657 @@ records than the store holds, and lists a stored record it meets that the index 
 salvage costs no read on every start. `readSalvage(key)` is the one deliberate read of the raw value. The title kept for a
 sealed value is judged on the library's own `today()`. Nothing in the scrub task (3.6) is built yet.
 
+**As built (5a)** (`library-facade.ts`, `library-facade-copy.ts`, `library-maintenance.ts`, `ui/StorageNotices.tsx`; tests in
+`library-facade.test.ts`, `library-facade-copy.test.ts`, `library-maintenance.test.ts`, `ui/storage-notices-ui.test.ts`; the
+callers are `App.tsx` and `backup-flow.ts`). The places where the build chose, the places where it differs from the text above,
+and what 5b, 5c and 5d pick up:
+
+- *Where the chooser lives (a deviation).* The task list says "`storage.ts` chooses". `library-clear.ts`, `library-imports.ts`
+  and `library-migrate.ts` import `storage.ts`, so a chooser inside it would be a cycle. `storage.ts` stays the old layout,
+  with one addition (`clearArchiveStorageLockHeld`, so Delete all can run under the lock the facade already holds, and the lock
+  name from `archive-lock.ts`). `library-facade.ts` sits above both and exports the old names with the old signatures
+  (`readArchiveWithReport`, `updateArchive`, `clearArchiveStorage`), so a caller changes one import line. `App.tsx` and the
+  default reader of `backup-flow.ts` now use it. `getLibraryFacade()` is one facade per page (made again if `indexedDB`,
+  `localStorage` or `navigator.locks` is a different object, as a test swaps them). `createLibraryFacade(options)` takes every
+  outside effect, as the modules do.
+- *The switch and Release A.* `MIGRATE = false`. With it off **and** no `memoir.library` **and** no v2 marker, the launch does
+  not call `clear.open()` and creates nothing: the old layout works exactly as the build before it (rehearsal step 4 says "no new
+  database"; a test compares the two on separate fake browsers). A look for the library that never creates it
+  (`peekLibraryMeta` in `library-store.ts`: opens read-only and aborts `upgradeneeded`) tells the cases apart. Any other case,
+  including a library that exists with the switch off (a device that came back from Release B), runs the full launch.
+- *Looking for the library (`peekLibraryMeta`).* Where the engine has `indexedDB.databases()` and it does not list `memoir.library`, the
+  answer is "absent" without opening anything; otherwise the library is opened without a version and the open is aborted if it would
+  create. A database with **no meta store** (an engine that keeps the empty database after an aborted first upgrade) is "absent" too,
+  not "unreadable": the real library makes all its stores in one upgrade, and reading the empty one as unreadable would make the
+  next launch create the real library in Release A. A test pins the empty database, an engine without `databases()`, and one with it
+  (the library is then not opened at all). **Cost and caching.** Each legacy read or write adds one look (a `databases()` call, or an
+  open that is aborted where it is missing). The result is **not cached per tab**: another tab's migration can create and commit the
+  library at any time, and this tab must see it inside its next lock (see below), so a cached "absent" would be wrong exactly when
+  it matters. The cost is a few milliseconds on a device that never migrates. **Two guards (`lookLibrary` in the facade).** (1) An
+  engine may list its databases incompletely, and trusting "absent" would send a Release A device that came back from B to the old
+  record (the sentinel's notice memoir shown as the library, saves going into the old record). So when the listing says "absent" but
+  the old live record is the sentinel (a library should exist), the answer is taken again by opening and aborting
+  (`trustListing: false`). It is skipped with the switch on (`clear.open()` opens the library itself) and with a v2 marker (the pending
+  Delete all decides), and nothing looks at `memoir.client` before `clear.open()` has had its turn. (2) Every look has a timeout
+  (`peekTimeoutMs`, 5 s) after which it answers "unreadable", which is never authoritative: the in-lock looks run on every legacy
+  operation, and a future format bump whose blocking connection never closes must not stall them all. A late answer closes its own
+  connection. Tests: a `databases()` that omits an existing library, and an open that never answers.
+- *Launch order (`start()`).* (1) no IndexedDB: the localStorage fallback, unless a v2 marker is there (then "Delete all not
+  finished"); (2) the look above; (3) `clear.open()` before anything opens `memoir.client` or runs `migrate()` or `imports.run()`;
+  (4) authoritative library: mode `v4`, `imports.run()`, then the read; otherwise mode `legacy`; (5) notices are read after the
+  first read, because a notice names a memoir by the title that read learned; (6) with the switch on, `migrate()` runs in the
+  background after the first view. The mode is decided per operation: **every legacy read and write (the launch read, `read`, `update`,
+  Delete all) looks at `meta['library']` again inside the lock** and, if the library is authoritative by then, switches to `v4`,
+  bumps `revision` (the app lists again) and does the operation there. Without this a read that waited behind the migration finds
+  only the sentinel (a backup would hold only the notice memoir) and a launch read with `migrateLegacy` could write the old record
+  over it. `refreshMode` bumps whenever it flips the mode. The tests pin the order with a `trace` seam of the facade options
+  (`clear.open`, `clear.opened`, `old-read`, `migrate`, `imports.run`) and by the opens of each database.
+- *A pending Delete all.* `clear.open()` failing with `PartialArchiveClearError` or `LibraryClearIncompleteError` is
+  `clear: { kind: 'unfinished' }`; a v2 marker with no receipt and a library that cannot be opened is `cannot-open`. In both the
+  views carry `clearPending` and no memoirs, a strict read (backup) throws, writes are refused, and `App.tsx` shows
+  `StorageGateScreen` ("Delete all not finished", Try again = `retryClear()`) in place of the Library. `deleteAll()` returns
+  `{ localKeysLeft }` and the app says "Delete all finished, but some copies on this device could not be removed." (dismissable).
+  `superseded` and `sentinel-changed` from `imports.run()` / `migrate()` say nothing. `superseded` is another tab. `sentinel-changed`
+  is "run again soon" (3.5): the facade runs the imports once more after `retryAfterMs` (3 s; the timer never keeps a process
+  alive), up to three times in a row. `restart`, `retryClear` and `deleteAll` cancel a retry that is waiting: each begins again from
+  its own state. The "Some copies could not be removed" line is the bar only (no toast as well).
+  Delete all decides which layout to clear **inside the lock**: with no library at that moment (and no marker, switch off) it clears
+  `memoir.client` as today; otherwise `clear.deleteAll()` clears both. A library another tab creates and commits after the lock is
+  released migrates from a record that is already empty.
+- *A library this build cannot open.* A newer format, or a `meta['library']` it cannot read, is `readOnly` and also a gate screen
+  ("Update Memoir"); an authoritative library that cannot be opened at all is `readOnly: 'unavailable'` with Try again
+  (`restart()`). A library that is not authoritative and cannot be opened falls back to the old layout, as the build before did.
+- *Not authoritative means legacy.* While the migration has not committed, saves, restore and merge go to the old layout through
+  `updateArchiveLockHeld` after a look at `meta['library']` under the lock, so `LibraryNotAuthoritativeError` is never what the
+  person sees from a normal save; `describeStorageRefusal` words it ("still tidying") for the rare race.
+- *The `updateArchive` shim on `v4` (4.1).* It reads everything (`list` + `loadResult`), runs the transform, then
+  `library.save({ draft, base })` for each memoir that is new or changed and `library.remove` for each that vanished, and reads
+  again. It is **not atomic**: a failure part way leaves what was written and attaches a non-enumerable `mergeProgress`
+  (`{ added, updated, ... }`) to the error, the same property `merge()` attaches (3c). `runLibraryRestore` reads it with
+  `mergeProgressOf` and says how many were saved and "Run it again to finish", never "Nothing was changed"; with no progress the
+  old wording stays. Restore's 'replace'-style writes ride on `save` with the memoir the transform started from as `base`, which
+  is exactly what the old transform-and-write did. The transform's `context.sealedIds` is rebuilt from the unreadable entries that
+  have an id and either no title or a title that starts with the seal line (a sealed memoir that cannot be read is stored that
+  way, 3.10), so a restore does not put a plain copy over one.
+- *The notices (3.6, 3.11).* `state().notices` carries `old-delete-all` (Keep, Back up first, Remove all), `old-removed` (a list
+  by title; a sealed memoir is "A sealed memoir", one this build does not know is "A memoir"; Keep, Remove) and `old-held`
+  (Add them, Remove them, **no default and no focus**), plus `library-rebuilt` and `library-not-found` (Done). The words never
+  say "you deleted" for an older build's Delete all: "An older version of Memoir cleared its copy of your library. Your memoirs
+  are still here. Remove them from this device too?"; `old-removed` says "no longer in an older version's copy". Back up first
+  is the ordinary backup (Settings' flow) and leaves the question open. Remove all opens the same confirmation as Delete all in
+  Settings. `library-rebuilt` and `library-not-found` have no answer in the library, so Done is kept on the device in
+  `memoir.notices-dismissed.v1` (`kind@at`), and does not touch the library.
+- *The per-device gate (3.8).* Before the migration starts: an envelope in the old record or in `memoir.archive.v2` that has no
+  build tag `w`, is not a sentinel, and was written within `GATE_DAYS` (14) holds the migration back, silently
+  (`migration: { state: 'held-back' }`, drawn as nothing). "Try again" does not skip it. **The evidence is taken before the launch
+  read** (old record and `memoir.archive.v2`) and kept (`launchEvidence`) until it is 14 days old: that read imports a newer
+  localStorage envelope into the old record with the build tag and removes the key, which would erase it. (An earlier version of
+  this note said the old record's own `updatedAt` is the evidence; that is true only when nothing was imported first.) Later runs
+  (`maintain`, Try again) use the remembered evidence while it is recent, else look again.
+- *Focus and screen readers.* Keep takes the focus **once per notice** (`focusOnce`, keyed by `kind@at`, page lifetime), only when
+  it is the first question, not disabled, and the person is not in an input, a textarea or a select; no `autoFocus`, which fires on
+  every mount (a tab switch, a notice that arrives after `maintain()`) and does nothing while the button is disabled. The gate
+  screen is not itself an alert: only its message is (`role="alert"` on the paragraph), and its heading (`tabIndex=-1`) takes the
+  focus when the screen appears. A known nit, left as it is: a notice that skipped the focus because the person was typing is marked as
+  focused, so it never takes it later (a re-render that happened to follow the typing would otherwise move the cursor to Keep).
+- *Maintenance.* `scheduleLibraryMaintenance` (called once by `App.tsx`): `maintain()` on focus and `visibilitychange`, at most once
+  a minute and never twice at once (it is `imports.run()` on a migrated library, the gate and migration on an old one);
+  `tidy()` (the scrub of 3.6) at the first idle moment and then daily. Nothing it does throws.
+- *The migration while it runs.* It takes the library lock for the whole run, so a save on the old layout in the same tab waits
+  for it. That is the 4a design; **5d and B should look at it on a large library** (a long wait on a save is a problem the
+  lock-held variants cannot fix; the fix is a lock per batch, which is 4a's to change).
+- *The two "For 5a" items of 4a and 4b.* (4b open question 2) done: the waiting and blocked migration lines say that, until the
+  migration is done, "anything an older version saves stays in its own copy" (`library-facade-copy.ts`). (4a `status()`) **deferred
+  to Release B**, on purpose: another tab's running migration is not shown in a tab on the old layout. `status()` is the lock-free
+  read for that, but nothing migrates in Release A (the bar would never show), and the progress banner and its copy are B's (section 8,
+  row 7). Until then such a tab simply moves to `v4` at its next operation (the in-lock check above) and lists again.
+- *Not done in 5a, on purpose.* The migration bars (running, waiting, blocked, Try again) are drawn but never appear while the
+  switch is off; they had no copy review yet (section 7 lists all the new lines in `library-facade-copy.ts`; reviewed in 5c, see As built (5c)). The fuzz drives the
+  modules directly (`makePage`), not the facade; the facade builds the same parts with the same options, and a facade-level fuzz
+  is not built.
+- *For 5b (done, see As built (5b)).* Backup's default reader goes through the facade (strict, so a pending clear or a closed library never makes an empty
+  file). `each()` and the async-iterable `createLibraryBackup` are still 5b's; restore should call `library.merge()` (per-memoir,
+  with `mergeProgress` and the abort signal) instead of the shim's `save` loop, and then the "stopped part way" wording in
+  `runLibraryRestore` can use `MergeOutcome` directly. The wording now says why it stopped (the `classifySaveError` kind, or the words
+  of `describeStorageRefusal`) and whether running it again can help. **Two limits of the shim that `merge()` should remove:**
+  (1) it ignores `derivedFrom` on `v4` (`save` has no such option; a restore's 'replace' is a plain `save`), so a restored memoir goes
+  through the draft-and-base merge of 3b and not the "write as it is" of `merge()`; (2) a stored record that is unreadable and not
+  sealed makes `library.save` throw `LibraryRecordError`, so a restore that includes that id stops there on every run. It is now worded
+  ("A memoir in your library can't be read ... This isn't about storage space") and does not say "run it again", but only `merge()`
+  (which counts it and goes on) lets the rest of the backup in.
+- *For 5c (done, see As built (5c)).* `state().migration.blocked` is where a quota refusal of the migration shows today; the amber and red lines and the
+  reminder (3.12, 3.13) are 5c's and should sit beside `StorageNotices`.
+- *For 5d (done, see As built (5d)).* The debug page can read `getLibraryFacade().state()`; `peekLibraryMeta` is the safe way to look at the library from
+  there. It should also print `indexedDB.databases()` next to a plain open of `memoir.library` on each engine, to show
+  whether the listing is complete (the facade does not rely on it alone, see the two guards above).
+
+**As built (5b)** (`library-facade.ts`, `library-backup.ts`, `library-ops.ts`, `backup-flow.ts`, `library-facade-copy.ts`, `App.tsx`; tests in
+`backup-restore-v4.test.ts`, `library-facade.test.ts`, `library-backup.test.ts`, `library-fuzz.test.ts`). The places where the build
+chose, the places where it differs from the text above, and what 5c and 5d pick up:
+
+- *Backup is a stream.* The facade has a new `backup()` that gives `{ memoirs, find, finish }`. On `v4` it takes the strict checks
+  from `library.list()` (a pending Delete all, a library closed to this build: nothing is made, the app is told why; the list
+  reads the text of every record and the keys of the assets, never a photo), then `memoirs` is `library.each()`: one memoir per
+  step, one lock hold per step. `createLibraryBackup` takes an array or an async iterable (`BackupMemoirs`) and gives the same bytes for
+  both; the flow counts what the stream gave, so "There is nothing to back up yet." is said after the stream has ended, and a stream
+  that fails says "Couldn't read your library. Try again." (`BackupReadError`). On the old layout `backup()` is the strict read, step for
+  step, and hands the array over. **Not done:** the file itself is still built whole in memory (`runLibraryBackup` keeps the blob and its
+  bytes; the ZIP writer is not a stream), and a restore still reads the whole file first, as 4.2 says (validate everything before
+  writing). What 5b removes is the read of the whole library into the page (a test asserts that when memoir *k* is handed over, only the
+  assets of the first *k* memoirs have been read).
+- *What the backup says it left out.* `each()`'s `onSkip` feeds the outcome: a record that cannot be read is named as before (title, or "a
+  memoir"), and a memoir that lost a photo or recording on this device is in the file without it and counted (`incomplete`, one new line
+  in `describeBackupOutcome`). `list()` also names such a memoir as damaged, so `finish()` takes it out of the unreadable ones. The file
+  format is unchanged: version 1, version 2 only when it holds a sealed envelope (S), and unknown fields are dropped from the
+  copies in the file, as `parseMemoir` has always done.
+- *The unsaved edit.* `backupSourceWithUnsavedMemoir` is `readArchiveWithUnsavedMemoir` for a stream, and it decides **when the stream
+  gives the stored memoir**, against that copy (review round 1: a look with `library.load(id)` before the stream refuses a memoir that
+  lost a photo, so the edit replaced a possibly newer copy, and it misses a save another tab makes before the stream gets there). The
+  edit takes its stored memoir's place (merged by `mergeDraftForSave` when it has a base), or, when it cannot be merged and the stored
+  copy is newer, goes in as a separate copy (the same `editCopyId`) next to the stored one; a stored memoir that is not given (new, or
+  unreadable) means the edit goes in last. A stored memoir that already has the copy's id is replaced by the copy when one is made, and
+  kept otherwise; the stream gives ids in key order, so it is met after the memoir it is a copy of, except when that memoir is not stored
+  (a new edit): then it is held until the end and given. The library is not read for it. For an array it calls the old function, unchanged.
+  **A stored copy that lost a photo is not merged into (review round 2).** `each()` says `missing-assets-partial` just before it gives
+  such a memoir, and the facade's `BackupRead.isPartial(id)` passes that on. A merge against the trimmed copy would drop a photo only the
+  edit still holds (the edit is the escape path after a failed save, so the file could have held the only copy). The edit stands whole
+  in its place instead (and the file's memoir is then not counted "incomplete"), or, when the trimmed copy is newer, goes in beside it as
+  the separate copy.
+- *Restore is `merge()`.* `facade.restore(incoming, legacy, signal)`: on `v4` it calls `library.merge(incoming, { tombstones: 'ignore' }, signal)`,
+  per memoir, and the flow's counts come from the `MergeOutcome` (added, updated, unchanged, renamed, `keptSealed`, `hiddenSealed`); the
+  memoirs the app shows are read again afterwards. On the old layout it runs the old transform through `updateLegacy(..., 'replace')`,
+  so with the switch off a restore writes the same bytes and takes the same locks as before 5b (the Release A test covers a
+  backup and a restore now). If the library turned authoritative while the restore waited for the lock, it goes to the library.
+  The shim's `update()` is untouched; a restore no longer uses it. **Both limits the 5a note listed are gone on this path:** a
+  replaced memoir is written as it is (no pass-through of the stored memoir's unknown fields; record-level keys a later build put
+  on the record stay, the stamp is this build's; a memoir the restore does not replace is not rewritten and stays byte for
+  byte), and a stored record that cannot be read is left alone: a copy of the backup's memoir goes in under a new id, remembered
+  (`restored-copies`) so that running the same restore again adds nothing, and a sealed one is never replaced (`hiddenSealed`).
+  Restoring a memoir the person deleted brings it back (tombstones are ignored on an explicit restore, as the old restore did).
+- *A restore that stops.* Each memoir is its own transaction, so a crash, a quota refusal or a closed tab leaves the memoirs before it
+  written. The error carries `mergeProgress`; the flow says "The restore stopped part way. N memoirs were saved." and then why
+  (the refusal's own words, or "There isn't enough room on this device. Free some space, then run it again."), and "Run it again to
+  finish." when running it again can help (it does not for an unreadable stored record). The facade tells the app to list again when
+  anything was written (`bump()`), and a read-back that fails after a merge that succeeded is still a success with the same bump.
+  A rerun skips what is in already (counted `unchanged`) and finishes the rest: tested for a quota refusal and for a crash before
+  and after a commit on a restarted page. **A Delete all that stops it says something else** (review round 1): from another tab, when
+  its intent appears between two memoirs (`LibraryClearPendingError` with `mergeProgress`), the words are the ones of the cleared case,
+  "Delete all started while this backup was being restored, so the restore stopped. Nothing from it will be kept in your library.", with no
+  "saved" and no "run it again" (it is refused until the Delete all is done, and what was saved goes with the rest). From this tab,
+  `RestoreCancelled.describe` still says "Nothing was restored because the library was deleted." when the deletion succeeded, but when it
+  did not (or timed out) and the guard stopped the restore after memoirs were written it says "The restore stopped part way because Delete
+  all was started. N memoirs were saved." from the error's `mergeProgress`.
+- *Refusals.* A restore is refused while Delete all is pending (intent or a v2 marker with no receipt), before anything is written,
+  and while the library is not authoritative it stays on the old layout (nothing is written to `memoir.library`; `library.merge` would
+  refuse too). **A guard beyond the text, a judgment call:** `library.merge` reads `meta.clearedAt` in every step and ends
+  the restore with `LibraryClearedDuringRestoreError` if it moved from the baseline, because a Delete all that finishes in
+  another tab while a restore runs would otherwise be followed by the rest of the backup coming back into the cleared library. The
+  words are "Delete all finished while this backup was being restored, so the restore stopped. Nothing from it is in your library."
+  A Delete all in the same tab still stops the restore through `createRestoreGuard` (unchanged). **The baseline is the facade's** (review
+  round 1): `lookClear()` reads the Delete all intent, the receipt and `meta['library']` in one look, and `restoreV4` passes that
+  `clearedAt` to `merge` as `expectedClearedAt`, so a Delete all that finishes between the pending check and the first step is caught
+  too (a baseline taken by the first step would have been the new value). Without the option the first step takes its own, as before, and
+  that is also what happens when the look did not get the library's record (no database, an open error, a timeout, a record that is
+  not there): `clearedAt` is then `undefined`, not `null` (review round 2; `null` means "never cleared" and, on a library that had been
+  cleared, would have made the first step end the restore with a false "Delete all finished").
+- *Two tabs.* The lock is taken per memoir, so a save in another tab can land between two memoirs of a restore: the restore decides
+  each memoir against what is stored then, by `updatedAt`, as 3.9 says, and a save that lands between two memoirs or just before the
+  restore writes a memoir is kept (an edit of a memoir the restore holds an older copy of, and a newer one, both tested in both
+  orders).
+- *Tests.* 36 new (1269 before, 1305 after, in the app suite). `backup-restore-v4.test.ts` (29): the round trip with photos, audio, names, a
+  sealed memoir and an opened capsule, and the same bytes again; streaming; what is left out; refusals on pending Delete all and a
+  newer format (also an empty library with Delete all pending); Delete all beginning mid-backup; the unsaved edit; replace as is and
+  untouched memoirs byte for byte; unreadable stored records and the rerun; seals; quota part way and the rerun; a crash before and after
+  a commit; nothing to write; refusal while Delete all is pending; Delete all finishing in another tab; a restore waiting behind
+  another tab's migration, and a library that is not authoritative; two tabs; the same-tab guard; `mergeProgress`; read-back failure;
+  a deleted memoir coming back. `library-backup.test.ts` (4): stream and list give the same bytes, a failing stream is closed, a
+  skipped memoir, an empty stream. `library-facade.test.ts`: the Release A comparison now runs a backup, a restore of it that
+  replaces a memoir with unknown fields, and a backup refused while the old database cannot be read, through `storage.ts` and
+  through the facade, and compares every byte and every lock. **The plain side is the flows of the build before 5b**: `old-builds/pre5b/`
+  holds `backup-flow.ts` and `library-backup.ts` from 31685f4, vendored with only the import paths changed (as `old-builds/step1` and `step2`
+  are), so a change to the shared `createLibraryBackup` or to the flows shows as a difference (a test run confirmed it). `library-fuzz.test.ts` (3):
+  the two runs with restores, and the shrunk scenario of seed 27 (see the fuzz bullet). Review round 1 added to `backup-restore-v4.test.ts`:
+  a Delete all that lands between the restore's look and its first step, the two wordings above, and the unsaved edit against a memoir
+  that lost a photo and against a save in another tab. Round 2 added three: the edit that holds a photo the stored copy lost (stands
+  whole; beside a newer copy), a stored memoir with the id of the edit's copy (copy made, no copy made, new edit), and a restore whose
+  look for a Delete all failed once on a library that had been cleared.
+- *Mutation runs.* The behaviours above were broken on purpose, one change at a time, and the tests run: 29 changes to the code (a backup that
+  reads the whole library first, `each()` without `onSkip`, tombstones respected, no pending Delete all check on restore or on backup,
+  no `clearedAt` guard, no list-again after a partial restore, a partial memoir still named unreadable, `incomplete` not counted, the
+  restored-copies memory not used, a restore that never takes the old layout, a backup of the old layout that is not strict, a
+  restore of the old layout that does not replace, the lookup of the unsaved edit, a version 1 file for a sealed memoir, the flow's counts of sealed
+  memoirs, an empty stream not noticed, and others). Five did not fail a test at first. Three got one (a deleted memoir coming back,
+  and in the Release A comparison the old layout's strict backup and its replace). The other two are not behaviour a test can see: a
+  restore that always asks the old layout first (it is told to switch and goes to the library, the same result), and the pending
+  Delete all check in the backup's list (`each()` refuses a pending Delete all itself, so it is a second line of defence, kept; an empty
+  library with Delete all pending is tested). Two more: the title cache of the old layout after a restore (`learnTitles`) is not observed
+  by any test, and a guard in the backup stream for "a library that is not the person's copy" could not be reached (the facade only
+  reads the library once it is), so it was removed. Review round 1: six more, all caught (no `expectedClearedAt`; the cancelled restore
+  without its count; the pending-intent wording; the edit placed with a look that refuses a memoir that lost a photo, and with a look taken
+  before the stream; a change to the shared `createLibraryBackup`, seen through the vendored side of the Release A test), and the oracle
+  fix of the fuzz undone (see below). Round 2: seven more, all caught (the merge against a trimmed copy again; `incomplete` not reduced;
+  the unseen baseline passed as `null`; and each of the four yields and holds of the copy-id clash: held never given, kept copy-id memoir
+  not given after no copy, given beside a copy, not held).
+- *The fuzz.* `newRestore` is a restore of a backup made from the library's own memoirs: one a version newer, one older, one new. After a
+  run that finishes, the newer and the new one must be in the library (`restore-effect`; breaking the merge so that it never
+  writes, or never adds, fails it), and a memoir the restore replaced may lose the fields only a later build knows (the one place
+  `no-field-stripped` lets a replacement do so). It is drawn from its own stream and **off by default** (`genScenario(seed, { restore: true })`,
+  `npm run fuzz -- --restore`), so every seed is the run it was; the unit test runs 30 seeds in each lock mode with it.
+  **Opt-in, and why:** putting `newRestore` in the main weighted list changes the action drawn at every position, so every seed would be a
+  different run (the 5.3 seed numbers quoted in 4d would mean something else); it is a separate stream instead, and the unit test runs it.
+  Run with `--restore`: 1500 seeds `--no-stories` and 1000 default, both lock modes, with restores on, 0 failing.
+  **Seed 27 was a gap in the 4d oracle, not a loss (fixed in review round 1):** with `newRestore` in the main list, seed 27 (`--no-stories`)
+  failed `no-memoir-lost` on a sequence without a restore. In it the live record held `m1` twice (03-18 and 05-07); the migration kept
+  the first and renamed the second to `37e0...`, `newSave` edited that copy, `newRemove` removed `m1`, and the scrub dropped the pre-v4 `m1`
+  and the duplicate-id salvage copy (the `salvage: 1`). The library still holds `37e0...` with every field. Two oracle fixes, each enough alone
+  and both right: `covered()` accepted a newer version of a renamed copy only for the notice memoir's id, and now accepts it for any
+  renamed copy; and the scrub exemption compared the facts of `pre-v4` with the key of the old record (`memoir.archive.pre-v4`) while
+  they are labelled `pre-v4`, so for them it never applied. **One part of the review's suggestion was not done:** limiting that exemption to
+  versions no newer than the removal. It contradicts the 4d decision quoted below (the scrub takes a removed id out of every old copy,
+  whatever the version), and with the limit seeds 101 and 119 (default generator, `--restore`) fail on a held snapshot's newer copy of a removed
+  memoir, which the scrub drops on purpose. The shrunk scenario of seed 27 is in `library-fuzz.test.ts`; each fix alone is enough for it, so it fails only with both undone (it pins the case, not each fix).
+- *For 5c (done, see As built (5c)).* Nothing was needed from 5b: quota, the reminder and `recordBackup` were as they were (a backup records its time as before, only when it
+  delivered the file; the reminder still reads `memoir.last-backup.v1`). 5c added the share-sheet attempt time beside it.
+- *For 5d (done in Chrome, see As built (5d)).* The debug page's size test can use `facade.backup()` as the real path to measure the peak of a backup. The two memory
+  figures to look at on a device: a backup of a large library (the file is still built whole) and a restore of a large file (read whole).
+  A streaming ZIP writer and reader are not planned; 8a and 8b change how much the app holds and may make them worth it.
+- *Not done, on purpose.* The copy review (the new "in the backup without a photo" line and the Delete-all-during-restore message; **done in 5c**, the first line was reworded, the second kept); a
+  facade-level fuzz (the restore action drives `library.merge` as the facade does, not the facade); surfacing `restoredDeleted` (a deleted
+  memoir that came back is not said, as before); a Web Lock around the whole restore (the per-memoir lock is the design).
+
+**As built (5c)** (`storage-health.ts`, `storage-health-copy.ts` (new), `storage-effects.ts` (new), `save-problem.ts`, `backup-flow.ts`,
+`library-facade-copy.ts`, `ui/LibraryBackupBar.tsx` (new), `ui/NoticeBar.tsx`, `ui/SettingsScreen.tsx`, `ui/ArchiveScreen.tsx`, `App.tsx`; tests in
+`storage-health.test.ts`, `storage-effects.test.ts` (new), `storage-health-copy.test.ts` (new), `copy-review.test.ts` (new),
+`ui/storage-health-ui.test.ts` (new), `storage-health-wiring.test.ts` (new), `save-problem.test.ts`, `backup-flow.test.ts`,
+`library-facade.test.ts`). The places where the build chose, the places where it differs from the text in 3.12 and 3.13, and what 5d and
+Release A pick up. Review round 1 changed several things below; they say so.
+
+- *What it reads.* 5c touches only `navigator.storage` (`estimate()`, `persisted()`, `persist()`) and `localStorage`. It never opens a
+  database and never takes a Web Lock, so it works the same on the old layout and on the library. Three new `localStorage` keys, all
+  ignored by older builds: `memoir.last-backup-attempt.v1`, `memoir.reminder-since.v1`, `memoir.space-snooze.v1` (the 7-day snooze of
+  3.13 keeps its own key, `memoir.backup-snooze.v1`, as before).
+- *Where the logic lives (review round 1).* Everything `App.tsx` does with storage for 5c is a plain function in `storage-effects.ts` with the
+  browser's storage, the clock and the setters handed in: the read of `persisted()` at launch, the question to the browser after a save,
+  keeping and forgetting the first-sight time, the attempt recorder, what the screen takes from a backup's outcome, the dismissals, the read of
+  the room left, the plan with the first-sight time read from the store, and the focus moves. `App.tsx` only calls them, **and hands over
+  the state whole (review round 2)**: the list, the facade's state and the load-failed ref go to `syncReminderSince` as they are; the times
+  and dismissals the reminder reads (`lastBackupAt`, `lastAttemptAt`, the two snoozes) are one value (`ReminderMarks`) that
+  `recordBackupOutcome` and `dismissBar` return the update for, and `dismissBar` takes the plan itself, so it always dismisses the bar the plan
+  chose. Nothing in a call in `App.tsx` is a value it made up, so there is no field to get wrong there.
+- *Early warning.* `judgeSpace` gives amber at 70% of quota used or less than 200 MiB free, red at 90% or less than 50 MiB free
+  (`SPACE_AMBER_RATIO`, `SPACE_RED_RATIO`, `SPACE_AMBER_FREE_BYTES`, `SPACE_RED_FREE_BYTES`). `readSpaceStatus` never throws: a missing
+  `navigator.storage`, a missing `estimate`, one that throws, one that does not answer within 2 s (`ESTIMATE_TIMEOUT_MS`), one without
+  numbers and a quota of 0 all give "unknown", and unknown shows nothing. **The 2 s limit is on every read of the browser's storage
+  (review round 2):** `readStorageHealth` (and so `readSpaceStatus` and the read at launch) waits at most 2 s for each of `persisted()` and
+  `estimate()`, and asks both at once, so it never takes longer than 2 s; an answer that did not come in time is "cannot tell". This read
+  feeds the bars and Settings only; nothing waits on it except itself. **The two absolute thresholds only decide on small quotas** (below about 667 MB for the 200 MB line, about 500 MB for the
+  50 MB line); above that the ratio comes first. That is the text's rule kept as written, and 5d's device numbers are what can say whether it
+  is right.
+- *Where it shows.* Library: one bar at a time, from `pickLibraryBar`, in this order: red, amber, the 100 MiB large-library nudge (P1b), the
+  backup reminder. All four are one component, `LibraryBackupBar`, on `NoticeBar`. Amber is the plain bar. Red uses the error colour
+  (`NoticeBar` has a new `danger` prop, class `is-alert`) and is the only colour in 5c (docs 16). **Neither is `role="alert"`**: they are
+  `region`s, so a screen reader does not read them again at every launch. Buttons are "Back up" (disabled while a backup runs) and "Not
+  now". The bar never takes the focus when it appears. **Focus when it goes (review round 1):** "Not now" moves the focus to the Library
+  heading first if it was inside the bar, and "Back up" remembers that it was, and if the bar clears when the backup is done and the focus is
+  on nothing, the heading gets it (`releaseFocusFromBar`, `returnFocusToLibrary`; the heading is `h1#library-heading`, `tabIndex={-1}`,
+  not a tab stop; focus that went anywhere else is never taken; **both move it with `focus({ preventScroll: true })`, review round 2**, so
+  the page does not jump). Settings: the line "Storage is getting full." or "Storage is almost
+  full." with its body (a plain paragraph, no live region), the line "About 41 MB used. About 2.1 GB of space left.", and the reminder line,
+  under "Last backed up ...". `planStorageUi` decides all of it from plain values: the view must be the library, the archive loaded, no
+  save problem showing, and a library with at least one memoir (an empty library gets no low-storage bar and no reminder).
+- *A save is never refused beforehand (review round 1, M1; a deliberate deviation from 3.12's "refuse before writing").* The first build of 5c
+  refused a save inside `queueArchive` when the free room was under its new bytes times 1.3. It was taken out. A save always attempts the write
+  and lets the browser decide: on the old layout a save is one all-or-nothing IndexedDB transaction, so the browser's own `QuotaExceededError`
+  already gives "nothing written, draft kept" and the existing notice ("There isn't enough room on this device." with Save to a file and
+  Not now). The check added false refusals and a wait: (a) the 1.3 band refuses a save that would fit; (b) `estimate()` is wrong on some engines
+  (coarse, or counting more than the origin can use) and a wrong "no" cannot be got past; (c) the new bytes were counted against
+  `session.base`, which is null for a memoir that is already stored but opened another way, so a typo fix on a memoir with 80 MB of photos
+  counted all 80 MB as new and could be refused; and (d) it waited on `estimate()` for up to 2 s before every save with photos. **The hard
+  refusal is deferred until 5d shows `estimate()` can be trusted on each engine, and then only for the library layout** (where a refusal
+  before the write can save the lock and the work of a big transaction). What stays: `checkRoomForSave` (advisory, never throws, "yes" for
+  anything it cannot know, nothing calls it) and `estimateNewAssetBytes`, **fixed** so that a photo is never new when either the stored copy
+  or the session's base has it (`estimateNewAssetBytes(memoir, base, stored)`), so they are right when they are used. `assertRoomForSave`
+  and the line in the save step are gone, and a test fails if `storage-health.ts` exports anything named `assert...` or `App.tsx` names the
+  room check.
+- *Persistence ("denied" means "not persisted"; review round 1, m4).* The result of `persist()` is kept after the first successful save, and
+  a `persisted()` of `false` at launch counts too: `isPersistenceDenied`. So "denied" here means **not persisted**, whatever the reason: never
+  asked, or Chrome's silent `false` for a site it does not rate as important (Chrome gives no prompt and often says no). **Most Chrome users
+  will therefore get the 14-day reminder and the line "This device may clear your saved memoirs if it runs short of space."** That is a
+  decision: the browser may clear storage under pressure whether or not anyone said no, and a backup is the answer either way. The line
+  does not claim the person refused anything (a test checks it), and it is a plain "may", not a warning.
+- *Reminder.* `evaluateBackupReminder`: it shows when the library has changed since the latest of last backup and last share-sheet attempt, and
+  each holds the reminder off for its own time counted from itself: a saved backup and the first sight of the library for 30 days (14 when
+  not persisted), **a share-sheet attempt for 14 days (review round 1, m3)**, because it may have been cancelled in the sheet and the app
+  cannot know. The first-sight time is the new `memoir.reminder-since.v1`, written at the first launch with a memoir
+  (`ensureReminderSince`). **It is cleared whenever a loaded library is seen empty (review round 1, m1)**: Delete all in this tab, an
+  older build's Delete all, a clear that finished at launch, or the last memoir removed one by one; but not while the empty list may be
+  wrong (the library failed to load, its size is unknown, records are damaged, a Delete all is pending, the library is read-only). "Changed
+  since" is the latest memoir `updatedAt`, **measured from the last saved backup, never from a share (review round 2)**: a share may have
+  been cancelled, so a library that was never saved as a backup is still reminded 14 days after a share, edited again or not. **A library
+  with no saved backup always counts as changed** (a share alone never silences the reminder for good); with a saved backup, changes are
+  measured from it. **A time later than now plus 5 minutes counts as now (review round 1, m2)**, so a memoir saved
+  on a device whose clock ran ahead does not stay "newer than every backup" for ever. Dismissing writes the 7-day snooze. The same line in
+  Settings ignores the snooze: the snooze is for the bar. Wording: "Your last backup was 12 days ago." / "You last shared a backup 12 days
+  ago." / "Your library hasn't been backed up yet.", then "A backup keeps your memoirs safe." (or, when not persisted, "This device may clear
+  your saved memoirs if it runs short of space. A backup keeps them safe."). In Settings the second sentence "Your library has changed
+  since then." comes first.
+- *The share sheet is an attempt, not a backup.* On Android and iOS the share sheet cannot say whether a file was kept, so the flow
+  (`backup-flow.ts`, `recordAttempt`, outcome `attemptedAt`) records the attempt time and not the backup time, as the text of 3.13 says.
+  Settings keeps "Last backed up ..." as it was **and, when a share came after the last backup, adds a line under it: "You last shared a
+  backup 12 days ago." (review round 1, m7: the first build showed only the later of the two, so a share hid the time of the last real
+  backup)**. A download still records the backup time. Both are recorded only after the file was delivered. **Follow-up, not done here
+  (m3):** on iOS the share sheet's `completionWithItemsHandler` says whether the person finished or cancelled, and the Android intent
+  can say a little; passing that up would let a cancelled share record no attempt. It is native code that this container cannot build or
+  test, so the 14 days above stand in for it.
+- *Deviations from 3.12 and 3.13, with the reason.* (1) **A save is never refused beforehand** (above). (2) **No "Free space" button.** The
+  app cannot free space on the device; the text says how ("free some space on this device or remove memoirs you don't need"), and Back up
+  is the button. (3) **The reminder's baseline is first sight of a library in `localStorage`**, not `library.createdAt`: the old layout has
+  none, and v4's is the time of the migration, which says nothing about when the person started. (4) **"Changed since" is the latest memoir
+  `updatedAt`**, not `meta.lastWrite`: it is the same on both layouts and a deletion is nothing to back up. (5) **`meta.stats` is not
+  used.** The app counts with `estimateArchiveBytes` over what it holds; 8a, which stops holding everything, must switch the Settings line
+  and the large-library nudge to `meta.stats`. (6) **A share holds the reminder off for 14 days, not 30** (above).
+- *Not covered: a quota refusal of the migration, and restore and import (review round 1, m9).* The amber and red logic is for what the device
+  says about space. A migration that is refused for quota is `state().migration.blocked` and has its own wording and Try again (4a, 5a);
+  tying it to the amber and red bars is **deferred to Release B**, where the migration runs (with the switch off it never shows). Restore and
+  import are not checked beforehand either: they already handle `QuotaExceededError` and say how far they got (5b). That matches the save
+  now: nothing in the app asks the browser for room before a write; the bars only say that room is getting short.
+- *With the switch off (Release A).* Unlike the migration bars, the 5c line and bars **do show** in Release A: they read only the
+  browser's estimate and `localStorage`. Nothing creates `memoir.library` and nothing takes a lock (two tests in `library-facade.test.ts`
+  against the pre5b flows: the reads touch no database and no lock; a share-sheet backup differs from the old flow by exactly one
+  `localStorage` key). A rollback to an older build leaves three unused keys behind and loses nothing. A save now behaves exactly as it
+  did before 5c (the room check is gone).
+- *Copy review (section 7).* The list, with what was done for each item, is in section 7. The lines reworded in 5c (old -> new):
+  - the `old-delete-all` title "An older version cleared its copy" -> "An older version of Memoir cleared its copy of your library." and its
+    body "An older version of Memoir cleared its copy of your library. Your memoirs are still here. Remove them from this device too?" ->
+    "Your memoirs are still here. Remove them from this device too?" (the bar showed the first sentence twice);
+  - `old-held` `older-than-clear`: "Memoir found N memoirs that were on this device before you deleted everything, because an older version
+    was still open. Add ... back, or remove ...?" -> (first build) "An older version of Memoir was still open when you deleted everything,
+    and it still has N memoirs. Add them back, or remove them?" -> (review round 1) "An older version of Memoir saved N memoirs after you
+    deleted everything. Add them back, or remove them?" ("you deleted" is right here: it is this build's own Delete all);
+  - "could not be removed" -> "couldn't be removed" (`LOCAL_KEYS_LEFT_NOTICE`) and "could not finish" -> "couldn't finish" (the Delete all
+    refusal);
+  - the backup's incomplete line "... without a photo or recording that is missing from this device." -> (first build) "N memoir(s) is/are in
+    the backup without some photos or recordings that are missing from this device." -> (review round 1) "Some photos or recordings of N
+    memoir(s) aren't on this device, so they're not in the backup." (singular and plural);
+  - the new low-storage lines: (first build) "Room is getting low." / "Room is almost gone." and "... of room left." -> (review round 1)
+    "Storage is getting full." / "Storage is almost full." (bodies unchanged: they already said "space"), the label "Low room" -> "Low
+    storage", and the Settings line "About 2.1 GB of space left." / "No space left." / "Almost no space left."; the not-persisted line
+    "... if it runs short of room" -> "... short of space".
+  A copy test (`copy-review.test.ts`) checks every line of 5a, 5b and 5c against the docs 16 rules (no exclamation marks, the banned
+  words, sentence case, no "archive", no "you deleted" for an older build's Delete all, no sealed memoir named, buttons are verbs).
+- *Tests.* 94 new (1305 before, 1399 after, in the app suite). `storage-health.test.ts` (8 -> 44): the thresholds at both edges on a small and
+  a large quota; `navigator.storage` missing, `estimate` throwing, hanging, lacking numbers, quota 0; the advisory room check (edges, zero
+  bytes, no timeout hang) and that nothing in the module refuses a save; `persist()`; the reminder with a fake clock over weeks (30, 14,
+  changed since, a share holding 14 days, a backup 30, first sight, snooze 7 days, a snooze with a future time, the low-storage snooze
+  coming back at a worse level); `latestChange` and a future time; `pickLibraryBar` and `planStorageUi`; the status lines.
+  `storage-effects.test.ts` (17, new in review round 1, extended in round 2): each effect of `App.tsx` against fakes: `persisted()` at launch and `persist()`
+  after a save (granted, denied, cannot say, an answer that came late), first sight (one memoir is enough, not moved by later looks), a
+  library seen empty forgets it and each doubt that stops that (count unknown, damaged, load failed, Delete all pending, read-only),
+  Delete all, the attempt recorder, what the screen takes from a backup outcome (a share, a download, a failure, a refusing store), the
+  dismissals per bar, the room read, the plan reading its first-sight time from the store, and the focus moves (with `preventScroll`).
+  `storage-health-copy.test.ts` (10), `copy-review.test.ts` (10), `ui/storage-health-ui.test.ts` (13: roles, no focus, buttons, both Settings
+  lines, no live region on the low-storage line, the heading's id), `storage-health-wiring.test.ts` (1), `save-problem.test.ts` (+2),
+  `backup-flow.test.ts` (+3: the share sheet records an attempt, a download a backup, the attempt only after delivery),
+  `library-facade.test.ts` (+2, Release A). **`App.tsx` still has no DOM test harness.** What remains in it is wiring: which function is
+  called and with which setter. `storage-health-wiring.test.ts` is the one source-contract test left, and asserts only that `App.tsx` calls each
+  function of `storage-effects.ts` and never names the room check. (The first build had eight string matches on the source; three behaviour
+  changes passed all eight and a rename failed them.)
+- *Mutation runs.* About 80 changes to the code and the copy in the first build, all caught, and in review round 1 forty-seven more against
+  the effects and the new rules, one at a time, each run against its tests and restored. Caught: first sight only above 1000 memoirs, an
+  invented first-sight time, an empty library that keeps its first sight, an unsettled empty list that clears it (five doubts, each on its own),
+  Delete all that keeps it, an attempt recorded as a backup, a failed backup applied, the attempt, the backup time or the snooze not given,
+  low-storage dismissal on the wrong snooze or level, a late room answer applied, the launch read inverted, the answer to `persist()` ignored,
+  focus moved from anywhere, focus taken from elsewhere, focus restored when the bar did not have it, the share holding 30 days or not at all,
+  a future change time kept or the skew not allowed, the shared line always shown, `estimateNewAssetBytes` ignoring the stored copy or the base,
+  a live region back on the Settings line, the shared line dropped, the heading without id or as a tab stop, and nine in `App.tsx` (the room
+  check back, and each call to `syncReminderSince`, the attempt recorder, `applyBackupOutcome`, Delete all's forget, `dismissBar`, both focus
+  moves and the persist question removed). **Two did not fail and are the same program:** the plan reading `readReminderSince() ?? lastBackupAt`
+  (a backup already counts from its own time, so using it as the first-sight time changes nothing), and a no-op edit to `describeSharedStatus`.
+  The plan can no longer be given a first-sight time by `App.tsx` at all (`planStorageUiFromStore` takes none).
+- *Review round 2 mutations.* Fourteen more, all caught (a fifteenth, reverting the baseline for a library with no saved backup to first sight,
+  is caught by the test of a never-backed-up library untouched since first sight that shares once and is reminded on day 14 and not before) (the four call-site changes of the review, as the closest equivalents now that the
+  call sites hold no made-up values: the load-failed flag fixed to true, the two outcome fields swapped, the dismissal fixed to the reminder bar,
+  and the list reduced above 1000 memoirs; a share hiding changes, the baseline with no first sight or none at all; focus without
+  `preventScroll` in both moves; the timeout missing on `estimate()`, on `persisted()`, not passed on by `readSpaceStatus`, and the two
+  questions asked one after the other). The call-site ones are caught by the one source-contract test, which now pins the exact argument text of
+  `syncReminderSince`, `dismissBar`, `onNotNow` and `recordBackupOutcome`; that is the weakest kind of test, kept to the four calls that
+  carry state.
+- *Not done, on purpose.* A switch in Settings to turn the reminder off (open question: 3.13 says "never blocks", the snooze is the
+  only control); the privacy sentence in Settings (5a to 5c wrote no new sentence about what is stored, so there was nothing to review;
+  `privacy.ts` is untouched); a toast or a second line when a save is refused (it is the browser's refusal and the existing notice words it);
+  the restore's line "renamed ... new id" in `describeRestoreOutcome`, which predates 5b and still says "id" (seen, left); the iOS
+  and Android native change for the share result (above); the thresholds themselves, which wait for device numbers (below).
+- *For 5d (done in Chrome; the other engines need a device, see As built (5d)).* Print `estimate()` usage and quota and `persisted()` on each engine and each store (Chrome, Safari, Firefox, Electron,
+  both WebViews): they settle whether 70% / 90% and 200 / 50 MB are right, in particular on iOS (where `estimate()` may be coarse or
+  missing) and where a quota is a share of free disk (the absolute lines only matter on small quotas). Also print how long
+  `estimate()` takes and whether it is right after a large write: both decide whether the refusal before a write (deferred above, library
+  layout only) can ever be turned on. **Neither `checkRoomForSave` nor `estimateNewAssetBytes` is used by anything in Release A** (no
+  save calls them, nothing in the UI shows them): they are written, fixed and tested, and wait for this decision, so 5d is where they
+  first run against a real browser. The amber and red read waits on `estimate()` for at most 2 s, but no save waits on it.
+- *For Release A (6).* In the rehearsal: simulate a small quota (devtools "Simulate custom storage quota") and see amber and red, and that a
+  save is still attempted and the browser's own refusal gives the existing notice; set the three `localStorage` keys by hand to see the
+  reminder at 30 days (14 after a share, 14 when not persisted); check on Android and iOS that the share sheet records an attempt, shows
+  "You last shared a backup ..." and does not change "Last backed up"; check that an older build ignores the new keys. For 8a:
+  `meta.stats` replaces the count in `App.tsx` (see deviation 5).
+
+**As built (5d)** (`storage-check/` in `app/src/memoir/`: `StorageCheckEntry.tsx` (lazy), `StorageCheckPage.tsx`, `route.ts`, `scratch-names.ts` (new),
+`scratch.ts`, `scratch-env.ts` (new), `leftovers.ts` (new), `plan.ts` (new), `real-look.ts` (new), `checks.ts` (new), `memoirs.ts` (new),
+`library-check.ts` (new), `run.ts` (new), `measure-core.mjs` (shared with `tools/storage-measure/measure.mjs`), `fake-scratch-idb.ts`; `main.tsx`;
+`app/scripts/storage-check.mjs` (new); tests in `run.test.ts` (new), `checks.test.ts` (new), `plan.test.ts` (new), `leftovers.test.ts` (new),
+`scratch.test.ts`, `measure-core.test.ts`). The places where the build chose, what it measured, and what still needs a device. A first, smaller page (the 4
+size steps and the lock test) was in the line this branch came from; this phase extended it. Review round 1 changed several things below (the
+shadowing of the page's globals, the room rule, the cleanup in the app, the look at the real databases, the memory figures); they say so.
+
+- *Entry.* Only on load with `#storage-check` (`route.ts`, an exact match on the hash); `main.tsx` decides once, so the running app never
+  opens it, and a `hashchange` or `popstate` away from the page reloads into the app. The page is a lazy chunk (`StorageCheckPage-*.js`, 51.7 kB,
+  18.5 kB gzip) and is not loaded in a normal launch. Nothing in the app links to it. The one thing the app does for it is the cleanup below.
+- *Scratch only.* Every database the page opens is one of the `memoir.storage-check*` names. `scratch-names.ts` holds the names and a guard that refuses to
+  open or delete any other name (the real `memoir.client` and `memoir.library` are named in that file only; a source-contract test pins this).
+  The library code is run on **stand-ins**: `createRenamingFactory` maps `memoir.client` to `memoir.storage-check.client` and `memoir.library` to
+  `memoir.storage-check.library` beneath the guard (any other name throws); `localStorage` is an in-memory `Storage` (`createMemoryStorage`); and the Web
+  Lock names get the prefix `memoir.storage-check.` (`createTimedLocks`, which also times queue, grant and release, and takes both forms of `request`).
+  On open the page lists databases (where `databases()` exists) and deletes every scratch one it finds, plus the ten known names where listing is
+  missing; after each section it deletes again and prints how many requests were made.
+- *The page's own globals are shadowed during the library check (round 1, MAJOR).* The first build passed the stand-ins to the migration and the facade
+  and called that "scratch only after the migration". That was wrong: the facade goes to the **old layout** whenever its look at `memoir.library` is not
+  "authoritative" (an open error, or the 5 s timeout of `lookLibrary`), and that path (`readArchiveWithReportLockHeld`, `updateArchiveLockHeld`,
+  `assertNoClearPending` in `storage.ts`) reads `window.indexedDB`, `window.localStorage` and `navigator.locks` itself. The reviewer made the look fail,
+  and the backup read the person's real memoir, the restore ran the old restore on the real `memoir.client` without the app's lock, and with no real
+  database present it created `memoir.client`. Now, for the whole of `runLibraryCheck`, `shadowGlobals` replaces those three properties on the page's
+  `window` and `navigator` with the renaming factory, an in-memory storage and the prefixing Web Locks, and puts each back in a `finally` (an own
+  property is redefined as it was, an inherited one is just deleted; checked in Chrome: during the run `window.indexedDB` is not an `IDBFactory` and
+  `navigator.locks` is an own property, after it the descriptors are the original ones). So even the legacy path lands in the scratch databases, and
+  a name that is not the app's two is refused. On top of that the backup and restore stop, and say so, when `facade.state().mode` is not `v4` after
+  `start()` (they would be measuring the old layout), and the facade is waited on (`whenIdle()`) before the scratch databases are deleted. The test
+  makes the scratch library's no-version open fail after the migration and asserts that nothing opens, creates, reads or deletes `memoir.client` or
+  `memoir.library`, that no database exists afterwards, that the page's `localStorage` is neither read nor written, and that the page's properties are
+  the very objects they were; it fails without the shadowing, and a second one fails if the globals are not put back. Without a `scope` (the page's
+  `window` and `navigator`, read once in `browserEnv`) the library check does not run.
+- *The one look at the real databases* (`real-look.ts`, read only): `plainOpen(name)` opens with no version and aborts in `upgradeneeded`, so a database
+  that is absent stays absent; the answer is printed next to `indexedDB.databases()` with the verdict complete, INCOMPLETE (a database that opens but is
+  not listed) or STALE (listed but absent), and `peekLibraryMeta(..., {trustListing: false})` shows what the facade would see. The listing is read again
+  after, and a WARNING is printed if the look changed it. **Round 1 narrowed it (minor 1):** an aborted open of a database that does not exist can still
+  leave an empty version-1 database behind on some engines, and for `memoir.client` that breaks the old layout (`openArchiveDatabase` then opens at v1
+  with no `upgradeneeded`, the archive store never exists, every old-layout save fails). So `memoir.client` is opened only when `databases()` lists it, an
+  unlisted `memoir.library` only when `memoir.client` is listed (the INCOMPLETE case that matters), and where there is no usable listing the look does
+  only what the facade does, the aborted open of `memoir.library`, and never `memoir.client`. On a fresh profile that means nothing is opened and the
+  report says "nothing to compare". The page deliberately does **not** read `getLibraryFacade().state()`: that would start the app's facade, which
+  opens the real databases (and, on the old layout, can write); the look above is the read-only equivalent.
+- *Room for the checks (round 1, MAJOR 2).* The checks write to the person's own quota. A tab killed by the OS during the size probe can leave up to
+  120 MiB (160 MiB with the checkbox) behind, one killed during a migration about twice the old record (about 250 MB at 120 memoirs). So
+  before the estimate check, the library measurement, the migration check and the size probe, `plan.ts` works out the most the check will write, prints it
+  with the quota and usage from `estimate()`, and lets the check run only if the room left is at least 3 times that. A check that does not fit is made
+  smaller (the memoir count steps down 120, 100, 50, 25, 10, 5; the size probe drops its largest steps) and says so, and one that cannot be made to fit
+  is "NOT RUN" with the numbers. Where `estimate()` gives no quota there is nothing to compare: the page asks (`window.confirm`) and no answer is no.
+- *Cleanup of leftovers (round 1, MAJOR 2).* Leftovers stay until the page is opened again, which may be never, so after a launch the **app** removes
+  them: `main.tsx` calls `scheduleScratchLeftovers`, which waits 8 s and an idle callback and then asks `indexedDB.databases()` for names that are
+  `memoir.storage-check` or `memoir.storage-check.*` and deletes those through the guard. It never opens a database, never guesses a name (where there is
+  no `databases()` it does nothing at all), and cannot name the real two (the guard throws, and the test hands it a listing that names them). It leaves
+  everything alone while a storage-check page is open anywhere (that page holds the Web Lock `memoir.storage-check.page-open`; the cleanup asks with
+  `ifAvailable`). It is `leftovers.ts`, which imports only `scratch-names.ts`, which imports nothing at run time; a test pins both import lists. In
+  Chrome with 30 MB in a `memoir.storage-check.wall` and lookalike and other databases beside it: at 3 s after launch nothing had changed, at 11 s the
+  scratch ones were gone and the others stayed, the storage-check chunk was not requested, and the one long task of the launch (87 ms at load) had no
+  companion near 8 s. The page also asks for every scratch database to be deleted on `pagehide` (not when the page goes into the back/forward cache), best
+  effort, and each section still deletes its own in a `finally`, on Stop and on errors.
+- *What the page runs* ("Run everything", in this order, or each part alone; "Stop" ends at the next step): the cleanup and the lock test (six
+  behaviours; the page itself holds one lock, so `locks.query()` shows `held 1`); `estimate()` and `persisted()`; the listing check, on the real
+  databases and on a scratch database that is created, closed, upgraded and deleted; the 5c check (`estimate()` timed five times, then a 32 MB random
+  write sampled at 0, 250, 1000 and 3000 ms and again after deleting it, `judgeSpace` and `checkRoomForSave` against the live numbers); the
+  measurement of today's layout against the new one (before the migration check: see the open question below); the migration of a scratch copy of an
+  old record (N memoirs of 10 photos, 100 to 107 KB each) with reconcile off, on the Web Lock and again on the lease; `facade.backup()` and `facade.restore()` on the
+  migrated scratch library (the real `runLibraryBackup` and `runLibraryRestore`), the restore **twice** (round 1, minor 3): into the library that already
+  has every memoir (the merge finds each unchanged and writes nothing) and, after `facade.deleteAll()`, into the emptied library (every memoir is
+  written); and the value-size wall. The scratch migration stops at the migration module and builds the facade over the migrated library, because the
+  facade cannot be pointed at scratch before the migration (`storage.ts` reads the globals); the shadowing above is what makes that path safe too.
+- *Memory figures (round 1, minor 2 and 4).* The migration run now samples the JS heap too (before it, after a collection, and the highest sample). The
+  baseline before the backup is the figure after a collection with the library read as the app reads it, and **it does not contain the library**: the photo
+  strings sit outside `usedJSHeapSize` (8 MB there against about 27 MB held), so the lines say it is the baseline for the rises, not the size of the
+  library. The sampler is a 50 ms timer, so a peak inside one long synchronous stretch (a stringify, a clone, the parse of the file) is missed: every peak is
+  "at least that high". The script therefore also samples the resident memory of the **page's renderer process** (the largest `--type=renderer` process
+  of the profile), beside the sum of all the browser's processes, which is the less specific figure and is kept for comparison.
+  `measureUserAgentSpecificMemory` was not used (it needs a cross-origin isolated page).
+- *The wall.* 8, 16, 32, 64, 96, 120 and 128 MiB (the sizes are an input of `run.ts`); 160 MiB is the opt-in checkbox; it stops at the first failure.
+  It writes one string with one byte a character (the shape of the app's record) and then one typed array, because the two clone differently.
+- *Output.* A text area with plain lines, a "Copy results" button, and `data-state` and `data-finished` on `main` for the script.
+- *The script.* `app/scripts/storage-check.mjs` (not in `npm test`). Run it from `app/`: `npm run build && NODE_PATH=$(npm root -g) node
+  scripts/storage-check.mjs --memoirs 120 --heavy` (Playwright is a global, as in the other scripts; nothing is installed). It serves `dist` on
+  127.0.0.1, starts a plain `chrome --headless=new` with a temporary profile, `--enable-precise-memory-info` and `--js-flags="--expose-gc"`, drives it over
+  CDP, clicks the button, waits for `data-state=ready` and writes the text area to `--out` with `# ` header lines (browser version, time taken,
+  quota note, and the page's renderer process and all processes, from `/proc`). Flags: `--memoirs N`, `--heavy` (the 160 MiB
+  step), `--quota MiB` (CDP `Storage.overrideQuotaForOrigin`), `--only quick|migration|library|wall`, `--out`, `--dist`, `--chrome`,
+  `--playwright-launch` (let Playwright start the browser), `--timeout-minutes`. `--browser firefox|webkit` is passed to Playwright and
+  only works where those browsers are installed (here they are not).
+- *Where the run differs from the text.* (1) **The wall depends on how Chromium is started, and which way a person's profile goes is not known.** In
+  these runs a plain `chrome --headless=new --user-data-dir` (what the script starts) refused a value of 128 MiB and saved 120 MiB, and a Chromium
+  started by Playwright (a persistent context, or `executablePath`) saved 160 MiB; a Playwright launch with an in-memory profile refused 127 MiB (once, by
+  hand). The reason is not known and the page does not say which is "real Chrome": it prints what it saw, and the error text of a refused put
+  (`... too large (size=134217776 bytes, max=133169152 bytes)`) names the limit the browser itself reports, 127 MiB, and is the thing to believe where a put
+  fails. (2) A forced low quota (`--quota`) is accepted by CDP and has **no effect** in this headless Chrome 158 (`estimate()` and writes are unchanged, from the
+  page's session; the browser session answers "Internal error"); the script prints a WARNING line when the quota did not show. A low quota has to be
+  simulated in headed devtools ("Simulate custom storage quota"), which is Release A's rehearsal; the room rule above was tested in node with small quotas
+  instead.
+- *Round 2 (final review, no MAJOR left; five changes).*
+  (1) **The shadow is verified and all-or-nothing.** After `shadowGlobals` has set the three properties it reads them back through `window`, `globalThis` and `self`
+  (`indexedDB`), `window` (`localStorage`) and `navigator` (`locks`); the page hands over those aliases as `scope.aliases`. If any of them is not the stand-in (a
+  property that cannot be replaced, a setter that ignores it, a proxy), or a later `defineProperty` throws, the ones already set are put back and the check
+  **refuses to run** ("NOT RUN: ... still answer(s) with the page's own ..., so the library check was not run"), before anything is opened. Each restore step is in
+  its own try/catch so one that cannot be undone does not stop the others. **Delete all** (the emptied restore) is called only after a fresh look at the scratch
+  library (`peekLibraryMeta`, not trusting the listing) says it is authoritative and `facade.state().mode` is `v4`; otherwise that step says "not run" and why.
+  (2) **The look at the real databases opens an unlisted `memoir.library` only when `memoir.client` holds the sentinel**, which is what the facade's `lookLibrary`
+  does (its `isSentinel` and `peekOldRecord`, now exported and used by `real-look.ts`). So the page reads one thing it did not before: the old record in
+  `memoir.client`, only when that database is listed and the library is not, to ask whether it is the small marker the migration leaves; it keeps nothing, and the
+  intro text of the page says so. Otherwise an unlisted library is not opened at all (an aborted open still creates nothing, but there is no reason to try).
+  **A stuck state recorded, not fixed:** an engine that keeps an empty version-1 `memoir.library` after an aborted open leaves `peekLibraryMeta` saying "absent" while
+  `createLibraryStore.connect` opens it at v1 (no upgrade runs) and fails on the `meta` store. `connect` is not changed: reopening at a higher version would put the
+  database above `LIBRARY_DB_VERSION`, and every later open at that constant would then fail with a VersionError; that cannot be tested well against the fake, so it is a
+  Release B item (the risks table in section 6, and a comment above `connect` in `library-store.ts`).
+  (3) **A known quota with no usage is "room unknown"** (`known: false`, "storage.estimate() gave no usage"), so the person is asked; before it counted usage as 0.
+  (4) **Waits between the heavy steps.** After the library measurement, the migration check and each wall probe the page (and the script) read `estimate()` until the
+  usage is back near what it was before the step, every 500 ms for at most 30 s, and print the wait ("usage after the migration check: back to X at once", or
+  "still N MB above the M MB it was before, after 30000 ms"). The waiting is `waitForUsageBackTo` in `plan.ts` (sleep injectable; the Stop button is honored).
+  (5) **A caveat on the cleanup of leftovers.** Where an engine has `indexedDB.databases()` but no Web Locks (Safari 14 to 15.3), the app's cleanup cannot see that a
+  storage-check page is open, so it can delete the scratch databases of a check that is running. And where Web Locks exist, the `ifAvailable` test is not atomic with the
+  delete: a page opened in between can lose its scratch databases the same way. Both cost only scratch data (the guard still refuses the real two); the check
+  then reports errors and is run again.
+- *Main bundle (round 1, minor 5).* The main chunk grew from 507.26 kB to 509.60 kB (+2.34 kB; gzip 159.82 to 160.69, +0.87 kB). About 0.7 kB of that is
+  code that the app does not call but that the page imports from modules the main chunk already holds, so the bundler keeps those exports instead of dropping them:
+  `checkRoomForSave` and `SAVE_COST_FACTOR` and the four `SPACE_*` thresholds (`storage-health.ts`; `judgeSpace` uses the thresholds anyway), `createArchiveStore` and
+  `toStorableMemoirs` (`storage.ts`), `LEASE_MS` (`library-lease.ts`). They cannot be moved out without moving the modules, so they stay and are listed here. About 1.6 kB is
+  the cleanup of leftovers (`leftovers.ts`, `scratch-names.ts` and the guard in it), which has to be in the main chunk. No measurement code is in it (the build output was
+  searched for `measureLibrary`, `runValueSizeProbe` and `chooseWithinRoom`: none), and at launch the only work is registering one timer.
+  **After round 2:** the main chunk is 509.62 kB (gzip 160.71, +0.02 kB on round 1: the exported `peekOldRecord` is the only thing in it), the lazy chunk of the page 54.94 kB (gzip 19.48).
+
+**Results (Chrome headless)** (Chrome 158.0.8127.88 on Linux, 4 cores, 16 GB, a fresh profile, plain `chrome --headless=new` over CDP, after round 2;
+the outputs are `r1-120-heavy.txt` and `r1-migr-25|50|100|120.txt` of the runs, not kept in the repo). Desktop numbers: a phone is 3 to 10 times
+slower and has less memory.
+
+| Item | Result |
+|---|---|
+| `navigator.locks` | present and all six behaviours work (exclusive, `ifAvailable` refused while held, shared refused while exclusive, granted after release, queue in order, abort by signal) |
+| `estimate()` | 0.3 to 0.6 ms a call (median 0.3 ms); quota 10240 MB, usage 0.0 MB on a fresh profile; `usageDetails` empty; `persisted()` false (1.7 ms) |
+| `estimate()` after a large write | a 32 MB random value showed as +32.1 MB (100%) at 0, 250, 1000 and 3000 ms, and +0.0 MB at once after deleting it |
+| `estimate()` after deleting a large library | **once it did not follow**: after a migration check had written and deleted about 250 MB, `estimate()` still read 180 MB in use, 17 s later (until the next check created a database); a run of the same check alone read 0 at once. Not explained. **Round 2 (waits, 120 memoirs, heavy):** after the library measurement usage was back at 0.0 MB at once; after the migration check it was still 94.3 MB above the 0.0 MB it was before, after the whole 30 s; the two wall probes then took that stale 94.3 MB as their baseline ("back at once"); the library measurement of that run read "on disk" 123.3 MB (86 MB it wrote, 37 MB more: the figure of the deleted old database still counted); at the end of the run, and 5 s later, usage read 0 MB (the script's new header line). So Chrome kept counting deleted data for well over 30 s and then let go; the cause is still not known (a collection through CDP, a `deleteDatabase` of a missing name and `databases()` did not clear it; a guess that the backup file's Blob is held was not confirmed and is not claimed). |
+| `checkRoomForSave` against the live numbers | 1 MiB fits, just under free/1.3 fits, exactly free is refused; 0.6 to 3.2 ms |
+| 5c thresholds on this quota | 70% and 90% decide; the two absolute lines (200 and 50 MiB free) decide only below a quota of 666.7 MB and 500 MB |
+| `indexedDB.databases()` | on a fresh profile empty, so nothing was opened (see the look above); a scratch database is listed at v1 when created, still at v1 closed, at v2 after an upgrade, not listed after delete |
+| Migration of a scratch old record, 25 / 50 / 100 / 120 memoirs (old record about 25 to 122 MB) | Web Lock path 522 / 1106 / 2085 / 2386 ms, lock held 463 / 1053 / 2032 / 2332 ms; a save asked for in the same tab waited 263 / 861 / 1663 / 2183 ms (4a's design: the lock is held for the whole run); longest gap between two fenced transactions 232 / 383 / 469 / 489 ms; longest stall of the main thread 69 / 95 / 219 / 277 ms; reading the old record is 285 to 656 ms of it |
+| Same on the lease (no Web Lock) | longest gap 215 / 401 / 418 / 439 ms; that is 0.4% of the 120 s lease at 120 memoirs |
+| Migration memory (JS heap, sampled every 50 ms) | before 5.6 to 6.4 MB; highest +57 / +119 / +183 / +258 MB over it (one run: at 120 memoirs the heap reaches 264 MB) |
+| `facade.backup()` | file 19.3 / 38.6 / 77.1 / 92.5 MB in 379 / 711 / 1932 / 1929 ms |
+| `facade.restore()` into the library that has it | 1249 / 2332 / 4488 / 5683 ms, every memoir "unchanged" (nothing written: the cost of reading the file) |
+| `facade.restore()` into a library emptied by Delete all | 1373 / 2656 / 5294 / 6814 ms, every memoir added (about 20% more time than the no-op restore) |
+| Memory (JS heap, after a collection, sampled every 50 ms: peaks are at least this high) | baseline 7.6 to 9.4 MB (does not contain the library's photo strings); backup peak +43 / +63 / +104 / +102 MB; restore peak into the library that has it +78 / +144 / +273 / +310 MB, into the emptied one +82 / +147 / +274 / +319 MB |
+| The page's renderer process (resident, 200 ms samples; the script's header) | about 150 MB before, highest 438 / 675 / 1019 / 1486 MB for the four sizes (migration check alone; that includes the 25 to 122 MB the page builds and holds as the old record); 1393 to 1639 MB in a full run with the 160 MiB step |
+| All the browser's processes together | 1.0 GB before, highest 1319 / 1725 / 2197 / 2490 MB (migration check alone), 2.6 to 2.7 GB in a full run |
+| Value-size wall | 120 MiB saved, 128 MiB failed with `UnknownError: The serialized keys and/or value are too large (size=134217776 bytes, max=133169152 bytes)`; string and typed array alike; 160 MiB is not reached; none under a Playwright launch (see above) |
+| Forced quota (CDP) | no effect in headless 158 (see above) |
+| Time of the whole run, 120 memoirs, heavy | 45 s before the waits; 84 s with them (the 30 s wait after the migration check, and the two wall probes) |
+| Launch with 30 MB of scratch leftovers | removed 8 to 11 s after launch by the app; no request for the page's chunk; no long task near it |
+
+- *What the numbers say.* (1) **Lease renewal:** no stretch without a fenced transaction came near a lease, even at 120 memoirs (the longest
+  gap is 0.5 s against 120 s). A phone 10 times slower is still 5 s; the open question of 4a ("does any plan or hash take longer than a lease") is
+  **answered for Chrome desktop** and stays open for a phone. (2) **Migration lock hold:** about 2.3 s at 120 memoirs (a 122 MB old record, which
+  is the size of the wall), so a save in the same tab waits as long as the run does; a phone could make that tens of seconds. The per-batch lock
+  that would fix it is 4a's to change and is still B's decision. A library bigger than the wall cannot exist in the old layout in a
+  wall-enforcing profile, so 120 memoirs is the largest old record this page needs to try. (3) **Memory:** the migration reads the whole old record
+  (+258 MB of JS heap at 120 memoirs, 122 MB of it the record). The backup file is built whole (+102 MB of heap, 92.5 MB of file). **A restore reads the whole
+  file and parses it before it merges anything, so its peak does not depend on whether anything is written:** +310 MB into a library that already has every
+  memoir and +319 MB into an emptied one, and the emptied one takes about 20% longer. The first build measured only the no-op restore, which is the same
+  read; the figure holds, but it was not "a restore" until the emptied one was measured too. The heap figures leave out the photo strings and the
+  blobs, and the sampler misses peaks inside a synchronous stretch, so the renderer's resident memory (1.5 GB at 120 memoirs, of which the page's own copy of the
+  library is a part) is the figure to compare with a phone's limit. Both fit a desktop and are what to look at on a phone (jetsam), see "needs a device".
+  (4) **`estimate()`** was fast, exact and immediate after a write in Chrome, so nothing here rules out the refusal before a write for the library layout; but
+  Chrome is the engine where it was always trusted (2.1 and 3.12 say Safari and the WebViews are the doubtful ones), and **it did not follow once after a large delete**
+  (above), which would make a refusal that is built on usage too strict for a while after a Delete all or a restore; that is one more reason to keep the decision
+  deferred. (5) **Thresholds:** nothing here changes the 5c thresholds (70% and 90%, 200 and 50 MiB free): on a 10 GB quota the percentages decide, and the
+  absolute lines are for small quotas that this run could not simulate. **The decision of 3.12 stays as built in 5c** (no refusal before a save).
+- *For 5d, item by item* (the list of the 5a to 5c "For 5d" bullets, the risks table and rehearsal step 4):
+  - `estimate()` usage, quota, timing and `persisted()` per engine (5c): **done in Chrome only**; Firefox, Safari, Electron and both WebViews need a device.
+  - Is `estimate()` right straight after a large write, so the refusal before a write can be turned on (5c, 3.12): **done in Chrome only** (yes, after a write; not
+    reliably after a large delete); the other engines need a device, and the answer there is what turns the refusal on or leaves it off.
+  - `checkRoomForSave` against a real browser (5c): **done in Chrome only**; the page prints it on every engine it runs on.
+  - `indexedDB.databases()` beside a plain open and the listing's completeness (4b, rehearsal step 4): **done here** for the mechanism (the page prints both and a verdict,
+    and tests detect an incomplete listing); on a real, migrated library on each engine it **needs a device** (Chrome's fresh profile has no real database to compare, so
+    nothing was opened there), and on an engine where an aborted open leaves a database behind the page now avoids `memoir.client` altogether.
+  - The facade's look at the library flag (`peekLibraryMeta`): **done here**, printed beside the listing where the library exists. The page does not read `getLibraryFacade().state()` (see above).
+  - Backup memory peak through `facade.backup()` (5b): **done in Chrome only** (JS heap with its limits, and the renderer's resident memory); a phone's kill threshold **needs a device**.
+  - Restore memory (5b): **done in Chrome only**, into a library that has the file and into an emptied one; same.
+  - Migration lock hold on a large library and the wait of a save (4a, 5a): **done in Chrome only**; a phone **needs a device**.
+  - Lease renewal gaps, whether any plan or hash outlasts a lease (5a): **done in Chrome only** (0.5 s of 120 s); a phone **needs a device**.
+  - Memory of the migration's read of the whole old record (5a): **done in Chrome only**, sampled this time (JS heap +258 MB at 120 memoirs, peaks at least that high; the renderer's resident
+    memory in the table); a phone **needs a device**. (The first build marked this done without sampling the heap during the migration.)
+  - Electron packaged build on `file://`: locks, `estimate()`, IndexedDB (risks table): **needs the packaged app** (open the page by `location.hash='#storage-check'; location.reload()` in its devtools).
+  - Safari, Firefox: **need those browsers** (not installed here; the script's Playwright path would run them).
+  - Android WebView: **needs a device** (it is Chrome's engine, so the same wall is expected; the page is how to check).
+  - iOS WKWebView (no 127 MiB wall known, `estimate()` coarse or missing, Web Locks missing before iOS 15.4): **needs a real phone** with an inspectable build.
+  - The value-size wall: **done in Chrome only** (127 MiB), with the note that the way the browser is started changed the answer and which one is a person's profile is not known.
+  - A forced low quota to see amber and red: **not done here** (CDP override has no effect in headless 158); **Release A's rehearsal** in headed devtools. The room rule's behaviour on
+    a small quota is covered by tests in node.
+  - Whether `persisted()` is true on an installed app: **needs a device** (it was false here, as expected for a page that never called `persist()`).
+- *Mutation checks* (each applied, the tests run, the file restored). First round, twelve: the guard stops refusing a real name; the Web Lock names lose their prefix;
+  cleanup ignores the listed names; `plainOpen` does not abort `upgradeneeded`; the migration given the page's `localStorage`; the facade given the page's `localStorage`; a raw
+  `indexedDB` handed to the migration check (source contract); the hash route matching by prefix; an incomplete listing not noticed; a flat `estimate()` believed; the look
+  deleting an absent database; and the migration check leaving its scratch databases behind, which survived the first run and is caught since an assertion that they are
+  deleted afterward was added. All twelve caught. **Round 1, sixteen more, all caught:** the shadow does nothing (3 tests, among them the one that makes the look fail); no put-back
+  (3 tests); the mode check removed (the backup then runs on a legacy facade: caught by the same test); the check not wrapped in the shadow (2 tests); the leftovers cleanup skipping the
+  guard (4 tests); the cleanup guessing a name where there is no `databases()`; the cleanup ignoring an open storage-check page; the app never scheduling the cleanup (source
+  contract); the migration check, and the size probe, ignoring the room rule; no room figure counting as a yes (2 tests); the room factor 1 instead of 3 (6 tests); leaving the page
+  deleting nothing; and three on the look: `memoir.client` opened when not listed, an unlisted library opened with no client listed, and `memoir.client` opened where there is no
+  listing. (One of the sixteen first survived because the mutation was a no-op I wrote by mistake; rewritten, it is caught.)
+  **Round 2, twelve more, all caught:** the shadow not read back (2 tests); the aliases not checked (2); no roll-back when a `defineProperty` throws (1); no roll-back when the
+  read-back fails (2); a refusal not reported (1); Delete all without the fresh look (1); the page not giving the aliases (source contract, 1); an unlisted library opened
+  whenever the client is listed (1); the sentinel read when the library is listed too (survived until an assertion on the number of opens of `memoir.client` was added; then caught);
+  a quota without usage counted as 0 (1); no wait after a check (2); a wait with no cap (the test then never ends: it was stopped by a timeout, so this one is "caught" only
+  as a hang).
+- *Open questions.* (1) Why `estimate()` stays high for 30 s or more after a large delete, sometimes (above; round 2 saw it after the migration check, 94.3 MB, and not after the library measurement), and why a first diagnostic run read 0 at once: the page prints the usage in the room lines so that a run shows it; the library measurement was moved
+  before the migration check in "Run everything" because it reads usage before and after its writes and got a negative "on disk" figure from the stale reading. (2) Whether a person's
+  Chrome profile has the 127 MiB wall (above). (3) The script cannot answer the page's yes/no question: where `estimate()` is missing, a script run skips the checks that ask ("NOT RUN").
+- *Not done, on purpose.* Streaming the wall probe to find the exact byte limit (the page says "between 120 and 128 MiB"; `measure.mjs --sizes` takes other sizes); a run of the whole facade
+  (`getLibraryFacade()`) on scratch (the legacy paths in `storage.ts` read the page's own databases; they are shadowed during the check, but the page still does not start the app's facade);
+  `measureUserAgentSpecificMemory`; a persistent history of results; changing any threshold or turning on the refusal before a write.
+- *For Release A (6) and B (7).* Run the page on each engine in the rehearsal, with the same `--memoirs 120` shape as above, and keep the output beside the A version id.
+  B's review of the device numbers is this list: what is "needs a device" above has to be filled, or accepted as unknown, before B ships.
+
 ### 4.3 Memory
 
 Today the app holds every photo of every memoir (about 1 MB per 10-photo memoir; 0.37 GB at 365). Target:
@@ -1323,6 +2471,254 @@ corrupt spare copy. For each:
 
 Run a few hundred seeds in CI and a few thousand on demand (`MEMOIR_FUZZ_SEEDS=5000`).
 
+**As built (4d)** (`library-fuzz-gen.ts`, `library-fuzz.ts`, `library-fuzz-cli.ts`, `library-fuzz.test.ts`, `scripts/fuzz.mjs`). The
+fuzz runs the real code on the in-house fake browser: the current `storage.ts` (P1a) and the vendored step 2 and step 1 builds
+as the old side, and the migration, the imports, Delete all, the lease and the library as the new side.
+
+- *Running it.* `npm test` runs 50 seeds in each lock mode (about 15 s; Web Locks present, and `navigator.locks` missing, which
+  puts the lease in charge). `MEMOIR_FUZZ_SEEDS=N` and `MEMOIR_FUZZ_START=S` change that. A long run is
+  `npm run fuzz -- --seeds 5000 --start 1`, with `--lock locks|lease`, `--actions N` (a fixed length), `--stop N` (stop after N
+  failing seeds, default 5), `--no-shrink`, `--no-stories` and `--verbose`. It prints a line per hundred seeds, then the totals and
+  what the run covered (import totals, migration origins, answers, crashes by action). A failing seed prints the seed, the lock
+  mode, the invariant that broke, a command that replays it (`npm run fuzz -- --seeds 1 --start <seed> --lock <mode>`, with
+  `--no-stories` and `--actions N` when the run had them) and the **minimal action trace**: the scenario is shrunk by dropping actions, trailing ones first, one at a time, keeping every drop that
+  still fails with the same invariant, and each line of the trace shows the action, what it returned and the state after it.
+- *A seed replays exactly.* The world owns the clock: a fake global `Date` (`Date.now()` and `new Date()`, which the old builds stamp
+  archives with), `setTimeout` and `crypto.randomUUID` are driven by the run's own clock, and a timeout fires only when a step moves
+  that clock. A page that crashed is not drained for a number of event-loop turns: whatever it still has queued keeps the browser epoch
+  it started in and cannot reach the browser that comes back. A test (`library-fuzz.test.ts`) runs five seeds, one with crashes, twice
+  in both lock modes and compares the whole trace and the counts. Before this, a real `new Date()` in the old builds and real
+  timeouts made a few seeds in a hundred end differently between runs. Because a fake timer fires only when a step moves the clock, an
+  action that waits for time to pass (a future `await sleep(n)` in the code under test) would never finish: an action that is still
+  running after 20 s of real time fails as `action-stuck`, naming the fake timers pending and what to do, instead of sitting until the
+  test timeout.
+- *The generator* is a pure function of the seed (mulberry32; a test pins that). A scenario is data: a starting state and a
+  list of actions that name their target by a fraction in 0..1, so dropping an action never invalidates the next. The starting
+  state is one of three phases: an old layout with no library (62%), a library the clean migration has just built (28%) or a
+  library that holds a sentinel (10%). Old records come in the shapes of 5.3: v3, v2, bare arrays, text, numbers and missing; 0 to 60
+  memoirs with every optional field on or off; unknown fields at the top level and inside photos, sections and diagnostics; a `_w`
+  stamp or none; sealed memoirs (a seal ahead, a day that has passed, a plain `sealedUntil`) and envelopes, each with a secret
+  token in its text; audio; unreadable junk of fourteen kinds (no id, wrong types, `null`, huge strings, a bad asset); duplicate ids with the same and with
+  different content; a localStorage v2 (marked or not, newer or older) and v1, a corrupt spare copy in both stores, `pre-v4` and inbox
+  keys. The actions: an old build (P1a, step 2 or step 1) loads, saves (an edit, an add, a delete, a touch, a sealed add; as an
+  update or as a stale tab that saves the list it read earlier; through IndexedDB, through localStorage, or with IndexedDB
+  failing) or runs its Delete all; the new build's `migrate`, `imports.run`, `scrub`, `clear.open`, `deleteAll`, `save`, `add`, `remove`
+  and the four answers; quota pressure; the clock; a relaunch (a new page over the same storage). Any write can be cut at a
+  random commit (before, after, or after a localStorage write) or made to fail. About 60% of the seeds also get one of four scripted
+  sequences (a stale tab saving an edit after the migration, a stale tab saving after Delete all, an old build deleting a memoir
+  the library holds, an unreadable record in a snapshot), drawn from a second random stream so that `--no-stories` gives the
+  plain generator's scenarios: random order alone reached the replace and held paths in under 1% of the seeds. After the last
+  action the run is **settled** as the next launches would settle it (quota lifted, a cut Delete all replayed, the migration
+  retried until it commits, the imports run three times, each notice answered by a plan the scenario carries, a scrub, the
+  imports again), and every one of those steps is checked like any other.
+- *What is checked* (after every action, then at the end):
+  - **No memoir lost.** Every readable memoir held anywhere (the library, the old live record, a localStorage fallback,
+    `pre-v4`, an inbox key, a held snapshot) is still held after each action of the new build, in the same or a newer version or
+    under a copy the imports made of that id (a renamed duplicate, a notice copy, or the memoir an id was matched to by its content),
+    unless the person removed it (a tombstone, Delete all, Remove on a held snapshot). The same content under any other id does not
+    cover it: losing one of two identical twins is seen. While the old layout is the library, what the person has is what the **old loader shows**
+    (P1a's `readArchiveWithReport`, which prefers a newer fallback), not every container.
+  - **Every unreadable value is in salvage or in the old key** that held it, byte for byte, and the salvage index equals the salvage
+    store (no title outlives its record, no record lacks an entry).
+  - **No resurrection.** What a tombstone, Delete all or an answer removed is never back in the library, by id or by content,
+    unless the person answered Add.
+  - **Nothing from nowhere.** Every field of a memoir in the library is, byte for byte, the field of some version an old build wrote or
+    the person saved. Only a record that the imports' *replace* wrote (a stale tab's newer version merged with the library's) may be a
+    mix: there every list entry (matched by id) and every key of an object must come from some version, and an empty list or object
+    needs a version that had one.
+  - **No field stripped.** Every key and value of the record an old build wrote is in the library's body (the library may hold more:
+    it keeps what a stripping build dropped), and a key that goes away between two library versions did so by the writer's
+    `_w` stamp or the step 1 field set, never in a save of the library. The comparison is exact on every path (the migration, the
+    imports' add, held snapshots, answers); only for a record the imports' replace wrote does it accept the three repairs of that path
+    (strings trimmed, an orphan `assetId` repaired, nested keys that only one of the two versions had). The evidence that a record
+    is one of those comes from the product, not from the shape of the run: `createLibraryImports` has a test-only `onReplace(id,
+    updatedAt)` that its write calls for every replace, and the harness marks a library record only when it holds one of the versions
+    replaced in that step and the step changed it (a replace whose commit was cut leaves the older record and marks nothing). An
+    add, a migration, a held snapshot, a scrub, an answer or a relaunch never earns the lenient comparison.
+  - **Sealed is never exposed.** No secret token of a sealed memoir is in `list()`, the salvage index, the notices or the salvage
+    listing, and `loadAsset` of a sealed memoir is null. A token that an unsealed version of the memoir also carried (a stripping
+    old build opens a seal) is not secret any more.
+  - **The library is whole.** No record that cannot be read back, no orphan asset, `stats.memoirs` equal to the records.
+  - **Errors.** An action may end with the errors of the list in the harness (storage refusing, a Delete all waiting, a lease lost,
+    a timeout); a plain `Error` only with the message "Archive storage unavailable" (an old build with no storage at all). Anything
+    else fails the run.
+  - **Old builds never write the library** (`memoir.library` is byte for byte as it was after every old-build action), and once the sentinel is in
+    all three old builds read exactly the notice memoir.
+  - **The oracle of 5.3.** After a migration from a live source, the readable memoirs of the old loader and the library are the same
+    set by id, raw against raw, apart from the recorded renames, and the migration's own counts (copied, renamed, statistics)
+    match.
+  - **Delete all leaves nothing**: the stores are empty, the statistics are reset, no import state, held snapshot or inbox key remains
+    (a write that lands while a Delete all is pending is swept by its replay: writes wait for the replay, an old build cannot).
+  - **Convergence and rest.** Settling ends authoritative with no Delete all pending, after the scrub no old copy of a removed
+    memoir is left outside a held snapshot, the lease is released, a further run of `open`, `migrate`, `imports` and `scrub` changes
+    nothing, and the content check of Release C finds `pre-v4` covered.
+- *Seeds run.* With the fixes in and the harness reproducible and exact (review rounds 1 and 2 of 4d): the plain generator (`--no-stories`) over seeds 1 to 7500 in both lock modes (15,000 runs, 364,484 actions, 6,734 crashes at random commits, 453,087 commits, 447 migrations stopped by the quota, about 17 min) and the default generator over seeds 1 to 5300 (10,600 runs, 295,758 actions, 6,697 crashes, 393,779 commits, 344 migrations stopped, about 13 min) all pass. A run covers the replace path of the imports (113 `updated` per 15,000 plain runs and 630 per 10,600 default runs), held snapshots, notice copies, renamed duplicates, salvage, the scrub of `pre-v4` and of held snapshots, every answer, and a crash in every kind of action; the totals are printed at the end of each run. All of these runs are on the final harness. Plain seeds 3989 and 5480 are the ones that exercise the replace path's repairs (an orphan photo id repaired inside a merged section, a trimmed `ownWords`; both listed below). Seeds from the first passes of this phase (before the clock was the run's own) are not all quoted below: the generator is unchanged, so the scenarios are the same, but a few seeds that ended differently from run to run could not be tied to a case again.
+- *Bugs found, and fixed (three, each with a regression test in `library-imports.test.ts` and its own commit):*
+  1. **Seed 1235, `no-field-stripped`.** When a stale tab's newer version X replaced the library's record R, a top-level key neither
+     build knows that both had took R's older value, because the P1a pass-through had already put R's value in the body and
+     `carryUnknown` skipped keys that were there. X is the newer version, so its value now wins.
+  2. **Seed 1599, `unreadable-kept`.** A held snapshot keeps its unreadable records where they are (they are salvaged only when it
+     is imported). When the scrub took the last readable memoir out of one, it deleted the key and the unreadable records went with it,
+     in no salvage and no old key. The scrub now salvages them (the keys an import would use) first.
+  3. **Seed 105, `unreadable-kept`** (found once the harness stopped excusing it, review round 1). The same loss through the other
+     door: answering Remove to a held snapshot deleted the key whole, and its unreadable records with it. The answer now salvages
+     them first, with the same call. The memoirs the person removed are still removed, and a broken copy of one of them (an unreadable
+     record that describes the same id) goes with it, as in the scrub: its title would otherwise sit in the salvage index for a
+     memoir the person said Remove to.
+- *Product decisions and findings not fixed* (none needs a change before 5a; the seeds quoted here are those of the plain
+  generator, `--no-stories`, and were re-checked on the final harness):
+  - **The scrub takes a removed id out of every old copy, whatever the version: a product decision, not an open question.** A held
+    snapshot's copy of a removed id that is *newer* than the tombstone (an edit the person never saw, waiting for an answer) goes
+    with it. This is the "Privacy of deleted memoirs" rule of 3.6 as written (`imports.scrub` holds ids, and `pre-v4`, held snapshots and
+    salvage are scrubbed by id, not by version); the alternative (compare versions, keep a later edit) would leave a removed memoir's
+    text in `memoir.client`. The fuzz expects the scrub's behaviour, and only for facts in `pre-v4` and the held snapshots (the label
+    of the `pre-v4` facts was compared wrongly until 5b's review, which made that branch dead; fixed, and `covered()` now lets a newer
+    version of any renamed copy hold an older one, not only the notice memoir's).
+  - **The scrub also deletes the duplicate-id salvage copy of a surviving renamed memoir when the keeper's id is removed: on purpose.**
+    When a live record holds two versions of one id the migration keeps one under the id and the other under a fresh id, and keeps the
+    renamed one's original in salvage as a `duplicate-id` record. Removing the keeper's id puts the id in `imports.scrub`, and the scrub
+    takes every salvage record of that id (`library-imports.ts`, the salvage step: records matched by id, and by the store when the
+    index lists fewer than it holds). The renamed memoir is a different memoir, still in the library with every field, so nothing is
+    lost, and the salvage copy under the removed id would keep the removed memoir's id and text (3.6 "Privacy of deleted memoirs") for a
+    memoir that is only there under another id. Seed 27 of the 5b run is this case; the oracle now counts the successor as custody.
+  - **A newer version's own nested unknown keys are lost in the imports' replace, and only there** (seeds 311, 751, 1134, 1235, 1336):
+    the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track, and X's top-level ones, but not
+    a key nested inside X's own photo, section or `diagnostics` that R lacks (the pass-through itself replaces `diagnostics` whole and
+    does not merge lists with repeated ids). Only a version that a P1a build wrote after a later build added such a key can have one.
+    This is open question 2 and it is **replace-only**: the migration, the imports' add, held snapshots and the answers keep every
+    nested key (the fuzz compares those exactly, and with the add path made to strip them it fails on seed 56, with and without
+    stories). Only a record the harness knows the replace wrote is compared on the keys both versions have.
+  - **Two repairs are accepted on the replace path, and only there**: orphan `assetId`s are repaired by position and strings
+    (`ownWords` included) are trimmed when the replace stores the parsed form (seeds 3989 and 5480). Every other path is compared
+    exactly, `ownWords` too.
+  - Behaviour of shipped code that the fuzz found and accepts: the old reconcile drops `memoir.archive.v1` when a readable v2
+    exists; a localStorage copy whose revision the live record already carries is dropped by the imports as `applied`, also when a
+    later old-build delete has taken the memoir out of the record; a stale tab's write that lands during a pending Delete all is swept
+    by the replay; the attempts counter of the migration (`memoir.migration.attempts.v1`) that a crash after the commit leaves is
+    removed by the next launch's `migrate`, so convergence takes one more launch. (The seed numbers these had in the first passes are not
+    quoted: they came from the harness before the clock was the run's own.)
+  - The harness had about twenty false alarms in its first runs (the old-layout view of a custody that the old loader decides, a
+    page that outlives a crash, held keys named differently for `pre-v4`, and so on) and four more once seeds became reproducible,
+    all of one kind: code of a page that died reaching the browser that came back (a timer that fires in a later step, a
+    `localStorage` write after the restart, the harness's own read putting a plain `window` in place). Each is a line of the harness now,
+    and none hides an invariant. The checks were then made exact where review round 1 found them too wide: the lenient comparison
+    only for a record the imports' replace wrote, a mix of versions checked entry by entry, a copy found by content only under the ids
+    the imports renamed or matched, the scrub's exemption only for `pre-v4` and held facts of an id removed one at a time (Delete
+    all has its own rule), a plain `Error` only with the message "Archive storage unavailable". Mutation checks on the final
+    harness, each a one-line change of the imports, first fail at (plain generator / default generator, locks): a newer version never
+    replaces the library's record, seeds 214 / 3; the scrub's salvage switched off, 1599 / 101; the Remove answer's salvage switched
+    off, 105 / 105; `carryUnknown` keeping the older value, 1235 / 1235; the add path stripping nested keys, 56 / 56. That last one
+    over seeds 1 to 600 (both lock modes): 8 default and 7 plain seeds fail (56, 104, 214, 351, 394, 501, 535, 540 and 56, 104, 186, 351,
+    501, 535, 540); every other seed in which the mutation stripped a key also fails except 311 (both generators) and 214 (plain only), and
+    each is right to pass: in 311 the stripped version of `v1` is later replaced by a newer one (`onReplace` fired), so the record is a
+    replace result and the replace's known limit applies; in the plain 214 the stripped copy of `v1` came from `memoir.archive.v1`, which
+    the old reconcile ignores when a readable v2 exists, and the library holds the v2 copy of the same id and time, which has no nested
+    keys to lose.
+
+**Fuzz sweep after 5d** (a long run on the final build, with the facade, backup and quota phases in; `library-fuzz.ts`,
+`library-imports.ts`, `library-clear.ts`, `library-facade.ts`; each fix has a regression test and the seeds are pinned in
+`library-fuzz.test.ts`). Seed 24092 (the finding) and a sweep over the ranges below found three distinct failures. Two are
+product, one is the oracle:
+
+- **Seed 24092, `unexpected-error`: Keep refused with a plain `Error` (product, typing).** An older build's Delete all raised
+  `old-delete-all`; a new Delete all then stopped after its first commit (the intent is in, nothing else); the answer Keep
+  rejected with `Error('A Delete all has not finished yet; finish it with open() first.')`. The refusal is right (that Delete
+  all removes everything, the notice included, so "your memoirs are still here" would be false), but it was untyped, so the
+  facade and `describeStorageRefusal` could not word it. *Decision.* `keepAfterOldDeleteAll` throws `LibraryClearPendingError`
+  and touches nothing. **Remove all does not refuse**: it is `deleteAll()`, which resumes the pending Delete all and finishes it,
+  which is the answer the person gave; a test pins both. The facade (`library-facade.ts`) now reports a refused Keep like any
+  other write that meets a pending clear (`noteRefusal` sets `state.clear = unfinished`, so the person gets the "Delete all not
+  finished" screen with Try again), and the answers to `old-removed` and `old-held`, which the imports return as `skipped:
+  'clear-pending'` and the facade used to ignore (the button did nothing and said nothing), now throw the same error. The toast
+  for an answer says "Delete all hasn't finished, so that can't be answered yet. Try again once it has." (`describeNoticeRefusal`,
+  used by `answerStorageNotice` in `App.tsx`); the save line ("nothing can be saved yet") was not true of an answer. The fuzz
+  already expected `LibraryClearPendingError`; plain `Error` acceptance is unchanged (still only "Archive storage unavailable").
+  Tests: `library-clear.test.ts` (Keep refused, nothing written, Remove all finishes the Delete all), `library-facade.test.ts` (all
+  three answers, the gate state, Try again), `library-facade-copy.test.ts` and `copy-review.test.ts` (the wording), and the seed in
+  `library-fuzz.test.ts`. The other plain `throw new Error(` of the library modules were checked and left: `The old Delete all
+  marker could not be removed.` (Keep; `localStorage` refused: the generic "Couldn't do that. Try again." is true), the
+  backup and restore messages (already written for the person and shown as they are by `backup-flow.ts`), `The library kept
+  changing under an import.` (a background run: nothing is shown), the argument checks of `library-backup.ts`, and `Archive
+  storage unavailable` (an old build with no storage; the fuzz expects it).
+- **Seed 30632 with `--restore`, `scrub`: a removed memoir lands in `pre-v4` (product bug, a privacy gap).** The migration
+  committed and stopped before its retire (the commit is durable, the retire is owed); the person then removed `m6`, and a scrub ran.
+  `pre-v4` did not exist yet, so the scrub had nothing to rewrite and **took `m6` off its lists**; the next run's retire then copied
+  the old live record, which still held `m6`, into `pre-v4`, and nothing ever scrubbed it again. `scrubLocked` now leaves the ids on
+  `imports.scrub` and `meta['scrub']` while the first retire is still owed (the live record is an older build's write, `pre-v4` is
+  absent and `imports.preV4` is `'none'`); the scrub that follows the retire takes them out of the copy. Salvage and held snapshots
+  are scrubbed on the first pass as before. Test: `library-imports.test.ts`. The product path to it is narrow (the facade runs the
+  imports before its idle scrub, so it needs a retire that did not finish and a delete in the same page), which is why 7500 plain seeds
+  never reached it.
+- **Seeds 21830 and 22558, `no-field-stripped` (harness gap, no product change).** On a record the imports' *replace* wrote, an
+  unknown key nested in a photo or a section that both the stored record and the newer version have keeps the **stored** record's
+  value, not the newer version's. That is the pass-through's rule (`mergeObject`: "Keys this build does not know are kept from the raw
+  object"; the edited memoir is a parse, so it cannot carry an unknown value) and the line this document already gives for the
+  replace ("the recursion keeps the *stored* record's unknown keys inside photos, sections and the music track"); the oracle only
+  excused a nested key that one of the two versions lacked, not one with two values. `normalised` now also leaves out, for a record
+  the imports replaced and inside `assets`, `sections` and `musicTrack` only, a nested key that is not one of the pass-through's known
+  fields (`assetFields`, `sectionFields`, `musicTrackFields`) when both versions have it. Nothing else is relaxed: top-level
+  keys, known nested fields and every other path stay exact, and `nothing-from-nowhere` still demands that the library's value is one
+  some version had. The `carryUnknown` mutation of 4d (keeping the older top-level value) still fails seed 1235 on the new oracle.
+- **Review round 1 of this sweep (fixes on top of the above).**
+  - *Held and inbox snapshots* (privacy, product). The retire-owed guard closed only the case where `pre-v4` did not exist yet. A
+    stale tab that wrote a list again after a memoir was removed and its id released (the retire goes to an inbox key, the removed
+    memoir is skipped by its tombstone, the others are held) kept the removed memoir's text in the held key, because the scrub
+    had no ids. `importSnapshot` now adds, for a snapshot it keeps (held, or `pre-v4`), every id with a tombstone to `imports.scrub`
+    (3.6 line "Held snapshots are scrubbed for the tombstoned ids they contain"). The guard is still needed: a verified `pre-v4` is not imported at
+    all, so the general rule never sees it. Test: the reviewer's scenario in `library-imports.test.ts`, which fails without the rule. The fuzz's
+    final check now fails a held copy that holds a tombstoned id which is not on the scrub list; a 3,000-seed run with the rule switched
+    off did not reach that state (the scenario needs a Delete all, a stale tab twice and a remove in order), so the unit test is the proof.
+  - *Answers to a notice* (`library-facade.ts`, `library-facade-copy.ts`). Every `skipped` reason of an answer other than `no-notice` is
+    now thrown (`ImportsAnswerSkippedError`), never swallowed: `clear-pending` shows the gate as before, `newer-format` and
+    `unreadable-meta` set the read-only state, and each reason has its own line (`describeNoticeRefusal`); `superseded`, `sentinel-changed`
+    and `cleared-meanwhile` map to the caller's generic "Couldn't do that. Try again." In `App.tsx` the toast is dropped when the gate
+    shows (a refused Keep put up both).
+  - *`cleared-meanwhile`* (`library-imports.ts`). `clear-pending` was also raised when a Delete all had **finished** (a fresh sentinel in
+    the old record, `clearedAt` moved since an answer began, the marker gone) and the facade then showed "Delete all not finished". Those
+    three cases now stop with `cleared-meanwhile`, which the facade treats like `sentinel-changed` (no gate, no notice, the imports run once more).
+    A marker that is there and was not is still `clear-pending`. Tests: three expectations in `library-imports.test.ts` changed from
+    `clear-pending`, and a facade test for the retry.
+  - *Oracle: the stored record's unknown nested keys.* For a record the imports replaced, an unknown key of a stored photo, section
+    or music track must still be there with its value when the entry was merged (same id; same `dataUrl` for a photo; same kind, url and
+    data for the track; no repeated ids). Mutation: the merge dropping unknown keys inside `mergeList` fails seed 22558 and a new imports test
+    (a photo's name and a section's caption edited, `secretAsset` and `hiddenSection` must survive); `lostNestedUnknown` has its own unit test.
+  - *Seed 71085 (fresh range), `no-memoir-lost`: harness gap, no product change.* The source held two versions of `m6`; the migration
+    renamed the second to a copy, which the person removed. A stale step 2 tab then wrote both versions again, without the `feeling`
+    field it does not know. The imports skipped that version by the renamed entry's time (`unchanged`, as designed) and the oracle,
+    which matched a removed copy by exact content, called it lost. `isDead` now also counts a version of the original id whose time is
+    the time of a copy the person removed one at a time (`removedIds`). A first version of this counted every dead copy, which made seed
+    90740 (`--restore`: Delete all, a stale tab, then Add on the held memoirs, whose older duplicate is still in `pre-v4`) fail in turn; a Delete
+    all kills every version, and Add brings back what it held, so only a one-by-one removal counts.
+  - *Seeds run for round 1* (fresh ranges, both lock modes, final code, all passing): default generator 70000 to 71999 (4,000 runs, 111,338
+    actions, 2,659 crashes, 149,560 commits), `--no-stories` 80000 to 81499 (3,000 runs, 73,461 actions, 1,455 crashes) and `--restore` 90000
+    to 90999 (2,000 runs, 60,488 actions, 1,510 crashes). The first pass found 71085 (default) and, after its first oracle fix, 90740
+    (`--restore`), both described above; the others passed. With the held-snapshot rule switched off, 3,000 default seeds from 70000
+    fail only on 71085, so the fuzz does not reach the reviewer's state by itself; the unit test fails without the rule.
+- **Review round 2 of this sweep: seed 110566 (`--no-stories`), `scrub` (product bug, a privacy gap).** The person removed `m2` and the
+  scrub released its id; a stale localStorage copy with `m2` was then collected and held for an answer. `importSnapshot` lists the removed
+  ids of a copy it keeps, but `collectLocal` and `holdStale` hold a copy without importing it, so `m2` stayed in the held key for good.
+  `addHeld` now lists them. Reading the code for the same gap found two more: a removed renamed copy (and one an older build wrote again without
+  a field), and a removed copy of the edited notice memoir, neither of which any path put back on the list (rules in 3.6). The final check of the fuzz
+  now also fails a held copy with a removed renamed copy that is not listed. Tests: six in `library-imports.test.ts` for the three
+  ways a copy is held, the crash in between, the keeper that stays and the ambiguous time; each part switched off fails at least one of them.
+  - *Two oracle gaps, no product change, both also in the build before this round.* An edited notice memoir is one memoir with two ids (the
+    notice's in old copies, one made from its `createdAt` in the library). Seed 400202 (`--restore`): Add brought a held one back and the oracle
+    revived only the old id. Seed 300744 (default): an edit older than the removal of the library copy is kept out by that copy's tombstone, and the
+    oracle looked for a tombstone under the old id. `libraryId` in `library-fuzz.ts` now gives the id the library uses. All three seeds are pinned.
+  - *Seeds run* (both lock modes). First pass, with the product fix: `--no-stories` 110000 to 111499 all pass; default 300000 to 301199 fail only on 300744;
+    `--restore` 400000 to 400999 fail only on 400202. With the final oracle: default 300600 to 301299, `--no-stories` 110200 to 110999 and
+    `--restore` 400000 to 400699 (4,400 runs, 118,962 actions, 2,638 crashes) all pass. With the renamed rule switched off, 1,000 `--no-stories` seeds
+    from 110000 and 350 default seeds from 200000 still pass, so the fuzz does not reach that state by itself; the unit tests are the proof.
+- *Seeds run* (the final code, both lock modes, 14,000 runs): default generator 20000 to 22999 (3,000 seeds, 6,000 runs, 165,959
+  actions, 3,853 crashes, 219,493 commits, 430 s), `--no-stories` 20000 to 21999 (4,000 runs, 96,458 actions, 1,793 crashes, 251 s) and
+  `--restore` 30000 to 30999 (2,000 runs, 60,096 actions, 1,380 crashes, 166 s) all pass. The first pass, before the fixes, failed
+  as follows: default 20000 to 22999: 21830 and 22558 (the oracle gap, both modes); `--no-stories` 20000 to 21999: the same two;
+  `--restore` 30000 to 30999: 30632 (both modes). 24092, in neither range, was the finding itself; it fails before and passes after.
+  Mutation checks of the new tests (each one-line, each fails): Keep's `LibraryClearPendingError` back to a plain `Error` fails the
+  clear unit test, the facade test and the seed-24092 pin; the facade's `noteRefusal` removed fails the facade test; the facade's
+  ignoring of `skipped: 'clear-pending'` (the old behaviour) fails the facade test on `answerOldHeld`; the scrub's "retire owed" guard
+  switched off fails the imports test and seed 30632.
+
 ### 5.4 Browser rehearsal
 
 Like the step-1 rehearsal, with real browsers (Chrome headless is already available, as the measurement
@@ -1336,7 +2732,12 @@ served on the **same origin and port one after another** (IndexedDB is per origi
    (a negative control, so the test cannot pass by accident).
 3. Serve the **feature batch**. The sealed memoir is now an envelope. Serve step 2 plus P1a: it does not
    show the sealed memoir and keeps it.
-4. Serve A. Open: library identical, no migration, no new database.
+4. Serve A. Open: library identical, no migration, no new database. **Check `indexedDB.databases()` on every engine** (Chrome, Firefox,
+   Safari, both WebViews, Electron): the facade uses it to answer "no library" without opening anything, and falls back to an aborted
+   open where it is missing or where the old live record is the sentinel. **Also check that the listing is complete**: after a
+   migration the listing must include `memoir.library` (5d's page should print `indexedDB.databases()` beside what a plain open
+   finds). On each engine also look in devtools that `memoir.library` is not listed after the launch, an edit and a
+   Delete all.
 5. Serve B. Open: migration progress, library identical, `memoir.library` exists, the old key is a sentinel
    with one notice memoir.
 6. Serve **A**. Open: library identical (rollback B to A). Add and edit a memoir. Run
@@ -1367,6 +2768,7 @@ WebViews (docs 15 acceptance), each with their own origin.
 | An old desktop exe on the same profile | A portable or installed exe from before P1a, started against the same `file://` profile, runs old code on new data. A web rollback script cannot stop it. | It behaves like a stale tab: it sees the library it can read, writes what it saves, and the imports collect it. Note it in the release notes of release 3 and B. |
 | Electron packaged app uses `file://` | Chromium may treat `file://` as an opaque origin: `navigator.locks` can be unavailable and `estimate()` can differ. The library itself is per `file://` origin and does not depend on the server port; only the dev mode (`http://`) has another origin, which is a separate library. | Check `navigator.locks`, `estimate()` and IndexedDB on the packaged build in phase 5d. If locks are missing, the lease path is the normal path there. |
 | iOS WKWebView memory and quota | Not measured; no 127 MiB wall known, so a very large old record may be loadable only once. Safari drops connections in the background and may have no Web Locks (iOS 15.0 to 15.3) or `estimate()`. | The hidden debug page measures on devices before B. Per-batch verify and release, the attempt back-off, connection `close` handling, the lease and a quota path that relies on `QuotaExceededError`. |
+| Empty version-1 `memoir.library` left by an aborted open (found in 5d review) | An engine that keeps the empty database after an aborted open makes `peekLibraryMeta` say "absent" while `createLibraryStore.connect` opens it at v1, runs no upgrade and fails on the `meta` store: the library is stuck until the database is deleted. Not seen in Chrome; unknown elsewhere. | Not handled in 5d: reopening at a higher version would put the database above `LIBRARY_DB_VERSION`, and later opens at the constant would fail with a VersionError. Release B decides: either `connect` deletes and recreates an empty v1 library (only when the old record is still live), or the look treats a missing `meta` as absent. Needs a test against a real engine, not the fake. |
 | Backup file held in memory | `runLibraryBackup` holds the whole ZIP as one `Uint8Array`; the ZIP32 limit is 4 GiB. Large libraries may not back up on phones. | Not part of the layout change; stream to disk in a later task. |
 | `estimate()` is approximate or missing | Early warnings may be wrong. | Own `stats` as the second source; warnings use the larger of the two ratios. |
 | Two databases cannot share a transaction | The one place a crash can leave them disagreeing. | The commit is one transaction in the new database; collecting the old record is one transaction in the old database; pending work is defined by what is present; both orders are covered by the crash sweep. |
@@ -1399,10 +2801,15 @@ WebViews (docs 15 acceptance), each with their own origin.
 - **P1a goes inside step 2**, together with S1, because step 2 has not been deployed. "2.5" is only the
   fallback if step 2 ships first.
 - **Backup manifest version 2 is accepted:** old builds refuse a file that contains a sealed memoir.
-- **Copy review list** (every new message, before it ships): the notice memoir; the `old-delete-all`,
-  `old-removed` and `old-held` notices; "library not found" and "library rebuilt from the copy of <date>";
-  "migration blocked" (quota, memory, verify); quota amber and red; "value too large" and "save this memoir
-  to a file"; the privacy sentence in Settings; the rollback-script refusal; the backup reminder chip.
+- **Copy review list** (every new message, before it ships). Reviewed in 5c against docs 16, with the status of each (the wording tests
+  are in `copy-review.test.ts`): the notice memoir (reviewed, kept; only an older build shows it, in B); `old-delete-all` (title and
+  body shared a sentence, fixed); `old-removed` (kept); `old-held` (the `older-than-clear` line tightened, the others kept);
+  "library not found" and "library rebuilt from the copy of <date>" (kept); "migration blocked" for quota, memory and verify (kept,
+  not shown while the switch is off, to be seen again in the Release B rehearsal); quota amber and red (new in 5c, reworded in review as "Storage is getting full." and "Storage is almost full."); "value too large"
+  and "save this memoir to a file" (kept; the button reads "Save to a file"); **the privacy sentence in Settings (deferred: 5a to 5c
+  wrote no new sentence about what is stored, so there was nothing to review; `privacy.ts` is untouched, and Release B, which changes
+  where the memoirs live, should read it again)**; the rollback-script refusal (developer-facing, kept); the backup reminder chip (new
+  in 5c).
 
 **Still open:** nothing blocks the design. Build-time questions that will come up and are left to the phase
 reviews: the exact wording of every message above, the thresholds in 3.12 once device numbers exist, and
@@ -1431,10 +2838,10 @@ it is listed under. "Start now" means no other phase must finish first.
 | 4b | **Retire, inbox, imports** | sentinel, append-only inbox, pending tracking, import rules (watermark, renames, tombstones, per-record stamp and `seen` rule, P1a recursion), **lineage-safe deletion detection (N1)**, localStorage collection, `old-removed` and `old-held` notices, scrub task; **old-build pins** with the step-1 fixture; the M1, M2, M5, M7, N1 (both cases) and N2 tests | 4a, D | none | wait |
 | 4c | **Lease** | no-Web-Locks path with fencing and renewal; tests with fake locks absent | 4a | none | wait |
 | 4d | **Migration fuzz** | the generator and the old-against-new comparison in 5.3 | 4a, 4b | none | wait |
-| 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | wait |
-| 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | wait |
-| 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | wait |
-| 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | **now** (small) |
+| 5a | **Facade** | `storage.ts` chooses legacy or v4 per `meta`; `updateArchive` shim; `MIGRATE` switch and the per-device gate | 4b | A | done (see As built (5a); the chooser is `library-facade.ts`) |
+| 5b | **Backup and restore** | `each()` backup, per-memoir `merge()`, async-iterable `createLibraryBackup` | 5a, S | A | done (see As built (5b); `facade.backup()` and `facade.restore()`) |
+| 5c | **Quota and reminder** | 3.12 and 3.13 in `storage-health.ts` and Settings, with the copy review | 5a | A | done (see As built (5c); `planStorageUi`, `LibraryBackupBar`, `storage-effects.ts`; a save is not refused beforehand) |
+| 5d | **Hidden debug page** | an in-app page (not linked) that runs the measurements, `navigator.locks` and `estimate()` checks, and the value-size wall on the device and prints the result. Open it by adding `#storage-check` to the address and reloading; in a native build (Electron, Android, iOS) use devtools: `location.hash='#storage-check'; location.reload()` (iOS needs an inspectable WKWebView). It is entered only on load, never live from the running app. It uses only scratch databases named `memoir.storage-check*`, clears leftovers on open, and tries 8 to 128 MiB (160 MiB is an opt-in checkbox) | none (reuses the `measure.mjs` logic) | A | done (see As built (5d); Chrome measured, other engines need a device) |
 | 6 | **Release A** | Build, rehearsal steps 1 to 4, deploy, record the A version id | 5a to 5d, which carry **N1** (4b) and **N3** (D) | A | wait |
 | 7 | **Release B** | Flip `MIGRATE`, progress banner, `release-floor.json` and `rollback:web` script, full rehearsal 5 to 12 including Electron and both WebViews; device numbers from 5d reviewed | 6 plus its waiting time | B | wait |
 | 8a | **Summaries in state** | `App.tsx` holds `MemoirSummary[]`; Reader and Editor `load(id)` | 7 | UI refactor | wait |

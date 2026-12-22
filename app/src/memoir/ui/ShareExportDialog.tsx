@@ -9,6 +9,7 @@ import {
 } from '../../platform/export-adapter.ts'
 import { SHARE_SHEET_FILE_NOTE } from '../backup-flow.ts'
 import { ArrowLeftIcon, XIcon } from './icons.tsx'
+import { useModalFocus } from './modal-focus.ts'
 
 type ShareAction = 'pdf' | 'web' | 'portable' | 'slides' | 'slides-zip' | 'poster' | 'reel'
 
@@ -19,6 +20,8 @@ type ProofTray =
 
 type ShareExportDialogProps = {
   memoirTitle: string
+  /** The carousel ends with a card for the day's words, feeling and places (there is something to put on one). */
+  hasDayCard?: boolean
   includeExportStamp: boolean
   onToggleExportStamp: () => void
   onClose: () => void
@@ -63,6 +66,7 @@ function friendlyExportError(error: unknown): string {
 
 export function ShareExportDialog({
   memoirTitle,
+  hasDayCard = false,
   includeExportStamp,
   onToggleExportStamp,
   onClose,
@@ -74,6 +78,7 @@ export function ShareExportDialog({
   onPreparePoster,
   onPrepareReel,
 }: ShareExportDialogProps) {
+  const dialog = useRef<HTMLElement>(null)
   const closeButton = useRef<HTMLButtonElement>(null)
   const [busyAction, setBusyAction] = useState<ShareAction | null>(null)
   const [reelPct, setReelPct] = useState(0)
@@ -108,14 +113,8 @@ export function ShareExportDialog({
 
   const supportsNativeShareSheet = useMemo(() => canWebShareFiles(trayFiles), [trayFiles])
 
-  useEffect(() => {
-    closeButton.current?.focus()
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !busyAction) onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [busyAction, onClose])
+  // Escape waits while a file is being made, as the Close button does.
+  useModalFocus(dialog, { onDismiss: onClose, canDismiss: !busyAction, initialFocus: closeButton })
 
   async function runDirectAction(action: ShareAction, callback: () => void | Promise<void>) {
     setBusyAction(action)
@@ -242,6 +241,7 @@ export function ShareExportDialog({
   return (
     <div className="dialog-backdrop">
       <section
+        ref={dialog}
         className="dialog share-dialog"
         role="dialog"
         aria-modal="true"
@@ -367,7 +367,7 @@ export function ShareExportDialog({
               <section className="share-group" aria-labelledby="share-post-heading">
                 <h3 className="label" id="share-post-heading">Post it</h3>
                 <ul>
-                  {optionRow('slides', 'Carousel images', 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
+                  {optionRow('slides', 'Carousel images', hasDayCard ? 'One image per photo, and one about your day' : 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
                   {optionRow('reel', 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
                   {optionRow('poster', 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
                 </ul>

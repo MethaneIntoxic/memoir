@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.tsx'
 import { routeForHash, shouldLeaveStorageCheck } from './memoir/storage-check/route.ts'
+import { scheduleScratchLeftovers } from './memoir/storage-check/leftovers.ts'
 import { StorageCheckEntry } from './memoir/storage-check/StorageCheckEntry.tsx'
 
 // The hidden storage-check page (docs/19-storage-that-grows.md, phase 5d) is entered only on load, with
@@ -26,4 +27,7 @@ if (routeForHash(window.location.hash) === 'storage-check') {
       <App />
     </StrictMode>,
   )
+  // A storage-check that was killed leaves scratch databases that count against the quota. Once the app is idle, remove the listed
+  // `memoir.storage-check*` ones (leftovers.ts: tiny, never opens a database, never touches another name).
+  scheduleScratchLeftovers(window, navigator)
 }

@@ -204,6 +204,17 @@ a {
   outline-offset: 2px;
 }
 
+/* A dialog takes focus itself only when nothing inside can have it (Share while a file is made); it is not a control, so no ring. */
+.dialog[tabindex='-1']:focus-visible {
+  outline: none;
+}
+
+/* The calendar button inside a date field is its own Tab stop, and the field itself is not the focused element then. */
+input[type='date']::-webkit-calendar-picker-indicator:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 ::selection {
   background: var(--ink);
   color: var(--paper);

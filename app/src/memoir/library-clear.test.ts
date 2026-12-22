@@ -154,7 +154,9 @@ async function seeded(options: SeedOptions = {}) {
   })
   const fake = browser.idb
   const one = page(browser)
-  await one.library.ensure({ origin: authoritative ? 'migrated' : 'fresh', authoritative, ...(authoritative ? { migrationId: 'm1' } : {}) })
+  // Saves refuse a library that is not authoritative (4c review), so the partial copy of the other mode is made authoritative first
+  // and turned back below.
+  await one.library.ensure({ origin: authoritative ? 'migrated' : 'fresh', authoritative: true, ...(authoritative ? { migrationId: 'm1' } : {}) })
   await one.library.save({ draft: memoir('a'), base: null })
   await one.library.save({ draft: memoir('b'), base: null })
   const listed = await one.library.list()
@@ -164,7 +166,7 @@ async function seeded(options: SeedOptions = {}) {
   await one.library.salvage([{ kind: 'unreadable-memoir', source: 'pre-v4', reason: 'bad', raw: { id: 'bad', title: 'Secret title' } }])
   const meta = fake.view(LIBRARY_DB_NAME, STORE_META)
   const current = meta.get('library') as LibraryMeta
-  meta.set('library', { ...current, ...(authoritative && sentinelAt ? { sentinelAt: SEEDED_AT } : {}) })
+  meta.set('library', { ...current, authoritative, ...(authoritative && sentinelAt ? { sentinelAt: SEEDED_AT } : {}) })
   meta.set('imports', { preV4: 'pending', source: { a: SEEDED_AT }, seen: {}, renamed: [], held: [{ inboxKey: 'x', reason: 'older-than-clear', count: 2 }], scrub: ['b'] })
   meta.set('notices', [{ kind: 'quota', at: SEEDED_AT, level: 'amber' }, { kind: 'old-held', at: SEEDED_AT, count: 2, state: 'open' }])
   meta.set('restored-copies', [{ oldId: 'z', updatedAt: SEEDED_AT, key: 'k', newId: 'z2' }])
@@ -1145,6 +1147,36 @@ test('Remove all runs the new Delete all: everything goes, the v1 marker too, an
   await assertCleared(browser, 'authoritative')
   assert.equal(browser.localStorage.getItem('memoir.archive.pending-clear'), null)
   assert.ok(fake.view(CLIENT, ARCHIVE).get(LIVE))
+})
+
+test('Keep while a Delete all is pending is refused with LibraryClearPendingError and touches nothing; Remove all finishes that Delete all', async () => {
+  const { browser, fake } = await seeded({ localStorage: false })
+  oldDeleteAll(fake)
+  const notice = async () => ((metaValue(fake, 'notices') ?? []) as Notice[]).filter(({ kind }) => kind === 'old-delete-all').map((one) => (one as { state: string }).state)
+  assert.equal((await page(browser).clear.open()).raised, true)
+  // A new Delete all that stopped after its first commit: the intent is in, nothing else has happened.
+  fake.crashAfterCommit(1)
+  assert.equal((await fake.runUntilCrash(page(browser).clear.deleteAll())).crashed, true)
+  fake.restart()
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY))
+  const before = JSON.stringify([metaValue(fake, 'library'), metaValue(fake, 'notices'), fake.view(CLIENT, ARCHIVE).keys()])
+
+  // Keep is not an answer to give while everything is about to be removed: the typed refusal, so the facade can word it.
+  const refused = await page(browser).clear.keepAfterOldDeleteAll().then(() => null, (error: unknown) => error)
+  assert.ok(refused instanceof LibraryClearPendingError, String(refused))
+  assert.equal(refused.name, 'LibraryClearPendingError')
+  assert.equal(JSON.stringify([metaValue(fake, 'library'), metaValue(fake, 'notices'), fake.view(CLIENT, ARCHIVE).keys()]), before, 'nothing was written')
+  assert.ok(metaValue(fake, CLEAR_INTENT_KEY), 'the Delete all is still waiting for its replay')
+  assert.deepEqual(await notice(), ['open'], 'the notice was not marked kept')
+  assert.equal(fake.view(CLIENT, ARCHIVE).get(LIVE), undefined, 'and no sentinel went over the old record')
+
+  // Remove all is a Delete all: it does not refuse, it finishes the one that was begun.
+  const result = await page(browser).clear.removeAfterOldDeleteAll()
+  assert.equal(result.resumed, true)
+  await assertCleared(browser, 'authoritative')
+
+  // After the replay the notice is gone with everything else, so there is nothing for Keep to answer.
+  assert.deepEqual(await notice(), [])
 })
 
 // ---------------------------------------------------------------------------------------------------
