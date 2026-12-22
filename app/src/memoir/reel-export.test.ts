@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { nextReelFrame, withinLimit } from './reel-export.ts'
+import { nextReelFrame, pickReelFormat, withinLimit } from './reel-export.ts'
 
 const FPS = 24
 const TOTAL = 240
@@ -41,4 +41,14 @@ test('a recorder that never finishes is a failure, not a wait without end', asyn
   await assert.rejects(withinLimit(new Promise(() => {}), 5, 'cinema-reel-record-failed'), /cinema-reel-record-failed/)
   assert.equal(await withinLimit(Promise.resolve(1), 1000, 'late'), 1)
   await assert.rejects(withinLimit(Promise.reject(new Error('own')), 1000, 'late'), /own/)
+})
+
+test('a sound codec is asked for only when there is a song: Firefox never finishes a video that lacks the sound it was told of', () => {
+  // What Firefox 155 says it supports.
+  const firefox = (mime: string) => ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp8', 'video/webm'].includes(mime)
+  assert.deepEqual(pickReelFormat(false, firefox), { mimeType: 'video/webm;codecs=vp8', extension: 'webm' })
+  assert.deepEqual(pickReelFormat(true, firefox), { mimeType: 'video/webm;codecs=vp8,opus', extension: 'webm' })
+  assert.deepEqual(pickReelFormat(false, () => true), { mimeType: 'video/mp4;codecs=avc1', extension: 'mp4' })
+  assert.deepEqual(pickReelFormat(true, () => true), { mimeType: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', extension: 'mp4' })
+  assert.deepEqual(pickReelFormat(true, () => false), { mimeType: '', extension: 'webm' })
 })

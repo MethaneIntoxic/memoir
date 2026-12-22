@@ -546,6 +546,44 @@ test('the video shows the own words, the feeling and the places, without the peo
   await expectNoViolations(page, 'Share dialog, video ready', { within: '[role=dialog]' })
 })
 
+/** Two seconds of a quiet tone, as a WAV file. */
+function toneWav(): Buffer {
+  const rate = 8000
+  const samples = rate * 2
+  const wav = Buffer.alloc(44 + samples * 2)
+  wav.write('RIFF', 0)
+  wav.writeUInt32LE(36 + samples * 2, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(rate, 24)
+  wav.writeUInt32LE(rate * 2, 28)
+  wav.writeUInt16LE(2, 32)
+  wav.writeUInt16LE(16, 34)
+  wav.write('data', 36)
+  wav.writeUInt32LE(samples * 2, 40)
+  for (let index = 0; index < samples; index += 1) wav.writeInt16LE(Math.round(6000 * Math.sin((index / rate) * 440 * 2 * Math.PI)), 44 + index * 2)
+  return wav
+}
+
+test('a video with a song finishes too, and plays', async ({ page, browserName }) => {
+  test.skip(browserName === 'webkit', 'WebKit on Linux has no video recorder')
+  test.setTimeout(150_000)
+  await recordCanvasText(page)
+  await openApp(page)
+  await writeMemoir(page)
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await page.getByLabel('Attach audio file').setInputFiles({ name: 'tone.wav', mimeType: 'audio/wav', buffer: toneWav() })
+  await expect(page.getByRole('button', { name: 'Remove attached audio' })).toBeVisible()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByText('All changes saved')).toBeVisible()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await makeFile(page, /Video/, /^Video ready$/)
+  const video = page.locator('.proof-single-preview video')
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => [element.videoWidth, element.error?.message ?? null])).toEqual([720, null])
+})
+
 test('a memoir whose only field is people makes no card and no line in the files, but the slideshow still shows them', async ({ page }) => {
   await recordCanvasText(page)
   await openApp(page)

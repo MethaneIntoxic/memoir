@@ -112,7 +112,11 @@ export function isCinemaReelSupported(): boolean {
   return typeof MediaRecorder === 'function' && typeof canvas.captureStream === 'function'
 }
 
-function pickSupportedMimeType(): { mimeType: string; extension: 'mp4' | 'webm' } {
+/**
+ * The format to record in. A sound codec is named only when there is a sound track: Firefox waits for one that was named, so a video
+ * without a song never finished there.
+ */
+export function pickReelFormat(hasAudio: boolean, isSupported: (mime: string) => boolean): { mimeType: string; extension: 'mp4' | 'webm' } {
   // Prefer MP4/H.264 first so iOS Photos, Instagram Reels, TikTok, and WhatsApp accept exports natively
   const candidates: Array<{ mime: string; ext: 'mp4' | 'webm' }> = [
     { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', ext: 'mp4' },
@@ -125,7 +129,8 @@ function pickSupportedMimeType(): { mimeType: string; extension: 'mp4' | 'webm' 
     { mime: 'video/webm', ext: 'webm' },
   ]
   for (const candidate of candidates) {
-    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(candidate.mime)) {
+    if (!hasAudio && /opus|mp4a/.test(candidate.mime)) continue
+    if (isSupported(candidate.mime)) {
       return { mimeType: candidate.mime, extension: candidate.ext }
     }
   }
@@ -305,7 +310,7 @@ export async function renderCinemaReelMedia(
   const combinedTracks = [...videoStream.getVideoTracks(), ...(audioAttach ? [audioAttach.track] : [])]
   const recordingStream = new MediaStream(combinedTracks)
 
-  const { mimeType, extension } = pickSupportedMimeType()
+  const { mimeType, extension } = pickReelFormat(audioAttach !== null, (mime) => MediaRecorder.isTypeSupported(mime))
   const recorder = new MediaRecorder(recordingStream, {
     ...(mimeType ? { mimeType } : {}),
     videoBitsPerSecond: 3_600_000,
