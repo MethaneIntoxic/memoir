@@ -46,14 +46,15 @@ export async function removeScratchLeftovers(env: LeftoversEnv): Promise<number>
     const listed = await guarded.databases!()
     const names = [...new Set(listed.flatMap((entry) => (typeof entry.name === 'string' ? [entry.name] : [])))]
     if (names.length === 0) return 0
-    // A storage-check page in another tab is running on these right now.
-    const locks = env.locks
-    if (locks && typeof locks.request === 'function') {
-      const free = await locks.request(PAGE_LOCK_NAME, { ifAvailable: true }, (lock) => lock !== null)
-      if (free === false) return 0
+    const removeAll = async () => {
+      await Promise.all(names.map((name) => deleteOne(guarded as unknown as IDBFactory, name)))
+      return names.length
     }
-    await Promise.all(names.map((name) => deleteOne(guarded as unknown as IDBFactory, name)))
-    return names.length
+    const locks = env.locks
+    if (!locks || typeof locks.request !== 'function') return await removeAll()
+    // No lock: a storage-check page in another tab is running on these right now. With it, it is held until the deletes are done, so a
+    // page that opens meanwhile does not get it in between.
+    return (await locks.request(PAGE_LOCK_NAME, { ifAvailable: true }, (lock) => (lock === null ? 0 : removeAll()))) as number
   } catch {
     return 0
   }

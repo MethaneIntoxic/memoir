@@ -79,6 +79,20 @@ test('while a storage-check page is open, in this tab or another, it leaves the 
   assert.equal(PAGE_LOCK_NAME, 'memoir.storage-check.page-open')
 })
 
+test('it holds the page lock until the databases are gone, so a check that opens meanwhile does not get it in between', async () => {
+  const p = page()
+  const order: string[] = []
+  const locks = {
+    request: async (_name: string, _options: unknown, callback: (lock: unknown) => unknown) => {
+      const result = await callback({})
+      order.push(`released with ${p.names().filter((name) => !REAL.includes(name)).length} left`)
+      return result
+    },
+  }
+  assert.equal(await removeScratchLeftovers({ indexedDB: p.factory, locks }), 3)
+  assert.deepEqual(order, ['released with 0 left'])
+})
+
 test('it is scheduled for later, in an idle callback, and does nothing at launch', async () => {
   const p = page()
   const timers: Array<{ run: () => void; ms: number }> = []
