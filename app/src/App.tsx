@@ -145,6 +145,7 @@ import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
 import { useToday } from './memoir/ui/useToday.ts'
+import { useOfflineWritingNote } from './memoir/ui/useOnline.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
@@ -413,6 +414,10 @@ function App() {
     pageOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
   })
   const usage = useUsage(hostedUsage, resolvedApiBase, view)
+  const offlineNote = useOfflineWritingNote(
+    { platform, packagedDesktop, runtime: runtimeKind, apiBase: resolvedApiBase },
+    () => setHealthRefresh((current) => current + 1),
+  )
   const memoirLimitNote = describeBlock(usage, 'memoirs')
   const rewriteLimitNote = describeBlock(usage, 'rewrites')
   const rewriteUsage = usage ? describeUsage(usage, 'rewrites') : null
@@ -1927,12 +1932,12 @@ function App() {
             dayDate={composeDay}
             dayDateError={composeDayError}
             apiBase={apiBase}
-            runtimeNote={healthState === 'warning' ? health : null}
+            runtimeNote={offlineNote ?? (healthState === 'warning' ? health : null)}
             showAdvancedRuntimeSettings={showDebugUi}
             isGenerating={isGenerating}
             generationProgress={generationProgress}
             usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
-            writeBlocked={memoirLimitNote !== null}
+            writeBlocked={offlineNote !== null || memoirLimitNote !== null}
             onBack={goToLibrary}
             onFiles={handleFiles}
             onDropFiles={(files) => void ingestImageFiles(files)}
@@ -1961,7 +1966,7 @@ function App() {
               busyRewrite={busyRewrite}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
-              rewriteBlockedNote={rewriteLimitNote}
+              rewriteBlockedNote={offlineNote ?? rewriteLimitNote}
               rewriteSiteNote={rewriteSiteNote}
               onDone={() => navigateTo('reader', draft.id)}
               history={historyState}
