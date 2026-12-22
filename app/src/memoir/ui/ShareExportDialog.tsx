@@ -20,6 +20,8 @@ type ProofTray =
 
 type ShareExportDialogProps = {
   memoirTitle: string
+  /** The carousel ends with a card for the day's words, feeling and places (there is something to put on one). */
+  hasDayCard?: boolean
   includeExportStamp: boolean
   onToggleExportStamp: () => void
   onClose: () => void
@@ -64,6 +66,7 @@ function friendlyExportError(error: unknown): string {
 
 export function ShareExportDialog({
   memoirTitle,
+  hasDayCard = false,
   includeExportStamp,
   onToggleExportStamp,
   onClose,
@@ -364,7 +367,7 @@ export function ShareExportDialog({
               <section className="share-group" aria-labelledby="share-post-heading">
                 <h3 className="label" id="share-post-heading">Post it</h3>
                 <ul>
-                  {optionRow('slides', 'Carousel images', 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
+                  {optionRow('slides', 'Carousel images', hasDayCard ? 'One image per photo, and one about your day' : 'One image per photo', () => void handlePrepareSlides(), 'Making images…')}
                   {optionRow('reel', 'Video', 'A slideshow with your song', () => void handlePrepareReel(), `Making video… ${reelPct}%`)}
                   {optionRow('poster', 'Poster', 'All photos on one image', () => void handlePreparePoster(), 'Making poster…')}
                 </ul>

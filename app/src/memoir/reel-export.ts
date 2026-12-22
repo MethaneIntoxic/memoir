@@ -11,7 +11,10 @@ import {
   resolveExportPageStyle,
   wrapCanvasText,
 } from './export.ts'
+import { drawTextLines } from './canvas-text.ts'
 import { memoirDay } from './day-date.ts'
+import { sharedFileDetails, detailsLine, type DayDetails } from './day-details.ts'
+import { layoutDayCard, type DayCardLayout, type DayCardSpec, type LayoutContext } from './day-layout.ts'
 import type { Memoir } from './types.ts'
 
 export type CinemaReelOptions = {
@@ -22,6 +25,56 @@ export type CinemaReelOutput = {
   bytes: Uint8Array
   mimeType: string
   extension: 'mp4' | 'webm'
+}
+
+export const REEL_WIDTH = 720
+export const REEL_HEIGHT = 900
+const REEL_INSET = 48
+/** What the date and the closing card may take together, so the card keeps clear of the top, and of the credit line at the bottom. */
+const REEL_OUTRO_MAX_HEIGHT = REEL_HEIGHT - 2 * 96
+const REEL_DATE_BLOCK = 106
+
+/** The closing frame is on screen this long when it has no own words. */
+export const REEL_OUTRO_SECONDS = 2
+/** With own words it stays longer, by this much for every character (about 65 characters a second), up to REEL_OUTRO_MAX_SECONDS. */
+export const REEL_OUTRO_SECONDS_PER_CHARACTER = 0.015
+export const REEL_OUTRO_MAX_SECONDS = 6
+/** The text fades in over this long, however long the frame stays. */
+const REEL_OUTRO_FADE_SECONDS = REEL_OUTRO_SECONDS / 3
+
+/** How long the closing frame stays: two seconds, and longer when it has own words to read. */
+export function reelOutroSeconds(ownWords: string): number {
+  const characters = Array.from(ownWords).length
+  return Math.min(REEL_OUTRO_MAX_SECONDS, REEL_OUTRO_SECONDS + characters * REEL_OUTRO_SECONDS_PER_CHARACTER)
+}
+
+/** How the video's closing frame sets the title, the own words and the line of feeling and names. */
+export function reelOutroSpec(): DayCardSpec {
+  return {
+    width: REEL_WIDTH - REEL_INSET * 2,
+    maxHeight: REEL_OUTRO_MAX_HEIGHT - REEL_DATE_BLOCK,
+    title: { font: `900 56px ${CANVAS_STORY_FONT}`, lineHeight: 58, maxLines: 3, scale: CANVAS_HEADING_SCALE },
+    words: { sizes: [36, 32, 28, 24, 22], fontFor: (size) => `400 ${size}px ${CANVAS_STORY_FONT}`, lineHeightRatio: 1.4 },
+    details: { font: `600 24px ${CANVAS_META_FONT}`, lineHeight: 34, maxLines: 3 },
+    gap: 28,
+  }
+}
+
+export type ReelOutroLayout = {
+  dateTop: number
+  /** Where the title, the own words and the line start: below the date. */
+  cardTop: number
+  card: DayCardLayout
+}
+
+/**
+ * The closing frame of the video: the date, the title, then the own words and the line of feeling and names when the
+ * day has them. The block is centred; with none of them it is the date and title alone, where they always were.
+ */
+export function layoutReelOutro(ctx: LayoutContext, title: string, details: DayDetails): ReelOutroLayout {
+  const card = layoutDayCard(ctx, title, details, reelOutroSpec())
+  const dateTop = Math.round((REEL_HEIGHT - REEL_DATE_BLOCK - card.height) / 2)
+  return { dateTop, cardTop: dateTop + REEL_DATE_BLOCK, card }
 }
 
 export function isCinemaReelSupported(): boolean {
@@ -155,6 +208,7 @@ export async function renderCinemaReelMedia(
   }
 
   const includeStamp = options.includeStamp === true
+  const details = sharedFileDetails(memoir)
   const slides = buildMemoirSlides(memoir)
   const date = formatExportDate(memoirDay(memoir))
   const dateFont = `900 94px ${CANVAS_STORY_FONT}`
@@ -173,17 +227,19 @@ export async function renderCinemaReelMedia(
         memoir.title,
         ...slides.flatMap((slide) => [slide.rawCaption, slide.rawBody, `${slide.index} of ${slide.count}`]),
         '…',
+        detailsLine(details),
+        details.ownWords,
         includeStamp ? EXPORT_STAMP_TEXT : '',
       ].join(' '),
     ),
   ])
 
-  const width = 720
-  const height = 900
+  const width = REEL_WIDTH
+  const height = REEL_HEIGHT
   const fps = 24
   const msPerFrame = 1000 / fps
   const framesPerSlide = Math.round(fps * 2.5)
-  const outroFrames = Math.round(fps * 2.0)
+  const outroFrames = Math.round(fps * reelOutroSeconds(details.ownWords))
   const totalFrames = slides.length * framesPerSlide + outroFrames
   const totalDurationSec = totalFrames / fps
 
@@ -195,7 +251,7 @@ export async function renderCinemaReelMedia(
     throw new Error('cinema-reel-canvas-unavailable')
   }
 
-  const inset = 48
+  const inset = REEL_INSET
   const textWidth = width - inset * 2
   const captionLineHeight = 48
   const bodyLineHeight = 35
@@ -209,11 +265,9 @@ export async function renderCinemaReelMedia(
     return { caption, body, progress, tabWidth: Math.ceil(ctx.measureText(progress).width) + 24 }
   })
 
-  ctx.font = titleFont
-  const titleLines = wrapCanvasText(ctx, memoir.title, textWidth / CANVAS_HEADING_SCALE, 3)
-  const titleLineHeight = 58
-  const dateTop = Math.round((height - 106 - titleLines.length * titleLineHeight) / 2)
   ctx.textBaseline = 'top'
+  const outro = layoutReelOutro(ctx, memoir.title, details)
+  const outroSpec = reelOutroSpec()
 
   const videoStream = canvas.captureStream(fps)
   const audioAttach =
@@ -292,18 +346,36 @@ export async function renderCinemaReelMedia(
         })
         ctx.restore()
       } else {
-        const outroT = (frame - slides.length * framesPerSlide) / Math.max(1, outroFrames - 1)
+        const outroSeconds = (frame - slides.length * framesPerSlide) / fps
         ctx.fillStyle = style.day.fill
         ctx.fillRect(0, 0, width, height)
         drawDayColourStrip(ctx, style.day, 0, height - 8, width)
 
         ctx.save()
-        ctx.globalAlpha = Math.min(1, outroT * 3)
+        ctx.globalAlpha = Math.min(1, outroSeconds / REEL_OUTRO_FADE_SECONDS)
         ctx.fillStyle = style.day.onFill
         ctx.font = dateFont
-        drawCanvasHeading(ctx, [date], inset, dateTop, 0)
-        ctx.font = titleFont
-        drawCanvasHeading(ctx, titleLines, inset, dateTop + 106, titleLineHeight)
+        drawCanvasHeading(ctx, [date], inset, outro.dateTop, 0)
+        ctx.font = outroSpec.title.font
+        drawCanvasHeading(ctx, outro.card.titleLines, inset, outro.cardTop + outro.card.titleTop, outroSpec.title.lineHeight)
+        if (outro.card.words.lines.length) {
+          ctx.font = outroSpec.words.fontFor(outro.card.words.size)
+          drawTextLines(
+            ctx,
+            outro.card.words.lines,
+            inset,
+            outro.cardTop + outro.card.words.top,
+            outro.card.words.lineHeight,
+            textWidth,
+            outro.card.words.direction,
+          )
+        }
+        if (outro.card.detailLines.length) {
+          ctx.font = outroSpec.details.font
+          outro.card.detailLines.forEach((line, index) => {
+            ctx.fillText(line, inset, outro.cardTop + outro.card.detailsTop + index * outroSpec.details.lineHeight)
+          })
+        }
 
         if (includeStamp) {
           ctx.font = creditFont

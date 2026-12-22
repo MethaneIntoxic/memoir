@@ -197,3 +197,32 @@ export async function saveOpenMemoir(page: Page): Promise<void> {
 export function openButtonFor(page: Page, title: string) {
   return page.locator('.diary-open', { hasText: title })
 }
+
+export type FullMemoir = NewMemoir & {
+  /** The button's name in the Reader: Great, Good, Okay, Low or Rough. */
+  feeling?: string
+  people?: string[]
+  places?: string[]
+}
+
+/**
+ * A saved memoir with every field the outputs show: a note, own words, a feeling, people and places. Ends on the Reader, saved.
+ * Own words default to a short line, the feeling to Good, the people to Maya and Sam, the places to Lisbon.
+ */
+export async function seedFullMemoir(page: Page, memoir: FullMemoir = {}): Promise<void> {
+  const { feeling = 'Good', people = ['Maya', 'Sam'], places = ['Lisbon'], ...rest } = memoir
+  await writeMemoir(page, { notes: 'Rained in the afternoon.', ownWords: 'The smell of the market.', ...rest })
+  await page.getByRole('button', { name: feeling, exact: true }).click()
+  await saveOpenMemoir(page)
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  for (const [label, names] of [['People', people], ['Places', places]] as const) {
+    for (const name of names) {
+      await page.getByLabel(label, { exact: true }).fill(name)
+      await page.getByLabel(label, { exact: true }).press('Enter')
+    }
+  }
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await expect(page.getByText('All changes saved')).toBeVisible()
+  await page.getByRole('button', { name: 'Done' }).click()
+  await expect(page.getByRole('button', { name: 'Saved', exact: true })).toBeVisible()
+}
