@@ -2759,6 +2759,36 @@ served on the **same origin and port one after another** (IndexedDB is per origi
 Repeat 5 and 6 in the Electron build (packaged, so `file://`), the Android emulator and the iOS Simulator
 WebViews (docs 15 acceptance), each with their own origin.
 
+**As built (5.4)** (`app/e2e/rehearsal/`, `app/playwright.rehearsal.config.ts`). The rehearsal is a Playwright suite of its
+own, in Chromium only. `npm run rehearse` in `app/` builds and runs it; `npm run e2e` does not. Set `MEMOIR_E2E_CHROMIUM` to
+a Chromium binary where Playwright has none of its own.
+
+- *Builds.* All are made into `node_modules/.tmp/rehearsal`. A is today's source as it is. B is the same source built with
+  `e2e/rehearsal/vite.migrate.config.ts`, which reads `MIGRATE = false` as `true` while it builds; no product file changes.
+  The old ones come from git history (`git archive` into a temporary folder, built with today's `node_modules`): step 1
+  (`fb40176`), step 2 with P1a (`4816db7`) and the feature batch (`5dbdf4c`). A checkout without those commits cannot run it
+  (`git fetch origin master deploy/step-1`), so it is not in CI.
+- *How.* Each scenario has one browser profile with real IndexedDB and one server whose build is switched, so the origin and
+  port never change, and a tab that is already open stays on its old build. The library is 30 memoirs with two photos each,
+  some with people, places, a feeling and own words, restored from a backup file into the feature batch and one of them
+  sealed there. "The same library" means that this build's own backup of it reads back equal, field by field.
+- *Covered.* Step 4: A leaves the old record byte for byte, and `indexedDB.databases()` lists no `memoir.library` after the
+  launch, an edit and Delete all. Steps 5 to 8: B migrates, the sentinel is written, A after B reads, adds and edits, B again
+  has it all, and a save by step 2 with P1a is collected with no `old-removed` notice (N1 case a). Step 9: a step 1 tab that
+  deletes one memoir gives a notice that lists it alone, and nothing goes until Remove (N1 case b, on a library with no sealed
+  memoir; see below). Step 10, in part: Delete all leaves no memoir in either database, and the stale tab's next save is only
+  held (`old-held`). Also: the per-device gate holds B back 13 days after a write without the build tag and lets it migrate
+  later; and the whole browser killed (`SIGKILL`, so Linux or macOS) at four places in the migration (first batch, second
+  batch, commit, sentinel) loses nothing on the next launch.
+- *Not covered.* Firefox, Safari, both WebViews, Electron and phones. A low quota (step 12). The pass-through against step 2
+  without P1a (step 2 of the list) and P1a against a sealed envelope (step 3). `rollback:web` (step 6). A kill in the middle
+  of Delete all (step 10). An old tab that keeps editing while B migrates (step 11). The migration's progress banner.
+- *Known fault, found by this rehearsal and not fixed.* The library has a sealed memoir, and a step 1 tab that loaded it
+  cannot read the envelope. After the migration that tab's save writes a list without it (the envelope is no longer in the old
+  record for it to carry over), so the `old-removed` notice also lists "A sealed memoir", and Remove deletes it.
+  `candidatesOf` in `library-imports.ts` takes every source id that the snapshot lacks. The test of this is marked
+  `test.fail`; take the mark off with the fix.
+
 ## 6. Risks
 
 | Risk | Why it matters | Answer |
