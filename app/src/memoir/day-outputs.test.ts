@@ -4,10 +4,10 @@ import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import '../test-support/register-tsx.mjs'
-import { buildMemoirSlides } from '../../../packages/memoir-core/index.mjs'
+import { buildMemoirSlides, renderMemoirHtml } from '../../../packages/memoir-core/index.mjs'
 import { assertPlainCopy } from '../test-support/copy-rules.ts'
 import { storedFieldReads } from '../test-support/stored-field-reads.ts'
-import { dayDetails, detailsLine, sharedFileDetails, type DayDetails } from './day-details.ts'
+import { dayDetails, detailsLine, sharedFileDetails, withoutPeople, type DayDetails } from './day-details.ts'
 import {
   MEMOIR_SEALED,
   exportContactSheetPoster,
@@ -209,6 +209,31 @@ test('a memoir with only people makes no card and no line in a file, and a card 
   assert.equal(layout.words.lines.length, 0)
   assert.doesNotMatch(JSON.stringify(layout), /Secretson/)
   assert.match(player(memoir, dayDetails(memoir, TODAY), 3), /With Maya Secretson/)
+})
+
+test('the web page is rendered without any name or count of people, and with the rest of the day', () => {
+  const memoir = make({ ownWords: 'Dinner by the water.', feeling: 'good', places: ['Lisbon'], people: PEOPLE })
+  const stored = structuredClone(memoir)
+  const page = renderMemoirHtml(withoutPeople(memoir))
+  // The styles and the photos' base64 are not words anyone wrote.
+  assert.doesNotMatch(page.replace(/<style>[\s\S]*?<\/style>|data:[^"]*/g, ''), /Secretson|Nameless|\b(Jo|Al|Bo|Cy|With)\b|\d more\b/)
+  assert.match(page, /Felt good/)
+  assert.match(page, /In Lisbon/)
+  assert.match(page, /Dinner by the water\./)
+  assert.deepEqual(memoir, stored, 'the memoir passed in is left as it was')
+  // The print view and the Month book render the memoir itself, names and all.
+  assert.match(renderMemoirHtml(memoir), /With Maya Secretson, Samir Nameless, Jo, Al, Bo, Cy · In Lisbon/)
+})
+
+test('a memoir whose only field is people makes the same web page as one with none of the fields', () => {
+  assert.equal(renderMemoirHtml(withoutPeople(make({ people: PEOPLE }))), renderMemoirHtml(make({})))
+})
+
+test('only the web page is rendered without the people: the print view takes the memoir as it is', () => {
+  const source = readFileSync(new URL('./export.ts', import.meta.url), 'utf8')
+  const body = (name: string) => new RegExp(`export async function ${name}\\b[\\s\\S]*?\\n}\\n`).exec(source)?.[0] ?? ''
+  assert.match(body('exportMemoirHtml'), /renderMemoirHtml\(withoutPeople\(memoir\),/)
+  assert.match(body('openMemoirPrintPreview'), /renderMemoirHtml\(memoir,/)
 })
 
 test('each file reads its details through sharedFileDetails, and only the slideshow reads them with the people', () => {

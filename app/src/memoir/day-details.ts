@@ -7,8 +7,8 @@ import type { Feeling, Memoir } from './types.ts'
 /**
  * What the slideshow, the carousel images, the poster and the video say about a day besides its photos: the
  * person's own words, how the day felt, and who and where it was with. One reader for all four, so they agree,
- * except for one rule: the three files (carousel images, poster, video) leave out the people (`sharedFileDetails`);
- * the slideshow, which is watched on the device, keeps them (`dayDetails`).
+ * except for one rule: what is shared leaves out the people (`withoutPeople`: the carousel images, the poster, the
+ * video and the web page); the slideshow, which is watched on the device, keeps them (`dayDetails`).
  *
  * A sealed memoir has none of it: every field is read through the same sealed-aware readers the Library and the
  * Reader use, so a memoir that is still sealed gives back nothing, whatever it holds. (The single-memoir exports
@@ -40,12 +40,21 @@ export function dayDetails(memoir: Source, today: string = todayDay()): DayDetai
 }
 
 /**
- * The details for a file the person shares (the carousel images, the poster, the video): the same, without the people.
- * Names of people do not leave the device in a shared file, and neither does a count of them ("With 3 people"); the feeling,
- * the places and the own words do. The slideshow is watched on the device and uses `dayDetails`, with the names.
+ * The one rule for what is shared: a copy of the memoir with no people in it. Names of people do not leave the device
+ * in a shared file, and neither does a count of them ("With 3 people"); the feeling, the places and the own words do.
+ * The web page is rendered from this copy, and the three drawn files read their details through it. The memoir passed
+ * in is not changed. The print view, the Month book and the backup files are the person's own and take the memoir as it is.
+ */
+export function withoutPeople<T extends Pick<Memoir, 'people'>>(memoir: T): T {
+  return { ...memoir, people: [] }
+}
+
+/**
+ * The details for the carousel images, the poster and the video: the same as on screen, without the people. The
+ * slideshow is watched on the device and uses `dayDetails`, with the names.
  */
 export function sharedFileDetails(memoir: Source, today: string = todayDay()): DayDetails {
-  return { ...dayDetails(memoir, today), people: [] }
+  return dayDetails(withoutPeople(memoir), today)
 }
 
 /** True when there is anything to show. Without it an output makes no card, no line and no gap. */

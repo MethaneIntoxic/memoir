@@ -121,6 +121,31 @@ test('the poster shows the own words, the feeling and the places, leaves out six
   await expectNoViolations(page, 'Share dialog, poster ready', { within: '[role=dialog]' })
 })
 
+/** The words of a page, without its styles and the photos' base64. */
+const pageWords = (html: string) => html.replace(/<style>[\s\S]*?<\/style>|data:[^"]*/g, '')
+
+test('the web page leaves out the people; the print view keeps them', async ({ page }) => {
+  await openApp(page)
+  await seedFullMemoir(page, { people: ['Maya', 'Sam', 'Jo', 'Al', 'Bo', 'Cy'] })
+
+  await page.getByRole('button', { name: 'Share' }).click()
+  const dialog = page.getByRole('dialog', { name: /Share/ })
+  const downloading = page.waitForEvent('download')
+  await dialog.getByRole('button', { name: /Web page/ }).click()
+  const download = await downloading
+  expect(download.suggestedFilename()).toMatch(/\.html$/)
+  const words = pageWords(readFileSync(await download.path(), 'utf8'))
+  expect(words).not.toMatch(PEOPLE_TRACE)
+  expect(words).toContain('Felt good')
+  expect(words).toContain('In Lisbon')
+  expect(words).toContain(WORDS)
+
+  const opening = page.waitForEvent('popup')
+  await dialog.getByRole('button', { name: /Print or PDF/ }).click()
+  const preview = await opening
+  await expect(preview.getByText('With Maya, Sam, Jo, Al, Bo, Cy · In Lisbon')).toBeVisible()
+})
+
 test('a long line of own words is shown whole on the poster, and a line in Hebrew is set from the right', async ({ page }, testInfo) => {
   await recordCanvasText(page)
   await openApp(page)

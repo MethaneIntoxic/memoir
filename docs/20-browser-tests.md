@@ -137,7 +137,8 @@ There is no Save shortcut (Ctrl + S) in the app today; if one is added it belong
 
 What the slideshow, the carousel images, the poster and the video show of a day beyond its photos: the person's own words, how it felt, and who
 and where it was with. One reader, `memoir/day-details.ts`, for all four: `dayDetails` for the slideshow, which is watched on the device, and
-`sharedFileDetails` (the same, with the people taken out) for the three files that can be sent on. Pure layout in `memoir/day-layout.ts` and `memoir/canvas-text.ts`,
+`sharedFileDetails` (the same, with the people taken out) for the three drawn files that can be sent on. The web page takes the same rule
+(`withoutPeople`). Pure layout in `memoir/day-layout.ts` and `memoir/canvas-text.ts`,
 checked by `day-layout.test.ts`, `canvas-text.test.ts`, `day-details.test.ts` and `day-outputs.test.ts`.
 
 | Output | What it shows | When there is nothing to show |
@@ -149,11 +150,13 @@ checked by `day-layout.test.ts`, `canvas-text.test.ts`, `day-details.test.ts` an
 
 Rules, held by the unit tests:
 
-- **Shared files leave out people's names.** The poster, the carousel images (the day card too) and the video never draw a name, and never a count
-  ("With 3 people"); feeling, places and own words stay. It is a fixed rule with no setting. The slideshow keeps the full line. `sharedFileDetails`
-  is the only reader the three files use, and `day-outputs.test.ts` checks that by reading their source. A memoir whose only field is people has
-  nothing to put in a file, so it gets no card and no poster line; the web page, print preview and Month book are not files of this kind and still
-  list every name.
+- **Shared files leave out people's names.** The poster, the carousel images (the day card too), the video and the web page never carry a name from
+  the People field, and never a count ("With 3 people"); feeling, places and own words stay. It is a fixed rule with no setting, in `withoutPeople`:
+  the web page is rendered from that copy of the memoir, and `sharedFileDetails`, the only reader the three drawn files use, reads through it
+  (`day-outputs.test.ts` checks that by reading their source; `outputs.spec.ts` downloads the web page). A memoir whose only field is people gets no
+  card and no poster line, and the same web page as one with none of the fields. The print view (on a phone too, where it is handed over as an HTML
+  file), the Month book and the backup files (with the `memoir.html` inside a `.memoir` file) are the person's own copies and still list every
+  name. Names typed into the title, captions or own words are text and stay as written.
 - **In the slideshow, people are counted past three**: "With Mum, Sam, Jo and 4 more". One name over the limit is named, not counted ("and 1 more" says less). Twenty
   names stay one short line. A line of names is wrapped to two lines at most and ends in "…" if it still does not fit; a break on " · " takes the dot.
 - **Own words are kept as typed.** Line breaks stay line breaks (blank lines are dropped on an image). The words are set in the largest size that shows
@@ -168,7 +171,7 @@ Rules, held by the unit tests:
 - **Sealed memoirs**: every output refuses a sealed memoir (`MEMOIR_SEALED`), and the readers (`dayDetails`) give nothing back for one that is
   still sealed. A test (`test-support/stored-field-reads.ts`) checks that no output module reads `ownWords`, `feeling`, `people` or `places` from a memoir itself, by property, by brackets or by destructuring, or calls the sealed-aware readers; only `day-details.ts` does.
 - **Nothing leaves the device**: the fields go into the file or the screen the person asked for. They are not sent to the AI (docs/19, own words), and
-  the web page, print preview and Month book already carry them (with the names).
+  the web page already carries them (without the names), and print preview and Month book with the names.
 
 Pictures of each output are made by `MEMOIR_E2E_SHOTS=<folder> npm run e2e:run -- e2e/outputs.spec.ts`; nothing is written without that.
 

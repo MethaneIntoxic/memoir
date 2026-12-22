@@ -29,7 +29,7 @@ import { isSealed } from './capsule.ts'
 import { CANVAS_HEADING_SCALE, drawTextLines, wrapCanvasText } from './canvas-text.ts'
 import { deriveDayColour, type DayColour } from './day-colour.ts'
 import { formatDayDate, memoirDay } from './day-date.ts'
-import { sharedFileDetails, detailsLine, hasDayDetails, type DayDetails } from './day-details.ts'
+import { sharedFileDetails, withoutPeople, detailsLine, hasDayDetails, type DayDetails } from './day-details.ts'
 import { POSTER_HEIGHT, POSTER_WIDTH, layoutDayCard, layoutPoster, type DayCardSpec, type PosterFonts } from './day-layout.ts'
 import { extractDayPalette } from './palette.ts'
 import { NOTICE_MEMOIR_ID } from './stored-records.ts'
@@ -93,9 +93,10 @@ function assertNotSealed(memoir: Memoir) {
 export async function exportMemoirHtml(memoir: Memoir, options: ExportVisualOptions = {}) {
   assertNotSealed(memoir)
   const themePalette = await resolveHtmlThemePalette(memoir)
+  // A web page is made to be sent on, so it leaves out the people, as the poster and the images do. The print view does not.
   await deliverTextFile(
     buildMemoirFileName(memoir.title, 'html'),
-    renderMemoirHtml(memoir, { includeStamp: options.includeStamp, themePalette }),
+    renderMemoirHtml(withoutPeople(memoir), { includeStamp: options.includeStamp, themePalette }),
     'text/html',
   )
 }
