@@ -97,6 +97,8 @@ export function watchPage(page: Page, problems: string[], expected: readonly Exp
     if (response.status() >= 400 && !isExpected(expected, url, response.status())) problems.push(`${response.status()} for ${response.url()}`)
   })
   page.on('requestfailed', (request) => {
+    // A file the page made and was still reading when the screen (or the test) closed. A missing one fails with another error.
+    if (request.url().startsWith('blob:') && request.failure()?.errorText === 'net::ERR_ABORTED') return
     // A request to another host was already reported where it was refused.
     if (isLocal(new URL(request.url()))) {
       problems.push(`request failed: ${request.method()} ${request.url()} (${request.failure()?.errorText ?? 'unknown'})`)
