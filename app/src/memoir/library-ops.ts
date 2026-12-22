@@ -9,6 +9,7 @@ import type { MergeOptions, RenamedMemoir } from './library-backup.ts'
 import {
   assetHash,
   audioAssetKey,
+  voiceAssetKey,
   CLEAR_INTENT_KEY,
   hydrateBody,
   idbRequest,
@@ -76,7 +77,7 @@ export type LibraryNoticeKind = Notice['kind']
  * What a library card needs, for a memoir that is open today: the memoir without its photo and audio data
  * (4.1 `MemoirSummary`), plus a few measures.
  */
-export type OpenMemoirSummary = Omit<Memoir, 'assets' | 'sections' | 'musicTrack'> & {
+export type OpenMemoirSummary = Omit<Memoir, 'assets' | 'sections' | 'musicTrack' | 'voiceNote'> & {
   sealed: false
   rev: number
   /** `memoirDay(memoir)`. */
@@ -480,6 +481,9 @@ function bodyRefs(body: unknown): BodyRef[] {
   if (isRecord(body.musicTrack) && isStoredAsset(body.musicTrack.dataUrl)) {
     refs.push({ ref: body.musicTrack.dataUrl, kind: 'audio', entryId: null })
   }
+  if (isRecord(body.voiceNote) && isStoredAsset(body.voiceNote.dataUrl)) {
+    refs.push({ ref: body.voiceNote.dataUrl, kind: 'audio', entryId: 'voice' })
+  }
   return refs
 }
 
@@ -576,6 +580,15 @@ function placeholderFor(kind: Kind, size: number, hash: string): string {
   return kind === 'photo' ? `asset:${size}:${hash}` : `data:audio/x-memoir-asset;base64,${size}/${hash}`
 }
 
+/** Every data string a parsed memoir holds. */
+function dataStrings(memoir: Memoir): string[] {
+  return [
+    ...memoir.assets.map((asset) => asset.dataUrl),
+    ...(memoir.musicTrack?.kind === 'audio' ? [memoir.musicTrack.dataUrl] : []),
+    ...(memoir.voiceNote ? [memoir.voiceNote.dataUrl] : []),
+  ]
+}
+
 /** A memoir with placeholders for its data strings, and what each placeholder stands for. */
 function withPlaceholders(memoir: Memoir, memo: HashMemo): { memoir: Memoir; data: Map<string, string> } {
   const data = new Map<string, string>()
@@ -591,6 +604,7 @@ function withPlaceholders(memoir: Memoir, memo: HashMemo): { memoir: Memoir; dat
       ...memoir,
       assets,
       ...(track?.kind === 'audio' ? { musicTrack: { ...track, dataUrl: stand('audio', track.dataUrl) } } : {}),
+      ...(memoir.voiceNote ? { voiceNote: { ...memoir.voiceNote, dataUrl: stand('audio', memoir.voiceNote.dataUrl) } } : {}),
     },
     data,
   }
@@ -603,6 +617,7 @@ function withData(memoir: Memoir, data: ReadonlyMap<string, string>): Memoir {
     ...memoir,
     assets: memoir.assets.map((asset) => ({ ...asset, dataUrl: data.get(asset.dataUrl) ?? asset.dataUrl })),
     ...(track?.kind === 'audio' ? { musicTrack: { ...track, dataUrl: data.get(track.dataUrl) ?? track.dataUrl } } : {}),
+    ...(memoir.voiceNote ? { voiceNote: { ...memoir.voiceNote, dataUrl: data.get(memoir.voiceNote.dataUrl) ?? memoir.voiceNote.dataUrl } } : {}),
   }
 }
 
@@ -673,8 +688,9 @@ function summaryOf(record: MemoirRecord, memoir: Memoir, today: string): MemoirS
     }
   }
   const refs = bodyRefs(record.body)
-  const { assets, sections, musicTrack, ...rest } = memoir
+  const { assets, sections, musicTrack, voiceNote, ...rest } = memoir
   void sections
+  void voiceNote
   const cover = typeof record.cover === 'string' ? refs.find(({ ref, kind }) => kind === 'photo' && ref.key === record.cover) : undefined
   const plain = assets.map((asset) => {
     const { dataUrl, ...kept } = asset
@@ -870,6 +886,7 @@ export function createLibrary(options: LibraryOptions): Library {
         const trimmed: Record<string, unknown> = { ...record.body }
         if (Array.isArray(trimmed.assets)) trimmed.assets = trimmed.assets.filter((entry: unknown) => !isGone(entry))
         if (isGone(trimmed.musicTrack)) delete trimmed.musicTrack
+        if (isGone(trimmed.voiceNote)) delete trimmed.voiceNote
         const again = memoirFromRecord({ ...stored, body: trimmed }, present)
         if (!again.ok) return { ok: false, reason: 'missing-assets', missing: loaded.missing } as const
         memos.set(again.memoir, memo)
@@ -929,7 +946,7 @@ export function createLibrary(options: LibraryOptions): Library {
       resolved.set(placeholder, asset.data)
       memo.learn(kind, asset.data, ref.hash)
     }
-    const wanted = [...merged.assets.map((asset) => asset.dataUrl), ...(merged.musicTrack?.kind === 'audio' ? [merged.musicTrack.dataUrl] : [])]
+    const wanted = dataStrings(merged)
     if (wanted.some((placeholder) => !resolved.has(placeholder))) {
       throw new LibraryCodecError('The merge produced an asset that nothing stored or drafted.')
     }
@@ -1137,7 +1154,7 @@ export function createLibrary(options: LibraryOptions): Library {
     const rev = (typeof current.record.rev === 'number' ? current.record.rev : 0) + 1
     const built = recordFromEdit(candidate, baseline, { rev, derivedFrom: 'replace', today: today(), hashOf: memo.hashOf })
     const created = new Set(stand.map((asset) => asset.data))
-    const real = new Set([...candidate.assets.map((asset) => asset.dataUrl), ...(candidate.musicTrack?.kind === 'audio' ? [candidate.musicTrack.dataUrl] : [])])
+    const real = new Set(dataStrings(candidate))
     if (findPlaceholderLeak(built.assets, created, real) !== null) {
       throw new LibraryCodecError('The memoir holds a placeholder where photo or audio data belongs, so nothing was written.')
     }
@@ -1176,7 +1193,9 @@ export function createLibrary(options: LibraryOptions): Library {
         if (!item || isSealed(item.memoir, today())) return null
         const refs = bodyRefs(record.body)
         const at = assetId === audioAssetKey(memoirId)
-          ? refs.find(({ kind }) => kind === 'audio')
+          ? refs.find(({ kind, entryId }) => kind === 'audio' && entryId === null)
+          : assetId === voiceAssetKey(memoirId)
+          ? refs.find(({ kind, entryId }) => kind === 'audio' && entryId === 'voice')
           : refs.find(({ kind, entryId }) => kind === 'photo' && entryId === assetId)
         if (!at) return null
         const asset: unknown = await idbRequest(tx.objectStore(STORE_ASSETS).get([memoirId, at.ref.key]))
@@ -1230,7 +1249,7 @@ export function createLibrary(options: LibraryOptions): Library {
         // data the parsed memoir cannot see are not kept alive by it. (A load builds its memo from the data it read.)
         const fresh = new HashMemo()
         const refs = storedRefs(built.record.body)
-        const shown = new Set([...built.memoir.assets.map((asset) => asset.dataUrl), ...(built.memoir.musicTrack?.kind === 'audio' ? [built.memoir.musicTrack.dataUrl] : [])])
+        const shown = new Set(dataStrings(built.memoir))
         for (const asset of built.assets) {
           const hash = refs.get(asset.id)?.hash
           if (hash !== undefined && shown.has(asset.data) && (asset.kind === 'photo' || asset.kind === 'audio')) fresh.learn(asset.kind, asset.data, hash)

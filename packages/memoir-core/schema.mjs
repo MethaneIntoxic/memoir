@@ -6,6 +6,9 @@ const themes = ['noir-journal', 'soft-archive', 'film-notes', 'photo-chroma']
 const feelings = ['great', 'good', 'okay', 'low', 'rough']
 const musicProviders = new Set(['spotify', 'apple', 'youtube', 'soundcloud', 'web'])
 const MAX_AUDIO_DATA_URL_LENGTH = 9 * 1024 * 1024
+// Three minutes of speech. The app asks for 32 kbps (about 1 MiB), but Safari may record several times that.
+const MAX_VOICE_SECONDS = 180
+const MAX_VOICE_DATA_URL_LENGTH = 8 * 1024 * 1024
 // Link text is checked before and after URL normalisation, which can turn one character into nine
 // ("é" becomes "%C3%A9" and a three-byte character becomes nine characters). The same limit on both
 // sides means a link that loads once loads again, and every link of 600 characters or fewer that was
@@ -191,6 +194,19 @@ function parseMusicTrack(value) {
   return null
 }
 
+/** The person's own recording about a day. Anything unusable drops the note; the memoir stays. */
+function parseVoiceNote(value) {
+  if (!isRecord(value)) return null
+  const dataUrl = readString(value.dataUrl) ?? ''
+  const seconds = readNumber(value.seconds)
+  const recordedAt = readString(value.recordedAt)
+  if (dataUrl.length > MAX_VOICE_DATA_URL_LENGTH || !/^data:audio\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}$/.test(dataUrl)) return null
+  // A little slack: the clock that stops a recording is not the one that counts it.
+  if (seconds === null || seconds <= 0 || seconds > MAX_VOICE_SECONDS + 5) return null
+  if (!recordedAt || recordedAt.length > 40 || Number.isNaN(Date.parse(recordedAt))) return null
+  return { dataUrl, seconds, recordedAt }
+}
+
 function parseAsset(value) {
   if (!isRecord(value)) {
     return null
@@ -311,6 +327,7 @@ function parseMemoir(value) {
   const sections = parseSectionList(value.sections)
   const accentColor = parseHexColor(value.accentColor)
   const musicTrack = parseMusicTrack(value.musicTrack)
+  const voiceNote = parseVoiceNote(value.voiceNote)
   // An unusable day is dropped; the memoir falls back to the local day it was created.
   const dayDate = normalizeStoredDay(value.dayDate)
   // An unknown feeling is dropped; the memoir keeps working with none set.
@@ -378,6 +395,7 @@ function parseMemoir(value) {
     musicCue,
     ...(accentColor ? { accentColor } : {}),
     ...(musicTrack ? { musicTrack } : {}),
+    ...(voiceNote ? { voiceNote } : {}),
     assets,
     sections: repairedSections,
     diagnostics: parseDiagnostics(value.diagnostics),
@@ -450,6 +468,8 @@ function normalizeApiBase(value) {
 }
 
 export {
+  MAX_VOICE_DATA_URL_LENGTH,
+  MAX_VOICE_SECONDS,
   MAX_NAME_COUNT,
   MAX_OWN_WORDS_LENGTH,
   MAX_NAME_LENGTH,

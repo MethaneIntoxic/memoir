@@ -5,10 +5,11 @@ import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
 import { focusAfterHistoryMove, historyShortcut, type HistoryButton, type HistoryState } from '../edit-history.ts'
 import { rewriteButtonState, type SectionField, type SectionRewrite } from '../document.ts'
 import { buildMusicTrackFromInput, detectMusicLink, readAudioFileAsTrack } from '../music.ts'
-import type { Asset, Feeling, Memoir, MemoirMusicTrack } from '../types.ts'
+import type { Asset, Feeling, Memoir, MemoirMusicTrack, MemoirVoiceNote } from '../types.ts'
 import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
+import { VoiceNoteField } from './VoiceNoteField.tsx'
 import { NamesField } from './NamesField.tsx'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, TrashIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
@@ -41,6 +42,8 @@ type EditorScreenProps = {
   onNotesChange: (notes: string) => void
   /** The person's own words, as typed. */
   onOwnWordsChange: (ownWords: string) => void
+  /** A new recording, or null to remove it. */
+  onVoiceNoteChange: (note: MemoirVoiceNote | null) => void
   /** A field to put the cursor in when the Editor opens. */
   focusField?: 'ownWords' | null
   /** Called once the cursor is placed, so the request is not repeated. */
@@ -116,7 +119,7 @@ const ChapterFields = memo(function ChapterFields({
 export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
   history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
-  onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
+  onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, onVoiceNoteChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onSave, onDiagnostics,
 }: EditorScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
@@ -354,6 +357,7 @@ export function EditorScreen({
             maxLength={MAX_OWN_WORDS_LENGTH} placeholder="What do you want to remember about this day?"
             onChange={(event) => onOwnWordsChange(event.target.value)} />
         </div>
+        <VoiceNoteField note={draft.voiceNote} onChange={onVoiceNoteChange} />
         <div className="field">
           <label className="label" htmlFor={songId}>Song</label>
           <div className="editor-song-input">

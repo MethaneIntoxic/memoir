@@ -129,6 +129,8 @@ against the `--paper-2` track), the stage in words, Cancel.
 - "Colour" control: the day's swatches as small square buttons; choosing one sets the memoir's accent
   (`onSelectChromaAccent`). No other look picker.
 - Quote: large, font-stretch 80%, 4px left bar in `--day-text`. Note and song: plain ruled rows.
+- Voice note: under the own words, a ruled row "Voice note" with its length (tabular numerals) and the browser's own player. Nothing starts it by itself,
+  the slideshow included. A sealed memoir shows none of it.
 - Chapters on a ruled grid: numeral (date style ~4rem, `--day-text`) + caption (`--type-caption`) +
   body; photo full width under (mobile) or beside (≥1024px, alternating). 1px rule between chapters.
 - Footer: the day colour strip.
@@ -139,7 +141,9 @@ Same chrome: ruled sections, black controls, condensed headings. Edit fields loo
 (title in `--type-title`, captions in `--type-caption`). The Edit toolbar is Done, the saved line, outlined
 "Undo" and "Redo", a text button "Restore first draft" (the memoir as the editor opened it; it is an undoable
 step, so it asks nothing), and the one primary "Save". The history lives in memory for that visit to the
-editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
+editor only. "Voice note" sits under "In your own words": "Record", then the elapsed time and "Stop", then the length, the player, "Record again" and
+"Remove". Recording stops by itself at three minutes; leaving the editor keeps what was recorded. Recording again and removing are undoable edits.
+The microphone is asked for only on "Record"; a refusal, no microphone or a browser that cannot record gets one plain sentence. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
 the browser's own undo is left alone. Ctrl or Cmd + S saves in the Reader and the Editor, in a
 field too. Each chapter can be deleted, with its photo; it asks nothing, because Undo brings it back, and the only chapter left has no Delete. Share lists formats as ruled rows (name + 2–4 word
 description). Settings: ruled sections, privacy sentence, delete-all, and a "Remind me to back up" tick box (on by default) for the
@@ -159,3 +163,4 @@ three ("With Mum, Sam, Jo and 4 more"). The web page and print carry the own wor
 (The rule lives in one place, `withoutPeople`. The backup files are full copies, the `memoir.html` inside a `.memoir` file included.)
 The slideshow, the carousel and the video end with a card on the day's colour; the poster sets one line in the header and the own words in a ruled block
 under the photos. A field with nothing in it takes no room, and a sealed memoir shows none of it (details in docs/20).
+**A voice is personal: the voice note is in no export** (poster, carousel, video, web page, print). The `.memoir` file and the library backup keep it.

@@ -218,6 +218,10 @@
   border-top: 0;
 }
 
+.reader-voice-note audio {
+  width: 100%;
+}
+
 .reader-soundtrack-row,
 .reader-soundtrack-actions {
   display: flex;

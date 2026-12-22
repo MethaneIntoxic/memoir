@@ -296,7 +296,8 @@ The rules that make this safe:
   string goes is kept inside `{ literal: ... }`, so only a reference the codec wrote counts as one. A photo's
   key is its entry id. The audio always has the content key `audio:<memoirId>#<hash>:<length>`, because it is
   replaced in place (one slot per memoir) and a plain key would hold different data from one save to the
-  next. The schema also lets a memoir repeat an asset id with different data, and one key cannot hold both:
+  next. A voice note (`body.voiceNote`) is stored the same way, in its own slot `voice:<memoirId>#<hash>:<length>`,
+  with kind `audio`. The schema also lets a memoir repeat an asset id with different data, and one key cannot hold both:
   when an id has more than one distinct data string in a body, every entry with that id uses the key
   `<id>#<hash>:<length>` and none uses the plain id. So a key never holds different data from one save to the
   next, whatever photos are added or removed. A save writes the asset records whose key is new or whose

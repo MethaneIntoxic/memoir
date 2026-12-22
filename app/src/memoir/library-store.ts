@@ -193,7 +193,7 @@ export type ClearIntent = ClearMarker & {
 }
 
 /**
- * Replaces `dataUrl` inside body.assets[i] and body.musicTrack. `key` is the key of the asset record: the
+ * Replaces `dataUrl` inside body.assets[i], body.musicTrack and body.voiceNote (key `voice:<memoirId>#<hash>:<length>`). `key` is the key of the asset record: the
  * entry's own id for a photo, a content key `<id>#<hash>:<length>` when the memoir repeats an id with
  * different data, and always a content key `audio:<memoirId>#<hash>:<length>` for the audio (see
  * `dehydrateBody`). `hash` is the content hash of the data, so a save can tell that same-length data under
@@ -895,6 +895,11 @@ export function audioAssetKey(memoirId: string): string {
   return `audio:${memoirId}`
 }
 
+/** The same for the voice note: its own slot, so a song and a recording never share a key. */
+export function voiceAssetKey(memoirId: string): string {
+  return `voice:${memoirId}`
+}
+
 /** "image/jpeg" for "data:image/jpeg;base64,...", else ''. The data itself is stored verbatim. */
 function mimeOf(data: string): string {
   const match = /^data:([^;,]*)/i.exec(data)
@@ -986,6 +991,11 @@ export function dehydrateBody(
   }
   if (Array.isArray(raw.assets)) for (const entry of raw.assets) note(photoOf(entry))
   note(audio)
+  const recording = raw.voiceNote
+  const voice: Wanted | null = isRecord(recording) && typeof recording.dataUrl === 'string'
+    ? { want: voiceAssetKey(memoirId), kind: 'audio', data: recording.dataUrl }
+    : null
+  note(voice)
 
   const records = new Map<string, AssetRecord>()
   function claim(wanted: Wanted): StoredAsset {
@@ -1016,6 +1026,10 @@ export function dehydrateBody(
   if (isRecord(track)) {
     if (audio) body.musicTrack = { ...track, dataUrl: claim(audio) }
     else if (isRecord(track.dataUrl)) body.musicTrack = { ...track, dataUrl: { literal: track.dataUrl } }
+  }
+  if (isRecord(recording)) {
+    if (voice) body.voiceNote = { ...recording, dataUrl: claim(voice) }
+    else if (isRecord(recording.dataUrl)) body.voiceNote = { ...recording, dataUrl: { literal: recording.dataUrl } }
   }
   return { body, assets: [...records.values()] }
 }
@@ -1049,6 +1063,7 @@ export function hydrateBody(
     raw.assets = body.assets.map((entry: unknown) => (isRecord(entry) ? restore(entry, 'photo') : entry))
   }
   if (isRecord(body.musicTrack)) raw.musicTrack = restore(body.musicTrack, 'audio')
+  if (isRecord(body.voiceNote)) raw.voiceNote = restore(body.voiceNote, 'audio')
   return missing.length ? { ok: false, missing } : { ok: true, raw }
 }
 
@@ -1069,6 +1084,7 @@ export function storedRefs(body: unknown): StoredRefs {
   }
   if (Array.isArray(body.assets)) body.assets.forEach(visit)
   visit(body.musicTrack)
+  visit(body.voiceNote)
   return refs
 }
 

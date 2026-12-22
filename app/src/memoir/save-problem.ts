@@ -67,6 +67,7 @@ export function estimateArchiveBytes(memoirs: readonly Memoir[]): number {
     for (const asset of memoir.assets ?? []) bytes += dataUrlLength((asset as { dataUrl?: unknown }).dataUrl)
     const track = memoir.musicTrack as { dataUrl?: unknown } | null | undefined
     if (track) bytes += dataUrlLength(track.dataUrl)
+    bytes += dataUrlLength(memoir.voiceNote?.dataUrl)
   }
   return bytes
 }
@@ -94,6 +95,8 @@ export function estimateNewAssetBytes(
     return held ? [held.dataUrl] : []
   })
   if (track && !heldTracks.includes(track.dataUrl)) bytes += dataUrlLength(track.dataUrl)
+  const voice = memoir.voiceNote?.dataUrl
+  if (voice && base?.voiceNote?.dataUrl !== voice && stored?.voiceNote?.dataUrl !== voice) bytes += dataUrlLength(voice)
   return bytes
 }
 

@@ -175,6 +175,15 @@ export function genMemoir(rng: Rng, id: string, options: MemoirOptions): Record<
       ? { kind: 'audio', name: `Track ${tag}`, dataUrl: `data:audio/mpeg;base64,${'QUJD'.repeat(1 + rng.int(rng.chance(0.05) ? 600 : 10))}${tag.replace(/[^A-Za-z0-9]/g, '')}` }
       : { kind: 'link', name: 'Link', url: 'https://example.com/song', provider: 'web' }
   }
+  // Decided by the serial, not by another draw: a draw here would change what every pinned seed replays.
+  if (serial % 5 === 0) {
+    memoir.voiceNote = {
+      dataUrl: `data:audio/webm;base64,${'QUJD'.repeat(1 + (serial % 9))}${tag.replace(/[^A-Za-z0-9]/g, '')}`,
+      seconds: 1 + (serial % 180),
+      recordedAt: isoAt(created),
+      ...(serial % 4 === 0 ? { unknownVoiceKey: tag } : {}),
+    }
+  }
   if (options.rich || rng.chance(0.25)) {
     memoir.futureField = { depth: { value: `fut-${tag}` } }
     if (rng.chance(0.5)) memoir.anotherUnknown = rng.int(1000)

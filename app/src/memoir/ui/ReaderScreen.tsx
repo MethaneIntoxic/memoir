@@ -9,6 +9,7 @@ import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
 import { dayDetails } from '../day-details.ts'
 import { ownWordsOf } from '../own-words.ts'
+import { formatSeconds, voiceNoteOf } from '../voice-note.ts'
 import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { SealDialog } from './SealDialog.tsx'
@@ -141,6 +142,7 @@ function OpenReader({
     : musicCue)
   const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
   const ownWords = ownWordsOf(draft, today)
+  const voiceNote = voiceNoteOf(draft, today)
   const details = useMemo(() => dayDetails(draft, today), [draft, today])
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
@@ -243,6 +245,13 @@ function OpenReader({
             <button type="button" className="btn btn-quiet btn-sm" onClick={onAddOwnWords}>Add your own words</button>
           </div>
         )}
+        {voiceNote ? (
+          <section className="reader-detail reader-voice-note">
+            <h2 className="label">Voice note</h2>
+            <p className="voice-note-length">{formatSeconds(voiceNote.seconds)}</p>
+            <audio controls preload="metadata" src={voiceNote.dataUrl} aria-label="Voice note" />
+          </section>
+        ) : null}
         {draft.notes.trim() ? (
           <aside className="reader-detail reader-note">
             <h2 className="label">Your note</h2>
