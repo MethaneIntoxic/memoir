@@ -136,6 +136,9 @@ jobs:
         env:
           MEMOIR_E2E_BROWSERS: ${{ matrix.browser }}
         run: npm --prefix app run e2e
+      - name: Show what was on the page when a test failed
+        if: failure()
+        run: find app/node_modules/.tmp/e2e-results -name error-context.md -exec tail -n +1 {} + | head -c 60000
       - name: Keep the report when a test fails
         if: failure()
         uses: actions/upload-artifact@v4

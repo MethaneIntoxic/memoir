@@ -508,7 +508,12 @@ test('the slideshow card waits when the keyboard takes the person to it', async 
   await page.getByRole('button', { name: 'Play', exact: true }).click()
   const slideshow = page.getByRole('dialog', { name: /^Slideshow for/ })
   await slideshow.getByRole('button', { name: 'Go to photo 3' }).click()
-  await slideshow.locator('.cinema-tap-zones button').nth(1).focus()
+  // With real Tab presses: focus put there by a script after a click is not keyboard use to every browser, and shows no ring.
+  const next = slideshow.locator('.cinema-tap-zones button').nth(1)
+  await expect(async () => {
+    await page.keyboard.press('Tab')
+    await expect(next).toBeFocused({ timeout: 50 })
+  }).toPass({ intervals: [0], timeout: 5000 })
   await page.keyboard.press('Enter')
   await expect(slideshow.locator('.cinema-card')).toBeFocused()
   await page.waitForTimeout(7000)

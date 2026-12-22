@@ -312,6 +312,12 @@
   box-shadow: 0 0 0 1px var(--ink);
 }
 
+/* Safari drops a shadow from a native select, so its focus is an outline. */
+select.input:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 /* ---------- Choices ---------- */
 
 .choice {

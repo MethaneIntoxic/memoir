@@ -26,7 +26,8 @@ export type ExpectedFailure = { path: RegExp; status: number }
 const MOCK_FAILURES: ExpectedFailure[] = [{ path: /\/generation-jobs$/, status: 404 }]
 
 function isLocal(url: URL): boolean {
-  return url.hostname === LOCAL_HOST
+  // A blob: or data: address is something the page made itself. (WebKit passes these through the routes; the others do not.)
+  return url.protocol === 'blob:' || url.protocol === 'data:' || url.hostname === LOCAL_HOST
 }
 
 function isExpected(expected: readonly ExpectedFailure[], url: URL, status: number): boolean {
@@ -180,7 +181,8 @@ export async function writeMemoir(page: Page, memoir: NewMemoir = {}): Promise<v
 /** Pretends the browser reports this much room (bytes) through `navigator.storage.estimate()`. Call before opening the app. */
 export async function mockStorageEstimate(page: Page, usage: number, quota: number): Promise<void> {
   await page.addInitScript(([used, total]) => {
-    Object.defineProperty(navigator.storage, 'estimate', {
+    // On the prototype: WebKit can hand out a new `navigator.storage` object later.
+    Object.defineProperty(StorageManager.prototype, 'estimate', {
       configurable: true,
       value: () => Promise.resolve({ usage: used, quota: total }),
     })

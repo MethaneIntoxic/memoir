@@ -6,10 +6,17 @@ import type { Locator, Page } from '@playwright/test'
 // on every keyboard layout (docs/20-browser-tests.md).
 
 /** Presses Tab until `target` has focus. Fails if it takes more than `limit` presses (the control cannot be reached). */
+/** Goes to `target` with the Tab key, or Shift + Tab when it is behind: a browser with its own bars does not wrap round the page. */
 async function tabTo(page: Page, target: Locator, limit = 40): Promise<void> {
   for (let presses = 0; presses < limit; presses += 1) {
-    if (await target.evaluate((element) => element === document.activeElement)) return
-    await page.keyboard.press('Tab')
+    const way = await target.evaluate((element) => {
+      const from = document.activeElement
+      if (element === from) return 'here'
+      const behind = from && from !== document.body && from.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_PRECEDING
+      return behind ? 'Shift+Tab' : 'Tab'
+    })
+    if (way === 'here') return
+    await page.keyboard.press(way)
   }
   await expect(target, `Tab did not reach it in ${limit} presses`).toBeFocused()
 }
