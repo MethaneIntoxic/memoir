@@ -25,7 +25,7 @@ const types = {
  * A server over `dir`, not yet listening. A missing file with an extension is a 404, unless `options.fallbackForFiles`
  * says to answer it with the page and 200, as the real site does.
  * @param {string} dir
- * @param {{ fallbackForFiles?: boolean }} [options]
+ * @param {{ fallbackForFiles?: boolean, onAnswer?: (pathname: string, status: number) => void }} [options]
  */
 export function serveDirectory(dir, options = {}) {
   return createServer((request, response) => {
@@ -36,12 +36,14 @@ export function serveDirectory(dir, options = {}) {
     if (!isFile) {
       // A path with an extension that is not there is a real 404; any other path is the app (single-page fallback).
       if ((path.extname(pathname) !== '' && !options.fallbackForFiles) || pathname.startsWith('/api/')) {
+        options.onAnswer?.(pathname, 404)
         response.writeHead(404, { 'content-type': 'text/plain' })
         response.end('not found')
         return
       }
       file = path.join(dir, 'index.html')
     }
+    options.onAnswer?.(pathname, 200)
     response.writeHead(200, {
       'content-type': types[path.extname(file)] ?? 'application/octet-stream',
       'cache-control': 'no-store',

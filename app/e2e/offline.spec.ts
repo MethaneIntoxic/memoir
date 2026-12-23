@@ -43,6 +43,14 @@ const cachedAddresses = (page: Page) => page.evaluate(async () => {
   return addresses
 })
 
+/** Named, so that a failure says what stayed. It only looks: `caches.open` would make a cache that was just deleted again. */
+const whatIsLeft = (page: Page) => page.evaluate(async () => {
+  const left: string[] = []
+  for (const name of await caches.keys()) left.push(`${name}, ${await caches.match('./', { cacheName: name }) ? 'with the page' : 'empty'}`)
+  const workers = (await navigator.serviceWorker.getRegistrations()).map(({ installing, waiting, active }) => [installing?.state, waiting?.state, active?.state].join('/'))
+  return { caches: left, workers }
+})
+
 const buildMark = (page: Page) => page.evaluate(() => document.querySelector('meta[name="build"]')?.getAttribute('content') ?? 'first')
 
 /** Without a connection, asking the writing service fails, and that is what should happen. Nothing else may. */
@@ -140,8 +148,10 @@ for (const fallbackForFiles of [true, false]) {
     await page.reload()
     await expect(page.getByRole('main')).toBeVisible()
     expect(await buildMark(page)).toBe('rolled-back')
-    await expect.poll(() => page.evaluate(async () => (await caches.keys()).length)).toBe(0)
-    await expect.poll(() => page.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length)).toBe(0)
+    await expect.poll(async () => {
+      const left = await whatIsLeft(page)
+      return left.caches.length + left.workers.length ? { ...left, answered: site.askedForWorker() } : null
+    }).toBeNull()
   })
 }
 

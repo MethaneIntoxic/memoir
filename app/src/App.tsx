@@ -1252,8 +1252,9 @@ function App() {
     const question = draft ? `Discard the unsaved changes to “${memoirName(draft, today)}”?` : 'Discard your new memoir?'
     if (!window.confirm(question)) return
     if (isGenerating) cancelGeneration()
-    if (draft) setDraft(null)
-    else fillCompose(EMPTY_COMPOSE)
+    // The photos and words the story was written from are still in the form; without the memoir they would count as unfinished again.
+    fillCompose(EMPTY_COMPOSE)
+    setDraft(null)
     setGenerationProgress(createIdleGenerationProgress())
     setStage('Discarded')
   }
@@ -1320,6 +1321,8 @@ function App() {
   function closeDeletedDraft(before: Memoir[], deleted?: Memoir) {
     const live = draftRef.current
     if (!live || resolveDraftAfterDelete(live, before, deleted)) return
+    // As in `discardUnsaved`: what the memoir was made from goes with it.
+    fillCompose(EMPTY_COMPOSE)
     setDraft(null)
     const { view } = liveStateRef.current
     if (view === 'reader' || view === 'editor') navigateTo('archive')
@@ -1332,6 +1335,8 @@ function App() {
     const deletion = queueArchive(async () => {
       // First, so that a Delete all that stops half way never leaves copies of memoirs the Library no longer shows.
       await extras.clear().catch((error: unknown) => { if (typeof indexedDB !== 'undefined') throw error })
+      // Work that stays open has no copy any more, so the browser asks before the page is left.
+      noteTaken({})
       setDeleted([])
       const { localKeysLeft } = await clearArchiveStorage()
       // The next library starts its own count towards a backup reminder.

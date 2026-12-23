@@ -18,7 +18,11 @@ export type Site = Awaited<ReturnType<typeof startSite>>
 export async function startSite() {
   const dir = mkdtempSync(path.join(tmpdir(), 'memoir-site-'))
   cpSync(dist, dir, { recursive: true })
-  const options = { fallbackForFiles: false }
+  const asked: string[] = []
+  const options = {
+    fallbackForFiles: false,
+    onAnswer: (pathname: string, status: number) => { if (/^\/(sw\.js)?$/.test(pathname)) asked.push(`${pathname} ${status} at ${Date.now() % 100000}`) },
+  }
   let server = serveDirectory(dir, options)
   const listen = (port: number) => new Promise<void>((resolve) => { server.listen(port, '127.0.0.1', resolve) })
   await listen(0)
@@ -46,6 +50,8 @@ export async function startSite() {
   return {
     url: `http://127.0.0.1:${port}`,
     stop,
+    /** Every time the page or sw.js was asked for, oldest first. */
+    askedForWorker: () => asked,
     async start() {
       server = serveDirectory(dir, options)
       await listen(port)
@@ -61,6 +67,7 @@ export async function startSite() {
     },
     /** A rollback to a build from before the service worker: no sw.js at all, and nothing that registers one. */
     rollBack(fallbackForFiles: boolean) {
+      asked.push('rolled back')
       options.fallbackForFiles = fallbackForFiles
       rmSync(file('sw.js'))
       renameScript(entryScript(), 'index-earlier.js')

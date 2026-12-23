@@ -177,6 +177,39 @@ test('Delete all takes deleted memoirs and earlier versions with it', async ({ p
   await expect.poll(async () => kept(page)).toEqual({ draft: 0, compose: 0, version: 0, trash: 0, photos: 0 })
 })
 
+test('deleting or discarding what New memoir made does not bring its photos back as unfinished work', async ({ page }) => {
+  page.on('dialog', (dialog) => void dialog.accept())
+  await openApp(page)
+  await writeMemoir(page)
+  await saveOpenMemoir(page)
+  await page.getByRole('button', { name: 'Library' }).first().click()
+  await page.getByRole('button', { name: `Delete ${MOCK_STORY.title}` }).click()
+  await expect(page.locator('.toast')).toContainText('Deleted')
+  // Longer than the pause before unfinished work is copied.
+  await page.waitForTimeout(1200)
+  await expect(page.locator('.resume-bar')).toHaveCount(0)
+  expect((await kept(page)).compose).toBe(0)
+
+  await writeMemoir(page)
+  await page.getByRole('button', { name: 'Library' }).first().click()
+  await page.locator('.resume-bar').getByRole('button', { name: 'Discard' }).click()
+  await page.waitForTimeout(1200)
+  await expect(page.locator('.resume-bar')).toHaveCount(0)
+  expect(await kept(page)).toMatchObject({ draft: 0, compose: 0 })
+})
+
+test('Delete all leaves nothing behind, however late the last copy was due', async ({ page }) => {
+  await openApp(page)
+  await writeMemoir(page)
+  await saveOpenMemoir(page)
+  await page.goto('#/settings')
+  await page.getByRole('button', { name: 'Delete all memoirs' }).click()
+  await page.getByRole('button', { name: 'Delete all', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('All memoirs deleted')
+  await page.waitForTimeout(1200)
+  expect(await kept(page)).toEqual({ draft: 0, compose: 0, version: 0, trash: 0, photos: 0 })
+})
+
 test('going to the Library while it loads is not undone by the memoir the address names', async ({ page }) => {
   await openApp(page)
   await writeMemoir(page)

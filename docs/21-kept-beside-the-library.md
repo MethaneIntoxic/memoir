@@ -16,6 +16,8 @@ Photos and recordings are stored once for each memoir and shared by its records,
 ## Rules
 
 - **Delete all clears it first**, before the library. If that fails, Delete all fails and says so.
+- **A deleted or discarded memoir takes the New memoir form with it.** The form still holds the photos it was made from, and without the memoir
+  they would count as unfinished work and be copied again.
 - **A page takes over only work of a page that is gone.** Each page holds a Web Lock while it is open; a record names its page. A browser with no
   Web Locks takes over any record.
 - **A copy goes into the trash before the memoir leaves the library**, so a crash in between leaves it in both, never in neither. If there is no
