@@ -109,7 +109,8 @@ export function CinemaPlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentIndex, isPlaying, slideDurationMs, total, heldForReading])
 
-  useEffect(() => {
+  // Before the paint: a key pressed the moment the slideshow is seen (Escape above all) must not be lost.
+  useLayoutEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       // A key that belongs to an input method, or to the browser (Alt + Left is Back, Ctrl + Tab changes tab), is not ours.
       if (isComposingKey(event) || hasSystemModifier(event)) return

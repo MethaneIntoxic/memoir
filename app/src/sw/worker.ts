@@ -25,10 +25,16 @@ const pageKey = address('./')
 const stampKey = address('__memoir-saved')
 const match = { ignoreVary: true }
 
+/**
+ * Looks in one cache without `caches.open`, which would make the cache again, empty, if it was deleted a moment ago
+ * (`leaveIfUnwanted` deletes while the page's files are still being asked for).
+ */
+const lookIn = (cacheName: string, url: string) => caches.match(url, { ...match, cacheName })
+
 async function ownCaches(): Promise<SavedCache[]> {
   const names = (await caches.keys()).filter((name) => name.startsWith(CACHE_PREFIX))
   return Promise.all(names.map(async (name) => {
-    const stamp = await (await caches.open(name)).match(stampKey, match)
+    const stamp = await lookIn(name, stampKey)
     return { name, savedAt: stamp ? Number(await stamp.text()) : null }
   }))
 }
@@ -37,7 +43,7 @@ async function ownCaches(): Promise<SavedCache[]> {
 async function saved(url: string): Promise<Response | undefined> {
   for (const name of await caches.keys()) {
     if (!name.startsWith(CACHE_PREFIX)) continue
-    const found = await (await caches.open(name)).match(url, match)
+    const found = await lookIn(name, url)
     if (found) return found
   }
   return undefined
@@ -85,7 +91,7 @@ async function takeOver(): Promise<void> {
 /** The saved page of the newest build, which may be one that is still waiting to take over. */
 async function savedPage(): Promise<Response | undefined> {
   const name = newestCache(await ownCaches())
-  return name ? (await caches.open(name)).match(pageKey, match) : undefined
+  return name ? lookIn(name, pageKey) : undefined
 }
 
 async function loadPage(request: Request): Promise<Response> {

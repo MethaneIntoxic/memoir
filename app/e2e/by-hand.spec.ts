@@ -109,3 +109,25 @@ test('a photo can be turned, cropped, replaced and added to a saved memoir', asy
   await expect(page.locator('.editor-chapter')).toHaveCount(5)
   await expect.poll(size).toEqual([width, height])
 })
+
+test('Escape closes the slideshow from the moment it is shown', async ({ page }) => {
+  await openApp(page)
+  await page.getByRole('button', { name: /New\s*memoir/ }).first().click()
+  await page.getByLabel('Choose photos').setInputFiles(samplePhotos().slice(0, 1))
+  await page.getByRole('button', { name: 'Write it myself' }).click()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: 'Done' }).click()
+  // Pressed as soon as it is in the page, before anything React does after the paint.
+  await page.evaluate(() => {
+    const watch = new MutationObserver(() => {
+      if (!document.querySelector('.cinema-overlay')) return
+      watch.disconnect()
+      document.body.dataset.pressed = 'yes'
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    })
+    watch.observe(document.body, { childList: true, subtree: true })
+  })
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-pressed', 'yes')
+  await expect(page.locator('.cinema-overlay')).toHaveCount(0)
+})

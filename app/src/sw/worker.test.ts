@@ -22,10 +22,15 @@ const site = (): Record<string, Served> => ({
 })
 
 function fakeBrowser(source: string, stores = new Map<string, Map<string, Response>>()) {
-  const state = { files: site(), offline: false, hang: false, unregistered: false, windows: [] as unknown[] }
+  const state = { files: site(), offline: false, hang: false, unregistered: false, windows: [] as unknown[], afterKeys: () => {} }
   const listeners: Record<string, (event: unknown) => void> = {}
   const caches = {
-    keys: async () => [...stores.keys()],
+    keys: async () => {
+      const names = [...stores.keys()]
+      state.afterKeys()
+      return names
+    },
+    match: async (url: string, { cacheName }: { cacheName: string }) => stores.get(cacheName)?.get(url)?.clone(),
     delete: async (name: string) => stores.delete(name),
     open: async (name: string) => {
       const store = stores.get(name) ?? new Map<string, Response>()
@@ -133,6 +138,18 @@ for (const [name, served] of [['not found', undefined], ['the page in its place'
     assert.equal(browser.stores.size, 0)
   })
 }
+
+test('a file asked for while the caches are being deleted does not bring one back, empty', async () => {
+  const browser = fakeBrowser(await serviceWorkerSource(dist))
+  await browser.emit('install')
+  for (const [pathname, mode] of [['/assets/index-a.js', 'cors'], ['/', 'navigate']] as const) {
+    browser.state.afterKeys = () => browser.stores.clear()
+    await browser.request(pathname, mode)
+    assert.deepEqual([...browser.stores.keys()], [], pathname)
+    browser.state.afterKeys = () => {}
+    await browser.emit('install')
+  }
+})
 
 test('the kill switch worker removes the caches and itself, and answers nothing', async () => {
   const stores = new Map([['memoir-shell-old', new Map<string, Response>()], ['other', new Map<string, Response>()]])
