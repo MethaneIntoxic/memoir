@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { offlinePlugin } from './vite-plugin-offline.ts'
 
 // Written into every record the storage path edits (docs/19 3.9): the git short sha when it is
 // available at build time, else the package version.
@@ -16,12 +17,16 @@ function buildId(): string {
   return pkg.version ?? 'unknown'
 }
 
+// MEMOIR_SW=off builds the kill switch: sw.js removes itself and the app registers nothing (docs/21-offline.md).
+const offlineOff = process.env.MEMOIR_SW === 'off'
+
 // https://vite.dev/config/
 export default defineConfig({
   base: './',
-  plugins: [react()],
+  plugins: [react(), offlinePlugin({ off: offlineOff })],
   define: {
     __MEMOIR_BUILD__: JSON.stringify(buildId()),
+    __MEMOIR_OFFLINE__: JSON.stringify(!offlineOff),
   },
   server: {
     proxy: {

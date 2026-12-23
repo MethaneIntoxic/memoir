@@ -25,6 +25,7 @@ From the repository root, `npm run e2e` does the same.
 - They run in Chromium by default. CI also runs all of them in Firefox and WebKit; `MEMOIR_E2E_BROWSERS=firefox,webkit` picks the engines
   where Playwright has them installed.
 - Traces, screenshots and video are off. A failed test leaves its page snapshot in `app/node_modules/.tmp/e2e-results/`.
+- Service workers are blocked (`serviceWorkers: 'block'`), so every spec sees the site as served; `offline.spec.ts` allows them.
 - Every test gets a fresh browser profile, so tests can run side by side. A test that restores a backup opens a second, empty profile with
   the `newProfile` fixture; it is set up and watched exactly like the first.
 - The browser clock stands still at one day (`FIXED_NOW`, 14 May 2026, noon UTC), so a run that crosses midnight cannot change what
@@ -54,6 +55,7 @@ From the repository root, `npm run e2e` does the same.
 | `everyday.spec.ts` | The "Skip to content" link. Ctrl + S in the Reader and while typing in the Editor. Switching the backup reminder off. Deleting a chapter (focus, undo, down to the last one, save, reload). In a library of 24 (put there by `support/seed.ts`): search by story, by name and by date, and coming back from a memoir to the same search, place and row. |
 | `safety.spec.ts` | Unsaved changes after a reload and after a closed page (same screen, or the Library's bar); a second open page does not take them; an unfinished New memoir, and discarding it; earlier versions (look, bring back, undo); putting a deleted memoir back with Undo and from Settings; Delete now and Delete all leave nothing in `memoir.extras`. axe on the Library with the bar, the Editor with a version open, and Settings with a deleted memoir. |
 | `by-hand.spec.ts` | A day with one photo written by hand (no model), in the Editor, the Reader and the slideshow. A memoir that is only photos has its story written later, into the same memoir. Changing a photo: turn, crop, undo, Escape, another photo, adding photos. axe on the Editor and Reader of a memoir written by hand and on the dialog. |
+| `offline.spec.ts` | Offline use (docs/21), Chromium only, each test on a site of its own (`support/site.ts`). After one visit, with no connection: the app reloads, a saved memoir and its photos open, the Editor and Settings (not loaded before) open, New memoir and the rewrite buttons say writing needs a connection, `/api` is not answered from a cache. A new build is picked up while a tab on the old one keeps working, and the old cache goes once all tabs close. A rollback to a build with no `sw.js` (404 or the page in its place) and the kill switch both remove the worker. |
 | `keyboard.spec.ts` | A memoir made and saved with the keyboard alone (the system file chooser aside). Every Tab stop on each main screen shows a focus ring. Undo and redo on QWERTY, AZERTY, Dvorak and Russian layouts, not inside a text field, not while an input method composes. The slideshow's keys (Space, arrows, M). |
 
 ## Accessibility check (axe)

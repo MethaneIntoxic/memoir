@@ -37,6 +37,8 @@ export default defineConfig({
     video: 'off',
     // The app's own animations are short; a still page is also what the contrast check needs.
     reducedMotion: 'reduce',
+    // The app saves itself for offline use; only offline.spec.ts wants that, so the other tests see the site as served.
+    serviceWorkers: 'block',
     locale: 'en-GB',
     timezoneId: 'UTC',
   },

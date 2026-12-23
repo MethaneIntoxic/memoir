@@ -174,3 +174,24 @@ test('Delete all takes deleted memoirs and earlier versions with it', async ({ p
   await expect(page.getByRole('heading', { name: 'Recently deleted' })).toHaveCount(0)
   await expect.poll(async () => kept(page)).toEqual({ draft: 0, compose: 0, version: 0, trash: 0, photos: 0 })
 })
+
+test('going to the Library while it loads is not undone by the memoir the address names', async ({ page }) => {
+  await openApp(page)
+  await writeMemoir(page)
+  await saveOpenMemoir(page)
+  // Pressed in the first moment the page has the button, before the library can have been read.
+  await page.addInitScript(() => {
+    const watch = new MutationObserver(() => {
+      const button = [...document.querySelectorAll('button')].find((item) => item.textContent?.trim() === 'Library')
+      if (!button) return
+      watch.disconnect()
+      button.click()
+    })
+    watch.observe(document, { childList: true, subtree: true })
+  })
+  await page.reload()
+  await expect(openButtonFor(page, MOCK_STORY.title)).toBeVisible()
+  await page.waitForTimeout(500)
+  await expect(openButtonFor(page, MOCK_STORY.title)).toBeVisible()
+  await expect(page).toHaveURL(/#\/$|\/$|#\/library/)
+})

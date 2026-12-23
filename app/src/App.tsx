@@ -155,6 +155,7 @@ import { RecentlyDeleted } from './memoir/ui/RecentlyDeleted.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
 import { useUnfinishedWork } from './memoir/ui/useUnfinishedWork.ts'
 import { useToday } from './memoir/ui/useToday.ts'
+import { useOfflineWritingNote } from './memoir/ui/useOnline.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
@@ -444,6 +445,10 @@ function App() {
     pageOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
   })
   const usage = useUsage(hostedUsage, resolvedApiBase, view)
+  const offlineNote = useOfflineWritingNote(
+    { platform, packagedDesktop, runtime: runtimeKind, apiBase: resolvedApiBase },
+    () => setHealthRefresh((current) => current + 1),
+  )
   const memoirLimitNote = describeBlock(usage, 'memoirs')
   const rewriteLimitNote = describeBlock(usage, 'rewrites')
   const rewriteUsage = usage ? describeUsage(usage, 'rewrites') : null
@@ -1648,6 +1653,8 @@ function App() {
 
   // Every screen change goes through here so that Back and Forward know about it.
   const navigateTo = useCallback((next: MemoirView, memoirId: string | null = null) => {
+    // Going somewhere while the library loads is the person's choice: the memoir the address asked for no longer opens over it.
+    pendingRouteRef.current = null
     setView(next)
     setOverlay(null)
     routerRef.current?.push({ view: next, memoirId: next === 'reader' || next === 'editor' ? memoirId : null })
@@ -2141,12 +2148,12 @@ function App() {
             dayDate={composeDay}
             dayDateError={composeDayError}
             apiBase={apiBase}
-            runtimeNote={healthState === 'warning' ? health : null}
+            runtimeNote={offlineNote ?? (healthState === 'warning' ? health : null)}
             showAdvancedRuntimeSettings={showDebugUi}
             isGenerating={isGenerating}
             generationProgress={generationProgress}
             usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
-            writeBlocked={memoirLimitNote !== null}
+            writeBlocked={offlineNote !== null || memoirLimitNote !== null}
             onBack={leaveCompose}
             onFiles={handleFiles}
             onDropFiles={(files) => void ingestImageFiles(files)}
@@ -2176,7 +2183,7 @@ function App() {
               busyRewrite={busyRewrite}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
-              rewriteBlockedNote={rewriteLimitNote}
+              rewriteBlockedNote={offlineNote ?? rewriteLimitNote}
               rewriteSiteNote={rewriteSiteNote}
               onDone={() => navigateTo('reader', draft.id)}
               history={historyState}
