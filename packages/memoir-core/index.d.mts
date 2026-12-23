@@ -94,6 +94,8 @@ export type Memoir = {
   places?: string[]
   /** The person's own line about the day, kept as typed (at most 280 characters). Never sent to the AI. Absent when empty. */
   ownWords?: string
+  /** The trip the day belongs to. Days with the same name (ignoring case) are one trip. */
+  trip?: string
   title: string
   summary: string
   quote: string
@@ -263,6 +265,7 @@ export function describeCompany(memoir: { people?: unknown; places?: unknown } |
 export function describeFeeling(value: unknown): string
 export function nameKey(name: string): string
 export function parseNames(value: unknown): string[] | null
+export function parseTrip(value: unknown): string | null
 export function parseOwnWords(value: unknown): string | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null

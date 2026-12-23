@@ -110,6 +110,8 @@ test('an earlier version can be looked at and brought back', async ({ page }) =>
   await expect(page.getByRole('heading', { name: 'Earlier versions' })).toBeVisible()
   await page.locator('.editor-versions summary').click()
   await expect(page.locator('.editor-version').getByText(MOCK_STORY.summary)).toBeVisible()
+  // From the top: further down, the bar that stays on screen covers part of whatever is passing under it.
+  await page.evaluate(() => window.scrollTo(0, 0))
   await expectNoViolations(page, 'the Editor with an earlier version open')
   await page.getByRole('button', { name: /^Bring back the version from/ }).click()
   await expect(summary(page)).toHaveValue(MOCK_STORY.summary)
@@ -185,7 +187,8 @@ test('going to the Library while it loads is not undone by the memoir the addres
       const button = [...document.querySelectorAll('button')].find((item) => item.textContent?.trim() === 'Library')
       if (!button) return
       watch.disconnect()
-      button.click()
+      // After the first paint, which is the earliest a person could press it.
+      requestAnimationFrame(() => setTimeout(() => button.click()))
     })
     watch.observe(document, { childList: true, subtree: true })
   })

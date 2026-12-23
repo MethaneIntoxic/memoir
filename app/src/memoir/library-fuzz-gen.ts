@@ -166,7 +166,8 @@ export function genMemoir(rng: Rng, id: string, options: MemoirOptions): Record<
   if (rng.chance(0.4)) memoir.dayDate = `2026-0${1 + rng.int(5)}-${String(10 + rng.int(18))}`
   if (rng.chance(0.4)) memoir.feeling = rng.pick(FEELINGS)
   if (rng.chance(0.3)) memoir.people = rng.chance(0.5) ? [rng.pick(NAMES)] : [rng.pick(NAMES), `${rng.pick(NAMES)} ${tag}`]
-  if (rng.chance(0.3)) memoir.places = [rng.pick(PLACES)]
+  // The trip comes with a place, not from a draw of its own, so the pinned seeds replay as they did.
+  if (rng.chance(0.3)) Object.assign(memoir, { places: [rng.pick(PLACES)], trip: `Trip ${secret}`.slice(0, 40).trim() })
   if (rng.chance(0.3)) memoir.ownWords = `Own words ${tag} ${secret}`
   if (rng.chance(0.2)) memoir.accentColor = '#aa33cc'
   if (rng.chance(0.15)) memoir.capsuleOpenedOn = '2026-02-02'

@@ -58,7 +58,8 @@ test('activity is announced to assistive tech without a visible status strip', a
 test('create screen explains the minimum photo count and hides developer routing by default', async () => {
   const compose = await read('memoir/ui/ComposeScreen.tsx')
 
-  assert.match(compose, /missingPhotoCount = Math\.max\(0, 3 - selectedCount\)/)
+  assert.match(compose, /missingPhotoCount = Math\.max\(0, MIN_STORY_PHOTOS - selectedCount\)/)
+  assert.match(compose, /disabled=\{missingPhotoCount > 0 \|\|/)
   assert.match(compose, /more photo/)
   assert.match(compose, /showAdvancedRuntimeSettings \? \(/)
 })

@@ -1,0 +1,257 @@
+/* Look back, the pages it leads to, and adding many days at once. See docs/16-interface-design.md. */
+
+.lookback-shelf {
+  margin-top: var(--space-6);
+}
+
+.lookback-shelf h2 {
+  padding-bottom: var(--space-2);
+  border-bottom: 2px solid var(--rule-heavy);
+  font-size: 1.5rem;
+  font-stretch: 80%;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.lookback-shelf ul,
+.trip-days ul,
+.catchup-photos {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.lookback-entry {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+  min-height: 48px;
+  padding: var(--space-3) 0;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.lookback-entry:hover {
+  background: var(--hover);
+}
+
+.lookback-entry strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.lookback-entry span {
+  flex: none;
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.collection-cover {
+  margin-top: var(--space-5);
+}
+
+.collection-cover h1 {
+  margin-block: var(--space-2) var(--space-3);
+  font-size: clamp(2.5rem, 1.6rem + 5vw, 6rem);
+  font-stretch: 62%;
+  font-weight: 900;
+  line-height: 0.9;
+  overflow-wrap: anywhere;
+}
+
+.collection-strip {
+  display: flex;
+  height: 8px;
+  margin-top: var(--space-4);
+}
+
+.collection-strip span {
+  flex: 1;
+}
+
+.collection-figures {
+  margin-block: var(--space-4) var(--space-6);
+}
+
+.collection-figures > div {
+  display: grid;
+  grid-template-columns: 5rem minmax(0, 1fr);
+  gap: var(--space-3);
+  padding-block: var(--space-3);
+  border-bottom: 1px solid var(--rule);
+}
+
+.collection-figures dt {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+
+.collection-figures dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+.library-collection-link {
+  margin-bottom: var(--space-4);
+}
+
+.library-more {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: var(--space-5);
+}
+
+/* ---------- Trip dialog ---------- */
+
+.dialog.trip-dialog {
+  max-height: calc(100dvh - 2 * var(--space-4));
+  overflow-y: auto;
+}
+
+.trip-range {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+  gap: var(--space-3);
+}
+
+.trip-days {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.trip-days ul {
+  max-height: 34dvh;
+  margin-top: var(--space-2);
+  overflow-y: auto;
+  border-block: 1px solid var(--rule);
+}
+
+.trip-days label {
+  display: grid;
+  grid-template-columns: auto 6.5rem minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  font-size: var(--text-sm);
+}
+
+.trip-days input,
+.catchup-add input {
+  width: 20px;
+  height: 20px;
+  accent-color: var(--ink);
+}
+
+/* ---------- Add many days ---------- */
+
+.lookback-screen .screen-title,
+.catchup-screen .screen-title {
+  margin-block: var(--space-5) var(--space-4);
+}
+
+.catchup-drop {
+  min-height: 140px;
+}
+
+.catchup-day {
+  padding-block: var(--space-5);
+  border-bottom: 1px solid var(--rule);
+}
+
+.catchup-day-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-3);
+}
+
+.catchup-day-head h2 {
+  font-size: 1.5rem;
+  font-stretch: 80%;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.catchup-day-head p {
+  color: var(--muted);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.catchup-add {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  margin-inline-start: auto;
+  font-weight: 650;
+}
+
+.catchup-date {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+.catchup-photos {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(72px, 1fr));
+  gap: var(--space-1);
+}
+
+.catchup-photos button {
+  display: block;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: var(--paper-2);
+  cursor: pointer;
+}
+
+.catchup-photos img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: cover;
+}
+
+.catchup-photos button[aria-pressed='true'] {
+  outline: 3px solid var(--ink);
+  outline-offset: -3px;
+}
+
+.catchup-photos button[aria-pressed='false'] img {
+  opacity: 0.45;
+}
+
+.catchup-photos button:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.catchup-status {
+  margin-top: var(--space-4);
+  font-variant-numeric: tabular-nums;
+}
+
+.catchup-actions {
+  position: sticky;
+  z-index: 2;
+  bottom: 0;
+  padding-block: var(--space-3) calc(var(--space-3) + env(safe-area-inset-bottom));
+  background: var(--paper);
+}

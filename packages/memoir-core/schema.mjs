@@ -114,6 +114,11 @@ function parseNames(value) {
   return names.length ? names : null
 }
 
+/** The trip a day belongs to: one name, cleaned like the others, or null. */
+function parseTrip(value) {
+  return parseNames([value])?.[0] ?? null
+}
+
 /** "With Mum, Sam · In Tokyo" for a memoir's people and places, or '' when it has neither. */
 function describeCompany(memoir) {
   const people = parseNames(memoir?.people)
@@ -341,6 +346,7 @@ function parseMemoir(value) {
   const places = parseNames(value.places)
   // The person's own words are trimmed and capped; anything that is not text is dropped.
   const ownWords = parseOwnWords(value.ownWords)
+  const trip = parseTrip(value.trip)
 
   if (
     !id ||
@@ -386,6 +392,7 @@ function parseMemoir(value) {
     ...(people ? { people } : {}),
     ...(places ? { places } : {}),
     ...(ownWords ? { ownWords } : {}),
+    ...(trip ? { trip } : {}),
     title,
     summary,
     quote,
@@ -489,6 +496,7 @@ export {
   parseMemoirList,
   parseMusicTrack,
   parseNames,
+  parseTrip,
   parseOwnWords,
   parseRewriteText,
   parseSection,

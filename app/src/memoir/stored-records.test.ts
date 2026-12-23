@@ -56,6 +56,7 @@ test('KNOWN_MEMOIR_FIELDS lists exactly the top-level fields of a fully populate
     people: ['Mum'],
     places: ['Tokyo'],
     ownWords: 'A line of my own.',
+    trip: 'Japan 2026',
     accentColor: '#112233',
     musicTrack: { kind: 'link', name: 'Song', url: 'https://example.com/a', provider: 'web' },
     voiceNote: { dataUrl: 'data:audio/webm;base64,AAAA', seconds: 3, recordedAt: '2026-04-24T10:00:00.000Z' },

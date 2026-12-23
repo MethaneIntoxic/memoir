@@ -93,7 +93,7 @@ construction (tested in `day-colour.test.ts`). Hooks: `useDayColour(assets, pref
 Empty (first visit, also the hosted landing page):
 - Headline (`--type-display`): "Your days, written down." One sentence below: "Pick 3 to 10 photos
   from one day. Memoir writes the story that goes with them."
-- Primary "Choose photos", secondary "See an example", text button "or import a .memoir file".
+- Primary "Choose photos", secondary "See an example", text buttons "Add many days at once" and "Import a .memoir file".
 - Below: the example shown as a real diary row (see below), clickable to open it.
 - Privacy sentence (`privacyNote` prop), small, muted.
 
@@ -113,6 +113,19 @@ With memoirs: h1 "Library" + count, optional search (6+), then **rows**, newest 
   "Discard". It is there after a crash or a closed tab too (docs/21).
 - Deleting asks once ("You can put it back for 30 days"), and the message after it has "Undo".
 - When the library spans more than one month, a small month/year label starts each month.
+
+- "Look back" and "Add many days" sit beside Import. With a person or place chosen in the filter, a link leads to that name's page.
+
+### Look back, and a page for each trip, person, place and year (docs/23)
+
+"Look back" lists them as ruled rows with a count of days; "New trip" is there. A page has its kind (small), the name as the headline, one line
+("3 days · 24 photos · 1 May 2026 to 3 May 2026"), a strip of the days' colours, who, where and how it felt, then the days as Library rows,
+oldest first. "Play" runs one slideshow through all of it and "Make a book" makes one book of it. Only a trip has "Change trip".
+
+### Add many days (`view: catchup`)
+
+One place to drop photos, then a ruled section for each day: its date, "10 of 63 photos", a tick box "Add", and the photos (a black frame means it
+goes in). A day already in the library starts unticked and says so. Photos with no date come last, with a day to set. One primary button: "Add 12 days".
 
 ### New memoir (`view: compose`)
 

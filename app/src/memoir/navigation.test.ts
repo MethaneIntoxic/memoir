@@ -12,6 +12,7 @@ import {
   planNavigation,
   shouldSyncRefusedPop,
   readHistoryState,
+  sameLocation,
   type HistoryRouter,
   type NavContext,
   type NavLocation,
@@ -148,6 +149,12 @@ test('addresses round-trip, and anything unknown or damaged is the Library', () 
     reader('abc-123'),
     { view: 'editor', memoirId: 'abc-123' },
     reader('a/b c?d#e'),
+    { view: 'lookback', memoirId: null },
+    { view: 'catchup', memoirId: null },
+    { view: 'collection', memoirId: null, collection: { kind: 'trip', name: 'Japan / 2026?' } },
+    { view: 'collection', memoirId: null, collection: { kind: 'people', name: '真理' } },
+    { view: 'collection', memoirId: null, collection: { kind: 'places', name: 'Kyoto' } },
+    { view: 'collection', memoirId: null, collection: { kind: 'year', name: '2026' } },
   ] as NavLocation[]) {
     assert.deepEqual(parseHash(formatHash(location)), location)
   }
@@ -159,6 +166,17 @@ test('addresses round-trip, and anything unknown or damaged is the Library', () 
     assert.deepEqual(parseHash(hash), LIBRARY, hash)
   }
   assert.equal(formatHash({ view: 'reader', memoirId: null }), '#/')
+  for (const hash of ['#/year/26', '#/year/2026x', '#/person/%E0%A4%A', `#/trip/${'x'.repeat(201)}`]) assert.equal(parseHash(hash).view, 'lookback', hash)
+})
+
+test('two collections are two places, each with its own entry and slideshow', () => {
+  const at = (name: string): NavLocation => ({ view: 'collection', memoirId: null, collection: { kind: 'trip', name } })
+  assert.equal(sameLocation(at('A'), at('A')), true)
+  assert.equal(sameLocation(at('A'), at('B')), false)
+  assert.equal(sameLocation(at('A'), LIBRARY), false)
+  const context = { archiveReady: false, archiveIds: [], draftId: 'x', draftUnsaved: true, composeUnsaved: true, isGenerating: false, memoirCount: 0, canClearArchive: false }
+  const plan = planNavigation({ location: at('A'), overlay: 'cinema' }, context)
+  assert.deepEqual(plan.kind === 'show' && [plan.overlay, plan.confirm, plan.dropDraft], ['cinema', null, false], 'unsaved work is left open')
 })
 
 test('history state is read back only when it is ours', () => {

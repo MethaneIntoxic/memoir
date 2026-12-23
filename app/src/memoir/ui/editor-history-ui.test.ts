@@ -27,7 +27,7 @@ function render(history: HistoryState, hasUnsavedChanges = false) {
     onFeelingChange: noop,
     nameSuggestions: { people: [], places: [] },
     onAddName: noop,
-    onRemoveName: noop,
+    onRemoveName: noop, tripSuggestions: [], onTripChange: noop,
     onTitleChange: noop,
     onSummaryChange: noop,
     onQuoteChange: noop,

@@ -32,6 +32,7 @@ import {
   updateMemoirDay,
   updateMemoirFeeling,
   updateMemoirOwnWords,
+  updateMemoirTrip,
   settleCapsule,
   updateMemoirSealedUntil,
   updateMemoirSection,
@@ -72,6 +73,7 @@ import {
   RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
+import { collectTrips, tripUpdates, type Collection, type TripChange } from './memoir/collection.ts'
 import { memoirDay, resolveComposeDay, todayDay } from './memoir/day-date.ts'
 import { hasDayDetails, sharedFileDetails } from './memoir/day-details.ts'
 import {
@@ -154,6 +156,7 @@ import { EarlierVersions } from './memoir/ui/EarlierVersions.tsx'
 import { RecentlyDeleted } from './memoir/ui/RecentlyDeleted.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
 import { useUnfinishedWork } from './memoir/ui/useUnfinishedWork.ts'
+import { useCatchUp } from './memoir/ui/useCatchUp.ts'
 import { useToday } from './memoir/ui/useToday.ts'
 import { useOfflineWritingNote } from './memoir/ui/useOnline.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
@@ -161,6 +164,9 @@ import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
 
 const EditorScreen = lazy(() => import('./memoir/ui/EditorScreen.tsx').then((mod) => ({ default: mod.EditorScreen })))
+const LookBackScreen = lazy(() => import('./memoir/ui/LookBackScreen.tsx').then((mod) => ({ default: mod.LookBackScreen })))
+const CollectionScreen = lazy(() => import('./memoir/ui/CollectionScreen.tsx').then((mod) => ({ default: mod.CollectionScreen })))
+const CatchUpScreen = lazy(() => import('./memoir/ui/CatchUpScreen.tsx').then((mod) => ({ default: mod.CatchUpScreen })))
 const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then((mod) => ({ default: mod.SettingsScreen })))
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
 const UnlockBackupDialog = lazy(() => import('./memoir/ui/UnlockBackupDialog.tsx').then((mod) => ({ default: mod.UnlockBackupDialog })))
@@ -248,7 +254,8 @@ function isDebugUiEnabled(): boolean {
 function readInitialView(): MemoirView {
   if (typeof window === 'undefined') return 'archive'
   const { view } = parseHash(window.location.hash)
-  return view === 'compose' || view === 'settings' ? view : 'archive'
+  // A memoir opens once the library is in; every other screen can be shown at once.
+  return view === 'reader' || view === 'editor' ? 'archive' : view
 }
 
 function App() {
@@ -308,6 +315,8 @@ function App() {
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
+  // The trip, person, place or year on screen in the `collection` view.
+  const [collection, setCollection] = useState<Collection | null>(() => parseHash(window.location.hash).collection ?? null)
   // The device's day, kept current, so a sealed memoir opens by itself at midnight while the app is open.
   const today = useToday()
   // A person or place picked in the Reader: the Library opens filtered to it once.
@@ -320,6 +329,7 @@ function App() {
     const all = collectNames(memoirs, today)
     return { people: all.people.map((entry) => entry.name), places: all.places.map((entry) => entry.name) }
   }, [memoirs, today])
+  const tripNames = useMemo(() => collectTrips(memoirs, today).map(({ name }) => name), [memoirs, today])
   const nameSuggestions = useMemo(() => ({
     people: suggestNames(memoirs, 'people', ownNames({ people: draftPeople }, 'people'), today),
     places: suggestNames(memoirs, 'places', ownNames({ places: draftPlaces }, 'places'), today),
@@ -327,6 +337,7 @@ function App() {
   const shareOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'share'
   const clearConfirmationOpen = view === 'settings' && overlay === 'clear'
   const cinemaOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'cinema'
+  const collectionPlaying = view === 'collection' && overlay === 'cinema'
   const chooserDay = view === 'archive' ? yearChooserDay(overlay) : null
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
@@ -1660,6 +1671,51 @@ function App() {
     routerRef.current?.push({ view: next, memoirId: next === 'reader' || next === 'editor' ? memoirId : null })
   }, [])
 
+  const openCollection = useCallback((next: Collection) => {
+    pendingRouteRef.current = null
+    setCollection(next)
+    setView('collection')
+    setOverlay(null)
+    routerRef.current?.push({ view: 'collection', memoirId: null, collection: next })
+  }, [])
+
+  /** Makes, changes or ends a trip: its name is written on each of its days. */
+  async function changeTrip(change: TripChange): Promise<boolean> {
+    try {
+      await queueArchive(() => commitArchive((current) => {
+        const updates = tripUpdates(current, change, todayDay())
+        return updates.size ? current.map((memoir) => (updates.has(memoir.id) ? updateMemoirTrip(memoir, updates.get(memoir.id)!) : memoir)) : current
+      }))
+    } catch (error) {
+      showToast(describeStorageRefusal(error) ?? "Couldn't save the trip. Try again.", true)
+      return false
+    }
+    const shown = collection
+    if (shown?.kind === 'trip' && view === 'collection') {
+      if (change.name === null) navigateTo('lookback')
+      else if (change.name !== shown.name) {
+        const renamed: Collection = { kind: 'trip', name: change.name }
+        setCollection(renamed)
+        routerRef.current?.replace({ view: 'collection', memoirId: null, collection: renamed })
+      }
+    } else if (change.name !== null) openCollection({ kind: 'trip', name: change.name })
+    setStage(change.name === null ? 'Trip ended. Its days are still in your library.' : 'Trip saved')
+    return true
+  }
+
+  const catchUp = useCatchUp({
+    memoirs,
+    save: async (days) => {
+      await queueArchive(() => commitArchive((current) => [...days, ...current]))
+      askForPersistentStorage()
+    },
+    describeError: (error) => describeStorageRefusal(error) ?? (classifySaveError(error) === 'quota' ? "There's no room for more on this device." : "Couldn't save those days. Try again."),
+    onDone: (message, isError) => {
+      setStage(message)
+      showToast(message, isError)
+    },
+  })
+
   // What a move by Back or Forward does. The decision is planNavigation's; this only carries it out.
   function showPlan(plan: ShowPlan) {
     if (plan.cancelGeneration && liveStateRef.current.isGenerating) {
@@ -1677,6 +1733,7 @@ function App() {
       setDraft(null)
       setGenerationProgress(createIdleGenerationProgress())
     }
+    setCollection(plan.location.collection ?? null)
     setView(plan.location.view)
     setOverlay(plan.overlay)
   }
@@ -2093,7 +2150,7 @@ function App() {
             />
           </div>
         ) : null}
-        {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
+        {draft && hasUnsavedDraft && (view !== 'reader' && view !== 'editor' && view !== 'compose') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
             <p>
               <strong>{memoirName(draft, today)}</strong> isn't saved yet.
@@ -2106,7 +2163,7 @@ function App() {
             </div>
           </div>
         ) : null}
-        {hasUnsavedCompose && (view === 'archive' || view === 'settings') ? (
+        {hasUnsavedCompose && (view !== 'reader' && view !== 'editor' && view !== 'compose') ? (
           <div className="resume-bar" role="region" aria-label="Unfinished memoir">
             <p>Your new memoir isn't finished yet.</p>
             <div className="row">
@@ -2131,10 +2188,46 @@ function App() {
             onOpenSampleRoll={openSampleRoll}
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
             onImport={handlePortableImport}
+            onLookBack={() => navigateTo('lookback')}
+            onAddMany={() => navigateTo('catchup')}
+            onOpenCollection={openCollection}
             includeExportStamp={includeExportStamp}
             initialNameFilter={browseName}
             onInitialNameFilterTaken={() => setBrowseName(null)}
           />
+        ) : null}
+
+        {view === 'lookback' ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <LookBackScreen memoirs={memoirs} today={today} onBack={goToLibrary} onOpen={openCollection} onSaveTrip={changeTrip} />
+          </Suspense>
+        ) : null}
+
+        {view === 'collection' && collection ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <CollectionScreen
+              key={`${collection.kind}:${collection.name}`}
+              collection={collection}
+              memoirs={memoirs}
+              today={today}
+              archiveReady={archiveReady}
+              playing={collectionPlaying}
+              includeStamp={includeExportStamp}
+              onPlay={openCinema}
+              onStopPlaying={closeOverlay}
+              onBack={() => navigateTo('lookback')}
+              onOpenMemoir={openMemoir}
+              onOpenCollection={openCollection}
+              onSaveTrip={changeTrip}
+              onToast={showToast}
+            />
+          </Suspense>
+        ) : null}
+
+        {view === 'catchup' ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <CatchUpScreen catchUp={catchUp} ready={archiveReady} onBack={goToLibrary} />
+          </Suspense>
         ) : null}
 
         {view === 'compose' ? (
@@ -2194,6 +2287,8 @@ function App() {
               onFeelingChange={updateDraftFeeling}
               nameSuggestions={nameSuggestions}
               onAddName={(kind: NameKind, name) => editDraft((live) => addMemoirName(live, kind, name))}
+              tripSuggestions={tripNames}
+              onTripChange={(name) => editDraft((live) => updateMemoirTrip(live, name), { key: 'trip' })}
               onRemoveName={(kind: NameKind, name) => editDraft((live) => removeMemoirName(live, kind, name))}
               onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
               onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
@@ -2250,6 +2345,7 @@ function App() {
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
             onBrowseName={browseByName}
+            onOpenTrip={(name) => openCollection({ kind: 'trip', name })}
             browsableNames={browsableNames}
             onSeal={(day) => void sealDraft(day)}
             onUnseal={() => void unsealDraft()}

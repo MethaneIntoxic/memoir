@@ -13,7 +13,7 @@ import type { Memoir } from './types.ts'
  */
 
 export type Searchable = Pick<Memoir, 'title' | 'summary' | 'notes' | 'sealedUntil'>
-  & Partial<Pick<Memoir, 'quote' | 'sections' | 'people' | 'places' | 'ownWords' | 'dayDate' | 'createdAt'>>
+  & Partial<Pick<Memoir, 'quote' | 'sections' | 'people' | 'places' | 'ownWords' | 'trip' | 'dayDate' | 'createdAt'>>
 
 /** Lower case, without the accents of Latin, Greek and Cyrillic letters. Marks that make another letter in other scripts are left. */
 export function foldText(text: string): string {
@@ -35,7 +35,7 @@ function prepare(memoir: Searchable): Prepared {
   if (known) return known
   const day = memoir.dayDate || memoir.createdAt ? memoirDay({ dayDate: memoir.dayDate, createdAt: memoir.createdAt ?? '' }) : ''
   const fields = [
-    memoir.title, memoir.summary, memoir.quote, memoir.notes, memoir.ownWords,
+    memoir.title, memoir.summary, memoir.quote, memoir.notes, memoir.ownWords, memoir.trip,
     // Names are matched by `nameMatchesText` too, which knows "ß"; here so that "zoe" finds Zoë.
     ...(memoir.people ?? []), ...(memoir.places ?? []),
     ...(memoir.sections ?? []).flatMap((section) => [section.caption, section.body]),

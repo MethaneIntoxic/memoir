@@ -2,7 +2,7 @@ import { MAX_CLIENT_ASSETS } from './assets.ts'
 import { describeSealProblem, isSealed, sealDay } from './capsule.ts'
 import { formatDayName, memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
-import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
+import { normalizeDay, normalizeStoredDay, parseFeeling, parseTrip } from '../../../packages/memoir-core/index.mjs'
 import { parseOwnWords, typedOwnWords } from './own-words.ts'
 import { addName, mergeNameLists, removeName, type NameKind } from './people-places.ts'
 import type { Asset, Feeling, GenerateMemoirPayload, Memoir, MemoirMusicTrack, Theme, Tone } from './types.ts'
@@ -203,6 +203,15 @@ export function bringBackVersion(memoir: Memoir, version: Memoir): Memoir {
     ...(memoir.sealedUntil ? { sealedUntil: memoir.sealedUntil } : {}),
     ...(memoir.capsuleOpenedOn ? { capsuleOpenedOn: memoir.capsuleOpenedOn } : {}),
   }
+}
+
+/** Puts the day on a trip, or takes it off (an empty name). A name that is the same once cleaned is not an edit. */
+export function updateMemoirTrip(memoir: Memoir, name: string): Memoir {
+  const trip = parseTrip(name)
+  if (trip === (memoir.trip ?? null)) return memoir
+  const rest = { ...memoir }
+  delete rest.trip
+  return { ...rest, ...(trip ? { trip } : {}), updatedAt: nowIso() }
 }
 
 /** Sets one list of names, leaving the field out (not empty) when there are none. */

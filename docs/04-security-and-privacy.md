@@ -33,6 +33,7 @@
 ## Photo and prompt handling
 
 - The renderer bounds source bytes, decoded pixels, dimensions, image count, and total payload, then re-encodes working copies.
+- "Add many days" reads the day and the time a photo was taken from the photo itself, on the device. The time only puts photos in order and tells shots of one moment apart; it is not stored. The location a camera may have written is not read.
 - Mobile native staging accepts only bounded JPEG/PNG/WebP with matching magic bytes.
 - ML Kit/Vision generates bounded labels for at most five photos. Native code deletes staged bytes and places only labels plus ordered story data in the text prompt.
 - User notes/music/text are treated as quoted data. Model output cannot select paths, URLs, native actions, or share targets.

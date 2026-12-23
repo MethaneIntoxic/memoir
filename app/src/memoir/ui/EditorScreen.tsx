@@ -11,6 +11,7 @@ import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { PhotoDialog } from './PhotoDialog.tsx'
+import { TripField } from './TripField.tsx'
 import { VoiceNoteField } from './VoiceNoteField.tsx'
 import { NamesField } from './NamesField.tsx'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, TrashIcon, XIcon } from './icons.tsx'
@@ -37,6 +38,9 @@ type EditorScreenProps = {
   /** Names already used in the library (people, places), offered while typing. */
   nameSuggestions: Record<NameKind, readonly string[]>
   onAddName: (kind: NameKind, name: string) => void
+  /** Every trip in the library, offered while typing. */
+  tripSuggestions: readonly string[]
+  onTripChange: (name: string) => void
   onRemoveName: (kind: NameKind, name: string) => void
   onTitleChange: (title: string) => void
   onSummaryChange: (summary: string) => void
@@ -130,7 +134,7 @@ const ChapterFields = memo(function ChapterFields({
 
 export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
-  history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
+  history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, tripSuggestions, onTripChange, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, onVoiceNoteChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
   onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onChangePhoto, onAddPhotos, onSave, onDiagnostics, versionsSlot,
 }: EditorScreenProps) {
@@ -337,6 +341,7 @@ export function EditorScreen({
           onAdd={(name) => onAddName('people', name)} onRemove={(name) => onRemoveName('people', name)} />
         <NamesField label="Places" names={ownNames(draft, 'places')} suggestions={nameSuggestions.places}
           onAdd={(name) => onAddName('places', name)} onRemove={(name) => onRemoveName('places', name)} />
+        <TripField trip={draft.trip} suggestions={tripSuggestions} onChange={onTripChange} />
         <label className="field">
           <span className="label">Title</span>
           <textarea ref={titleRef} className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />

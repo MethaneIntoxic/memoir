@@ -503,7 +503,7 @@ function renderEditor(draft: Memoir, suggestions = { people: ['Mum', 'Dad'] as s
     showDebugUi: false,
     history: { canUndo: false, canRedo: false, canRestoreFirst: false },
     onUndo: noop, onRedo: noop, onRestoreFirstDraft: noop, onDone: noop, onDayChange: noop, onFeelingChange: noop,
-    nameSuggestions: suggestions, onAddName: noop, onRemoveName: noop,
+    nameSuggestions: suggestions, onAddName: noop, onRemoveName: noop, tripSuggestions: [], onTripChange: noop,
     onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onOwnWordsChange: noop, onVoiceNoteChange: noop, onMusicCueChange: noop,
     onMusicTrackChange: noop, onSectionChange: noop, onRewriteSection: noop, onMoveSection: noop, onDeleteSection: noop, onChangePhoto: noop, onAddPhotos: noop, onSave: noop, onDiagnostics: noop,
   }))
@@ -544,7 +544,7 @@ function renderLibrary(memoirs: Memoir[], initialNameFilter = null as null | { k
     onPlayCinema: noop,
     onOpenSampleRoll: noop,
     onDeleteMemoir: noop,
-    onImport: noop,
+    onImport: noop, onLookBack: noop, onAddMany: noop, onOpenCollection: noop,
     initialNameFilter,
   }))
 }

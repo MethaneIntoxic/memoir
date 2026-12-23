@@ -13,6 +13,8 @@ The old phase 0–9 labels described prototype milestones; they are not release 
 - iOS native project, Swift llama inference, Vision photo context, lifecycle protection, unsigned arm64 Release build, and native share bridge.
 - Broad repository/client contracts, browser QA, native CI, and release-readiness reporting.
 
+- Trips, a page for every person, place and year, and adding many days at once from hundreds of photos (docs/23).
+
 ## Hardware/signing gates
 
 1. Run the public Android flow on the lowest supported arm64 phone offline; capture latency, memory, thermal, lifecycle, cancellation, persistence, and export evidence.

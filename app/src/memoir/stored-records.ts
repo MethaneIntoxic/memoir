@@ -46,6 +46,7 @@ const memoirFields: Record<keyof Memoir, true> = {
   people: true,
   places: true,
   ownWords: true,
+  trip: true,
   title: true,
   summary: true,
   quote: true,

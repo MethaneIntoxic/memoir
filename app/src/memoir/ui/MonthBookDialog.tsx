@@ -5,15 +5,15 @@ import {
   MONTH_BOOK_EMPTY,
   countDays,
   describeBookDays,
-  formatMonthBookHeading,
-  selectMonthMemoirs,
+  monthBook,
+  type BookSpec,
   type MonthKey,
 } from '../month-book.ts'
 import {
-  exportMonthBookHtml,
+  exportBookHtml,
   MONTH_BOOK_TOO_LARGE,
   isMonthBookCancelled,
-  openMonthBookPrintPreview,
+  openBookPrintPreview,
 } from '../month-book-export.ts'
 import type { Memoir } from '../types.ts'
 import { XIcon } from './icons.tsx'
@@ -35,10 +35,10 @@ function friendlyBookError(error: unknown): string {
     return 'Your browser blocked the print window. Allow pop-ups for this site and try again.'
   }
   if (message === MONTH_BOOK_EMPTY) {
-    return 'There are no memoirs in this month.'
+    return 'There are no memoirs for this book.'
   }
   if (message === MONTH_BOOK_TOO_LARGE) {
-    return 'This month has too many photos for one file on this device. Your memoirs are safe.'
+    return 'There are too many photos for one file on this device. Your memoirs are safe.'
   }
   if (message === 'native-export-file-too-large') {
     return friendlyBookError(new Error(MONTH_BOOK_TOO_LARGE))
@@ -73,7 +73,13 @@ function BookOption({ title, description, busyTitle, active, disabled, buttonRef
   )
 }
 
-export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose }: MonthBookDialogProps) {
+export function MonthBookDialog({ month, memoirs, includeStamp, onClose }: MonthBookDialogProps) {
+  const book = useMemo(() => monthBook(memoirs, month), [memoirs, month])
+  return <BookDialog book={book} includeStamp={includeStamp} onClose={onClose} />
+}
+
+/** Saves or prints the book of a month, a trip, a person, a place or a year. */
+export function BookDialog({ book, includeStamp = false, onClose }: { book: BookSpec; includeStamp?: boolean; onClose: () => void }) {
   const idPrefix = useId()
   const dialogRef = useRef<HTMLDialogElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
@@ -88,8 +94,8 @@ export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose 
   const [isError, setIsError] = useState(false)
   const nativeMobile = isNativeMobile()
 
-  const heading = formatMonthBookHeading(month)
-  const selected = useMemo(() => selectMonthMemoirs(memoirs, month), [memoirs, month])
+  const heading = book.title
+  const selected = book.memoirs
   const dayCount = useMemo(() => countDays(selected), [selected])
   const busy = busyAction !== null
 
@@ -153,7 +159,7 @@ export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose 
 
   function saveWebPage() {
     void run('web', async (options) => {
-      await exportMonthBookHtml(memoirs, month, { ...options, includeStamp })
+      await exportBookHtml(book, { ...options, includeStamp })
       return nativeMobile ? SHARE_SHEET_FILE_NOTE : 'Web page saved.'
     })
   }
@@ -161,7 +167,7 @@ export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose 
   function printBook() {
     // The window has to open inside this click, so the call starts here and builds the page after.
     void run('print', async (options) => {
-      const opened = await openMonthBookPrintPreview(memoirs, month, { ...options, includeStamp })
+      const opened = await openBookPrintPreview(book, { ...options, includeStamp })
       if (!opened) throw new Error('print-preview-blocked')
       return nativeMobile ? SHARE_SHEET_FILE_NOTE : 'Print dialog opened.'
     })
@@ -201,7 +207,7 @@ export function MonthBookDialog({ month, memoirs, includeStamp = false, onClose 
       </header>
 
       <div className="share-options">
-        <section className="share-group" aria-label="Month book">
+        <section className="share-group" aria-label="Book">
           <ul>
             <BookOption
               title="Save web page"

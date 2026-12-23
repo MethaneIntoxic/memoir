@@ -2,7 +2,7 @@ import { useRef, type ReactNode } from 'react'
 import { GearIcon, PlusIcon } from './icons.tsx'
 import { StatusLine } from './StatusLine.tsx'
 
-export type MemoirView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
+export type MemoirView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings' | 'lookback' | 'collection' | 'catchup'
 
 type MemoirShellProps = {
   view: MemoirView
@@ -24,7 +24,7 @@ export function MemoirShell({
   children,
 }: MemoirShellProps) {
   const mainRef = useRef<HTMLElement>(null)
-  const inLibrary = view === 'archive' || view === 'reader' || view === 'editor'
+  const inLibrary = view !== 'compose' && view !== 'settings'
 
   return (
     <div

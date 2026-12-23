@@ -4,6 +4,7 @@ import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
 import { MIN_STORY_PHOTOS } from '../assets.ts'
+import { tripOf } from '../collection.ts'
 import { hasStory } from '../document.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
@@ -39,6 +40,8 @@ type ReaderScreenProps = {
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
   onFeelingChange: (feeling: Feeling | null) => void
+  /** Opens the page of the trip this day is on. */
+  onOpenTrip?: (name: string) => void
   /** Opens the Library filtered to this person or place. */
   onBrowseName: (filter: NameFilter) => void
   /** The names the saved, open library has. A name outside it (only in an unsaved edit) is not a link. */
@@ -110,7 +113,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onWriteStory, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
+  onBack, onEdit, onWriteStory, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onOpenTrip, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -215,6 +218,11 @@ function OpenReader({
           <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
+          {tripOf(draft, today) ? (
+            <p className="reader-meta">
+              Trip: {isSaved && onOpenTrip ? <button type="button" className="link-btn" onClick={() => onOpenTrip(tripOf(draft, today))}>{tripOf(draft, today)}</button> : tripOf(draft, today)}
+            </p>
+          ) : null}
           {draft.summary.trim() ? <p className="reader-summary">{draft.summary}</p> : null}
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>

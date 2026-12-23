@@ -6,20 +6,18 @@ import {
   BOOK_PHOTO_JPEG_QUALITY,
   MONTH_BOOK_EMPTY,
   bookPhotoSize,
-  buildMonthBookFileName,
   dayLeaderIds,
-  formatMonthBookHeading,
-  normalizeMonth,
+  renderBookDocument,
   renderMonthBookDay,
-  renderMonthBookDocument,
-  selectMonthMemoirs,
+  type BookSpec,
   type MonthBookDay,
-  type MonthKey,
 } from './month-book.ts'
-import type { Asset, Memoir } from './types.ts'
+import type { Asset } from './types.ts'
 
 /** The phone share bridge refuses files over 48 MB. Stay a little under it. */
 export const MONTH_BOOK_NATIVE_LIMIT = 46 * 1024 * 1024
+/** A web page is one string in memory, and browsers refuse one of about half a billion characters. */
+export const BOOK_LIMIT = 300 * 1024 * 1024
 export const MONTH_BOOK_TOO_LARGE = 'month-book-too-large'
 export const MONTH_BOOK_CANCELLED = 'month-book-cancelled'
 
@@ -110,20 +108,15 @@ export async function prepareBookPhoto(asset: Asset): Promise<Asset> {
 }
 
 /**
- * Builds the month's book page. Days are handled one at a time: colour, photos, markup. Only the
+ * Builds the book page. Days are handled one at a time: colour, photos, markup. Only the
  * finished markup of a day is kept, so the full-size memoirs are not all held at once.
  */
-export async function renderMonthBookPage(
-  memoirs: ReadonlyArray<Memoir>,
-  month: MonthKey,
-  options: MonthBookOptions = {},
-): Promise<{ html: string; fileName: string; title: string }> {
-  const valid = normalizeMonth(month)
-  const selected = valid ? selectMonthMemoirs(memoirs, valid) : []
-  if (!valid || selected.length === 0) throw new Error(MONTH_BOOK_EMPTY)
+export async function renderBookPage({ title, memoirs: selected }: BookSpec, options: MonthBookOptions = {}): Promise<string> {
+  if (selected.length === 0) throw new Error(MONTH_BOOK_EMPTY)
 
   const leaders = dayLeaderIds(selected)
   const days: MonthBookDay[] = []
+  let length = 0
   options.onProgress?.(0, selected.length)
   for (const [index, memoir] of selected.entries()) {
     throwIfCancelled(options.signal)
@@ -142,40 +135,33 @@ export async function renderMonthBookPage(
         includeStamp: options.includeStamp === true && index === selected.length - 1,
       }),
     })
+    length += days[index]!.markup.length
+    if (length > BOOK_LIMIT) throw new Error(MONTH_BOOK_TOO_LARGE)
     options.onProgress?.(index + 1, selected.length)
     await nextTask()
   }
   throwIfCancelled(options.signal)
 
-  const html = renderMonthBookDocument(valid, days)
+  const html = renderBookDocument(title, days)
   // The phone share bridges count bytes, not characters.
   if (isNativeMobile() && new Blob([html]).size > MONTH_BOOK_NATIVE_LIMIT) throw new Error(MONTH_BOOK_TOO_LARGE)
-  return { html, fileName: buildMonthBookFileName(valid), title: formatMonthBookHeading(valid) }
+  return html
 }
 
-/** Saves the month's book as one web page, the same way a single memoir's web page is saved. */
-export async function exportMonthBookHtml(
-  memoirs: ReadonlyArray<Memoir>,
-  month: MonthKey,
-  options: MonthBookOptions = {},
-) {
-  const book = await renderMonthBookPage(memoirs, month, options)
+/** Saves the book as one web page, the same way a single memoir's web page is saved. */
+export async function exportBookHtml(book: BookSpec, options: MonthBookOptions = {}) {
+  const html = await renderBookPage(book, options)
   throwIfCancelled(options.signal)
-  await deliverTextFile(book.fileName, book.html, 'text/html')
+  await deliverTextFile(book.fileName, html, 'text/html')
 }
 
-/** Opens the print dialog for the month's book. Returns false when the browser blocked the window. */
-export async function openMonthBookPrintPreview(
-  memoirs: ReadonlyArray<Memoir>,
-  month: MonthKey,
-  options: MonthBookOptions = {},
-): Promise<boolean> {
-  const valid = normalizeMonth(month)
+/** Opens the print dialog for the book. Returns false when the browser blocked the window. */
+export async function openBookPrintPreview(book: BookSpec, options: MonthBookOptions = {}): Promise<boolean> {
   return openHtmlPrintPreview({
-    title: valid ? formatMonthBookHeading(valid) : 'Month book',
-    fileName: buildMonthBookFileName(month),
-    // A month of photos takes longer to lay out than one day.
+    title: book.title,
+    fileName: book.fileName,
+    // Many days of photos takes longer to lay out than one day.
     fallbackMs: 10_000,
-    render: async () => (await renderMonthBookPage(memoirs, month, options)).html,
+    render: () => renderBookPage(book, options),
   })
 }

@@ -3,17 +3,20 @@ import {
   deleteAll, expect, libraryOf, liveRecord, memoirRows, retitle, row, SEAL_DAY, seedLibrary, test, titleOf, toLibrary, waitForMigration,
 } from './harness.ts'
 
+/** The databases a library can be in. What is kept beside it (docs/21) is a database of its own, which no layout of the library knows. */
+const libraryDatabases = ({ databases }: { databases: string[] }) => databases.filter((name) => name !== 'memoir.extras')
+
 test('A opens the library unchanged, B migrates it, and rolling back to A and forward again loses nothing', async ({ rig }) => {
   await seedLibrary(rig)
   const seeded = await rig.inspect()
   expect(liveRecord(seeded)?.memoirs).toHaveLength(30)
-  expect(seeded.databases).toEqual(['memoir.client'])
+  expect(libraryDatabases(seeded)).toEqual(['memoir.client'])
 
   // a. Release A: the old record is not rewritten, and no new database appears after the launch or after an edit.
   const a = await rig.open('a')
   await expect(a.locator('.diary-open')).toHaveCount(30)
   const opened = await rig.inspect()
-  expect(opened.databases).toEqual(['memoir.client'])
+  expect(libraryDatabases(opened)).toEqual(['memoir.client'])
   expect(opened.client['memoir.archive']).toBe(seeded.client['memoir.archive'])
   const before = await libraryOf(a)
   expect(before).toHaveLength(30)
@@ -22,7 +25,7 @@ test('A opens the library unchanged, B migrates it, and rolling back to A and fo
   expect(before.filter((memoir) => memoir.people && memoir.feeling)).toHaveLength(10)
   expect(before.filter((memoir) => memoir.ownWords)).toHaveLength(7)
   await retitle(a, titleOf(2), 'Edited in A')
-  expect((await rig.inspect()).databases).toEqual(['memoir.client'])
+  expect(libraryDatabases(await rig.inspect())).toEqual(['memoir.client'])
   const beforeB = await libraryOf(a)
   // The comparison sees a change of one field: it cannot pass by looking at nothing.
   expect(beforeB).not.toEqual(before)
@@ -31,7 +34,7 @@ test('A opens the library unchanged, B migrates it, and rolling back to A and fo
   // b. Release B: the library is the same, field by field, and the old record is the sentinel.
   const b = await rig.open('b')
   const migrated = await waitForMigration(rig)
-  expect(migrated.databases).toEqual(['memoir.client', 'memoir.library'])
+  expect(libraryDatabases(migrated)).toEqual(['memoir.client', 'memoir.library'])
   expect(migrated.library?.counts.memoirs).toBe(30)
   expect(migrated.library?.counts.assets).toBe(60)
   expect(liveRecord(migrated)?.memoirs).toHaveLength(1)
@@ -71,6 +74,6 @@ test('A makes no library through Delete all', async ({ rig }) => {
   await toLibrary(page)
   await expect(memoirRows(page)).toHaveCount(0)
   const stored = await rig.inspect()
-  expect(stored.databases).toEqual(['memoir.client'])
+  expect(libraryDatabases(stored)).toEqual(['memoir.client'])
   expect(liveRecord(stored)?.memoirs ?? []).toEqual([])
 })

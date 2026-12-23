@@ -443,7 +443,7 @@ function renderLibrary(memoirs: Memoir[]) {
     onPlayCinema: noop,
     onOpenSampleRoll: noop,
     onDeleteMemoir: noop,
-    onImport: noop,
+    onImport: noop, onLookBack: noop, onAddMany: noop, onOpenCollection: noop,
   }))
 }
 
