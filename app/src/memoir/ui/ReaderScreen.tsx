@@ -3,6 +3,8 @@ import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
 import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
+import { MIN_STORY_PHOTOS } from '../assets.ts'
+import { hasStory } from '../document.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
@@ -28,6 +30,8 @@ type ReaderScreenProps = {
   onCloseCinema: () => void
   onBack: () => void
   onEdit: () => void
+  /** Has the story written for a memoir that is only photos so far. */
+  onWriteStory?: () => void
   /** Opens the Editor with the cursor in the person's own words. */
   onAddOwnWords: () => void
   onSave: () => void
@@ -105,7 +109,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
+  onBack, onEdit, onWriteStory, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -209,9 +213,16 @@ function OpenReader({
           <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
-          <p className="reader-summary">{draft.summary}</p>
+          {draft.summary.trim() ? <p className="reader-summary">{draft.summary}</p> : null}
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>
+
+        {onWriteStory && !hasStory(draft) ? (
+          <div className="reader-write">
+            <button type="button" className="btn btn-primary" onClick={onEdit}>Write it myself</button>
+            {draft.assets.length >= MIN_STORY_PHOTOS ? <button type="button" className="btn btn-secondary" onClick={onWriteStory}>Write my story</button> : null}
+          </div>
+        ) : null}
 
         {swatches.length ? (
           <div className="reader-colour">
@@ -295,11 +306,11 @@ function OpenReader({
             <li className="chapter" key={slide.id}>
               <div className="chapter-copy">
                 <p className="chapter-number">{index + 1}</p>
-                <h2>{slide.rawCaption}</h2>
-                <p className="chapter-body">{slide.rawBody}</p>
+                {slide.rawCaption.trim() ? <h2>{slide.rawCaption}</h2> : null}
+                {slide.rawBody.trim() ? <p className="chapter-body">{slide.rawBody}</p> : null}
               </div>
               <figure>
-                <img className="photo" src={slide.asset.dataUrl} alt={slide.rawCaption} width={slide.asset.width} height={slide.asset.height}
+                <img className="photo" src={slide.asset.dataUrl} alt={slide.rawCaption || `Photo ${index + 1}`} width={slide.asset.width} height={slide.asset.height}
                   loading={index === 0 ? 'eager' : 'lazy'} decoding="async" />
               </figure>
             </li>

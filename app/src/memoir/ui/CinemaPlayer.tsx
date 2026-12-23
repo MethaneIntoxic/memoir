@@ -271,7 +271,7 @@ export function CinemaPlayer({
             key={activeSlide.id}
             className={isPlaying ? 'cinema-photo' : 'cinema-photo is-paused'}
             src={activeSlide.asset.dataUrl}
-            alt={activeSlide.rawCaption}
+            alt={activeSlide.rawCaption || `Photo ${currentIndex + 1}`}
           />
         ) : null}
         <div className="cinema-scrim" aria-hidden="true" />
@@ -291,10 +291,12 @@ export function CinemaPlayer({
         ) : null}
 
         {activeSlide ? (
-          <div key={`sub-${activeSlide.id}`} className="cinema-subtitles">
-            <h3>{activeSlide.rawCaption}</h3>
-            <p>{activeSlide.rawBody}</p>
-          </div>
+          activeSlide.rawCaption.trim() || activeSlide.rawBody.trim() ? (
+            <div key={`sub-${activeSlide.id}`} className="cinema-subtitles">
+              {activeSlide.rawCaption.trim() ? <h3>{activeSlide.rawCaption}</h3> : null}
+              {activeSlide.rawBody.trim() ? <p>{activeSlide.rawBody}</p> : null}
+            </div>
+          ) : null
         ) : details ? (
           // Taller than the stage on a short screen or with large text: it scrolls, and the keyboard can reach it.
           <div

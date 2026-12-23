@@ -39,8 +39,8 @@ export type ComposeWork = {
   musicCue: string
   musicTrack: MemoirMusicTrack | null
   typedDay: string | null
-  /** The saved memoir the story is being written for, when it is not a new one. */
-  forMemoirId?: string | null
+  /** The memoir the story is being written for, when it is one that has none yet. */
+  target?: Memoir | null
 }
 
 export type UnfinishedWork =
@@ -369,7 +369,8 @@ export function createExtras(options: ExtrasOptions) {
           }
           stores.records.delete(key)
           if (record.kind === 'compose' && data && Array.isArray(data.assets)) {
-            const work = data as ComposeWork
+            const target = parseMemoir(data.target)
+            const work = { ...data, ...('target' in data ? { target } : {}) } as ComposeWork
             await put(stores, keyOf.compose(options.tab), { kind: 'compose', owner: options.tab, at: record.at, tab: options.tab, data: work })
             await sweep(stores, record.owner)
             return { kind: 'compose', at: record.at, work }

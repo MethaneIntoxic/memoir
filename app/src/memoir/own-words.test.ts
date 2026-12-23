@@ -531,7 +531,7 @@ function renderEditor(draft: Memoir) {
     onUndo: noop, onRedo: noop, onRestoreFirstDraft: noop, onDone: noop, onDayChange: noop, onFeelingChange: noop,
     nameSuggestions: { people: [], places: [] }, onAddName: noop, onRemoveName: noop,
     onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onOwnWordsChange: noop,
-    onMusicCueChange: noop, onMusicTrackChange: noop, onSectionChange: noop, onRewriteSection: noop, onMoveSection: noop, onDeleteSection: noop,
+    onMusicCueChange: noop, onMusicTrackChange: noop, onSectionChange: noop, onRewriteSection: noop, onMoveSection: noop, onDeleteSection: noop, onChangePhoto: noop, onAddPhotos: noop,
     onSave: noop, onDiagnostics: noop,
   }))
 }
@@ -586,7 +586,7 @@ test('Compose has an "In your own words" field in the optional details, with the
     generationProgress: { mode: 'jobs', jobId: null, status: 'idle', stage: 'idle', progressPct: 0, label: '' },
     onBack: noop, onFiles: noop, onDropFiles: noop, onRemoveAsset: noop, onMoveAsset: noop, onReorderAsset: noop,
     onToneChange: noop, onNotesChange: noop, onOwnWordsChange: noop, onMusicCueChange: noop, onMusicTrackChange: noop,
-    onDayDateChange: noop, onApiBaseChange: noop, onGenerate: noop, onCancel: noop,
+    onDayDateChange: noop, onApiBaseChange: noop, onGenerate: noop, onWriteMyself: noop, onCancel: noop,
   }))
   const details = markup.slice(markup.indexOf('>Details<'))
   assert.match(details, /<span class="field-label">In your own words<\/span><textarea[^>]*placeholder="What do you want to remember about this day\?"[^>]*>Typed already<\/textarea>/)

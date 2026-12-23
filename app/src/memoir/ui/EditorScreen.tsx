@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState, type ChangeEvent, type CSSProperties, type ReactNode } from 'react'
+import { MAX_CLIENT_ASSETS } from '../assets.ts'
 import { pendingEditorDay } from '../day-clock.ts'
 import { dayColourVars } from '../day-colour.ts'
 import { describeDayProblem, latestDay, memoirDay } from '../day-date.ts'
@@ -9,6 +10,7 @@ import type { Asset, Feeling, Memoir, MemoirMusicTrack } from '../types.ts'
 import { MAX_OWN_WORDS_LENGTH } from '../own-words.ts'
 import { ownNames, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
+import { PhotoDialog } from './PhotoDialog.tsx'
 import { NamesField } from './NamesField.tsx'
 import { ArrowDownIcon, ArrowUpIcon, BackIcon, TrashIcon, XIcon } from './icons.tsx'
 import { useDayColour } from './useDayColour.ts'
@@ -42,7 +44,7 @@ type EditorScreenProps = {
   /** The person's own words, as typed. */
   onOwnWordsChange: (ownWords: string) => void
   /** A field to put the cursor in when the Editor opens. */
-  focusField?: 'ownWords' | null
+  focusField?: 'ownWords' | 'title' | null
   /** Called once the cursor is placed, so the request is not repeated. */
   onFocusHandled?: () => void
   /** `followUp` marks a change the editor makes to its own previous change, which then counts as the same undo step. */
@@ -52,6 +54,8 @@ type EditorScreenProps = {
   onRewriteSection: (sectionId: string, field: SectionField) => void
   onMoveSection: (sectionId: string, direction: -1 | 1) => void
   onDeleteSection: (sectionId: string) => void
+  onChangePhoto: (sectionId: string, asset: Asset) => void
+  onAddPhotos: (files: File[]) => void
   onSave: () => void
   onDiagnostics: () => void
   /** Earlier versions, or nothing. */
@@ -59,8 +63,9 @@ type EditorScreenProps = {
 }
 
 const ChapterFields = memo(function ChapterFields({
-  sectionCount, asset, section, index, isBusy, rewriteDisabled, onSectionChange, onRewriteSection, onMoveSection, onDeleteSection,
+  sectionCount, asset, section, index, isBusy, rewriteDisabled, onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onOpenPhoto,
 }: Pick<EditorScreenProps, 'onSectionChange' | 'onRewriteSection' | 'onMoveSection' | 'onDeleteSection'> & {
+  onOpenPhoto: (sectionId: string) => void
   isBusy: boolean
   rewriteDisabled: boolean
   sectionCount: number
@@ -72,7 +77,12 @@ const ChapterFields = memo(function ChapterFields({
     <li className="editor-chapter">
       <div className="editor-chapter-index">
         <p className="editor-chapter-number">{index + 1}</p>
-        {asset ? <img className="photo" src={asset.dataUrl} alt={section.caption} width={120} height={120} loading="lazy" decoding="async" /> : null}
+        {asset ? (
+          <div className="editor-photo">
+            <img className="photo" src={asset.dataUrl} alt={section.caption || `Photo ${index + 1}`} width={120} height={120} loading="lazy" decoding="async" />
+            <button type="button" className="btn btn-quiet btn-sm" data-change-photo={section.id} aria-haspopup="dialog" onClick={() => onOpenPhoto(section.id)} aria-label={`Change photo ${index + 1}`}>Change photo</button>
+          </div>
+        ) : null}
       </div>
       <div className="editor-chapter-fields">
         <label className="field">
@@ -87,10 +97,10 @@ const ChapterFields = memo(function ChapterFields({
         </label>
         <div className="editor-chapter-actions">
           <div className="editor-rewrite-actions">
-            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled} onClick={() => onRewriteSection(section.id, 'caption')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled || !section.caption.trim()} onClick={() => onRewriteSection(section.id, 'caption')}>
               {isBusy ? 'Rewriting…' : 'Rewrite caption'}
             </button>
-            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled} onClick={() => onRewriteSection(section.id, 'body')}>
+            <button type="button" className="btn btn-quiet btn-sm" disabled={rewriteDisabled || !section.body.trim()} onClick={() => onRewriteSection(section.id, 'body')}>
               {isBusy ? 'Rewriting…' : 'Rewrite text'}
             </button>
           </div>
@@ -119,7 +129,7 @@ export function EditorScreen({
   draft, currentAssetMap, busyRewrite, hasUnsavedChanges, showDebugUi, rewriteBlockedNote = null, rewriteSiteNote = null,
   history, onUndo, onRedo, onRestoreFirstDraft, onDone, onDayChange, onFeelingChange, nameSuggestions, onAddName, onRemoveName, onTitleChange,
   onSummaryChange, onQuoteChange, onNotesChange, onOwnWordsChange, focusField = null, onFocusHandled, onMusicCueChange, onMusicTrackChange,
-  onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onSave, onDiagnostics, versionsSlot,
+  onSectionChange, onRewriteSection, onMoveSection, onDeleteSection, onChangePhoto, onAddPhotos, onSave, onDiagnostics, versionsSlot,
 }: EditorScreenProps) {
   const colour = useDayColour(draft.assets, draft.accentColor)
   const [audioError, setAudioError] = useState('')
@@ -151,12 +161,23 @@ export function EditorScreen({
   const noteId = useId()
   const ownWordsId = useId()
   const ownWordsRef = useRef<HTMLTextAreaElement | null>(null)
+  const titleRef = useRef<HTMLTextAreaElement | null>(null)
+  const addPhotosRef = useRef<HTMLInputElement | null>(null)
+  const [photoSectionId, setPhotoSectionId] = useState<string | null>(null)
+  const photoAsset = currentAssetMap.get(draft.sections.find(({ id }) => id === photoSectionId)?.assetId ?? '')
+  const closePhoto = () => {
+    const opener = `[data-change-photo="${CSS.escape(photoSectionId ?? '')}"]`
+    setPhotoSectionId(null)
+    window.requestAnimationFrame(() => document.querySelector<HTMLElement>(opener)?.focus())
+  }
   const songId = useId()
   const audioErrorId = useId()
 
   // "Add your own words" in the Reader opens the Editor with the cursor in that field.
   const placeFocus = useEffectEvent(() => {
     if (focusField === 'ownWords') ownWordsRef.current?.focus()
+    // The title is only the date so far, so typing takes its place.
+    if (focusField === 'title') titleRef.current?.select()
     if (focusField) onFocusHandled?.()
   })
   useEffect(() => { placeFocus() }, [])
@@ -315,7 +336,7 @@ export function EditorScreen({
           onAdd={(name) => onAddName('places', name)} onRemove={(name) => onRemoveName('places', name)} />
         <label className="field">
           <span className="label">Title</span>
-          <textarea className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />
+          <textarea ref={titleRef} className="textarea editor-story-field editor-title" value={draft.title} rows={2} onChange={(event) => onTitleChange(event.target.value)} />
         </label>
         <label className="field">
           <span className="label">Summary</span>
@@ -338,11 +359,21 @@ export function EditorScreen({
             return (
               <ChapterFields key={section.id} sectionCount={draft.sections.length} asset={currentAssetMap.get(section.assetId)}
                 section={section} index={index} isBusy={busy} rewriteDisabled={disabled} onSectionChange={onSectionChange}
-                onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} onDeleteSection={deleteChapter} />
+                onRewriteSection={onRewriteSection} onMoveSection={onMoveSection} onDeleteSection={deleteChapter} onOpenPhoto={setPhotoSectionId} />
             )
           })}
         </ol>
+        {draft.assets.length < MAX_CLIENT_ASSETS ? (
+          <div className="editor-add-photos">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => addPhotosRef.current?.click()}>Add photos</button>
+            <input ref={addPhotosRef} className="sr-only" type="file" accept="image/*" multiple tabIndex={-1} aria-label="Add photos to this memoir"
+              onChange={(event) => { const files = [...event.target.files ?? []]; event.target.value = ''; if (files.length) onAddPhotos(files) }} />
+          </div>
+        ) : null}
       </section>
+      {photoSectionId && photoAsset ? (
+        <PhotoDialog key={photoSectionId} asset={photoAsset} onCancel={closePhoto} onUse={(asset) => { onChangePhoto(photoSectionId, asset); closePhoto() }} />
+      ) : null}
 
       <section className="editor-details stack">
         <h2 className="screen-title">Details</h2>

@@ -341,3 +341,59 @@
 .editor-version strong {
   color: var(--ink);
 }
+
+/* ---------- Change photo ---------- */
+
+.dialog.photo-dialog {
+  max-height: calc(100dvh - 2 * var(--space-4));
+  overflow-y: auto;
+}
+
+.photo-dialog-stage {
+  display: grid;
+  height: min(46dvh, 360px);
+  place-items: center;
+  background: var(--paper-2);
+}
+
+.photo-dialog-stage canvas {
+  max-width: 100%;
+  max-height: min(46dvh, 360px);
+  object-fit: contain;
+}
+
+.photo-dialog-stage canvas.is-movable {
+  cursor: grab;
+  touch-action: none;
+}
+
+.photo-dialog-tools {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-4);
+}
+
+.photo-dialog-tools .row {
+  flex-wrap: wrap;
+}
+
+.photo-dialog-tools input[type='range'] {
+  width: 100%;
+  min-height: 32px;
+  accent-color: var(--ink);
+}
+
+.editor-photo {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+
+.editor-photo .btn {
+  padding-inline: 0;
+}
+
+.editor-add-photos {
+  margin-top: var(--space-4);
+}

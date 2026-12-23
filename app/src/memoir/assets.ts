@@ -3,6 +3,8 @@ import { readPhotoDay } from './photo-date.ts'
 import type { Asset } from './types.ts'
 
 export const MAX_CLIENT_ASSETS = 10
+/** The writing model needs at least this many. A memoir written by hand needs one. */
+export const MIN_STORY_PHOTOS = 3
 export const MAX_VISION_ASSETS = 5
 export const MAX_CLIENT_PAYLOAD_BYTES = 15 * 1024 * 1024
 export const MOBILE_IMAGE_LONGEST_SIDE = 960

@@ -1,5 +1,6 @@
+import { MAX_CLIENT_ASSETS } from './assets.ts'
 import { describeSealProblem, isSealed, sealDay } from './capsule.ts'
-import { memoirDay, todayDay } from './day-date.ts'
+import { formatDayName, memoirDay, todayDay } from './day-date.ts'
 import { createId } from './ids.ts'
 import { normalizeDay, normalizeStoredDay, parseFeeling } from '../../../packages/memoir-core/index.mjs'
 import { parseOwnWords, typedOwnWords } from './own-words.ts'
@@ -63,6 +64,68 @@ export function createMemoirDraft({
     sections: payload.sections,
     diagnostics: payload.diagnostics,
   }
+}
+
+/** `diagnostics.backend` of a memoir whose words are the person's own. */
+export const WRITTEN_BY_HAND = 'written-by-hand'
+
+type HandwrittenInput = Pick<CreateMemoirDraftInput, 'assets' | 'notes' | 'ownWords' | 'musicCue' | 'musicTrack'> & { dayDate: string }
+
+/** A memoir with one empty chapter for each photo, for the person to write. The day stands in for a title until there is one. */
+export function createHandwrittenMemoir({ dayDate, ...input }: HandwrittenInput): Memoir {
+  return createMemoirDraft({
+    ...input,
+    dayDate,
+    tone: 'diary',
+    theme: 'soft-archive',
+    payload: {
+      title: formatDayName(dayDate),
+      summary: '',
+      quote: '',
+      sections: input.assets.map(emptySection),
+      diagnostics: { backend: WRITTEN_BY_HAND, model: 'none', reason: 'Written by the person.' },
+    },
+  })
+}
+
+function emptySection(asset: Asset) {
+  return { id: createId(), assetId: asset.id, caption: '', body: '' }
+}
+
+/** False for a memoir that is still only photos: nothing to read in its summary, quote or chapters. */
+export function hasStory(memoir: Pick<Memoir, 'summary' | 'quote' | 'sections'>): boolean {
+  return [memoir.summary, memoir.quote, ...memoir.sections.flatMap(({ caption, body }) => [caption, body])].some((text) => text.trim() !== '')
+}
+
+/** `target` with the story, the photos and the details of `written`, a draft made for it. It stays the same memoir, with its names, feeling and dates. */
+export function withStory(target: Memoir, written: Memoir): Memoir {
+  const rest = { ...target }
+  for (const field of ['ownWords', 'musicTrack', 'dayDate'] as const) delete rest[field]
+  return { ...written, ...rest, ...pickStory(written), updatedAt: nowIso() }
+}
+
+function pickStory({ title, summary, quote, tone, notes, musicCue, assets, sections, diagnostics, ownWords, musicTrack, dayDate }: Memoir) {
+  return {
+    title, summary, quote, tone, notes, musicCue, assets, sections, diagnostics,
+    ...(ownWords ? { ownWords } : {}), ...(musicTrack ? { musicTrack } : {}), ...(dayDate ? { dayDate } : {}),
+  }
+}
+
+/** Shows another photo in one chapter. The old one goes unless another chapter shows it. */
+export function replaceMemoirPhoto(memoir: Memoir, sectionId: string, asset: Asset): Memoir {
+  const target = memoir.sections.find(({ id }) => id === sectionId)
+  if (!target || target.assetId === asset.id) return memoir
+  const sections = memoir.sections.map((section) => (section === target ? { ...section, assetId: asset.id } : section))
+  const stillShown = sections.some(({ assetId }) => assetId === target.assetId)
+  const assets = memoir.assets.flatMap((current) => (current.id !== target.assetId ? [current] : stillShown ? [current, asset] : [asset]))
+  return updateMemoir(memoir, { assets, sections })
+}
+
+/** Adds photos at the end, each with an empty chapter, as far as there is room for them. */
+export function addMemoirPhotos(memoir: Memoir, photos: readonly Asset[]): Memoir {
+  const added = photos.slice(0, Math.max(0, MAX_CLIENT_ASSETS - memoir.assets.length))
+  if (!added.length) return memoir
+  return updateMemoir(memoir, { assets: [...memoir.assets, ...added], sections: [...memoir.sections, ...added.map(emptySection)] })
 }
 
 export function updateMemoir(memoir: Memoir, patch: Partial<Memoir>): Memoir {
@@ -351,7 +414,12 @@ export function hasUnsavedComposeWork(input: {
   musicCue: string
   musicTrack: MemoirMusicTrack | null
   typedDay: string | null
+  /** The saved memoir the story is being written for, as it was taken into the form. Nothing is lost by leaving while nothing has changed. */
+  target?: Memoir | null
 }): boolean {
+  const { target } = input
+  if (target && input.assets === target.assets && input.notes === target.notes && (input.ownWords ?? '') === (target.ownWords ?? '')
+    && input.musicCue === target.musicCue && input.musicTrack === (target.musicTrack ?? null)) return false
   return input.draft === null
     && (input.assets.length > 0
       || input.notes.trim().length > 0

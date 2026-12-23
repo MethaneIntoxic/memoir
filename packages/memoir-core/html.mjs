@@ -122,15 +122,15 @@ function renderMemoirArticle(memoir, options = {}) {
       const asset = assetMap.get(section.assetId)
       const caption = escapeHtml(section.caption)
       const photo = /^data:image\//i.test(asset?.dataUrl || '')
-        ? `<figure><img class="photo" src="${escapeHtml(asset.dataUrl)}" alt="${caption}" /></figure>`
+        ? `<figure><img class="photo" src="${escapeHtml(asset.dataUrl)}" alt="${caption || `Photo ${index + 1}`}" /></figure>`
         : ''
       return `
           <li class="chapter">
             <div class="chapter-copy">
               <p class="chapter-number" aria-hidden="true">${index + 1}</p>
               <div>
-                <${subTag} class="chapter-title">${caption}</${subTag}>
-                <p class="chapter-body">${escapeHtml(section.body)}</p>
+                ${caption.trim() ? `<${subTag} class="chapter-title">${caption}</${subTag}>` : ''}
+                ${section.body.trim() ? `<p class="chapter-body">${escapeHtml(section.body)}</p>` : ''}
               </div>
             </div>
             ${photo}
@@ -148,7 +148,7 @@ function renderMemoirArticle(memoir, options = {}) {
           <${titleTag} class="title">${escapeHtml(memoir.title)}</${titleTag}>
           <p class="meta">${count} ${count === 1 ? 'photo' : 'photos'} · ${voice}${felt ? ` · ${felt}` : ''}</p>${company ? `
           <p class="meta">${escapeHtml(company)}</p>` : ''}
-          <p class="summary">${escapeHtml(memoir.summary)}</p>
+          ${memoir.summary.trim() ? `<p class="summary">${escapeHtml(memoir.summary)}</p>` : ''}
         </header>
         ${memoir.quote ? `<blockquote>${escapeHtml(memoir.quote)}</blockquote>` : ''}${ownWordsMarkup}${noteMarkup}${soundtrackMarkup}
         <ol class="chapters" role="list">${sections}

@@ -240,7 +240,9 @@ async function renderInstagramSlidePng(
   const margin = 64
   const contentWidth = slide.width - margin * 2
   const headerHeight = 112
-  const photoHeight = 744
+  // A chapter with no words gives its room to the photo.
+  const hasWords = slide.rawCaption.trim() !== '' || slide.rawBody.trim() !== ''
+  const photoHeight = hasWords ? 744 : slide.height - headerHeight - (includeStamp ? 70 : 40) - 24
   const captionTop = headerHeight + photoHeight + 24
   const captionLineHeight = 54
   const bodyLineHeight = 42

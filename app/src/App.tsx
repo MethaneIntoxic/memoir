@@ -4,6 +4,7 @@ import {
   MAX_CLIENT_ASSETS,
   MAX_CLIENT_PAYLOAD_BYTES,
   MAX_VISION_ASSETS,
+  MIN_STORY_PHOTOS,
   sanitizeImagesBatch,
 } from './memoir/assets.ts'
 import {
@@ -12,7 +13,10 @@ import {
   hasUnsavedComposeWork,
   isDraftUnsaved,
   mergeDraftForSave,
+  createHandwrittenMemoir,
   deleteMemoirSection,
+  replaceMemoirPhoto,
+  withStory,
   moveMemoirSection,
   resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
@@ -20,6 +24,7 @@ import {
   type SectionRewrite,
   type SectionField,
   addMemoirName,
+  addMemoirPhotos,
   bringBackVersion,
   cleanOwnWordsForSave,
   removeMemoirName,
@@ -67,7 +72,7 @@ import {
   RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
-import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
+import { memoirDay, resolveComposeDay, todayDay } from './memoir/day-date.ts'
 import { hasDayDetails, sharedFileDetails } from './memoir/day-details.ts'
 import {
   applyPop,
@@ -260,12 +265,14 @@ function App() {
   const libraryState = useSyncExternalStore(library.subscribe, library.state)
   const [storageBusy, setStorageBusy] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
+  // The memoir the story is being written for, when it is one that is only photos so far.
+  const [composeTarget, setComposeTarget] = useState<Memoir | null>(null)
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
   // The person's own line. Kept on the new memoir; never part of a request to the AI.
   const [ownWords, setOwnWords] = useState('')
   // A field the Editor should put the cursor in when it opens (from "Add your own words" in the Reader).
-  const [editorFocus, setEditorFocus] = useState<'ownWords' | null>(null)
+  const [editorFocus, setEditorFocus] = useState<'ownWords' | 'title' | null>(null)
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   // The date the person typed. While it is null the date follows the photos.
@@ -369,13 +376,14 @@ function App() {
   const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = hasUnsavedComposeWork({
     draft, assets, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride,
+    target: composeTarget && memoirs.includes(composeTarget) ? composeTarget : null,
   })
 
   // The example, as it was opened: nothing of the person's is in it, so there is nothing to keep.
   const [untouchedExample, setUntouchedExample] = useState<Memoir | null>(null)
   const composeWork = useMemo<ComposeWork | null>(
-    () => (hasUnsavedCompose ? { assets, tone, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride } : null),
-    [hasUnsavedCompose, assets, tone, notes, ownWords, musicCue, musicTrack, dayDateOverride],
+    () => (hasUnsavedCompose ? { assets, tone, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride, target: composeTarget } : null),
+    [composeTarget, hasUnsavedCompose, assets, tone, notes, ownWords, musicCue, musicTrack, dayDateOverride],
   )
   const { noteTaken } = useUnfinishedWork(extras, {
     draft: hasUnsavedDraft && draft !== untouchedExample ? draft : null,
@@ -719,9 +727,68 @@ function App() {
     setStage('Photo order updated')
   }
 
+  /** The finished draft of New memoir, in the Reader or the Editor. A story written for a memoir that was only photos goes into that memoir. */
+  function openComposed(written: Memoir, next: 'reader' | 'editor') {
+    const target = composeTarget
+    const stored = target ? memoirsRef.current.find(({ id }) => id === target.id) ?? null : null
+    const memoir = target ? withStory(stored ?? target, written) : written
+    setDraft(memoir, stored)
+    setComposeTarget(null)
+    navigateTo(next, memoir.id)
+  }
+
+  function writeMyself() {
+    const { day, problem } = resolveComposeDay(dayDateOverride, assets)
+    if (!assets.length || problem || !day) return
+    setEditorFocus('title')
+    openComposed(createHandwrittenMemoir({ assets, notes, ownWords, musicCue, musicTrack, dayDate: day }), 'editor')
+    setStage('Your memoir is ready to write. It is not saved yet.')
+  }
+
+  /** New memoir, filled with a memoir that is only photos so far. */
+  function writeStoryFor(memoir: Memoir) {
+    setDraft(null)
+    fillCompose({
+      assets: memoir.assets,
+      tone: 'romantic',
+      notes: memoir.notes,
+      ownWords: memoir.ownWords ?? '',
+      musicCue: memoir.musicCue,
+      musicTrack: memoir.musicTrack ?? null,
+      typedDay: memoirDay(memoir) || null,
+      target: memoir,
+    })
+    setGenerationProgress(createIdleGenerationProgress())
+    setStage('Idle')
+    navigateTo('compose')
+  }
+
+  /** Back from New memoir: to the Library, or to the memoir the story was for when nothing has been changed. */
+  function leaveCompose() {
+    if (composeTarget && !hasUnsavedCompose) {
+      const target = composeTarget
+      fillCompose(EMPTY_COMPOSE)
+      setDraft(target, target)
+      navigateTo('reader', target.id)
+      return
+    }
+    goToLibrary()
+  }
+
+  async function addPhotos(files: File[]) {
+    const room = MAX_CLIENT_ASSETS - (draftRef.current?.assets.length ?? 0)
+    try {
+      const photos = await sanitizeImagesBatch(files.slice(0, room), 3)
+      editDraft((live) => addMemoirPhotos(live, photos))
+      showToast(files.length > room ? `Added ${room}. A memoir can have up to ${MAX_CLIENT_ASSETS} photos.` : `Added ${photos.length} ${photos.length === 1 ? 'photo' : 'photos'}`)
+    } catch {
+      showToast("Those photos couldn't be added. Try different files.", true)
+    }
+  }
+
   async function handleGenerate() {
-    if (assets.length < 3) {
-      setStage('Pick at least 3 photos to generate a memoir')
+    if (assets.length < MIN_STORY_PHOTOS) {
+      setStage(`Add at least ${MIN_STORY_PHOTOS} photos first`)
       return
     }
     // Worked out again now: a form left open past midnight must not keep yesterday's automatic date.
@@ -791,8 +858,7 @@ function App() {
         payload,
       })
 
-      setDraft(memoir)
-      navigateTo('reader', memoir.id)
+      openComposed(memoir, 'reader')
       setStage('Your story is ready. It is not saved yet.')
     } catch (error) {
       if (generationRunId.current !== runId) {
@@ -1155,6 +1221,7 @@ function App() {
   }
 
   function fillCompose(work: ComposeWork) {
+    setComposeTarget(work.target ?? null)
     setAssets(work.assets)
     setNotes(work.notes)
     setOwnWords(work.ownWords)
@@ -2080,7 +2147,7 @@ function App() {
             generationProgress={generationProgress}
             usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
             writeBlocked={memoirLimitNote !== null}
-            onBack={goToLibrary}
+            onBack={leaveCompose}
             onFiles={handleFiles}
             onDropFiles={(files) => void ingestImageFiles(files)}
             onRemoveAsset={removeAsset}
@@ -2094,6 +2161,7 @@ function App() {
             onDayDateChange={setDayDateOverride}
             onApiBaseChange={setApiBase}
             onGenerate={handleGenerate}
+            onWriteMyself={writeMyself}
             onCancel={cancelGeneration}
             onToast={showToast}
           />
@@ -2138,6 +2206,8 @@ function App() {
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
               onDeleteSection={deleteSection}
+              onChangePhoto={(sectionId, asset) => editDraft((live) => replaceMemoirPhoto(live, sectionId, asset))}
+              onAddPhotos={(files) => void addPhotos(files)}
               onSave={persistMemoir}
               onDiagnostics={downloadDiagnostics}
               versionsSlot={(
@@ -2165,6 +2235,7 @@ function App() {
             onCloseCinema={closeCurrentOverlay}
             onBack={goToLibrary}
             onEdit={() => { setEditorFocus(null); navigateTo('editor', draft.id) }}
+            onWriteStory={() => writeStoryFor(draft)}
             onAddOwnWords={() => { setEditorFocus('ownWords'); navigateTo('editor', draft.id) }}
             onSave={persistMemoir}
             onShare={openShareDialog}

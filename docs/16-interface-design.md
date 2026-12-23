@@ -124,7 +124,14 @@ sentence. Sticky action bar on mobile; primary "Write my story" / "Add N more ph
 photos in a row, a thin progress bar in `var(--day-text)` (not `--day-fill`, which can lack contrast
 against the `--paper-2` track), the stage in words, Cancel.
 
+"Write it myself" (secondary, under the primary) opens the Editor with the photos, one empty chapter each, and the day as the title. It needs one
+photo, not three, and no model, connection or daily allowance.
+
 ### Reader (`view: reader`)
+
+- A memoir that is only photos so far (no summary, quote or chapter text) shows "Write it myself" and, with three photos or more, "Write my story",
+  which opens New memoir filled with it; the story goes into the same memoir. A chapter with no words is its number and its photo, here and in every
+  output.
 
 - Toolbar: "← Library", then Play, Edit, Share, Save (primary until saved, then "Saved").
 - **Header block** filled with `--day-fill`, text `--day-on-fill`: the date as "SAT 14 JUN" in
@@ -145,6 +152,8 @@ step, so it asks nothing), and the one primary "Save". The history lives in memo
 editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
 the browser's own undo is left alone. Ctrl or Cmd + S saves in the Reader and the Editor, in a
 field too. Each chapter can be deleted, with its photo; it asks nothing, because Undo brings it back, and the only chapter left has no Delete.
+Under each chapter's photo, "Change photo" opens a dialog: turn, shape (whole, square, tall, wide), closer, where the crop sits (sliders, or drag the
+photo), or another photo. "Add photos" after the last chapter adds up to ten in all, each with an empty chapter. All of it can be undone.
 After a memoir has been saved more than once, "Earlier versions" at the end of the Editor lists what it said before, each opening to its words and small photos, with "Bring back". Share lists formats as ruled rows (name + 2–4 word
 description). Settings: ruled sections, privacy sentence, "Recently deleted" (only when there is something in it: the title, the date, "12 days left", "Put back", "Delete now"), delete-all, and a "Remind me to back up" tick box (on by default) for the
 Library's backup bars; the low-storage bar is not a reminder and stays. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.

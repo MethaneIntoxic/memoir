@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createSerialQueue } from './backup-flow.ts'
 import {
+  addMemoirPhotos,
   applySectionRewrite,
+  createHandwrittenMemoir,
+  hasStory,
+  hasUnsavedComposeWork,
+  replaceMemoirPhoto,
+  withStory,
   createMemoirDraft,
   deleteMemoirSection,
   isDraftUnsaved,
@@ -276,4 +282,57 @@ test('a deleted chapter stays deleted through a save that merges an edit from an
   assert.deepEqual(saved.sections.map(({ id }) => id), draft.sections.map(({ id }) => id))
   assert.deepEqual(saved.assets.map(({ id }) => id), draft.assets.map(({ id }) => id))
   assert.equal(applySectionRewrite(draft, { memoirId: draft.id, sectionId: gone.id, field: 'body', original: gone.body }, 'Late'), null)
+})
+
+test('a memoir written by hand has an empty chapter for each photo and the day for a title', () => {
+  const memoir = createHandwrittenMemoir({ assets: createSampleAssets().slice(0, 1), notes: '', musicCue: '', dayDate: '2026-05-14' })
+  assert.equal(memoir.sections.length, 1)
+  assert.equal(memoir.sections[0]!.assetId, 'asset-1')
+  assert.equal(hasStory(memoir), false)
+  assert.match(memoir.title, /14/)
+  assert.ok(parseMemoir(memoir))
+  assert.equal(hasStory(updateMemoirSection(memoir, memoir.sections[0]!.id, 'body', 'We walked.')), true)
+})
+
+test('a story written for a memoir of photos goes into that memoir and leaves its names alone', () => {
+  const target = { ...createHandwrittenMemoir({ assets: createSampleAssets(), notes: 'old', ownWords: 'Mine', musicCue: '', dayDate: '2026-05-14' }), people: ['Maya'], feeling: 'good' as const }
+  const written = createMemoirDraft({ assets: createSampleAssets(), tone: 'playful', theme: 'soft-archive', notes: 'new', musicCue: '', dayDate: '2026-05-13', payload: createSampleGeneratePayload() })
+  const memoir = withStory(target, written)
+  assert.equal(memoir.id, target.id)
+  assert.equal(memoir.createdAt, target.createdAt)
+  assert.deepEqual(memoir.people, ['Maya'])
+  assert.equal(memoir.feeling, 'good')
+  assert.equal(memoir.title, written.title)
+  assert.equal(memoir.notes, 'new')
+  assert.equal(memoir.dayDate, '2026-05-13')
+  assert.equal('ownWords' in memoir, false, 'words cleared in the form stay cleared')
+  assert.ok(parseMemoir(memoir))
+})
+
+test('replacing a photo changes that chapter only; the old photo stays while another chapter shows it', () => {
+  const memoir = createHandwrittenMemoir({ assets: createSampleAssets(), notes: '', musicCue: '', dayDate: '2026-05-14' })
+  const next = { ...createSampleAssets()[0]!, id: 'new' }
+  const replaced = replaceMemoirPhoto(memoir, memoir.sections[1]!.id, next)
+  assert.deepEqual(replaced.assets.map(({ id }) => id), ['asset-1', 'new', 'asset-3'])
+  assert.deepEqual(replaced.sections.map(({ assetId }) => assetId), ['asset-1', 'new', 'asset-3'])
+  const shared = { ...memoir, sections: memoir.sections.map((section) => ({ ...section, assetId: 'asset-1' })) }
+  assert.deepEqual(replaceMemoirPhoto(shared, shared.sections[0]!.id, next).assets.map(({ id }) => id), ['asset-1', 'new', 'asset-2', 'asset-3'])
+  assert.equal(replaceMemoirPhoto(memoir, 'nobody', next), memoir)
+})
+
+test('photos are added up to the limit, each with a chapter', () => {
+  const memoir = createHandwrittenMemoir({ assets: createSampleAssets(), notes: '', musicCue: '', dayDate: '2026-05-14' })
+  const many = Array.from({ length: 9 }, (_, index) => ({ ...createSampleAssets()[0]!, id: `more-${index}` }))
+  const added = addMemoirPhotos(memoir, many)
+  assert.equal(added.assets.length, 10)
+  assert.equal(added.sections.length, 10)
+  assert.equal(addMemoirPhotos(added, many), added)
+})
+
+test('New memoir filled from a saved memoir is not unsaved work until something in it changes', () => {
+  const target = createHandwrittenMemoir({ assets: createSampleAssets(), notes: 'n', musicCue: '', dayDate: '2026-05-14' })
+  const form = { draft: null, assets: target.assets, notes: 'n', ownWords: '', musicCue: '', musicTrack: null, typedDay: '2026-05-14', target }
+  assert.equal(hasUnsavedComposeWork(form), false)
+  assert.equal(hasUnsavedComposeWork({ ...form, notes: 'more' }), true)
+  assert.equal(hasUnsavedComposeWork({ ...form, target: null }), true)
 })
