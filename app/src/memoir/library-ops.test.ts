@@ -967,3 +967,58 @@ test('4c review: save and merge refuse a library that is not the authoritative c
   lib.set('library', { ...(lib.get('library') as LibraryMeta), authoritative: true })
   assert.equal((await one.library.save({ draft: memoir('m1'), base: null })).saved.id, 'm1')
 })
+
+// ---------------------------------------------------------------------------------------------------
+// The voice note: an asset of its own, next to the song's
+
+const SONG = { kind: 'audio' as const, name: 'Song', dataUrl: 'data:audio/mpeg;base64,AAAA' }
+const voice = (data: string) => ({ dataUrl: `data:audio/webm;base64,${data}`, seconds: 12, recordedAt: '2026-04-25T18:00:00.000Z' })
+
+test('a voice note is stored beside the song as its own asset, loads back whole and can be read alone', async () => {
+  const { fake, library } = await started()
+  const draft = memoir('m1', { musicTrack: SONG, voiceNote: voice('BBBB') })
+  await saved(library, draft)
+
+  assert.deepEqual(await library.load('m1'), draft)
+  const body = records(fake)[0].body as { voiceNote: { seconds: number; dataUrl: { key: string } } }
+  assert.match(body.voiceNote.dataUrl.key, /^voice:m1#/)
+  assert.equal(body.voiceNote.seconds, 12)
+  assert.equal(JSON.stringify(body).includes('base64'), false, 'no data string stays in the body')
+  assert.equal(metaOf(fake).stats.audioBytes, SONG.dataUrl.length + voice('BBBB').dataUrl.length)
+  assert.equal(await library.loadAsset('m1', 'voice:m1'), voice('BBBB').dataUrl)
+  assert.equal(await library.loadAsset('m1', 'audio:m1'), SONG.dataUrl)
+  const summary = open((await library.list()).summaries[0])
+  assert.equal('voiceNote' in summary, false)
+  assert.equal(summary.bytes, 3 * 'data:image/jpeg;base64,aaaa'.length + SONG.dataUrl.length + voice('BBBB').dataUrl.length)
+  assertNoOrphans(fake)
+})
+
+test('without a song, the song key answers nothing even when there is a voice note', async () => {
+  const { library } = await started()
+  await saved(library, memoir('m1', { voiceNote: voice('BBBB') }))
+  assert.equal(await library.loadAsset('m1', 'audio:m1'), null)
+})
+
+test('recording again releases the old recording, removing releases it, and an edit elsewhere keeps it', async () => {
+  const { fake, library } = await started()
+  const first = await saved(library, memoir('m1', { voiceNote: voice('BBBB') }))
+  const second = await saved(library, edit(first, { voiceNote: voice('CCCC') }), first)
+  assert.deepEqual(assetRecords(fake, 'm1').filter((asset) => asset.kind === 'audio').map((asset) => asset.data), [voice('CCCC').dataUrl])
+  const third = await saved(library, edit(second, { title: 'Renamed' }, '2026-05-02T08:00:00.000Z'), second)
+  assert.equal(third.voiceNote?.dataUrl, voice('CCCC').dataUrl)
+  const fourth = await saved(library, edit(third, { voiceNote: undefined }, '2026-05-03T08:00:00.000Z'), third)
+  assert.equal('voiceNote' in fourth, false)
+  assert.equal(assetRecords(fake, 'm1').filter((asset) => asset.kind === 'audio').length, 0)
+  assert.equal(metaOf(fake).stats.audioBytes, 0)
+  assertNoOrphans(fake)
+})
+
+test('removing a memoir removes its recording, and a recording that went missing is reported, not dropped', async () => {
+  const { fake, library } = await started()
+  const one = await saved(library, memoir('m1', { voiceNote: voice('BBBB') }))
+  const key = assetRecords(fake, 'm1').find((asset) => asset.kind === 'audio')!.id
+  fake.view(LIBRARY_DB_NAME, STORE_ASSETS).delete(['m1', key])
+  assert.deepEqual(await library.loadResult('m1'), { ok: false, reason: 'missing-assets', missing: [key] })
+  await library.remove('m1', one.updatedAt, 1)
+  assert.equal(assetRecords(fake).length, 0)
+})

@@ -1,5 +1,5 @@
 // Writes dist/sw.js after a build: the service worker's source with the list of files to save and a cache
-// name that changes when any of them does. No library: see src/sw/ and docs/21-offline.md.
+// name that changes when any of them does. No library: see src/sw/ and docs/22-offline.md.
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'

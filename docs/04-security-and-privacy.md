@@ -11,12 +11,24 @@
 
 - The reminder is optional and off until the person turns it on in Settings. It is one repeating local notification ("Memoir", "Write today down?") at a time they pick. It contains no memoir content, count or streak.
 - It is made by Memoir's own `MemoirReminder` native plugin (Android `AlarmManager`, iOS `UNCalendarNotificationTrigger`). There is no server, push service, account, token, analytics or network call. The chosen time is stored on the device only (app preference `memoir.pref.reminder`, plus the platform's own alarm/notification store).
-- Android permissions this feature adds. They are the only permissions the app's own `AndroidManifest.xml` declares (`tests/mobile-reminder-contract.test.mjs` enumerates them; that test reads the source manifest, so libraries can still add permissions of their own, such as AndroidX's internal receiver permission). The built APK is checked by `mobile/scripts/verify-android-apk.mjs`, which fails on `INTERNET`, `ACCESS_NETWORK_STATE`, `SCHEDULE_EXACT_ALARM` and `USE_EXACT_ALARM`:
+- Android permissions this feature adds. With the two for voice notes (below) they are the only permissions the app's own `AndroidManifest.xml` declares (`tests/mobile-reminder-contract.test.mjs` enumerates them; that test reads the source manifest, so libraries can still add permissions of their own, such as AndroidX's internal receiver permission). The built APK is checked by `mobile/scripts/verify-android-apk.mjs`, which fails on `INTERNET`, `ACCESS_NETWORK_STATE`, `SCHEDULE_EXACT_ALARM` and `USE_EXACT_ALARM`:
   - `POST_NOTIFICATIONS`: needed on Android 13 and later to show any notification. It is requested at the moment the person turns the reminder on, never at launch. If they say no, the switch goes back off.
   - `RECEIVE_BOOT_COMPLETED`: lets the app set the next reminder again after the phone restarts, the app is updated, or the clock or time zone changes. The receiver is not exported and does nothing else.
 - No exact-alarm permission is used. The alarm is inexact (`setAndAllowWhileIdle`), so a reminder may arrive a few minutes late. Neither permission can open a network connection.
-- iOS asks for notification authorization when the person turns the reminder on. No background mode, push entitlement or Info.plist usage string is added.
+- iOS asks for notification authorization when the person turns the reminder on. The reminder adds no background mode, push entitlement or Info.plist usage string.
 - Turning the reminder off cancels the alarm and removes any shown reminder. Deleting the app removes it.
+
+## Voice notes
+
+- A person can record up to three minutes of their own voice about a day and keep it with the memoir. It is not transcribed, not sent to the writing service or any server, and nothing listens except between Record and Stop.
+- The microphone is asked for only when Record is pressed. Its track is stopped on Stop, at three minutes, on an error, on leaving the editor and when the page is hidden for good.
+- The recording is stored with the memoir, on the device (the `voiceNote` field; in the newer library layout its audio is a record of its own). Like the rest of the library it is not encrypted at rest.
+- A voice is personal. The web page, poster, carousel images, video, print view and slideshow leave it out. The `.memoir` file and the library backup carry it, so sharing one of those shares the voice. A sealed memoir shows none of it.
+- Web: no server header blocks or grants the microphone; the browser asks the person.
+- Windows app: Electron would grant any permission by default. Media permission is now limited to sound, asked by the app's own page (`desktop/permissions.cjs`).
+- Android: `RECORD_AUDIO` and `MODIFY_AUDIO_SETTINGS` (Capacitor's WebView asks for both before a page may record). `android.hardware.microphone` is declared optional. Neither permission can open a network connection, and `INTERNET` stays absent.
+- iOS: `NSMicrophoneUsageDescription`. No background mode.
+- A recording takes room on the device, roughly 1 MB for three minutes; a browser that ignores the low bitrate asked for may take a few MB.
 
 ## Photo and prompt handling
 

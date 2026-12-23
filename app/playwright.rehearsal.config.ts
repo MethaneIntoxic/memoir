@@ -15,6 +15,6 @@ export default defineConfig({
   expect: { timeout: 20_000 },
   reporter: 'list',
   outputDir: './node_modules/.tmp/rehearsal-results',
-  // The builds are swapped under one address; a saved copy of one would get in the way (docs/21-offline.md).
+  // The builds are swapped under one address; a saved copy of one would get in the way (docs/22-offline.md).
   use: { serviceWorkers: 'block' },
 })

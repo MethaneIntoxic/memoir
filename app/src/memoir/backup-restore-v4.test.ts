@@ -1108,3 +1108,25 @@ test('a restore that merged but could not read the library back is a success, an
   assert.deepEqual([done.added, done.wrote], [2, true])
   assert.ok(facade.state().revision > revision)
 })
+
+test('voice notes are in the library backup, inline in the memoir file, and come back after a restore, a sealed one still sealed', async () => {
+  const voiceNote = { dataUrl: `data:audio/mp4;base64,${b64('my voice')}`, seconds: 9, recordedAt: '2026-05-01T18:00:00.000Z' }
+  const source = createFakeBrowser()
+  await seedV4(source, [richMemoir('open', { voiceNote }), memoir('sealed', { voiceNote, sealedUntil: '2999-01-01' })])
+  install(source)
+  const from = tab(source)
+  await from.start()
+  const made = await backUp(from)
+  okBackup(made.outcome)
+
+  const target = createFakeBrowser()
+  await seedV4(target, [])
+  install(target)
+  const into = tab(target)
+  await into.start()
+  okRestore(await restoreInto(into, made.delivered[0].bytes))
+  const check = libraryOf(target)
+  for (const id of ['open', 'sealed']) assert.deepEqual((await check.library.load(id))?.voiceNote, voiceNote, id)
+  assert.equal(assetsOf(target.idb, 'sealed').filter((asset) => asset.data === voiceNote.dataUrl).length, 1)
+  check.close()
+})

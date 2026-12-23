@@ -2200,6 +2200,7 @@ function App() {
               onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
               onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }), { key: 'notes' })}
               onOwnWordsChange={(text) => editDraft((live) => updateMemoirOwnWords(live, text), { key: 'ownWords' })}
+              onVoiceNoteChange={(note) => editDraft((live) => updateMemoir(live, { voiceNote: note ?? undefined }))}
               focusField={editorFocus}
               onFocusHandled={() => setEditorFocus(null)}
               onMusicCueChange={(nextCue, followUp) =>

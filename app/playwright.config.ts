@@ -49,7 +49,10 @@ export default defineConfig({
       viewport: { width: 1280, height: 900 },
       // One pixel per CSS pixel in every engine (Desktop Safari's preset has two), so pictures and measurements can be compared.
       deviceScaleFactor: 1,
-      launchOptions: name === 'chromium' && executablePath ? { executablePath } : {},
+      // A made-up microphone that needs no answer, for the voice note tests.
+      launchOptions: name === 'chromium'
+        ? { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'], ...(executablePath ? { executablePath } : {}) }
+        : name === 'firefox' ? { firefoxUserPrefs: { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true } } : {},
     },
   })),
   webServer: {

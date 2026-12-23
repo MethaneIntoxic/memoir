@@ -58,6 +58,7 @@ test('KNOWN_MEMOIR_FIELDS lists exactly the top-level fields of a fully populate
     ownWords: 'A line of my own.',
     accentColor: '#112233',
     musicTrack: { kind: 'link', name: 'Song', url: 'https://example.com/a', provider: 'web' },
+    voiceNote: { dataUrl: 'data:audio/webm;base64,AAAA', seconds: 3, recordedAt: '2026-04-24T10:00:00.000Z' },
   })
   assert.ok(full)
   assert.deepEqual([...KNOWN_MEMOIR_FIELDS].sort(), Object.keys(full).sort())
@@ -739,4 +740,21 @@ test('a fallback copied into the library is carried through the same rules (carr
   assert.equal(readStoredRecord(first)?.memoir.sealedUntil, DAY, 'a seal day that has come stays a seal')
   assert.equal(second, broken, 'an unreadable record stays verbatim')
   assert.equal(third, source[2])
+})
+
+test('a voice note keeps what a later build put in it, and one this build rejects survives an edit of something else', () => {
+  const voiceNote = { dataUrl: 'data:audio/webm;base64,AAAA', seconds: 4, recordedAt: '2026-04-24T10:00:00.000Z', later: 'kept' }
+  const [edited] = save([rawRecord({ voiceNote })], ([memoir]) => [{ ...memoir, title: 'New title' }])
+  assert.deepEqual(edited.voiceNote, voiceNote)
+
+  const long = { ...voiceNote, seconds: 4000 }
+  const [kept] = save([rawRecord({ voiceNote: long })], ([memoir]) => [{ ...memoir, title: 'New title' }])
+  assert.deepEqual(kept.voiceNote, long)
+
+  const [removed] = save([rawRecord({ voiceNote })], ([memoir]) => {
+    const { voiceNote: gone, ...rest } = memoir
+    assert.ok(gone)
+    return [rest]
+  })
+  assert.equal('voiceNote' in removed, false)
 })

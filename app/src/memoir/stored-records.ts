@@ -55,6 +55,7 @@ const memoirFields: Record<keyof Memoir, true> = {
   musicCue: true,
   accentColor: true,
   musicTrack: true,
+  voiceNote: true,
   assets: true,
   sections: true,
   diagnostics: true,
@@ -65,6 +66,7 @@ export const KNOWN_MEMOIR_FIELDS: readonly string[] = Object.keys(memoirFields)
 const assetFields = ['id', 'name', 'dataUrl', 'width', 'height', 'takenAt']
 const sectionFields = ['id', 'assetId', 'caption', 'body']
 const musicTrackFields = ['kind', 'name', 'dataUrl', 'url', 'provider']
+const voiceNoteFields = ['dataUrl', 'seconds', 'recordedAt']
 
 /** What a build writes into `_w` on a record it edited. */
 export type WriterStamp = { build: string; fields: string[] }
@@ -294,6 +296,11 @@ function mergeMemoirField(field: string, edited: unknown, baseline: unknown, raw
         return mergeObject(edited, baseline, raw, musicTrackFields)
       }
       return edited
+    case 'voiceNote':
+      // A new recording is a new note: nothing of the old one carries over.
+      return isRecord(edited) && isRecord(baseline) && isRecord(raw) && edited.dataUrl === baseline.dataUrl
+        ? mergeObject(edited, baseline, raw, voiceNoteFields)
+        : edited
     default:
       // `diagnostics` is replaced whole when it changed. When it did not, it never reaches this function.
       return edited

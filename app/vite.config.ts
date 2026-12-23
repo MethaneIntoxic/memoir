@@ -17,7 +17,7 @@ function buildId(): string {
   return pkg.version ?? 'unknown'
 }
 
-// MEMOIR_SW=off builds the kill switch: sw.js removes itself and the app registers nothing (docs/21-offline.md).
+// MEMOIR_SW=off builds the kill switch: sw.js removes itself and the app registers nothing (docs/22-offline.md).
 const offlineOff = process.env.MEMOIR_SW === 'off'
 
 // https://vite.dev/config/

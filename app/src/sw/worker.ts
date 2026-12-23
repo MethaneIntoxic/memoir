@@ -1,4 +1,4 @@
-// The service worker (docs/21-offline.md). Not part of the app bundle: the build writes routing.ts and this
+// The service worker (docs/22-offline.md). Not part of the app bundle: the build writes routing.ts and this
 // file, with the two constants below, into dist/sw.js. Only the app's own files are ever saved: nothing the
 // person made and nothing from /api passes through a cache.
 import {

@@ -530,7 +530,7 @@ function renderEditor(draft: Memoir) {
     history: { canUndo: false, canRedo: false, canRestoreFirst: false },
     onUndo: noop, onRedo: noop, onRestoreFirstDraft: noop, onDone: noop, onDayChange: noop, onFeelingChange: noop,
     nameSuggestions: { people: [], places: [] }, onAddName: noop, onRemoveName: noop,
-    onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onOwnWordsChange: noop,
+    onTitleChange: noop, onSummaryChange: noop, onQuoteChange: noop, onNotesChange: noop, onOwnWordsChange: noop, onVoiceNoteChange: noop,
     onMusicCueChange: noop, onMusicTrackChange: noop, onSectionChange: noop, onRewriteSection: noop, onMoveSection: noop, onDeleteSection: noop, onChangePhoto: noop, onAddPhotos: noop,
     onSave: noop, onDiagnostics: noop,
   }))

@@ -3,7 +3,7 @@ import { expect, openApp, openButtonFor, saveOpenMemoir, test as base, writeMemo
 import { startSite, type Site } from './support/site.ts'
 
 /*
- * Works offline (docs/21-offline.md). Every other spec blocks service workers (playwright.config.ts); this one allows them,
+ * Works offline (docs/22-offline.md). Every other spec blocks service workers (playwright.config.ts); this one allows them,
  * on a site of its own per test.
  *
  * Chromium only: Playwright documents its service worker support for Chromium, and these tests have not been run with its

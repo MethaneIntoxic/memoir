@@ -1,3 +1,3 @@
-# The browser must ask again for the service worker on every visit, so a new build is noticed (docs/21-offline.md).
+# The browser must ask again for the service worker on every visit, so a new build is noticed (docs/22-offline.md).
 /sw.js
   Cache-Control: no-cache

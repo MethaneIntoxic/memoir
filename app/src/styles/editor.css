@@ -192,6 +192,22 @@
   max-width: 100%;
 }
 
+.voice-note-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.voice-note-length {
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.voice-note audio {
+  width: 100%;
+}
+
 .editor-screen .debug-panel {
   margin-top: var(--space-7);
   padding-block: var(--space-4);

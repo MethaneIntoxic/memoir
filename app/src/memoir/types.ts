@@ -6,6 +6,7 @@ export type {
   Memoir,
   MemoirDiagnostics,
   MemoirMusicTrack,
+  MemoirVoiceNote,
   MusicProvider,
   Section,
   Theme,
