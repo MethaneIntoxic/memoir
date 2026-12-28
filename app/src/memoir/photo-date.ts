@@ -5,8 +5,9 @@ import { normalizeStoredDay } from '../../../packages/memoir-core/index.mjs'
  * re-encode throws the metadata away. It reads untrusted files, so every offset and length is
  * checked against the bytes it has, how much it reads is capped, and it never throws. Anything
  * odd or impossible (31 February, year 0000, the future) gives undefined. It returns the camera's
- * own wall-clock day, so no time zone is applied and the day never shifts. Only the day is kept:
- * never the time, the location or any other metadata, and never the file's modified time.
+ * own wall-clock day, so no time zone is applied and the day never shifts. Only the day is ever stored.
+ * Adding many photos at once (catch-up.ts) also uses the time, in memory, to put a day's photos in order;
+ * nothing reads the location or any other metadata, and never the file's modified time.
  */
 
 /** The most of a file that is looked at to find the EXIF block. */
@@ -67,6 +68,16 @@ function isDigit(code: number): boolean {
   return code >= 0x30 && code <= 0x39
 }
 
+/** When a photo was taken, on the camera's own clock. `time` is "HH:MM:SS", or '' when only the day is usable. */
+export type PhotoMoment = { day: string; time: string }
+
+/** " HH:MM:SS" after the day of an EXIF date, or ''. */
+function parseExifTime(data: Uint8Array, offset: number): string {
+  if (offset + 9 > data.length) return ''
+  const match = /^[ T]([01]\d|2[0-3]):([0-5]\d):([0-5]\d)$/.exec(String.fromCharCode(...data.subarray(offset, offset + 9)))
+  return match ? `${match[1]}:${match[2]}:${match[3]}` : ''
+}
+
 /** "YYYY:MM:DD" (or with dashes) at the start of an EXIF date, as a day; undefined for anything else. */
 function parseExifDay(data: Uint8Array, offset: number, now: Date): string | undefined {
   if (!Number.isSafeInteger(offset) || offset < 0 || offset + 10 > data.length) return undefined
@@ -102,17 +113,18 @@ function readIfd(tiff: Uint8Array, offset: number, little: boolean): IfdEntry[] 
   return entries
 }
 
-function readDateEntry(tiff: Uint8Array, entry: IfdEntry, little: boolean, now: Date): string | undefined {
+function readDateEntry(tiff: Uint8Array, entry: IfdEntry, little: boolean, now: Date): PhotoMoment | undefined {
   // A date is "YYYY:MM:DD HH:MM:SS" plus a NUL, so it never fits in the 4-byte inline value.
   if (entry.type !== TYPE_ASCII || entry.count < 10) return undefined
   const location = readU32(tiff, entry.valueAt, little)
   // The whole declared value must be inside the block, not just the 10 bytes that are read.
   if (location < 8 || location + entry.count > tiff.length) return undefined
-  return parseExifDay(tiff, location, now)
+  const day = parseExifDay(tiff, location, now)
+  return day ? { day, time: entry.count >= 19 ? parseExifTime(tiff, location + 10) : '' } : undefined
 }
 
-/** The capture day from a TIFF structure (the EXIF block without its "Exif" prefix). */
-function tiffDay(tiff: Uint8Array, now: Date): string | undefined {
+/** The capture moment from a TIFF structure (the EXIF block without its "Exif" prefix). */
+function tiffMoment(tiff: Uint8Array, now: Date): PhotoMoment | undefined {
   if (tiff.length < 8) return undefined
   const little = tiff[0] === 0x49 && tiff[1] === 0x49
   const big = tiff[0] === 0x4d && tiff[1] === 0x4d
@@ -130,8 +142,8 @@ function tiffDay(tiff: Uint8Array, now: Date): string | undefined {
   const entries = readIfd(tiff, exifIfd, little)
   for (const tag of [TAG_DATE_TIME_ORIGINAL, TAG_DATE_TIME_DIGITIZED]) {
     const entry = entries.find((candidate) => candidate.tag === tag)
-    const day = entry ? readDateEntry(tiff, entry, little, now) : undefined
-    if (day) return day
+    const moment = entry ? readDateEntry(tiff, entry, little, now) : undefined
+    if (moment) return moment
   }
   return undefined
 }
@@ -310,12 +322,17 @@ function heifTiff(payload: Uint8Array): Uint8Array | undefined {
  * Undefined when there is no usable date. Never throws.
  */
 export async function readPhotoDay(file: Blob, now: Date = new Date()): Promise<string | undefined> {
+  return (await readPhotoMoment(file, now))?.day
+}
+
+/** The day and the time a photo was taken. Undefined when there is no usable day. Never throws. */
+export async function readPhotoMoment(file: Blob, now: Date = new Date()): Promise<PhotoMoment | undefined> {
   try {
     const head = new Uint8Array(await file.slice(0, PHOTO_HEAD_BYTES).arrayBuffer())
 
     if (isJpeg(head)) {
       const tiff = jpegTiff(head)
-      return tiff ? tiffDay(tiff, now) : undefined
+      return tiff ? tiffMoment(tiff, now) : undefined
     }
 
     if (isHeif(head)) {
@@ -329,7 +346,7 @@ export async function readPhotoDay(file: Blob, now: Date = new Date()): Promise<
         payload = new Uint8Array(await file.slice(range.start, end).arrayBuffer())
       }
       const tiff = payload ? heifTiff(payload) : undefined
-      return tiff ? tiffDay(tiff, now) : undefined
+      return tiff ? tiffMoment(tiff, now) : undefined
     }
   } catch {
     // A file that cannot be read has no date.

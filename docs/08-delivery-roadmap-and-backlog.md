@@ -13,6 +13,8 @@ The old phase 0–9 labels described prototype milestones; they are not release 
 - iOS native project, Swift llama inference, Vision photo context, lifecycle protection, unsigned arm64 Release build, and native share bridge.
 - Broad repository/client contracts, browser QA, native CI, and release-readiness reporting.
 
+- Trips, a page for every person, place and year, and adding many days at once from hundreds of photos (docs/23).
+
 ## Hardware/signing gates
 
 1. Run the public Android flow on the lowest supported arm64 phone offline; capture latency, memory, thermal, lifecycle, cancellation, persistence, and export evidence.
@@ -25,7 +27,7 @@ The old phase 0–9 labels described prototype milestones; they are not release 
 
 - Encrypted durable archive/media storage and an opt-in backup design.
 - Dedicated native PDF renderer and destination-specific export QA.
-- Undo/redo, revision history, block duplicate/delete, and provenance controls.
+- Block duplicate and provenance controls. (Undo and redo, chapter delete and earlier versions are built: docs/21.)
 - Voice-note transcription with the same local/privacy boundary.
 - Expanded supported-device/browser matrix, crash policy, and accessibility/usability studies.
 

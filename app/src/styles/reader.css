@@ -218,6 +218,10 @@
   border-top: 0;
 }
 
+.reader-voice-note audio {
+  width: 100%;
+}
+
 .reader-soundtrack-row,
 .reader-soundtrack-actions {
   display: flex;
@@ -443,4 +447,11 @@
     inset-block-start: auto;
     width: 100%;
   }
+}
+
+.reader-write {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-5);
 }

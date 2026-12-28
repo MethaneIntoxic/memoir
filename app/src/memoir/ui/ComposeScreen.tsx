@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useRef, useState, type ChangeEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type ReactNode } from 'react'
-import { MAX_CLIENT_ASSETS } from '../assets.ts'
+import { MAX_CLIENT_ASSETS, MIN_STORY_PHOTOS } from '../assets.ts'
 import { dayColourVars, type DayColour } from '../day-colour.ts'
 import { latestDay } from '../day-date.ts'
 import { hasSystemModifier, isComposingKey, isNamedKey } from '../keys.ts'
@@ -59,6 +59,8 @@ type ComposeScreenProps = {
   onDayDateChange: (day: string | null) => void
   onApiBaseChange: (apiBase: string) => void
   onGenerate: () => void
+  /** Opens the Editor with these photos and no text. Needs one photo, no writing model and no connection. */
+  onWriteMyself: () => void
   onCancel: () => void
   onToast?: (message: string, isError?: boolean) => void
 }
@@ -152,7 +154,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
     assets, tone, notes, ownWords, musicCue, musicTrack, dayDate, dayDateError, apiBase, runtimeNote, showAdvancedRuntimeSettings,
     isGenerating, generationProgress, usageSlot, writeBlocked = false, onBack, onFiles, onDropFiles, onRemoveAsset, onMoveAsset,
     onReorderAsset, onToneChange, onNotesChange, onOwnWordsChange, onMusicCueChange, onMusicTrackChange, onDayDateChange,
-    onApiBaseChange, onGenerate, onCancel, onToast,
+    onApiBaseChange, onGenerate, onWriteMyself, onCancel, onToast,
   } = props
   const dayErrorId = useId()
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -161,7 +163,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
   const [audioError, setAudioError] = useState('')
   const [isSongOpen, setIsSongOpen] = useState(Boolean(musicCue || musicTrack))
   const selectedCount = assets.length
-  const missingPhotoCount = Math.max(0, 3 - selectedCount)
+  const missingPhotoCount = Math.max(0, MIN_STORY_PHOTOS - selectedCount)
   const colour = useDayColour(assets)
   const isWriting = generationProgress.status === 'running' || isGenerating
   const isFailed = generationProgress.status === 'failed'
@@ -225,7 +227,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
     if (next >= 0) { event.preventDefault(); onToneChange(toneOptions[next].value); voiceRefs.current[next]?.focus() }
   }
 
-  const actionLabel = missingPhotoCount === 3 ? 'Add 3 photos to start'
+  const actionLabel = selectedCount === 0 ? 'Add 3 photos to start'
     : missingPhotoCount > 0 ? `Add ${missingPhotoCount} more photo${missingPhotoCount === 1 ? '' : 's'}` : 'Write my story'
 
   return (
@@ -304,7 +306,7 @@ export function ComposeScreen(props: ComposeScreenProps) {
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isGenerating}
                   >
-                    <strong>Choose 3 to 10 photos</strong>
+                    <strong>Choose up to {MAX_CLIENT_ASSETS} photos</strong>
                     <span className="hint">or drop them here</span>
                   </button>
                 )}
@@ -430,8 +432,11 @@ export function ComposeScreen(props: ComposeScreenProps) {
           {generationProgress.status === 'cancelled' ? <p className="hint" role="status">Cancelled.</p> : null}
           {runtimeNote ? <p className="hint compose-runtime-note">{runtimeNote}</p> : null}
           {usageSlot}
-          <button type="button" className="btn btn-primary btn-lg compose-submit" onClick={onGenerate} disabled={selectedCount < 3 || isGenerating || dayDateError !== null || writeBlocked}>
+          <button type="button" className="btn btn-primary btn-lg compose-submit" onClick={onGenerate} disabled={missingPhotoCount > 0 || isGenerating || dayDateError !== null || writeBlocked}>
             {actionLabel}
+          </button>
+          <button type="button" className="btn btn-secondary btn-lg compose-submit" onClick={onWriteMyself} disabled={selectedCount === 0 || isGenerating || dayDateError !== null}>
+            Write it myself
           </button>
         </div>
       )}

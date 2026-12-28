@@ -68,6 +68,14 @@ export type MemoirDiagnostics = {
   storyQualityWarnings?: string[]
 }
 
+/** The person's own recording about a day. It stays with the memoir and its backups: no shared file carries it. */
+export type MemoirVoiceNote = {
+  /** data:audio/...;base64,... */
+  dataUrl: string
+  seconds: number
+  recordedAt: string
+}
+
 export type Memoir = {
   id: string
   createdAt: string
@@ -86,6 +94,8 @@ export type Memoir = {
   places?: string[]
   /** The person's own line about the day, kept as typed (at most 280 characters). Never sent to the AI. Absent when empty. */
   ownWords?: string
+  /** The trip the day belongs to. Days with the same name (ignoring case) are one trip. */
+  trip?: string
   title: string
   summary: string
   quote: string
@@ -95,6 +105,7 @@ export type Memoir = {
   musicCue: string
   accentColor?: string
   musicTrack?: MemoirMusicTrack
+  voiceNote?: MemoirVoiceNote
   assets: Asset[]
   sections: Section[]
   diagnostics: MemoirDiagnostics
@@ -219,6 +230,8 @@ export const feelings: Feeling[]
 export const MAX_NAME_COUNT: number
 export const MAX_NAME_LENGTH: number
 export const MAX_OWN_WORDS_LENGTH: number
+export const MAX_VOICE_DATA_URL_LENGTH: number
+export const MAX_VOICE_SECONDS: number
 export const themes: Theme[]
 export const tones: Tone[]
 
@@ -252,6 +265,7 @@ export function describeCompany(memoir: { people?: unknown; places?: unknown } |
 export function describeFeeling(value: unknown): string
 export function nameKey(name: string): string
 export function parseNames(value: unknown): string[] | null
+export function parseTrip(value: unknown): string | null
 export function parseOwnWords(value: unknown): string | null
 export function parseFeeling(value: unknown): Feeling | null
 export function parseGenerateMemoirPayload(value: unknown): GenerateMemoirPayload | null

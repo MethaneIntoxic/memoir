@@ -1,7 +1,9 @@
 const path = require('node:path')
+const { pathToFileURL } = require('node:url')
 const { spawn } = require('node:child_process')
 const { app, BrowserWindow } = require('electron')
 const { chooseServerPort, isReusableHealthPayload } = require('./server-port.cjs')
+const { guardPermissions } = require('./permissions.cjs')
 
 const DEFAULT_SERVER_PORT = Number(process.env.MEMOIR_PORT || 8787)
 const SERVER_HEALTH_TIMEOUT_MS = Number(process.env.MEMOIR_DESKTOP_SERVER_TIMEOUT_MS || 45000)
@@ -149,6 +151,8 @@ async function createMainWindow() {
       preload: path.join(__dirname, 'preload.cjs'),
     },
   })
+
+  guardPermissions(window.webContents.session, window, isRendererDevMode() ? getRendererUrl() : pathToFileURL(getRendererEntryPath()).href)
 
   if (isRendererDevMode()) {
     await window.loadURL(getRendererUrl())

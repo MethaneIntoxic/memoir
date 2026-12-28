@@ -4,6 +4,7 @@ import {
   MAX_CLIENT_ASSETS,
   MAX_CLIENT_PAYLOAD_BYTES,
   MAX_VISION_ASSETS,
+  MIN_STORY_PHOTOS,
   sanitizeImagesBatch,
 } from './memoir/assets.ts'
 import {
@@ -12,7 +13,10 @@ import {
   hasUnsavedComposeWork,
   isDraftUnsaved,
   mergeDraftForSave,
+  createHandwrittenMemoir,
   deleteMemoirSection,
+  replaceMemoirPhoto,
+  withStory,
   moveMemoirSection,
   resolveDraftAfterArchiveUpdate,
   resolveDraftAfterDelete,
@@ -20,12 +24,15 @@ import {
   type SectionRewrite,
   type SectionField,
   addMemoirName,
+  addMemoirPhotos,
+  bringBackVersion,
   cleanOwnWordsForSave,
   removeMemoirName,
   updateMemoir,
   updateMemoirDay,
   updateMemoirFeeling,
   updateMemoirOwnWords,
+  updateMemoirTrip,
   settleCapsule,
   updateMemoirSealedUntil,
   updateMemoirSection,
@@ -66,7 +73,8 @@ import {
   RestoreCancelled,
 } from './memoir/backup-flow.ts'
 import { msUntilNextDayBoundary, msUntilNextUtcDay } from './memoir/day-clock.ts'
-import { resolveComposeDay, todayDay } from './memoir/day-date.ts'
+import { collectTrips, tripUpdates, type Collection, type TripChange } from './memoir/collection.ts'
+import { memoirDay, resolveComposeDay, todayDay } from './memoir/day-date.ts'
 import { hasDayDetails, sharedFileDetails } from './memoir/day-details.ts'
 import {
   applyPop,
@@ -139,24 +147,36 @@ import { deliverBinaryFile, isNativeMobile } from './platform/export-adapter.ts'
 import { isSaveShortcut } from './memoir/keys.ts'
 import { startReminderService } from './platform/reminder-adapter.ts'
 import { getRuntimePlatform, readRuntimeHealth, rewriteWithRuntime, type RuntimeHealth } from './platform/runtime-adapter.ts'
+import { getExtras, replacedCopies, sameContent, TRASH_DAYS, type ComposeWork, type DeletedMemoir, type UnfinishedWork } from './memoir/extras.ts'
 import { ArchiveScreen } from './memoir/ui/ArchiveScreen.tsx'
 import { ComposeScreen } from './memoir/ui/ComposeScreen.tsx'
 import { useEditHistory } from './memoir/ui/useEditHistory.ts'
 import { MemoirShell, type MemoirView } from './memoir/ui/MemoirShell.tsx'
+import { EarlierVersions } from './memoir/ui/EarlierVersions.tsx'
+import { RecentlyDeleted } from './memoir/ui/RecentlyDeleted.tsx'
 import { ReaderScreen } from './memoir/ui/ReaderScreen.tsx'
+import { useUnfinishedWork } from './memoir/ui/useUnfinishedWork.ts'
+import { useCatchUp } from './memoir/ui/useCatchUp.ts'
 import { useToday } from './memoir/ui/useToday.ts'
+import { useOfflineWritingNote } from './memoir/ui/useOnline.ts'
 import { UsageMeter } from './memoir/ui/UsageMeter.tsx'
 import { readHealthState } from './memoir/ui/health.ts'
 import type { BackupNotice } from './memoir/ui/SettingsScreen.tsx'
 
 const EditorScreen = lazy(() => import('./memoir/ui/EditorScreen.tsx').then((mod) => ({ default: mod.EditorScreen })))
+const LookBackScreen = lazy(() => import('./memoir/ui/LookBackScreen.tsx').then((mod) => ({ default: mod.LookBackScreen })))
+const CollectionScreen = lazy(() => import('./memoir/ui/CollectionScreen.tsx').then((mod) => ({ default: mod.CollectionScreen })))
+const CatchUpScreen = lazy(() => import('./memoir/ui/CatchUpScreen.tsx').then((mod) => ({ default: mod.CatchUpScreen })))
 const SettingsScreen = lazy(() => import('./memoir/ui/SettingsScreen.tsx').then((mod) => ({ default: mod.SettingsScreen })))
 const ShareExportDialog = lazy(() => import('./memoir/ui/ShareExportDialog.tsx').then((mod) => ({ default: mod.ShareExportDialog })))
 const UnlockBackupDialog = lazy(() => import('./memoir/ui/UnlockBackupDialog.tsx').then((mod) => ({ default: mod.UnlockBackupDialog })))
 const ConfirmClearDialog = lazy(() => import('./memoir/ui/ConfirmClearDialog.tsx').then((mod) => ({ default: mod.ConfirmClearDialog })))
 
 const DEFAULT_THEME: Theme = 'soft-archive'
+const EMPTY_COMPOSE: ComposeWork = { assets: [], tone: 'romantic', notes: '', ownWords: '', musicCue: '', musicTrack: null, typedDay: null }
 const CHECKING_HEALTH = 'Checking the writing model…'
+type ToastAction = { label: string; run: () => void }
+
 const EXPORT_STAMP_PREF_KEY = 'memoir.pref.export-stamp'
 
 function readExportStampPref(): boolean {
@@ -234,7 +254,8 @@ function isDebugUiEnabled(): boolean {
 function readInitialView(): MemoirView {
   if (typeof window === 'undefined') return 'archive'
   const { view } = parseHash(window.location.hash)
-  return view === 'compose' || view === 'settings' ? view : 'archive'
+  // A memoir opens once the library is in; every other screen can be shown at once.
+  return view === 'reader' || view === 'editor' ? 'archive' : view
 }
 
 function App() {
@@ -242,19 +263,24 @@ function App() {
   const [memoirs, setMemoirs] = useState<Memoir[]>([])
   const [damagedCount, setDamagedCount] = useState(0)
   const [archiveCountUnknown, setArchiveCountUnknown] = useState(false)
-  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount > 0
   const [archiveReady, setArchiveReady] = useState(false)
+  // Unsaved work, earlier versions and deleted memoirs, in a database of their own (docs/21). None of it can stop a save.
+  const extras = useMemo(() => getExtras(), [])
+  const [deleted, setDeleted] = useState<DeletedMemoir[]>([])
+  const canClearArchive = archiveCountUnknown || memoirs.length + damagedCount + deleted.length > 0
   // The storage facade (docs/19, 5a) chooses the layout and reports what the person has to be asked or told.
   const library = useMemo(() => getLibraryFacade(), [])
   const libraryState = useSyncExternalStore(library.subscribe, library.state)
   const [storageBusy, setStorageBusy] = useState(false)
   const [assets, setAssets] = useState<Asset[]>([])
+  // The memoir the story is being written for, when it is one that is only photos so far.
+  const [composeTarget, setComposeTarget] = useState<Memoir | null>(null)
   const [tone, setTone] = useState<Tone>('romantic')
   const [notes, setNotes] = useState('')
   // The person's own line. Kept on the new memoir; never part of a request to the AI.
   const [ownWords, setOwnWords] = useState('')
   // A field the Editor should put the cursor in when it opens (from "Add your own words" in the Reader).
-  const [editorFocus, setEditorFocus] = useState<'ownWords' | null>(null)
+  const [editorFocus, setEditorFocus] = useState<'ownWords' | 'title' | null>(null)
   const [musicCue, setMusicCue] = useState('')
   const [musicTrack, setMusicTrack] = useState<MemoirMusicTrack | null>(null)
   // The date the person typed. While it is null the date follows the photos.
@@ -289,6 +315,8 @@ function App() {
   const [healthRefresh, setHealthRefresh] = useState(0)
   const [overlay, setOverlay] = useState<NavOverlay | null>(null)
   const [clearing, setClearing] = useState(false)
+  // The trip, person, place or year on screen in the `collection` view.
+  const [collection, setCollection] = useState<Collection | null>(() => parseHash(window.location.hash).collection ?? null)
   // The device's day, kept current, so a sealed memoir opens by itself at midnight while the app is open.
   const today = useToday()
   // A person or place picked in the Reader: the Library opens filtered to it once.
@@ -301,6 +329,7 @@ function App() {
     const all = collectNames(memoirs, today)
     return { people: all.people.map((entry) => entry.name), places: all.places.map((entry) => entry.name) }
   }, [memoirs, today])
+  const tripNames = useMemo(() => collectTrips(memoirs, today).map(({ name }) => name), [memoirs, today])
   const nameSuggestions = useMemo(() => ({
     people: suggestNames(memoirs, 'people', ownNames({ people: draftPeople }, 'people'), today),
     places: suggestNames(memoirs, 'places', ownNames({ places: draftPlaces }, 'places'), today),
@@ -308,6 +337,7 @@ function App() {
   const shareOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'share'
   const clearConfirmationOpen = view === 'settings' && overlay === 'clear'
   const cinemaOpen = view === 'reader' && draft !== null && !draftSealed && overlay === 'cinema'
+  const collectionPlaying = view === 'collection' && overlay === 'cinema'
   const chooserDay = view === 'archive' ? yearChooserDay(overlay) : null
   const modal = shareOpen ? 'share' : clearConfirmationOpen ? 'clear' : null
   const modalOpenerRef = useRef<HTMLElement | null>(null)
@@ -339,7 +369,7 @@ function App() {
   const [queueArchive] = useState(() => createSerialQueue())
   const [restoreGuard] = useState(createRestoreGuard)
   const [includeExportStamp, setIncludeExportStamp] = useState(() => readExportStampPref())
-  const [toast, setToast] = useState<{ message: string; isError: boolean } | null>(null)
+  const [toast, setToast] = useState<{ message: string; isError: boolean; action?: ToastAction } | null>(null)
   const toastTimerRef = useRef<number | null>(null)
   const generationRunId = useRef(0)
   const generationAbort = useRef<AbortController | null>(null)
@@ -358,6 +388,19 @@ function App() {
   const hasUnsavedDraft = isDraftUnsaved(draft, memoirs)
   const hasUnsavedCompose = hasUnsavedComposeWork({
     draft, assets, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride,
+    target: composeTarget && memoirs.includes(composeTarget) ? composeTarget : null,
+  })
+
+  // The example, as it was opened: nothing of the person's is in it, so there is nothing to keep.
+  const [untouchedExample, setUntouchedExample] = useState<Memoir | null>(null)
+  const composeWork = useMemo<ComposeWork | null>(
+    () => (hasUnsavedCompose ? { assets, tone, notes, ownWords, musicCue, musicTrack, typedDay: dayDateOverride, target: composeTarget } : null),
+    [composeTarget, hasUnsavedCompose, assets, tone, notes, ownWords, musicCue, musicTrack, dayDateOverride],
+  )
+  const { noteTaken } = useUnfinishedWork(extras, {
+    draft: hasUnsavedDraft && draft !== untouchedExample ? draft : null,
+    compose: composeWork,
+    draftBase: () => draftSessionRef.current.base,
   })
 
   // Async work (importing, saving, clearing) checks the latest state, not what it captured when it started.
@@ -374,7 +417,7 @@ function App() {
   const pendingRouteRef = useRef<NavLocation | null>(null)
   const archiveLoadFailedRef = useRef(false)
   const handlePopRef = useRef<() => void>(() => {})
-  const openRememberedMemoirRef = useRef<(stored: Memoir[]) => void>(() => {})
+  const openRememberedMemoirRef = useRef<(stored: Memoir[], unfinished?: UnfinishedWork | null) => void>(() => {})
   const openFromReminderRef = useRef<() => void>(() => {})
   const persistenceAskedRef = useRef(false)
 
@@ -413,20 +456,24 @@ function App() {
     pageOrigin: typeof window !== 'undefined' ? window.location.origin : undefined,
   })
   const usage = useUsage(hostedUsage, resolvedApiBase, view)
+  const offlineNote = useOfflineWritingNote(
+    { platform, packagedDesktop, runtime: runtimeKind, apiBase: resolvedApiBase },
+    () => setHealthRefresh((current) => current + 1),
+  )
   const memoirLimitNote = describeBlock(usage, 'memoirs')
   const rewriteLimitNote = describeBlock(usage, 'rewrites')
   const rewriteUsage = usage ? describeUsage(usage, 'rewrites') : null
   const rewriteSiteNote = rewriteUsage?.state === 'site-closed' ? rewriteUsage.text : null
 
-  const showToast = useCallback((message: string, isError = false) => {
-    setToast({ message, isError })
+  const showToast = useCallback((message: string, isError = false, action?: ToastAction) => {
+    setToast({ message, isError, action })
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current)
     }
     toastTimerRef.current = window.setTimeout(() => {
       setToast(null)
       toastTimerRef.current = null
-    }, isError ? 5200 : 2600)
+    }, action ? 8000 : isError ? 5200 : 2600)
   }, [])
 
   // Each screen starts at the top, except the Library after a memoir: it is where the person left it. The position is noted while the Library
@@ -488,20 +535,10 @@ function App() {
   }, [editorDraftId, editHistory])
 
   useEffect(() => {
-    if (!hasUnsavedDraft && !hasUnsavedCompose) return
-    const guardUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-      event.returnValue = ''
-    }
-    window.addEventListener('beforeunload', guardUnload)
-    return () => window.removeEventListener('beforeunload', guardUnload)
-  }, [hasUnsavedCompose, hasUnsavedDraft])
-
-  useEffect(() => {
     let cancelled = false
 
     void library.start()
-      .then(({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable }) => {
+      .then(async ({ memoirs: storedMemoirs, unreadable, indexedDbUnavailable, clearPending, readOnly }) => {
         if (cancelled) {
           return
         }
@@ -513,7 +550,22 @@ function App() {
           setArchiveCountUnknown(indexedDbUnavailable === true)
         }
         setArchiveReady(true)
-        openRememberedMemoirRef.current(memoirsRef.current)
+
+        // Work an earlier page left without saving it. One that says nothing the library does not already hold has nothing to offer, and
+        // a memoir sealed since then stays shut.
+        const unfinished = clearPending || readOnly ? null : await extras.takeUnfinished((memoir) => {
+          const saved = memoirsRef.current.find(({ id }) => id === memoir.id)
+          return saved !== undefined && (isSealed(saved, todayDay()) || sameContent(saved, memoir))
+        }).catch(() => null)
+        if (cancelled) return
+        openRememberedMemoirRef.current(memoirsRef.current, unfinished)
+
+        // Only a library that was read whole says which memoirs are gone.
+        if (!clearPending && !readOnly && !unreadable.length && !indexedDbUnavailable) {
+          await extras.tidy(memoirsRef.current.map(({ id }) => id)).catch(() => undefined)
+        }
+        const trash = await extras.listTrash().catch(() => [])
+        if (!cancelled) setDeleted(trash)
       })
       .catch(() => {
         if (cancelled) {
@@ -529,7 +581,7 @@ function App() {
     return () => {
       cancelled = true
     }
-  }, [library])
+  }, [library, extras])
 
   // The library changed under the app (an older tab's writes were imported, or the migration committed): list it again.
   const seenRevisionRef = useRef(libraryState.revision)
@@ -691,9 +743,68 @@ function App() {
     setStage('Photo order updated')
   }
 
+  /** The finished draft of New memoir, in the Reader or the Editor. A story written for a memoir that was only photos goes into that memoir. */
+  function openComposed(written: Memoir, next: 'reader' | 'editor') {
+    const target = composeTarget
+    const stored = target ? memoirsRef.current.find(({ id }) => id === target.id) ?? null : null
+    const memoir = target ? withStory(stored ?? target, written) : written
+    setDraft(memoir, stored)
+    setComposeTarget(null)
+    navigateTo(next, memoir.id)
+  }
+
+  function writeMyself() {
+    const { day, problem } = resolveComposeDay(dayDateOverride, assets)
+    if (!assets.length || problem || !day) return
+    setEditorFocus('title')
+    openComposed(createHandwrittenMemoir({ assets, notes, ownWords, musicCue, musicTrack, dayDate: day }), 'editor')
+    setStage('Your memoir is ready to write. It is not saved yet.')
+  }
+
+  /** New memoir, filled with a memoir that is only photos so far. */
+  function writeStoryFor(memoir: Memoir) {
+    setDraft(null)
+    fillCompose({
+      assets: memoir.assets,
+      tone: 'romantic',
+      notes: memoir.notes,
+      ownWords: memoir.ownWords ?? '',
+      musicCue: memoir.musicCue,
+      musicTrack: memoir.musicTrack ?? null,
+      typedDay: memoirDay(memoir) || null,
+      target: memoir,
+    })
+    setGenerationProgress(createIdleGenerationProgress())
+    setStage('Idle')
+    navigateTo('compose')
+  }
+
+  /** Back from New memoir: to the Library, or to the memoir the story was for when nothing has been changed. */
+  function leaveCompose() {
+    if (composeTarget && !hasUnsavedCompose) {
+      const target = composeTarget
+      fillCompose(EMPTY_COMPOSE)
+      setDraft(target, target)
+      navigateTo('reader', target.id)
+      return
+    }
+    goToLibrary()
+  }
+
+  async function addPhotos(files: File[]) {
+    const room = MAX_CLIENT_ASSETS - (draftRef.current?.assets.length ?? 0)
+    try {
+      const photos = await sanitizeImagesBatch(files.slice(0, room), 3)
+      editDraft((live) => addMemoirPhotos(live, photos))
+      showToast(files.length > room ? `Added ${room}. A memoir can have up to ${MAX_CLIENT_ASSETS} photos.` : `Added ${photos.length} ${photos.length === 1 ? 'photo' : 'photos'}`)
+    } catch {
+      showToast("Those photos couldn't be added. Try different files.", true)
+    }
+  }
+
   async function handleGenerate() {
-    if (assets.length < 3) {
-      setStage('Pick at least 3 photos to generate a memoir')
+    if (assets.length < MIN_STORY_PHOTOS) {
+      setStage(`Add at least ${MIN_STORY_PHOTOS} photos first`)
       return
     }
     // Worked out again now: a form left open past midnight must not keep yesterday's automatic date.
@@ -763,8 +874,7 @@ function App() {
         payload,
       })
 
-      setDraft(memoir)
-      navigateTo('reader', memoir.id)
+      openComposed(memoir, 'reader')
       setStage('Your story is ready. It is not saved yet.')
     } catch (error) {
       if (generationRunId.current !== runId) {
@@ -804,8 +914,19 @@ function App() {
     signal?: AbortSignal,
     derivedFrom: 'edit' | 'replace' = 'edit',
   ): Promise<Memoir[]> {
-    const { memoirs: stored, unreadable } = await updateArchive(transform, signal, { derivedFrom })
+    let replaced: Memoir[] = []
+    const write = () => updateArchive((current, context) => {
+      const next = transform(current, context)
+      replaced = replacedCopies(current, next)
+      return next
+    }, signal, { derivedFrom })
+    const { memoirs: stored, unreadable } = await write().catch(async (error: unknown) => {
+      // No room: what the person is saving now matters more than what it said before.
+      if (classifySaveError(error) !== 'quota' || !await extras.dropVersions().catch(() => false)) throw error
+      return write()
+    })
     applyArchive(stored, unreadable, false)
+    void extras.addVersions(replaced).catch(() => undefined)
     return stored
   }
 
@@ -1002,11 +1123,59 @@ function App() {
     }
 
     const sample = createSampleFilmRollMemoir()
+    setUntouchedExample(sample)
     setDraft(sample)
     setGenerationProgress(createIdleGenerationProgress())
     navigateTo('reader', sample.id)
     setStage('Example memoir opened')
   }
+
+  async function refreshDeleted() {
+    setDeleted(await extras.listTrash().catch(() => []))
+  }
+
+  /** Puts a deleted memoir back in the library, as it was. */
+  async function putBack(memoirId: string) {
+    setToast(null)
+    try {
+      const memoir = (await extras.listTrash()).find((item) => item.memoir.id === memoirId)?.memoir
+      if (!memoir) throw new Error('Not in the trash')
+      // A backup restored since then may have brought an older copy back. That one stays, and so do the deleted copy's words.
+      let alreadyThere = false
+      await queueArchive(() => commitArchive((current) => {
+        alreadyThere = current.some(({ id }) => id === memoirId)
+        return alreadyThere ? current : [memoir, ...current]
+      }, undefined, 'replace'))
+      if (alreadyThere) await extras.keepAsVersion(memoirId)
+      else await extras.leaveTrash(memoirId).catch(() => undefined)
+      await refreshDeleted()
+      if (alreadyThere) {
+        const message = "It's already in your library. The deleted copy is in its earlier versions."
+        setStage(message)
+        showToast(message)
+        return
+      }
+      const name = isSealed(memoir, todayDay()) ? 'the sealed memoir' : `“${memoir.title}”`
+      setStage('Memoir put back')
+      showToast(`Put back ${name}`)
+    } catch (error) {
+      setStage("Couldn't put it back")
+      showToast(describeStorageRefusal(error) ?? "Couldn't put that memoir back. Try again.", true)
+    }
+  }
+
+  async function deleteForGood(memoirId: string) {
+    if (!window.confirm("Delete it now? This can't be undone.")) return
+    try {
+      await extras.forget([memoirId])
+      setStage('Memoir deleted for good')
+    } catch {
+      showToast("Couldn't delete that memoir. Try again.", true)
+    }
+    await refreshDeleted()
+  }
+
+  const loadVersions = useCallback((memoirId: string) => extras.listVersions(memoirId), [extras])
 
   async function deleteMemoir(memoirId: string) {
     const target = memoirs.find((entry) => entry.id === memoirId)
@@ -1015,8 +1184,8 @@ function App() {
     }
     const sealedNow = isSealed(target, todayDay())
     const askText = sealedNow
-      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))} from this device?`
-      : `Delete "${target.title}" from this device?`
+      ? `Delete the memoir that is sealed until ${formatSealDate(sealDay(target))}? You can put it back for ${TRASH_DAYS} days.`
+      : `Delete "${target.title}"? You can put it back for ${TRASH_DAYS} days.`
     if (!window.confirm(askText)) {
       return
     }
@@ -1024,14 +1193,25 @@ function App() {
     try {
       const stored = await queueArchive(async () => {
         const before = memoirsRef.current
+        // Its copy first: a crash in between leaves the memoir in both places, never in neither.
+        const canPutBack = await extras.putInTrash(target).then(() => true, () => false)
+        if (!canPutBack && !window.confirm("There's no room to keep it for later. Delete it for good?")) return null
         const next = await commitArchive((current) =>
           current.filter((entry) => entry.id !== memoirId || entry.updatedAt !== target.updatedAt),
-        )
+        ).catch(async (error: unknown) => {
+          await extras.leaveTrash(memoirId).catch(() => undefined)
+          throw error
+        })
         if (!next.some(({ id }) => id === memoirId)) {
           closeDeletedDraft(before, target)
+          if (!canPutBack) await extras.forget([memoirId]).catch(() => undefined)
+        } else {
+          await extras.leaveTrash(memoirId).catch(() => undefined)
         }
+        await refreshDeleted()
         return next
       })
+      if (!stored) return
       if (stored.some(({ id }) => id === memoirId)) {
         const message = 'This memoir changed. Review it before deleting.'
         setStage(message)
@@ -1039,7 +1219,7 @@ function App() {
         return
       }
       setStage('Memoir deleted')
-      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`)
+      showToast(sealedNow ? 'Deleted the sealed memoir' : `Deleted “${target.title}”`, false, { label: 'Undo', run: () => void putBack(memoirId) })
     } catch (error) {
       setStage('Delete failed')
       showToast(describeStorageRefusal(error) ?? "Couldn't delete that memoir. Try again.", true)
@@ -1068,6 +1248,29 @@ function App() {
     renderDraft(next)
   }
 
+  function fillCompose(work: ComposeWork) {
+    setComposeTarget(work.target ?? null)
+    setAssets(work.assets)
+    setNotes(work.notes)
+    setOwnWords(work.ownWords)
+    setMusicCue(work.musicCue)
+    setMusicTrack(work.musicTrack)
+    setDayDateOverride(work.typedDay)
+    setTone(work.tone)
+  }
+
+  /** Lets go of the unsaved work the bar on the Library names. */
+  function discardUnsaved() {
+    const question = draft ? `Discard the unsaved changes to “${memoirName(draft, today)}”?` : 'Discard your new memoir?'
+    if (!window.confirm(question)) return
+    if (isGenerating) cancelGeneration()
+    // The photos and words the story was written from are still in the form; without the memoir they would count as unfinished again.
+    fillCompose(EMPTY_COMPOSE)
+    setDraft(null)
+    setGenerationProgress(createIdleGenerationProgress())
+    setStage('Discarded')
+  }
+
   function startNewMemoir() {
     if ((hasUnsavedCompose || hasUnsavedDraft)
       && !window.confirm('Discard unsaved changes and start a new memoir?')) {
@@ -1077,13 +1280,7 @@ function App() {
       cancelGeneration()
     }
 
-    setAssets([])
-    setNotes('')
-    setOwnWords('')
-    setMusicCue('')
-    setMusicTrack(null)
-    setDayDateOverride(null)
-    setTone('romantic')
+    fillCompose(EMPTY_COMPOSE)
     setDraft(null)
     setGenerationProgress(createIdleGenerationProgress())
     setStage('Idle')
@@ -1136,6 +1333,8 @@ function App() {
   function closeDeletedDraft(before: Memoir[], deleted?: Memoir) {
     const live = draftRef.current
     if (!live || resolveDraftAfterDelete(live, before, deleted)) return
+    // As in `discardUnsaved`: what the memoir was made from goes with it.
+    fillCompose(EMPTY_COMPOSE)
     setDraft(null)
     const { view } = liveStateRef.current
     if (view === 'reader' || view === 'editor') navigateTo('archive')
@@ -1145,7 +1344,13 @@ function App() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
+    catchUp.cancel()
     const deletion = queueArchive(async () => {
+      // First, so that a Delete all that stops half way never leaves copies of memoirs the Library no longer shows.
+      await extras.clear().catch((error: unknown) => { if (typeof indexedDB !== 'undefined') throw error })
+      // Work that stays open has no copy any more, so the browser asks before the page is left.
+      noteTaken({})
+      setDeleted([])
       const { localKeysLeft } = await clearArchiveStorage()
       // The next library starts its own count towards a backup reminder.
       forgetReminderSinceAfterDeleteAll()
@@ -1477,10 +1682,63 @@ function App() {
 
   // Every screen change goes through here so that Back and Forward know about it.
   const navigateTo = useCallback((next: MemoirView, memoirId: string | null = null) => {
+    // Going somewhere while the library loads is the person's choice: the memoir the address asked for no longer opens over it.
+    pendingRouteRef.current = null
     setView(next)
     setOverlay(null)
     routerRef.current?.push({ view: next, memoirId: next === 'reader' || next === 'editor' ? memoirId : null })
   }, [])
+
+  const openCollection = useCallback((next: Collection) => {
+    pendingRouteRef.current = null
+    setCollection(next)
+    setView('collection')
+    setOverlay(null)
+    routerRef.current?.push({ view: 'collection', memoirId: null, collection: next })
+  }, [])
+
+  /** Makes, changes or ends a trip: its name is written on each of its days. */
+  async function changeTrip(change: TripChange): Promise<boolean> {
+    try {
+      await queueArchive(() => commitArchive((current) => {
+        const updates = tripUpdates(current, change, todayDay())
+        return updates.size ? current.map((memoir) => (updates.has(memoir.id) ? updateMemoirTrip(memoir, updates.get(memoir.id)!) : memoir)) : current
+      }))
+    } catch (error) {
+      showToast(describeStorageRefusal(error) ?? "Couldn't save the trip. Try again.", true)
+      return false
+    }
+    const shown = collection
+    if (shown?.kind === 'trip' && view === 'collection') {
+      if (change.name === null) navigateTo('lookback')
+      else if (change.name !== shown.name) {
+        const renamed: Collection = { kind: 'trip', name: change.name }
+        setCollection(renamed)
+        routerRef.current?.replace({ view: 'collection', memoirId: null, collection: renamed })
+      }
+    } else if (change.name !== null) openCollection({ kind: 'trip', name: change.name })
+    setStage(change.name === null ? 'Trip ended. Its days are still in your library.' : 'Trip saved')
+    return true
+  }
+
+  const catchUp = useCatchUp({
+    memoirs,
+    save: async (days, isWanted) => {
+      // Asked when its turn comes: a Delete all that was queued first has emptied the library by then.
+      const saved = await queueArchive(async () => {
+        if (!isWanted()) return false
+        await commitArchive((current) => [...days, ...current])
+        return true
+      })
+      if (saved) askForPersistentStorage()
+      return saved
+    },
+    describeError: (error) => describeStorageRefusal(error) ?? (classifySaveError(error) === 'quota' ? "There's no room for more on this device." : "Couldn't save those days. Try again."),
+    onDone: (message, isError) => {
+      setStage(message)
+      showToast(message, isError)
+    },
+  })
 
   // What a move by Back or Forward does. The decision is planNavigation's; this only carries it out.
   function showPlan(plan: ShowPlan) {
@@ -1499,6 +1757,7 @@ function App() {
       setDraft(null)
       setGenerationProgress(createIdleGenerationProgress())
     }
+    setCollection(plan.location.collection ?? null)
     setView(plan.location.view)
     setOverlay(plan.overlay)
   }
@@ -1527,16 +1786,45 @@ function App() {
     }
   }
 
+  /** Work left by a page that closed or crashed is open again, unsaved, as it was. The Library's bar leads to it unless the address already does. */
+  function takeUpUnfinished(router: HistoryRouter, unfinished: UnfinishedWork, asked: NavLocation | null) {
+    if (unfinished.kind === 'compose') {
+      noteTaken({ compose: unfinished.work })
+      fillCompose(unfinished.work)
+      if (asked) router.replace(LIBRARY)
+      setStage('Your unsaved work is back')
+      return
+    }
+    const { memoir, base } = unfinished
+    // Changes are saved onto the stored copy they were made on, so an edit made since then in another tab is merged, not lost.
+    const saved = memoirsRef.current.find(({ id }) => id === memoir.id)
+    noteTaken({ draft: memoir })
+    setDraft(memoir, saved && base?.updatedAt === saved.updatedAt ? saved : base)
+    if (asked?.memoirId === memoir.id) {
+      setView(asked.view)
+    } else if (asked || liveStateRef.current.view === 'compose') {
+      router.replace(LIBRARY)
+      setView('archive')
+    }
+    setStage('Your unsaved work is back')
+  }
+
   // Reload, or a link: the address names a saved memoir. Open it once the library is in; otherwise show the Library.
-  function openRememberedMemoir(stored: Memoir[]) {
+  function openRememberedMemoir(stored: Memoir[], unfinished: UnfinishedWork | null = null) {
     const router = routerRef.current
     const asked = pendingRouteRef.current
-    if (!router || !asked) return
+    if (!router) return
     pendingRouteRef.current = null
 
     const live = liveStateRef.current
+    const busy = live.draftId !== null || live.hasUnsavedCompose
+    if (unfinished && !busy) {
+      takeUpUnfinished(router, unfinished, asked)
+      return
+    }
+    if (!asked) return
     // The person already started something while the library loaded: leave it, and make the address say so.
-    if (live.draftId !== null || live.hasUnsavedCompose || live.view !== 'archive') {
+    if (busy || live.view !== 'archive') {
       router.replace({ view: live.view, memoirId: live.draftId })
       return
     }
@@ -1886,14 +2174,28 @@ function App() {
             />
           </div>
         ) : null}
-        {draft && hasUnsavedDraft && (view === 'archive' || view === 'settings') ? (
+        {draft && hasUnsavedDraft && (view !== 'reader' && view !== 'editor' && view !== 'compose') ? (
           <div className="resume-bar" role="region" aria-label="Unsaved memoir">
             <p>
               <strong>{memoirName(draft, today)}</strong> isn't saved yet.
             </p>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
-              Go back to it
-            </button>
+            <div className="row">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('reader', draft.id)}>
+                Go back to it
+              </button>
+              <button type="button" className="btn btn-quiet btn-sm" onClick={discardUnsaved}>Discard</button>
+            </div>
+          </div>
+        ) : null}
+        {hasUnsavedCompose && (view !== 'reader' && view !== 'editor' && view !== 'compose') ? (
+          <div className="resume-bar" role="region" aria-label="Unfinished memoir">
+            <p>Your new memoir isn't finished yet.</p>
+            <div className="row">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => navigateTo('compose')}>
+                Go back to it
+              </button>
+              <button type="button" className="btn btn-quiet btn-sm" onClick={discardUnsaved}>Discard</button>
+            </div>
           </div>
         ) : null}
         {view === 'archive' ? (
@@ -1910,10 +2212,46 @@ function App() {
             onOpenSampleRoll={openSampleRoll}
             onDeleteMemoir={(memoirId) => void deleteMemoir(memoirId)}
             onImport={handlePortableImport}
+            onLookBack={() => navigateTo('lookback')}
+            onAddMany={() => navigateTo('catchup')}
+            onOpenCollection={openCollection}
             includeExportStamp={includeExportStamp}
             initialNameFilter={browseName}
             onInitialNameFilterTaken={() => setBrowseName(null)}
           />
+        ) : null}
+
+        {view === 'lookback' ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <LookBackScreen memoirs={memoirs} today={today} onBack={goToLibrary} onOpen={openCollection} onSaveTrip={changeTrip} />
+          </Suspense>
+        ) : null}
+
+        {view === 'collection' && collection ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <CollectionScreen
+              key={`${collection.kind}:${collection.name}`}
+              collection={collection}
+              memoirs={memoirs}
+              today={today}
+              archiveReady={archiveReady}
+              playing={collectionPlaying}
+              includeStamp={includeExportStamp}
+              onPlay={openCinema}
+              onStopPlaying={closeOverlay}
+              onBack={() => navigateTo('lookback')}
+              onOpenMemoir={openMemoir}
+              onOpenCollection={openCollection}
+              onSaveTrip={changeTrip}
+              onToast={showToast}
+            />
+          </Suspense>
+        ) : null}
+
+        {view === 'catchup' ? (
+          <Suspense fallback={<p className="hint" role="status">Opening…</p>}>
+            <CatchUpScreen catchUp={catchUp} ready={archiveReady} onBack={goToLibrary} />
+          </Suspense>
         ) : null}
 
         {view === 'compose' ? (
@@ -1927,13 +2265,13 @@ function App() {
             dayDate={composeDay}
             dayDateError={composeDayError}
             apiBase={apiBase}
-            runtimeNote={healthState === 'warning' ? health : null}
+            runtimeNote={offlineNote ?? (healthState === 'warning' ? health : null)}
             showAdvancedRuntimeSettings={showDebugUi}
             isGenerating={isGenerating}
             generationProgress={generationProgress}
             usageSlot={usage ? <UsageMeter usage={usage} /> : undefined}
-            writeBlocked={memoirLimitNote !== null}
-            onBack={goToLibrary}
+            writeBlocked={offlineNote !== null || memoirLimitNote !== null}
+            onBack={leaveCompose}
             onFiles={handleFiles}
             onDropFiles={(files) => void ingestImageFiles(files)}
             onRemoveAsset={removeAsset}
@@ -1947,6 +2285,7 @@ function App() {
             onDayDateChange={setDayDateOverride}
             onApiBaseChange={setApiBase}
             onGenerate={handleGenerate}
+            onWriteMyself={writeMyself}
             onCancel={cancelGeneration}
             onToast={showToast}
           />
@@ -1961,7 +2300,7 @@ function App() {
               busyRewrite={busyRewrite}
               hasUnsavedChanges={hasUnsavedDraft}
               showDebugUi={showDebugUi}
-              rewriteBlockedNote={rewriteLimitNote}
+              rewriteBlockedNote={offlineNote ?? rewriteLimitNote}
               rewriteSiteNote={rewriteSiteNote}
               onDone={() => navigateTo('reader', draft.id)}
               history={historyState}
@@ -1972,12 +2311,15 @@ function App() {
               onFeelingChange={updateDraftFeeling}
               nameSuggestions={nameSuggestions}
               onAddName={(kind: NameKind, name) => editDraft((live) => addMemoirName(live, kind, name))}
+              tripSuggestions={tripNames}
+              onTripChange={(name) => editDraft((live) => updateMemoirTrip(live, name), { key: 'trip' })}
               onRemoveName={(kind: NameKind, name) => editDraft((live) => removeMemoirName(live, kind, name))}
               onTitleChange={(title) => editDraft((live) => updateMemoir(live, { title }), { key: 'title' })}
               onSummaryChange={(summary) => editDraft((live) => updateMemoir(live, { summary }), { key: 'summary' })}
               onQuoteChange={(quote) => editDraft((live) => updateMemoir(live, { quote }), { key: 'quote' })}
               onNotesChange={(nextNotes) => editDraft((live) => updateMemoir(live, { notes: nextNotes }), { key: 'notes' })}
               onOwnWordsChange={(text) => editDraft((live) => updateMemoirOwnWords(live, text), { key: 'ownWords' })}
+              onVoiceNoteChange={(note) => editDraft((live) => updateMemoir(live, { voiceNote: note ?? undefined }))}
               focusField={editorFocus}
               onFocusHandled={() => setEditorFocus(null)}
               onMusicCueChange={(nextCue, followUp) =>
@@ -1991,8 +2333,21 @@ function App() {
               onRewriteSection={rewriteSection}
               onMoveSection={moveSection}
               onDeleteSection={deleteSection}
+              onChangePhoto={(sectionId, asset) => editDraft((live) => replaceMemoirPhoto(live, sectionId, asset))}
+              onAddPhotos={(files) => void addPhotos(files)}
               onSave={persistMemoir}
               onDiagnostics={downloadDiagnostics}
+              versionsSlot={(
+                <EarlierVersions
+                  memoirId={draft.id}
+                  savedCount={hasUnsavedDraft ? '' : draft.updatedAt}
+                  onLoad={loadVersions}
+                  onBringBack={(version) => {
+                    editDraft((live) => bringBackVersion(live, version))
+                    showToast('Earlier version brought back. Save to keep it.')
+                  }}
+                />
+              )}
             />
           </Suspense>
         ) : null}
@@ -2007,12 +2362,14 @@ function App() {
             onCloseCinema={closeCurrentOverlay}
             onBack={goToLibrary}
             onEdit={() => { setEditorFocus(null); navigateTo('editor', draft.id) }}
+            onWriteStory={() => writeStoryFor(draft)}
             onAddOwnWords={() => { setEditorFocus('ownWords'); navigateTo('editor', draft.id) }}
             onSave={persistMemoir}
             onShare={openShareDialog}
             onSelectChromaAccent={updateDraftAccentColor}
             onFeelingChange={updateDraftFeeling}
             onBrowseName={browseByName}
+            onOpenTrip={(name) => openCollection({ kind: 'trip', name })}
             browsableNames={browsableNames}
             onSeal={(day) => void sealDraft(day)}
             onUnseal={() => void unsealDraft()}
@@ -2049,6 +2406,14 @@ function App() {
               onOpenSampleRoll={openSampleRoll}
               onExportDiagnostics={downloadDiagnostics}
               onRequestClearArchive={requestClearArchive}
+              deletedSlot={(
+                <RecentlyDeleted
+                  deleted={deleted}
+                  busy={clearing}
+                  onPutBack={(memoirId) => void putBack(memoirId)}
+                  onDeleteNow={(memoirId) => void deleteForGood(memoirId)}
+                />
+              )}
             />
           </Suspense>
         ) : null}
@@ -2100,6 +2465,7 @@ function App() {
       {toast ? (
         <div className={toast.isError ? 'toast is-error' : 'toast'} role={toast.isError ? 'alert' : 'status'} aria-live="polite">
           {toast.message}
+          {toast.action ? <button type="button" onClick={toast.action.run}>{toast.action.label}</button> : null}
         </div>
       ) : null}
     </>

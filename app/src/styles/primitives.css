@@ -482,6 +482,20 @@ select.input:focus-visible {
   animation: toast-in 220ms var(--ease);
 }
 
+.toast button {
+  margin-inline-start: var(--space-3);
+  padding: var(--space-1) var(--space-2);
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.toast button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 1px;
+}
+
 .toast.is-error {
   background: var(--danger);
 }

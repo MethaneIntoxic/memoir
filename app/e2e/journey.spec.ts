@@ -117,7 +117,7 @@ test('one memoir can be deleted, then everything with Delete all', async ({ page
 
   // Saying no to the question deletes nothing.
   page.once('dialog', (confirm) => {
-    expect(confirm.message()).toContain('Delete "A day by the water" from this device?')
+    expect(confirm.message()).toBe('Delete "A day by the water"? You can put it back for 30 days.')
     void confirm.dismiss()
   })
   await page.getByRole('button', { name: /^Delete A day by the water/ }).first().click()

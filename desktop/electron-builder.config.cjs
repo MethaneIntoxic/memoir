@@ -70,7 +70,7 @@ async function patchWindowsAppIcon(context) {
 module.exports = {
   appId: 'local.memoir.desktop',
   productName: 'Memoir',
-  files: ['main.cjs', 'preload.cjs', 'server-port.cjs'],
+  files: ['main.cjs', 'preload.cjs', 'server-port.cjs', 'permissions.cjs'],
   afterPack: patchWindowsAppIcon,
   extraResources: [
     {

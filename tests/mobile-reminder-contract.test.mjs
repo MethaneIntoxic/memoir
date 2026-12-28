@@ -15,8 +15,11 @@ const javaDirectory = `${androidMain}java/local/memoir/mobile/`
  * which rejects INTERNET, ACCESS_NETWORK_STATE and both exact-alarm permissions.
  */
 const allowedAndroidPermissions = [
+  // Voice notes (docs/04): asked when Record is pressed; Capacitor's WebView needs the two audio ones together.
+  'android.permission.MODIFY_AUDIO_SETTINGS',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.RECEIVE_BOOT_COMPLETED',
+  'android.permission.RECORD_AUDIO',
 ]
 /** Permissions the app removes from the merged manifest, because a library would otherwise add them. */
 const removedAndroidPermissions = [
@@ -63,6 +66,11 @@ test('the app manifest asks for no exact alarm, no network and no wake lock, and
   for (const file of ['MemoirReminderScheduler.java', 'MemoirReminderPlugin.java', 'MemoirReminderReceiver.java']) {
     assert.doesNotMatch(read(`${javaDirectory}${file}`), /java\.net|HttpURLConnection|okhttp|WebView|android\.net\./i, `${file} must not use the network`)
   }
+})
+
+test('a voice note needs the microphone usage text on iOS, and the hardware stays optional on Android', () => {
+  assert.match(read('../mobile/ios/App/App/Info.plist'), /<key>NSMicrophoneUsageDescription<\/key>\s*<string>[^<]+<\/string>/)
+  assert.match(read(`${androidMain}AndroidManifest.xml`), /android\.hardware\.microphone" android:required="false"/)
 })
 
 test('the reminder receiver is private and listens only for system events that need the alarm set again', () => {

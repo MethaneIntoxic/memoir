@@ -21,6 +21,7 @@ import {
   type NameCount,
   type NameFilter,
 } from '../people-places.ts'
+import type { Collection } from '../collection.ts'
 import type { Memoir } from '../types.ts'
 import { getSampleFilmRollPreview } from '../sample-roll.ts'
 import {
@@ -49,6 +50,11 @@ type ArchiveScreenProps = {
   onOpenSampleRoll: () => void
   onDeleteMemoir: (memoirId: string) => void
   onImport: (event: ChangeEvent<HTMLInputElement>) => void
+  onLookBack: () => void
+  /** Adding many photos at once, sorted into days. */
+  onAddMany: () => void
+  /** The page of a person or place. */
+  onOpenCollection: (collection: Collection) => void
   includeExportStamp?: boolean
   /** A person or place to start filtered by (from a name in the Reader). Read once when the Library opens. */
   initialNameFilter?: NameFilter | null
@@ -97,7 +103,7 @@ type DiaryRowProps = {
 }
 
 /** One entry in the day book: [date block | text | photos | actions]. */
-function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false, onOpen, actions }: DiaryRowProps) {
+export function DiaryRow({ day, voice, title, summary, photos, colour, showYear = false, onOpen, actions }: DiaryRowProps) {
   const thumbs = photos.slice(0, MAX_THUMBS)
   const year = showYear ? yearOfDay(day) : ''
   const ids = useId()
@@ -216,7 +222,8 @@ function EmptyArchive({
   onCreate,
   onOpenSampleRoll,
   onImport,
-}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport'> & {
+  onAddMany,
+}: Pick<ArchiveScreenProps, 'archiveReady' | 'privacyNote' | 'onCreate' | 'onOpenSampleRoll' | 'onImport' | 'onAddMany'> & {
   headingRef: Ref<HTMLHeadingElement>
 }) {
   // Static preview data: no ids are generated while rendering (crypto.randomUUID is
@@ -238,10 +245,13 @@ function EmptyArchive({
           <button type="button" className="btn btn-primary btn-lg" onClick={onCreate}>Choose photos</button>
           <button type="button" className="btn btn-secondary btn-lg" onClick={onOpenSampleRoll}>See an example</button>
         </div>
-        <label className="link-btn file-btn library-import">
-          <span>or import a .memoir file</span>
-          <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
-        </label>
+        <div className="library-more">
+          <button type="button" className="link-btn library-import" onClick={onAddMany}>Add many days at once</button>
+          <label className="link-btn file-btn library-import">
+            <span>Import a .memoir file</span>
+            <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
+          </label>
+        </div>
       </div>
 
       <div className="diary library-example">
@@ -340,6 +350,9 @@ export function ArchiveScreen({
   onOpenSampleRoll,
   onDeleteMemoir,
   onImport,
+  onLookBack,
+  onAddMany,
+  onOpenCollection,
   includeExportStamp,
   initialNameFilter = null,
   onInitialNameFilterTaken,
@@ -427,7 +440,7 @@ export function ArchiveScreen({
   if (!hasMemoirs) {
     return (
       <section className="screen library-screen">
-        <EmptyArchive archiveReady={archiveReady} headingRef={emptyHeadingRef} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} />
+        <EmptyArchive archiveReady={archiveReady} headingRef={emptyHeadingRef} privacyNote={privacyNote} onCreate={onCreate} onOpenSampleRoll={onOpenSampleRoll} onImport={onImport} onAddMany={onAddMany} />
       </section>
     )
   }
@@ -461,6 +474,8 @@ export function ArchiveScreen({
               Year
             </button>
           </div>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onLookBack}>Look back</button>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={onAddMany}>Add many days</button>
           <label className="btn btn-secondary btn-sm file-btn">
             <span>Import</span>
             <input type="file" accept=".memoir,application/vnd.memoir+zip" onChange={onImport} />
@@ -500,6 +515,14 @@ export function ArchiveScreen({
               {feelingsAvailable ? <FeelingSelect value={activeFeeling} onChange={setFeelingFilter} /> : null}
               {namesAvailable ? <NameSelect names={names} value={shownName} onChange={setNameFilter} /> : null}
             </div>
+          ) : null}
+
+          {shownName ? (
+            <p className="library-collection-link">
+              <button type="button" className="link-btn" onClick={() => onOpenCollection(shownName)}>
+                {shownName.kind === 'people' ? `Look back at days with ${shownName.name}` : `Look back at days in ${shownName.name}`}
+              </button>
+            </p>
           ) : null}
 
           {!isFiltering && onThisDayMemoirs.length > 0 ? (

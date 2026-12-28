@@ -23,6 +23,19 @@ const HEX_PATTERN = /^#[0-9a-f]{6}$/i
 
 export const MONTH_BOOK_EMPTY = 'month-book-empty'
 
+/** What a book is made of: a month, a trip, a person's or a place's days, or a year. */
+export type BookSpec = {
+  title: string
+  fileName: string
+  /** The days, in the order they are printed. */
+  memoirs: ReadonlyArray<Memoir>
+}
+
+/** The book of one month: its memoirs, oldest first. */
+export function monthBook(memoirs: ReadonlyArray<Memoir>, month: MonthKey, today: string = todayDay()): BookSpec {
+  return { title: formatMonthBookHeading(month), fileName: buildMonthBookFileName(month), memoirs: selectMonthMemoirs(memoirs, month, today) }
+}
+
 /** The month if it is a real month written as YYYY-MM, else null. */
 export function normalizeMonth(value: unknown): MonthKey | null {
   if (typeof value !== 'string') return null
@@ -50,7 +63,7 @@ export function describeBookDays(count: number): string {
 }
 
 /** A record the book can print: it has a day, a title, text sections and a list of photos. */
-function isReadable(memoir: Memoir | null | undefined): memoir is Memoir {
+export function isReadable(memoir: Memoir | null | undefined): memoir is Memoir {
   return (
     typeof memoir === 'object'
     && memoir !== null
@@ -61,7 +74,7 @@ function isReadable(memoir: Memoir | null | undefined): memoir is Memoir {
   )
 }
 
-function compareOldestFirst(a: Memoir, b: Memoir): number {
+export function compareOldestFirst(a: Memoir, b: Memoir): number {
   const dayA = memoirDay(a)
   const dayB = memoirDay(b)
   if (dayA !== dayB) return dayA < dayB ? -1 : 1
@@ -174,12 +187,17 @@ export type MonthBookDay = {
   markup: string
 }
 
-/** Wraps rendered days in the book page: cover first, then each day. */
 export function renderMonthBookDocument(month: MonthKey, days: ReadonlyArray<MonthBookDay>): string {
   const valid = normalizeMonth(month)
-  if (!valid || days.length === 0) throw new Error(MONTH_BOOK_EMPTY)
+  if (!valid) throw new Error(MONTH_BOOK_EMPTY)
+  return renderBookDocument(formatMonthBookHeading(valid), days)
+}
 
-  const heading = escapeHtml(formatMonthBookHeading(valid))
+/** Wraps rendered days in the book page: cover first, then each day. */
+export function renderBookDocument(title: string, days: ReadonlyArray<MonthBookDay>): string {
+  if (days.length === 0) throw new Error(MONTH_BOOK_EMPTY)
+
+  const heading = escapeHtml(title)
   // One block per calendar day, in date order, in the colour the Year view shows for that day.
   const seen = new Set<string>()
   const leaderOf = new Map<string, MonthBookDay>()

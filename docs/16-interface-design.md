@@ -93,7 +93,7 @@ construction (tested in `day-colour.test.ts`). Hooks: `useDayColour(assets, pref
 Empty (first visit, also the hosted landing page):
 - Headline (`--type-display`): "Your days, written down." One sentence below: "Pick 3 to 10 photos
   from one day. Memoir writes the story that goes with them."
-- Primary "Choose photos", secondary "See an example", text button "or import a .memoir file".
+- Primary "Choose photos", secondary "See an example", text buttons "Add many days at once" and "Import a .memoir file".
 - Below: the example shown as a real diary row (see below), clickable to open it.
 - Privacy sentence (`privacyNote` prop), small, muted.
 
@@ -109,7 +109,23 @@ With memoirs: h1 "Library" + count, optional search (6+), then **rows**, newest 
 - Search finds a memoir that holds every word typed, in any order: its title, summary, quote, chapters, note, own words, people, places or
   date ("june 2025", "14 June", "Saturday"). Case and accents do not matter. While filtering, the count reads "3 of 24 memoirs".
 - Coming back from a memoir, the Library is as it was left: the same search and filters, the same place, focus on the same row.
+- Work that is not saved is named in a bar at the top ("… isn't saved yet.", "Your new memoir isn't finished yet.") with "Go back to it" and
+  "Discard". It is there after a crash or a closed tab too (docs/21).
+- Deleting asks once ("You can put it back for 30 days"), and the message after it has "Undo".
 - When the library spans more than one month, a small month/year label starts each month.
+
+- "Look back" and "Add many days" sit beside Import. With a person or place chosen in the filter, a link leads to that name's page.
+
+### Look back, and a page for each trip, person, place and year (docs/23)
+
+"Look back" lists them as ruled rows with a count of days; "New trip" is there. A page has its kind (small), the name as the headline, one line
+("3 days · 24 photos · 1 May 2026 to 3 May 2026"), a strip of the days' colours, who, where and how it felt, then the days as Library rows,
+oldest first. "Play" runs one slideshow through all of it and "Make a book" makes one book of it. Only a trip has "Change trip".
+
+### Add many days (`view: catchup`)
+
+One place to drop photos, then a ruled section for each day: its date, "10 of 63 photos", a tick box "Add", and the photos (a black frame means it
+goes in). A day already in the library starts unticked and says so. Photos with no date come last, with a day to set. One primary button: "Add 12 days".
 
 ### New memoir (`view: compose`)
 
@@ -121,7 +137,14 @@ sentence. Sticky action bar on mobile; primary "Write my story" / "Add N more ph
 photos in a row, a thin progress bar in `var(--day-text)` (not `--day-fill`, which can lack contrast
 against the `--paper-2` track), the stage in words, Cancel.
 
+"Write it myself" (secondary, under the primary) opens the Editor with the photos, one empty chapter each, and the day as the title. It needs one
+photo, not three, and no model, connection or daily allowance.
+
 ### Reader (`view: reader`)
+
+- A memoir that is only photos so far (no summary, quote or chapter text) shows "Write it myself" and, with three photos or more, "Write my story",
+  which opens New memoir filled with it; the story goes into the same memoir. A chapter with no words is its number and its photo, here and in every
+  output.
 
 - Toolbar: "← Library", then Play, Edit, Share, Save (primary until saved, then "Saved").
 - **Header block** filled with `--day-fill`, text `--day-on-fill`: the date as "SAT 14 JUN" in
@@ -129,6 +152,8 @@ against the `--paper-2` track), the stage in words, Cancel.
 - "Colour" control: the day's swatches as small square buttons; choosing one sets the memoir's accent
   (`onSelectChromaAccent`). No other look picker.
 - Quote: large, font-stretch 80%, 4px left bar in `--day-text`. Note and song: plain ruled rows.
+- Voice note: under the own words, a ruled row "Voice note" with its length (tabular numerals) and the browser's own player. Nothing starts it by itself,
+  the slideshow included. A sealed memoir shows none of it.
 - Chapters on a ruled grid: numeral (date style ~4rem, `--day-text`) + caption (`--type-caption`) +
   body; photo full width under (mobile) or beside (≥1024px, alternating). 1px rule between chapters.
 - Footer: the day colour strip.
@@ -139,10 +164,15 @@ Same chrome: ruled sections, black controls, condensed headings. Edit fields loo
 (title in `--type-title`, captions in `--type-caption`). The Edit toolbar is Done, the saved line, outlined
 "Undo" and "Redo", a text button "Restore first draft" (the memoir as the editor opened it; it is an undoable
 step, so it asks nothing), and the one primary "Save". The history lives in memory for that visit to the
-editor only. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
+editor only. "Voice note" sits under "In your own words": "Record", then the elapsed time and "Stop", then the length, the player, "Record again" and
+"Remove". Recording stops by itself at three minutes; leaving the editor keeps what was recorded. Recording again and removing are undoable edits.
+The microphone is asked for only on "Record"; a refusal, no microphone or a browser that cannot record gets one plain sentence. Ctrl or Cmd + Z, Ctrl or Cmd + Shift + Z and Ctrl + Y work outside text fields; inside a field
 the browser's own undo is left alone. Ctrl or Cmd + S saves in the Reader and the Editor, in a
-field too. Each chapter can be deleted, with its photo; it asks nothing, because Undo brings it back, and the only chapter left has no Delete. Share lists formats as ruled rows (name + 2–4 word
-description). Settings: ruled sections, privacy sentence, delete-all, and a "Remind me to back up" tick box (on by default) for the
+field too. Each chapter can be deleted, with its photo; it asks nothing, because Undo brings it back, and the only chapter left has no Delete.
+Under each chapter's photo, "Change photo" opens a dialog: turn, shape (whole, square, tall, wide), closer, where the crop sits (sliders, or drag the
+photo), or another photo. "Add photos" after the last chapter adds up to ten in all, each with an empty chapter. All of it can be undone.
+After a memoir has been saved more than once, "Earlier versions" at the end of the Editor lists what it said before, each opening to its words and small photos, with "Bring back". Share lists formats as ruled rows (name + 2–4 word
+description). Settings: ruled sections, privacy sentence, "Recently deleted" (only when there is something in it: the title, the date, "12 days left", "Put back", "Delete now"), delete-all, and a "Remind me to back up" tick box (on by default) for the
 Library's backup bars; the low-storage bar is not a reminder and stays. In the Android and iOS apps only, a "Reminder" section with a switch "Remind me to write" and a "Time" field (default 21:00); the only line under them is the one-line error when notifications are not allowed. No streaks, counts or guilt.
 
 ## Exports
@@ -159,3 +189,4 @@ three ("With Mum, Sam, Jo and 4 more"). The web page and print carry the own wor
 (The rule lives in one place, `withoutPeople`. The backup files are full copies, the `memoir.html` inside a `.memoir` file included.)
 The slideshow, the carousel and the video end with a card on the day's colour; the poster sets one line in the header and the own words in a ruled block
 under the photos. A field with nothing in it takes no room, and a sealed memoir shows none of it (details in docs/20).
+**A voice is personal: the voice note is in no export** (poster, carousel, video, web page, print). The `.memoir` file and the library backup keep it.

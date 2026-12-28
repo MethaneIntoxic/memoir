@@ -2682,3 +2682,14 @@ test('4c: a migrate and an imports run started together on one page queue behind
   assert.equal(isSentinel(clientView(browser.idb).get(LIVE)), true)
   assert.equal(leaseOf(browser.idb)?.token, 2, 'two runs, two tokens')
 })
+
+test('a voice note written to the old record is imported into its own asset', async () => {
+  const browser = createFakeBrowser()
+  const one = await retired(browser, STANDARD())
+  const voiceNote = { dataUrl: 'data:audio/webm;base64,AAAABBBB', seconds: 8, recordedAt: '2026-04-25T18:00:00.000Z' }
+  await p1aSave(browser, (memoirs) => [...memoirs, memoir('spoken', { updatedAt: LATER, voiceNote })])
+  await one.imports.onCommitted()
+  done(await one.imports.run())
+  assert.deepEqual((await one.library.load('spoken'))?.voiceNote, voiceNote)
+  assert.match((body(browser.idb, 'spoken').voiceNote as { dataUrl: { key: string } }).dataUrl.key, /^voice:spoken#/)
+})

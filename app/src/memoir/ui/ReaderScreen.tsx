@@ -3,12 +3,16 @@ import { buildMemoirSlides } from '../../../../packages/memoir-core/index.mjs'
 import { describeSeal, isSealed } from '../capsule.ts'
 import { dayColourVars, deriveDayColour } from '../day-colour.ts'
 import { formatDayDate, formatMonthYear, memoirDay } from '../day-date.ts'
+import { MIN_STORY_PHOTOS } from '../assets.ts'
+import { tripOf } from '../collection.ts'
+import { hasStory } from '../document.ts'
 import { isPlainDraftBackend, PLAIN_DRAFT_NOTICE } from '../generation.ts'
 import { buildMusicSearchUrl, detectMusicLink } from '../music.ts'
 import { MemoirSoundscape } from '../soundscape.ts'
 import type { Feeling, Memoir } from '../types.ts'
 import { dayDetails } from '../day-details.ts'
 import { ownWordsOf } from '../own-words.ts'
+import { formatSeconds, voiceNoteOf } from '../voice-note.ts'
 import { nameKey, namesOf, type NameFilter, type NameKind } from '../people-places.ts'
 import { FeelingPicker } from './FeelingPicker.tsx'
 import { SealDialog } from './SealDialog.tsx'
@@ -28,12 +32,16 @@ type ReaderScreenProps = {
   onCloseCinema: () => void
   onBack: () => void
   onEdit: () => void
+  /** Has the story written for a memoir that is only photos so far. */
+  onWriteStory?: () => void
   /** Opens the Editor with the cursor in the person's own words. */
   onAddOwnWords: () => void
   onSave: () => void
   onShare: () => void
   onSelectChromaAccent: (hex: string) => void
   onFeelingChange: (feeling: Feeling | null) => void
+  /** Opens the page of the trip this day is on. */
+  onOpenTrip?: (name: string) => void
   /** Opens the Library filtered to this person or place. */
   onBrowseName: (filter: NameFilter) => void
   /** The names the saved, open library has. A name outside it (only in an unsaved edit) is not a link. */
@@ -105,7 +113,7 @@ export function ReaderScreen(props: ReaderScreenProps) {
 
 function OpenReader({
   draft, isSaved, today, cinemaOpen, onOpenCinema, onCloseCinema,
-  onBack, onEdit, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onSeal, onToast,
+  onBack, onEdit, onWriteStory, onAddOwnWords, onSave, onShare, onSelectChromaAccent, onFeelingChange, onBrowseName, browsableNames, onOpenTrip, onSeal, onToast,
 }: ReaderScreenProps) {
   const [sealing, setSealing] = useState(false)
   const sealOpenerRef = useRef<HTMLButtonElement | null>(null)
@@ -141,6 +149,7 @@ function OpenReader({
     : musicCue)
   const isPlainDraft = isPlainDraftBackend(draft.diagnostics.backend)
   const ownWords = ownWordsOf(draft, today)
+  const voiceNote = voiceNoteOf(draft, today)
   const details = useMemo(() => dayDetails(draft, today), [draft, today])
 
   // When playback starts in the Library, its opener is gone by the time Cinema closes.
@@ -209,9 +218,21 @@ function OpenReader({
           <h1 tabIndex={-1}>{draft.title}</h1>
           <p className="reader-meta">{slides.length} {slides.length === 1 ? 'photo' : 'photos'} · {voice}</p>
           <ReaderCompany draft={draft} today={today} onBrowseName={onBrowseName} browsableNames={browsableNames} />
-          <p className="reader-summary">{draft.summary}</p>
+          {tripOf(draft, today) ? (
+            <p className="reader-meta">
+              Trip: {isSaved && onOpenTrip ? <button type="button" className="link-btn" onClick={() => onOpenTrip(tripOf(draft, today))}>{tripOf(draft, today)}</button> : tripOf(draft, today)}
+            </p>
+          ) : null}
+          {draft.summary.trim() ? <p className="reader-summary">{draft.summary}</p> : null}
           {isPlainDraft ? <p className="reader-plain-notice" role="note">{PLAIN_DRAFT_NOTICE}</p> : null}
         </header>
+
+        {onWriteStory && !hasStory(draft) ? (
+          <div className="reader-write">
+            <button type="button" className="btn btn-primary" onClick={onEdit}>Write it myself</button>
+            {draft.assets.length >= MIN_STORY_PHOTOS ? <button type="button" className="btn btn-secondary" onClick={onWriteStory}>Write my story</button> : null}
+          </div>
+        ) : null}
 
         {swatches.length ? (
           <div className="reader-colour">
@@ -243,6 +264,13 @@ function OpenReader({
             <button type="button" className="btn btn-quiet btn-sm" onClick={onAddOwnWords}>Add your own words</button>
           </div>
         )}
+        {voiceNote ? (
+          <section className="reader-detail reader-voice-note">
+            <h2 className="label">Voice note</h2>
+            <p className="voice-note-length">{formatSeconds(voiceNote.seconds)}</p>
+            <audio controls preload="metadata" src={voiceNote.dataUrl} aria-label="Voice note" />
+          </section>
+        ) : null}
         {draft.notes.trim() ? (
           <aside className="reader-detail reader-note">
             <h2 className="label">Your note</h2>
@@ -295,11 +323,11 @@ function OpenReader({
             <li className="chapter" key={slide.id}>
               <div className="chapter-copy">
                 <p className="chapter-number">{index + 1}</p>
-                <h2>{slide.rawCaption}</h2>
-                <p className="chapter-body">{slide.rawBody}</p>
+                {slide.rawCaption.trim() ? <h2>{slide.rawCaption}</h2> : null}
+                {slide.rawBody.trim() ? <p className="chapter-body">{slide.rawBody}</p> : null}
               </div>
               <figure>
-                <img className="photo" src={slide.asset.dataUrl} alt={slide.rawCaption} width={slide.asset.width} height={slide.asset.height}
+                <img className="photo" src={slide.asset.dataUrl} alt={slide.rawCaption || `Photo ${index + 1}`} width={slide.asset.width} height={slide.asset.height}
                   loading={index === 0 ? 'eager' : 'lazy'} decoding="async" />
               </figure>
             </li>

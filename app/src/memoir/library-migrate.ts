@@ -362,6 +362,9 @@ export async function memoirKey(memoir: Memoir): Promise<string> {
   if (memoir.musicTrack?.kind === 'audio') {
     Object.assign(stand, { musicTrack: { ...memoir.musicTrack, dataUrl: `audio:${memoir.musicTrack.dataUrl.length}:${assetHash('audio', memoir.musicTrack.dataUrl)}` } })
   }
+  if (memoir.voiceNote) {
+    Object.assign(stand, { voiceNote: { ...memoir.voiceNote, dataUrl: `audio:${memoir.voiceNote.dataUrl.length}:${assetHash('audio', memoir.voiceNote.dataUrl)}` } })
+  }
   return sha256Hex(canonicalJson(stand))
 }
 

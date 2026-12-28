@@ -58,15 +58,19 @@ test('activity is announced to assistive tech without a visible status strip', a
 test('create screen explains the minimum photo count and hides developer routing by default', async () => {
   const compose = await read('memoir/ui/ComposeScreen.tsx')
 
-  assert.match(compose, /missingPhotoCount = Math\.max\(0, 3 - selectedCount\)/)
+  assert.match(compose, /missingPhotoCount = Math\.max\(0, MIN_STORY_PHOTOS - selectedCount\)/)
+  assert.match(compose, /disabled=\{missingPhotoCount > 0 \|\|/)
   assert.match(compose, /more photo/)
   assert.match(compose, /showAdvancedRuntimeSettings \? \(/)
 })
 
 test('replacing or closing unsaved work is confirmation-gated', async () => {
-  const app = await read('App.tsx')
+  const [app, unfinished] = await Promise.all([read('App.tsx'), read('memoir/ui/useUnfinishedWork.ts')])
 
-  assert.match(app, /window\.addEventListener\('beforeunload', guardUnload\)/)
+  // Closing asks only while the copy of the unsaved work has not reached the device yet (docs/21).
+  assert.match(app, /useUnfinishedWork\(extras, \{/)
+  assert.match(unfinished, /window\.addEventListener\('beforeunload', onLeave\)/)
+  assert.match(unfinished, /event\.preventDefault\(\)/)
   assert.match(app, /Discard unsaved changes and open this memoir\?/)
   assert.match(app, /Discard unsaved changes and start a new memoir\?/)
 })

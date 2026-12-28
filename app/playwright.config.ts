@@ -37,6 +37,8 @@ export default defineConfig({
     video: 'off',
     // The app's own animations are short; a still page is also what the contrast check needs.
     reducedMotion: 'reduce',
+    // The app saves itself for offline use; only offline.spec.ts wants that, so the other tests see the site as served.
+    serviceWorkers: 'block',
     locale: 'en-GB',
     timezoneId: 'UTC',
   },
@@ -47,7 +49,10 @@ export default defineConfig({
       viewport: { width: 1280, height: 900 },
       // One pixel per CSS pixel in every engine (Desktop Safari's preset has two), so pictures and measurements can be compared.
       deviceScaleFactor: 1,
-      launchOptions: name === 'chromium' && executablePath ? { executablePath } : {},
+      // A made-up microphone that needs no answer, for the voice note tests.
+      launchOptions: name === 'chromium'
+        ? { args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'], ...(executablePath ? { executablePath } : {}) }
+        : name === 'firefox' ? { firefoxUserPrefs: { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true } } : {},
     },
   })),
   webServer: {

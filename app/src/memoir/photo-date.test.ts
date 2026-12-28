@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PHOTO_EXIF_MAX_BYTES, PHOTO_HEAD_BYTES, readPhotoDay } from './photo-date.ts'
+import { PHOTO_EXIF_MAX_BYTES, PHOTO_HEAD_BYTES, readPhotoDay, readPhotoMoment } from './photo-date.ts'
 
 const NOW = new Date(2026, 5, 15, 12)
 
@@ -463,4 +463,12 @@ test('a file that cannot be read has no date and does not throw', async () => {
     slice: () => ({ arrayBuffer: () => Promise.reject(new Error('unreadable')) }),
   } as unknown as Blob
   assert.equal(await readPhotoDay(rejecting, NOW), undefined)
+})
+
+test('the time comes with the day, and an unusable time leaves the day', async () => {
+  const at = async (original: string) => readPhotoMoment(file(jpeg(tiff({ original }))), NOW)
+  assert.deepEqual(await at('2025:06:14 09:05:07'), { day: '2025-06-14', time: '09:05:07' })
+  assert.deepEqual(await at('2025:06:14 25:05:07'), { day: '2025-06-14', time: '' })
+  assert.deepEqual(await at('2025:06:14'), { day: '2025-06-14', time: '' })
+  assert.equal(await at('2025:06:31 09:05:07'), undefined)
 })

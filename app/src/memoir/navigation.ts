@@ -2,7 +2,8 @@
  * Back and forward.
  *
  * Every screen, every open memoir and every open dialog or slideshow is one history entry. The
- * address is a hash (#/, #/new, #/settings, #/m/<id>, #/m/<id>/edit), so no server has to know
+ * address is a hash (#/, #/new, #/settings, #/m/<id>, #/m/<id>/edit, #/look-back, #/trip/<name>, #/person/<name>,
+ * #/place/<name>, #/year/<year>, #/add-many), so no server has to know
  * about it. Each entry also carries a number in its history state. That number is what lets the app
  * undo a move the person declined (history.go back to where they were) without changing the order of
  * the entries.
@@ -10,10 +11,13 @@
  * Everything that decides something is a plain function here, so it can be tested without a browser.
  */
 
-export type NavView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings'
+import { collectionKinds, type Collection, type CollectionKind } from './collection.ts'
+
+export type NavView = 'archive' | 'compose' | 'reader' | 'editor' | 'settings' | 'lookback' | 'collection' | 'catchup'
 export type NavOverlay = 'share' | 'clear' | 'cinema' | `year:${string}`
 
-export type NavLocation = { view: NavView; memoirId: string | null }
+/** `collection` is set for the `collection` view only: a trip, a person, a place or a year (`collection.ts`). */
+export type NavLocation = { view: NavView; memoirId: string | null; collection?: Collection }
 
 /** One place in the history: where, which dialog is open on top of it, and its position. */
 export type NavEntry = { index: number; location: NavLocation; overlay: NavOverlay | null }
@@ -25,6 +29,7 @@ export const CONFIRM_START_NEW_MEMOIR = 'Discard unsaved changes and start a new
 
 const OVERLAYS: readonly string[] = ['share', 'clear', 'cinema']
 const MAX_ID_LENGTH = 200
+const COLLECTION_SEGMENTS: Record<CollectionKind, string> = { trip: 'trip', people: 'person', places: 'place', year: 'year' }
 
 export function yearChooserDay(overlay: NavOverlay | null): string | null {
   return overlay?.startsWith('year:') ? overlay.slice(5) : null
@@ -38,6 +43,12 @@ export function formatHash(location: NavLocation): string {
       return '#/new'
     case 'settings':
       return '#/settings'
+    case 'lookback':
+      return '#/look-back'
+    case 'catchup':
+      return '#/add-many'
+    case 'collection':
+      return location.collection ? `#/${COLLECTION_SEGMENTS[location.collection.kind]}/${encodeURIComponent(location.collection.name)}` : '#/look-back'
     case 'reader':
     case 'editor':
       if (!location.memoirId) return '#/'
@@ -60,6 +71,14 @@ export function parseHash(hash: string): NavLocation {
   const parts = hash.replace(/^#/, '').split('/').filter((part) => part !== '')
   if (parts.length === 1 && parts[0] === 'new') return { view: 'compose', memoirId: null }
   if (parts.length === 1 && parts[0] === 'settings') return { view: 'settings', memoirId: null }
+  if (parts.length === 1 && parts[0] === 'look-back') return { view: 'lookback', memoirId: null }
+  if (parts.length === 1 && parts[0] === 'add-many') return { view: 'catchup', memoirId: null }
+  const kind = parts.length === 2 ? collectionKinds.find((entry) => COLLECTION_SEGMENTS[entry] === parts[0]) : undefined
+  if (kind) {
+    const name = decodeSegment(parts[1])
+    if (!name || name.length > MAX_ID_LENGTH || (kind === 'year' && !/^\d{4}$/.test(name))) return { view: 'lookback', memoirId: null }
+    return { view: 'collection', memoirId: null, collection: { kind, name } }
+  }
   if (parts[0] === 'm' && (parts.length === 2 || (parts.length === 3 && parts[2] === 'edit'))) {
     const id = decodeSegment(parts[1])
     if (!id || id.length > MAX_ID_LENGTH) return LIBRARY
@@ -70,6 +89,7 @@ export function parseHash(hash: string): NavLocation {
 
 export function sameLocation(a: NavLocation, b: NavLocation): boolean {
   return a.view === b.view && a.memoirId === b.memoirId
+    && a.collection?.kind === b.collection?.kind && a.collection?.name === b.collection?.name
 }
 
 export function sameEntry(a: NavEntry, b: NavEntry): boolean {
@@ -325,6 +345,11 @@ export function planNavigation(target: Pick<NavEntry, 'location' | 'overlay'>, c
       return show(LIBRARY, { overlay: yearChooserDay(overlay) && context.memoirCount > 1 ? overlay : null })
     case 'settings':
       return show(location, { overlay: overlay === 'clear' && context.canClearArchive ? 'clear' : null })
+    case 'lookback':
+    case 'catchup':
+      return show(location)
+    case 'collection':
+      return show(location, { overlay: overlay === 'cinema' ? overlay : null })
     case 'compose':
       // New memoir keeps its photos and note. An open memoir is closed, so a story that was not saved is asked about.
       return context.draftId === null

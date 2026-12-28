@@ -378,7 +378,8 @@ export async function renderCinemaReelMedia(
         const textAlpha = Math.min(1, Math.max(0, (localT - 0.08) * 3.5))
         const bodyTop = height - 48 - copy.body.length * bodyLineHeight
         const captionTop = bodyTop - 10 - copy.caption.length * captionLineHeight
-        const scrimTop = captionTop - 22
+        // With no words there is nothing to darken the photo for: only the count is left, at the foot.
+        const scrimTop = copy.caption.length + copy.body.length > 0 ? captionTop - 22 : height
         const tabTop = scrimTop - 34
         ctx.save()
         ctx.globalAlpha = textAlpha

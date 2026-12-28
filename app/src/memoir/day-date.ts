@@ -27,6 +27,11 @@ export function formatFullDay(day: string): string {
   return formatDay(day, undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
+/** "Thursday 14 May" (in the order the language uses), or '' when it is not a real day. */
+export function formatDayName(day: string): string {
+  return formatDay(day, undefined, { weekday: 'long', month: 'long', day: 'numeric' })
+}
+
 /** "June 2025" for the month a day falls in, or '' when it is not a real day. */
 export function formatMonthYear(day: string): string {
   return formatDay(day, undefined, { month: 'long', year: 'numeric' })

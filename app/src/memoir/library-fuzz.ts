@@ -1233,13 +1233,19 @@ export function lostNestedUnknown(stored: Dict, merged: Dict): string | null {
   }
   const was = stored.musicTrack
   const now = merged.musicTrack
-  if (isRecord(was) && isRecord(now) && was.kind === now.kind && was.url === now.url && was.dataUrl === now.dataUrl) return checkEntry('musicTrack', was, now)
+  if (isRecord(was) && isRecord(now) && was.kind === now.kind && was.url === now.url && was.dataUrl === now.dataUrl) {
+    const lost = checkEntry('musicTrack', was, now)
+    if (lost) return lost
+  }
+  const said = stored.voiceNote
+  const says = merged.voiceNote
+  if (isRecord(said) && isRecord(says) && said.dataUrl === says.dataUrl) return checkEntry('voiceNote', said, says)
   return null
 }
 
 /** The nested keys the pass-through knows (`assetFields`, `sectionFields` and `musicTrackFields` of stored-records.ts): every other nested key of these three fields is carried from the stored record. */
-const PASS_THROUGH_NESTED_KNOWN = ['id', 'assetId', 'name', 'dataUrl', 'width', 'height', 'takenAt', 'caption', 'body', 'kind', 'url', 'provider']
-const PASS_THROUGH_NESTED_FIELDS = ['assets', 'sections', 'musicTrack']
+const PASS_THROUGH_NESTED_KNOWN = ['id', 'assetId', 'name', 'dataUrl', 'width', 'height', 'takenAt', 'caption', 'body', 'kind', 'url', 'provider', 'seconds', 'recordedAt']
+const PASS_THROUGH_NESTED_FIELDS = ['assets', 'sections', 'musicTrack', 'voiceNote']
 
 /** Strings trimmed and orphan `assetId`s left out (parseMemoir's repairs), nothing else. */
 function plain(value: unknown): unknown {

@@ -2125,3 +2125,22 @@ test('4c: ordinary saves and restores are not ordered by the lease: a library th
   assert.equal((await one.library.load('a'))?.title, 'Saved beside a live lease')
   assert.equal(browser.locks.grants, grants, 'and took no Web Lock either (the page\'s library uses the fake locks, which this browser does not offer)')
 })
+
+test('a voice note migrates into its own asset and loads as it was stored', async () => {
+  const browser = createFakeBrowser()
+  const voiceNote = { dataUrl: 'data:audio/webm;base64,AAAABBBB', seconds: 8, recordedAt: '2026-04-25T18:00:00.000Z', later: true }
+  const stored = { ...memoir('v', { musicTrack: AUDIO }), voiceNote }
+  seedClient(browser.idb, [{ key: LIVE, value: oldRecord([stored]) }])
+  installWindow(browser)
+  const before = clientSnapshot(browser.idb)
+  const one = page(browser)
+  committed(await one.migration.migrate())
+
+  assert.deepEqual(clientSnapshot(browser.idb), before)
+  assert.deepEqual(await one.library.load('v'), readStoredRecord(stored)?.memoir)
+  const body = (view(browser.idb, LIBRARY_DB_NAME, STORE_MEMOIRS).get('v') as { body: { voiceNote: { later: boolean; dataUrl: { key: string } } } }).body
+  assert.equal(body.voiceNote.later, true)
+  assert.match(body.voiceNote.dataUrl.key, /^voice:v#/)
+  const audio = (view(browser.idb, LIBRARY_DB_NAME, STORE_ASSETS).values() as Array<{ kind: string; data: string }>).filter((asset) => asset.kind === 'audio')
+  assert.deepEqual(audio.map((asset) => asset.data).sort(), [AUDIO.dataUrl, voiceNote.dataUrl].sort())
+})
