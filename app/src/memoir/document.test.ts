@@ -336,3 +336,10 @@ test('New memoir filled from a saved memoir is not unsaved work until something 
   assert.equal(hasUnsavedComposeWork({ ...form, notes: 'more' }), true)
   assert.equal(hasUnsavedComposeWork({ ...form, target: null }), true)
 })
+
+test('a changed date is unfinished work when the story is for a memoir that is only photos', () => {
+  const target = createHandwrittenMemoir({ assets: createSampleAssets(), notes: '', musicCue: '', dayDate: '2026-04-10' })
+  const form = { draft: null, assets: target.assets, notes: target.notes, musicCue: target.musicCue, musicTrack: null, typedDay: '2026-04-10', target }
+  assert.equal(hasUnsavedComposeWork(form), false)
+  assert.equal(hasUnsavedComposeWork({ ...form, typedDay: '2026-04-11' }), true)
+})

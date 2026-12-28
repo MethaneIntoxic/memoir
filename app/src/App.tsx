@@ -1140,9 +1140,21 @@ function App() {
     try {
       const memoir = (await extras.listTrash()).find((item) => item.memoir.id === memoirId)?.memoir
       if (!memoir) throw new Error('Not in the trash')
-      await queueArchive(() => commitArchive((current) => (current.some(({ id }) => id === memoirId) ? current : [memoir, ...current]), undefined, 'replace'))
-      await extras.leaveTrash(memoirId).catch(() => undefined)
+      // A backup restored since then may have brought an older copy back. That one stays, and so do the deleted copy's words.
+      let alreadyThere = false
+      await queueArchive(() => commitArchive((current) => {
+        alreadyThere = current.some(({ id }) => id === memoirId)
+        return alreadyThere ? current : [memoir, ...current]
+      }, undefined, 'replace'))
+      if (alreadyThere) await extras.keepAsVersion(memoirId)
+      else await extras.leaveTrash(memoirId).catch(() => undefined)
       await refreshDeleted()
+      if (alreadyThere) {
+        const message = "It's already in your library. The deleted copy is in its earlier versions."
+        setStage(message)
+        showToast(message)
+        return
+      }
       const name = isSealed(memoir, todayDay()) ? 'the sealed memoir' : `“${memoir.title}”`
       setStage('Memoir put back')
       showToast(`Put back ${name}`)
@@ -1332,6 +1344,7 @@ function App() {
     const entry = routerRef.current?.current
     if (clearing || entry?.overlay !== 'clear') return
     setClearing(true)
+    catchUp.cancel()
     const deletion = queueArchive(async () => {
       // First, so that a Delete all that stops half way never leaves copies of memoirs the Library no longer shows.
       await extras.clear().catch((error: unknown) => { if (typeof indexedDB !== 'undefined') throw error })
@@ -1710,9 +1723,15 @@ function App() {
 
   const catchUp = useCatchUp({
     memoirs,
-    save: async (days) => {
-      await queueArchive(() => commitArchive((current) => [...days, ...current]))
-      askForPersistentStorage()
+    save: async (days, isWanted) => {
+      // Asked when its turn comes: a Delete all that was queued first has emptied the library by then.
+      const saved = await queueArchive(async () => {
+        if (!isWanted()) return false
+        await commitArchive((current) => [...days, ...current])
+        return true
+      })
+      if (saved) askForPersistentStorage()
+      return saved
     },
     describeError: (error) => describeStorageRefusal(error) ?? (classifySaveError(error) === 'quota' ? "There's no room for more on this device." : "Couldn't save those days. Try again."),
     onDone: (message, isError) => {

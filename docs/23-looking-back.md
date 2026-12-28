@@ -30,6 +30,7 @@ one is taken from it; then at most ten, spread from the first moment to the last
 - Each day becomes a memoir with photos and no story, as "Write it myself" makes (docs/16). No model is used, so it needs no connection or allowance.
 - Photos are made smaller one at a time, and days are saved five at a time. Stopping, or running out of room, keeps the days already saved; the rest stay
   on the screen. A photo that can't be opened is left out and counted in the message.
+- "Delete all" while days are being added stops it: no day is written after it. The photos not added stay on the screen.
 - The photos wait in memory (`useCatchUp`, held by the app), so other screens can be opened meanwhile. A reload loses what was not added; nothing that
   was in the library is touched, and the same photos can be chosen again.
 - The same file chosen twice is taken once.

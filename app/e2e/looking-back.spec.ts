@@ -193,6 +193,30 @@ test('many photos are sorted into days and added at once', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Write my story' })).toBeVisible()
 })
 
+test('Delete all stops days that are still being added', async ({ page }) => {
+  // Each photo takes a moment, as a full-size one does, so there is time to leave the screen.
+  await page.addInitScript(() => {
+    const real = window.createImageBitmap.bind(window) as (...args: unknown[]) => Promise<ImageBitmap>
+    window.createImageBitmap = (async (...args: unknown[]) => { await new Promise((resolve) => setTimeout(resolve, 150)); return real(...args) }) as typeof window.createImageBitmap
+  })
+  await seedLibrary(page, DAYS)
+  await openApp(page)
+  const files = await Promise.all(Array.from({ length: 24 }, (_, index) => photoTaken(page, `day-${index}.jpg`, `2026:03:${String(index + 1).padStart(2, '0')} 09:00:00`, index * 10)))
+  await page.getByRole('button', { name: 'Add many days' }).click()
+  await page.getByLabel('Choose photos to sort into days').setInputFiles(files)
+  await page.getByRole('button', { name: 'Add 24 days' }).click()
+  await expect(page.getByRole('status').filter({ hasText: /^Adding [1-9]/ })).toBeVisible()
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete all memoirs' }).click()
+  await page.getByRole('button', { name: 'Delete all', exact: true }).click()
+  await expect(page.locator('.toast')).toContainText('All memoirs deleted')
+  await page.waitForTimeout(3000)
+  await expect(page.getByText('0 memoirs saved')).toBeVisible()
+  // The photos were never in the library: they are still there to add.
+  await page.goto('#/add-many')
+  await expect(page.getByRole('button', { name: /^Add \d+ days$/ })).toBeVisible()
+})
+
 test('the new pages fit a narrow phone', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 })
   await seedLibrary(page, DAYS)

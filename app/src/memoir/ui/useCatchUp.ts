@@ -31,14 +31,18 @@ export type CatchUp = {
   /** Gives the photos with no date a day. */
   dateUndated: (day: string) => void
   addDays: () => void
+  /** Stops after the day being worked on, and keeps the days that are ready. */
   stop: () => void
+  /** Stops at once and adds nothing more: the library is being deleted. */
+  cancel: () => void
   clear: () => void
 }
 
 /** The photos being sorted live in the app, not on the screen, so leaving it and coming back finds them (and the work going on). */
 export function useCatchUp({ memoirs, save, describeError, onDone }: {
   memoirs: Memoir[]
-  save: (days: Memoir[]) => Promise<void>
+  /** Asks `isWanted` right before it writes, and says whether it wrote. */
+  save: (days: Memoir[], isWanted: () => boolean) => Promise<boolean>
   describeError: (error: unknown) => string
   onDone: (message: string, isError: boolean) => void
 }): CatchUp {
@@ -48,6 +52,7 @@ export function useCatchUp({ memoirs, save, describeError, onDone }: {
   const [sorting, setSorting] = useState<Progress | null>(null)
   const [adding, setAdding] = useState<Progress | null>(null)
   const work = useRef<AbortController | null>(null)
+  const cancelled = useRef(new WeakSet<AbortController>())
 
   const entries = useMemo(() => {
     const written = new Set(memoirs.map(memoirDay))
@@ -111,7 +116,7 @@ export function useCatchUp({ memoirs, save, describeError, onDone }: {
         }
         if (assets.length) ready.push({ entry, memoir: createHandwrittenMemoir({ assets, notes: '', musicCue: '', dayDate: entry.day }) })
         if (ready.length && (ready.length >= DAYS_PER_SAVE || index === days.length - 1 || controller.signal.aborted)) {
-          await save(ready.map(({ memoir }) => memoir))
+          if (!await save(ready.map(({ memoir }) => memoir), () => !cancelled.current.has(controller))) break
           added += ready.length
           drop(new Set(ready.flatMap((item) => item.entry.photos.map(({ id }) => id))))
           ready = []
@@ -123,6 +128,8 @@ export function useCatchUp({ memoirs, save, describeError, onDone }: {
     }
     work.current = null
     setAdding(null)
+    // What stopped it has its own message.
+    if (cancelled.current.has(controller)) return
     const count = `Added ${added} ${added === 1 ? 'day' : 'days'}`
     const missed = unreadable ? ` ${unreadable} ${unreadable === 1 ? "photo couldn't" : "photos couldn't"} be opened.` : ''
     if (problem) onDone(added ? `${count}. ${problem}` : problem, true)
@@ -145,6 +152,11 @@ export function useCatchUp({ memoirs, save, describeError, onDone }: {
     },
     addDays: () => void addDays(),
     stop: () => work.current?.abort(),
+    cancel: () => {
+      if (!work.current || !adding) return
+      cancelled.current.add(work.current)
+      work.current.abort()
+    },
     clear: () => {
       drop(new Set(photos.map(({ id }) => id)))
       setDayChoices(new Map())

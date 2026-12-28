@@ -74,7 +74,8 @@ export type Extras = ReturnType<typeof createExtras>
 /** Replaces every long data string by a reference. The value itself is not changed. */
 export function packData(value: unknown, blobs: Map<string, string>): unknown {
   if (typeof value === 'string') {
-    if (value.length < MIN_BLOB_LENGTH || !value.startsWith('data:')) return value
+    // Text someone typed that looks like a reference is stored as one too, so it can't be taken for one on the way back.
+    if (!value.startsWith(REF) && (value.length < MIN_BLOB_LENGTH || !value.startsWith('data:'))) return value
     const ref = `${contentHash(value)}-${value.length}`
     blobs.set(ref, value)
     return `${REF}${ref}`
@@ -149,7 +150,9 @@ export function trashDaysLeft(deletedAt: string, now: Date): number {
 
 const part = (text: string) => encodeURIComponent(text)
 const keyOf = {
-  draft: (id: string) => `draft|${part(id)}`,
+  drafts: (id: string) => `draft|${part(id)}|`,
+  /** One for each page: two pages can have the same memoir open, each with changes of its own. */
+  draft: (id: string, tab: string) => `draft|${part(id)}|${part(tab)}`,
   compose: (tab: string) => `compose|${part(tab)}`,
   trash: (id: string) => `trash|${part(id)}`,
   versions: (id: string) => `version|${part(id)}|`,
@@ -234,9 +237,9 @@ export function createExtras(options: ExtrasOptions) {
   }
 
   async function recordsOf({ records }: Stores, owner: string): Promise<ExtraRecord[]> {
-    const single = [keyOf.draft(owner), keyOf.trash(owner), keyOf.compose(owner)].map((key) => idbRequest(records.get(key)))
-    const versions = idbRequest(records.getAll(prefixRange(keyOf.versions(owner))))
-    return [...await Promise.all(single), ...await versions].filter(Boolean) as ExtraRecord[]
+    const single = [keyOf.trash(owner), keyOf.compose(owner)].map((key) => idbRequest(records.get(key)))
+    const many = [keyOf.versions(owner), keyOf.drafts(owner)].map((prefix) => idbRequest(records.getAll(prefixRange(prefix))))
+    return [...await Promise.all(single), ...(await Promise.all(many)).flat()].filter(Boolean) as ExtraRecord[]
   }
 
   /** Removes the photos of `owner` that none of its records use. */
@@ -259,7 +262,7 @@ export function createExtras(options: ExtrasOptions) {
   }
 
   async function forgetOwner(stores: Stores, owner: string): Promise<void> {
-    stores.records.delete(keyOf.draft(owner))
+    stores.records.delete(prefixRange(keyOf.drafts(owner)))
     stores.records.delete(keyOf.trash(owner))
     stores.records.delete(prefixRange(keyOf.versions(owner)))
     stores.blobs.delete(prefixRange(blobPrefix(owner)))
@@ -284,6 +287,14 @@ export function createExtras(options: ExtrasOptions) {
       stores.records.delete(prefixRange(keyOf.versions(id)))
       await sweep(stores, id)
     }
+  }
+
+  /** For a deleted memoir that is in the library again some other way: the deleted copy may hold newer words. */
+  async function trashToVersion(stores: Stores, record: ExtraRecord): Promise<void> {
+    const at = String((record.data as { updatedAt?: unknown }).updatedAt ?? record.at)
+    await idbRequest(stores.records.put({ ...record, kind: 'version', at }, keyOf.version(record.owner, at)))
+    stores.records.delete(keyOf.trash(record.owner))
+    await sweep(stores, record.owner)
   }
 
   /** Holds a lock for as long as this page is open. Its absence is how another page knows that this one is gone. */
@@ -317,7 +328,7 @@ export function createExtras(options: ExtrasOptions) {
 
   return {
     saveDraft(memoir: Memoir, base: Memoir | null): Promise<void> {
-      return saveUnfinished(keyOf.draft(memoir.id), memoir.id, 'draft', { memoir, base })
+      return saveUnfinished(keyOf.draft(memoir.id, options.tab), memoir.id, 'draft', { memoir, base })
     },
 
     saveCompose(work: ComposeWork): Promise<void> {
@@ -326,10 +337,7 @@ export function createExtras(options: ExtrasOptions) {
 
     dropDraft(memoirId: string): Promise<void> {
       return transact('readwrite', async (stores) => {
-        const record = await idbRequest(stores.records.get(keyOf.draft(memoirId))) as ExtraRecord | undefined
-        // Another open page may have the same memoir open with changes of its own.
-        if (!record || record.tab !== options.tab) return
-        stores.records.delete(keyOf.draft(memoirId))
+        stores.records.delete(keyOf.draft(memoirId, options.tab))
         await sweep(stores, memoirId)
       })
     },
@@ -360,11 +368,12 @@ export function createExtras(options: ExtrasOptions) {
           .filter((record) => record.tab === options.tab || !alive.has(lockName(record.tab ?? '')))
           .sort((a, b) => (a.at < b.at ? 1 : -1))
         for (const record of left) {
-          const key = record.kind === 'draft' ? keyOf.draft(record.owner) : keyOf.compose(record.owner)
+          const key = record.kind === 'draft' ? keyOf.draft(record.owner, record.tab ?? '') : keyOf.compose(record.owner)
           const data = await unpack(stores, record) as Record<string, unknown> | null
           const memoir = record.kind === 'draft' && data ? parseMemoir(data.memoir) : null
           if (memoir && !isStale(memoir)) {
-            await idbRequest(stores.records.put({ ...record, tab: options.tab }, key))
+            stores.records.delete(key)
+            await idbRequest(stores.records.put({ ...record, tab: options.tab }, keyOf.draft(record.owner, options.tab)))
             return { kind: 'draft', at: record.at, memoir, base: parseMemoir(data?.base) }
           }
           stores.records.delete(key)
@@ -416,7 +425,7 @@ export function createExtras(options: ExtrasOptions) {
     putInTrash(memoir: Memoir): Promise<void> {
       return transact('readwrite', async (stores) => {
         await put(stores, keyOf.trash(memoir.id), { kind: 'trash', owner: memoir.id, at: now().toISOString(), data: memoir })
-        stores.records.delete(keyOf.draft(memoir.id))
+        stores.records.delete(prefixRange(keyOf.drafts(memoir.id)))
         await sweep(stores, memoir.id)
       })
     },
@@ -443,6 +452,14 @@ export function createExtras(options: ExtrasOptions) {
       })
     },
 
+    /** The memoir was put back, but the library already has it: the deleted copy stays as an earlier version. */
+    keepAsVersion(memoirId: string): Promise<void> {
+      return transact('readwrite', async (stores) => {
+        const record = await idbRequest(stores.records.get(keyOf.trash(memoirId))) as ExtraRecord | undefined
+        if (record) await trashToVersion(stores, record)
+      })
+    },
+
     /** Everything kept about these memoirs, for good. */
     forget(memoirIds: readonly string[]): Promise<void> {
       return transact('readwrite', async (stores) => {
@@ -462,9 +479,7 @@ export function createExtras(options: ExtrasOptions) {
         const kept = new Set<string>()
         for (const record of trash) {
           if (inLibrary.has(record.owner)) {
-            const at = String((record.data as { updatedAt?: unknown }).updatedAt ?? record.at)
-            await idbRequest(stores.records.put({ ...record, kind: 'version', at }, keyOf.version(record.owner, at)))
-            stores.records.delete(keyOf.trash(record.owner))
+            await trashToVersion(stores, record)
           } else if (trashDaysLeft(record.at, now()) === 0) {
             await forgetOwner(stores, record.owner)
           } else {

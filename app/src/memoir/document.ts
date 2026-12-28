@@ -428,7 +428,8 @@ export function hasUnsavedComposeWork(input: {
 }): boolean {
   const { target } = input
   if (target && input.assets === target.assets && input.notes === target.notes && (input.ownWords ?? '') === (target.ownWords ?? '')
-    && input.musicCue === target.musicCue && input.musicTrack === (target.musicTrack ?? null)) return false
+    && input.musicCue === target.musicCue && input.musicTrack === (target.musicTrack ?? null)
+    && input.typedDay === (memoirDay(target) || null)) return false
   return input.draft === null
     && (input.assets.length > 0
       || input.notes.trim().length > 0

@@ -215,3 +215,48 @@ test('without a database everything fails quietly to the caller, and later calls
   await assert.rejects(extras.putInTrash(memoirOf('m')))
   await assert.rejects(extras.listTrash())
 })
+
+test('two pages editing the same memoir each keep their own copy', async () => {
+  const { browser, open, blobKeys } = setup()
+  const base = memoirOf('m')
+  const [one, two] = [open('one'), open('two')]
+  await one.saveDraft(updateMemoir(base, { title: 'From one' }), base)
+  await two.saveDraft(updateMemoir(base, { title: 'From two' }), base)
+  await two.dropDraft('m')
+  assert.ok(blobKeys().length > 0, "the first page's photos stay")
+  const taken = await createExtras({ tab: 'three', indexedDB: browser.idb.indexedDB, IDBKeyRange: browser.idb.IDBKeyRange, locks: null, settleMs: 1 }).takeUnfinished(notStale)
+  assert.equal(taken?.kind === 'draft' && taken.memoir.title, 'From one')
+})
+
+test('work of two closed pages on one memoir is offered one after the other', async () => {
+  const { browser, open } = setup()
+  const later = (tab: string) => createExtras({ tab, indexedDB: browser.idb.indexedDB, IDBKeyRange: browser.idb.IDBKeyRange, locks: null, settleMs: 1 })
+  const base = memoirOf('m')
+  await open('one').saveDraft(updateMemoir(base, { title: 'From one' }), base)
+  await open('two').saveDraft(updateMemoir(base, { title: 'From two' }), base)
+  const third = later('three')
+  const first = await third.takeUnfinished(notStale)
+  await third.dropDraft('m')
+  const second = await later('four').takeUnfinished(notStale)
+  const titles = [first, second].map((work) => (work?.kind === 'draft' ? work.memoir.title : null)).sort()
+  assert.deepEqual(titles, ['From one', 'From two'])
+  await later('five').forget(['m'])
+  assert.equal(await later('six').takeUnfinished(notStale), null)
+})
+
+test('text that looks like a photo reference comes back as it was typed', async () => {
+  const { open } = setup()
+  const extras = open('one')
+  const notes = 'memoir-ref:the reference I want to remember'
+  await extras.putInTrash(memoirOf('m', 'a', { notes }))
+  assert.equal((await extras.listTrash())[0]?.memoir.notes, notes)
+})
+
+test('a deleted copy of a memoir that is in the library again becomes an earlier version', async () => {
+  const { open } = setup()
+  const extras = open('one')
+  await extras.putInTrash(memoirOf('m', 'a', { title: 'Newer words' }))
+  await extras.keepAsVersion('m')
+  assert.deepEqual(await extras.listTrash(), [])
+  assert.deepEqual((await extras.listVersions('m')).map(({ memoir }) => memoir.title), ['Newer words'])
+})

@@ -6,7 +6,7 @@ is no copy.
 
 | Kind | What it is | When it goes |
 | --- | --- | --- |
-| `draft` | The open memoir with changes that are not saved, and the stored copy they were made on. Written 0.7 s after a change and again when the page goes away. | When it is saved or discarded, or the memoir is deleted or sealed. |
+| `draft` | The open memoir with changes that are not saved, and the stored copy they were made on. One for each page that has it open. Written 0.7 s after a change and again when the page goes away. | When it is saved or discarded, or the memoir is deleted or sealed. |
 | `compose` | The photos and words of a New memoir with no story yet. | When the story is written, or it is discarded. |
 | `version` | What a saved memoir said before a save replaced it. | The first and newest stay, and at most 10 for each memoir (a burst of saves is thinned first), for the 60 memoirs edited last. All go when a save finds no room, and with their memoir. |
 | `trash` | A deleted memoir, with its versions. | 30 days after it was deleted, on "Delete now", or when it is put back. |
@@ -18,6 +18,8 @@ Photos and recordings are stored once for each memoir and shared by its records,
 - **Delete all clears it first**, before the library. If that fails, Delete all fails and says so.
 - **A deleted or discarded memoir takes the New memoir form with it.** The form still holds the photos it was made from, and without the memoir
   they would count as unfinished work and be copied again.
+- **A deleted memoir that a restored backup brought back** stays as the backup had it. "Put back" then moves the deleted copy to its earlier
+  versions, as the next launch would.
 - **A page takes over only work of a page that is gone.** Each page holds a Web Lock while it is open; a record names its page. A browser with no
   Web Locks takes over any record.
 - **A copy goes into the trash before the memoir leaves the library**, so a crash in between leaves it in both, never in neither. If there is no
