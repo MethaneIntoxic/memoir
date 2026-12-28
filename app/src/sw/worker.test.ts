@@ -139,6 +139,19 @@ for (const [name, served] of [['not found', undefined], ['the page in its place'
   })
 }
 
+test('a cache that turns up again after the worker has left is removed too, and no other', async () => {
+  const browser = fakeBrowser(await serviceWorkerSource(dist))
+  await browser.emit('install')
+  const [name] = browser.stores.keys()
+  delete browser.state.files['/sw.js']
+  const leaving = browser.request('/', 'navigate')
+  while (!browser.state.unregistered) await new Promise((resolve) => setTimeout(resolve, 1))
+  browser.stores.set(name!, new Map())
+  browser.stores.set('memoir-shell-of-a-build-deployed-since', new Map())
+  await leaving
+  assert.deepEqual([...browser.stores.keys()], ['memoir-shell-of-a-build-deployed-since'])
+})
+
 test('a file asked for while the caches are being deleted does not bring one back, empty', async () => {
   const browser = fakeBrowser(await serviceWorkerSource(dist))
   await browser.emit('install')

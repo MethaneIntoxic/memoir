@@ -24,6 +24,7 @@ const pageKey = address('./')
 /** Written after everything else: a cache that has it is complete, and says when it was saved. */
 const stampKey = address('__memoir-saved')
 const match = { ignoreVary: true }
+const LOOK_AGAIN_MS = [300, 1500]
 
 /**
  * Looks in one cache without `caches.open`, which would make the cache again, empty, if it was deleted a moment ago
@@ -119,8 +120,16 @@ async function leaveIfUnwanted(): Promise<void> {
   try {
     const response = await fetch(address('sw.js'), { cache: 'no-store' })
     if (!workerIsGone(response.status, response.headers.get('content-type'))) return
-    await Promise.all((await ownCaches()).map(({ name }) => caches.delete(name)))
+    const names = (await ownCaches()).map(({ name }) => name)
+    const remove = () => Promise.all(names.map((name) => caches.delete(name)))
+    await remove()
     await worker.registration.unregister()
+    // Now and then Chromium shows the deleted cache again, empty, while the page is still loading. What makes it is not known, and
+    // after this nothing would remove it, so look again. Only these names: a build deployed since has its own.
+    for (const pause of LOOK_AGAIN_MS) {
+      await new Promise((resolve) => setTimeout(resolve, pause))
+      await remove()
+    }
   } catch {
     // No connection: nothing is known, so nothing changes.
   }

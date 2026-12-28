@@ -33,7 +33,8 @@ that changes when any saved file or the worker changes.
 
 A browser keeps a worker when its `sw.js` disappears: a 404 or an HTML page (this site's answer for a missing file) only makes
 the update check fail. So the worker asks for `sw.js` itself after each page load, and when the answer is 404, 410 or HTML it
-deletes its caches and unregisters. A rollback to a build from before offline use (`npm run rollback:web`, docs/19 3.8; the
+deletes its caches and unregisters, and looks twice more in the next two seconds: in some browser test runs the deleted cache was
+there again, empty (the cause was not found; an empty cache holds nothing and does no harm). A rollback to a build from before offline use (`npm run rollback:web`, docs/19 3.8; the
 floor in `release-floor.json` still applies) therefore cleans up on each person's next visit with a connection. Until that visit,
 a person with no connection, or one slower than 3 seconds, can still be shown the newer build they last saved.
 
